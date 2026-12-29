@@ -394,7 +394,7 @@ pub const EntityValue = struct {
     entity_type: TypeId,
     destroy: *const fn (Allocator, *anyopaque) void,
 
-    fn init(allocator: Allocator, comptime T: type, value: T) !EntityValue {
+    pub fn init(allocator: Allocator, comptime T: type, value: T) !EntityValue {
         const box = try allocator.create(T);
         box.* = value;
         return .{

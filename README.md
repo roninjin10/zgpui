@@ -13,12 +13,23 @@ zig build check test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 zig build actions
 zig build keymap
+zig build entities
 zig run tools/style/generate.zig -- check
 ```
 
 The [actions example](examples/actions.zig) imports the library as a consumer, registers an action with a typed parameter, decodes JSON, and prints `editor::SelectNext replace_newest=true`. It exits with an error if the type or value is wrong. No window or system permissions are needed for this example.
 
 The [keymap example](examples/keymap.zig) checks that a two-stroke shortcut stays pending until the second key arrives and prints `editor::Comment` when it matches the active editor context.
+
+The [entities example](examples/entities.zig) updates a counter twice inside one transaction. Its observer runs after both writes and prints `count=2 notifications=1`.
+
+## Application lifetime
+
+Use `App.init(allocator, io)` for synchronous work and `ApplicationHandle.init(allocator, io)` for stable storage shared with callbacks. A strong handle owns the application. `toAsync()` creates a weak, main-thread reference. Its `tryRead` and `tryUpdate` methods report conflicting borrows, shutdown, and release. Call `deinit` on every owned handle and subscription. Call `detach` on a subscription when the app should keep it for the lifetime of the observed object.
+
+Nested entity updates share one queue. Notifications coalesce until dispatch, while typed events keep their order. The outer update delivers callbacks after mutable entity access ends. Use `checkEffects()` to retrieve the first deferred failure. Call `flush()` to process effects and released entities queued outside an update.
+
+## Upgrading
 
 Run `zig version` if a compiler or build API error occurs. Use the pinned version and a clean project cache. Build products in `.zig-cache` and `zig-out` are disposable. No release precedes this version. Pin a Git commit in clients, run both test modes when updating, and restore the previous pin if a change breaks a consumer.
 

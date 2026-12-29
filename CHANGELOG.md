@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added application transactions, typed events, entity and global observers, main-thread handles, action routing, and task and frame profiling.
 - Fixed grapheme conformance tests on Windows checkouts with CRLF line endings.
 - Added native and deterministic task scheduling, Unicode wrapping, truncation, glyph placement, hit testing and line caches.
 - Added font descriptors, OpenType feature and color table parsing, Unicode grapheme segmentation, style resolution, and 3,215 fluent helpers.

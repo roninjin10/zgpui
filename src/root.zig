@@ -474,6 +474,38 @@ pub const NativeRuntime = scheduler.NativeRuntime;
 pub const NativeScheduler = scheduler.NativeScheduler;
 pub const NativeOptions = scheduler.NativeOptions;
 
+pub const app = @import("app.zig");
+pub const AsyncApp = app.AsyncApp;
+pub const ApplicationHandle = app.ApplicationHandle;
+pub const AppAccessError = app.AppAccessError;
+pub const BorrowConflict = app.BorrowConflict;
+pub const App = app.App;
+pub const Context = app.Context;
+
+pub const profiler = @import("profiler.zig");
+pub const WindowProfiler = profiler.WindowProfiler;
+pub const ActionStatistics = profiler.ActionStatistics;
+pub const ActionTiming = profiler.ActionTiming;
+pub const FrameTiming = profiler.FrameTiming;
+pub const PresentTiming = profiler.PresentTiming;
+pub const FrameEvent = profiler.FrameEvent;
+pub const DrawPhases = profiler.DrawPhases;
+pub const ViewTiming = profiler.ViewTiming;
+pub const ViewPhase = profiler.ViewPhase;
+pub const FrameDurationSnapshot = profiler.FrameDurationSnapshot;
+pub const InputLatencySnapshot = profiler.InputLatencySnapshot;
+pub const FrameTimingCollector = profiler.FrameTimingCollector;
+pub const SerializedLocation = profiler.SerializedLocation;
+pub const TaskTiming = profiler.TaskTiming;
+pub const TaskKind = profiler.TaskKind;
+pub const TaskStatistics = profiler.TaskStatistics;
+pub const ThreadTaskTimings = profiler.ThreadTaskTimings;
+pub const ThreadTaskStatistics = profiler.ThreadTaskStatistics;
+pub const SerializedTaskTiming = profiler.SerializedTaskTiming;
+pub const SerializedThreadTaskTimings = profiler.SerializedThreadTaskTimings;
+pub const ThreadTimingsDelta = profiler.ThreadTimingsDelta;
+pub const ProfilingCollector = profiler.ProfilingCollector;
+
 test {
     _ = action;
     _ = geometry;
@@ -505,4 +537,6 @@ test {
     _ = line_layout;
     _ = line_wrapper;
     _ = scheduler;
+    _ = app;
+    _ = profiler;
 }
