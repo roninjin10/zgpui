@@ -969,6 +969,7 @@ pub const AnyWindowHandle = application.AnyWindowHandle;
 pub const WindowHandle = application.WindowHandle;
 pub const AsyncWindowContext = application.AsyncWindowContext;
 pub const QuitMode = application.QuitMode;
+pub const SHUTDOWN_TIMEOUT = application.SHUTDOWN_TIMEOUT;
 pub const Application = application.Application;
 pub const ApplicationOptions = application.ApplicationOptions;
 
@@ -1128,6 +1129,36 @@ pub const IosDisplay = ios.IosDisplay;
 pub const StatusBarContentStyle = ios.StatusBarContentStyle;
 pub const setStatusBarStyle = ios.setStatusBarStyle;
 
+pub const web = @import("web.zig");
+pub const WebPlatform = web.WebPlatform;
+pub const WebWindow = web.WebWindow;
+pub const WebKeyboardLayout = web.WebKeyboardLayout;
+pub const WebTextSystem = web.WebTextSystem;
+pub const WebDisplay = web.WebDisplay;
+pub const WebViewport = web.WebViewport;
+pub const WebBackendPreference = web.WebBackendPreference;
+pub const WebWindowError = web.WebWindowError;
+pub const WebDispatcher = web.WebDispatcher;
+pub const FetchHttpClient = web.FetchHttpClient;
+
+pub const linux_platform = @import("linux_platform.zig");
+pub const LinuxPlatform = linux_platform.LinuxPlatform;
+pub const LinuxDispatcher = linux_platform.LinuxDispatcher;
+
+pub const linux_native = @import("linux_native.zig");
+pub const linuxPlatform = linux_native.linuxPlatform;
+pub const linuxPlatformWithOptions = linux_native.linuxPlatformWithOptions;
+
+pub const x11 = @import("x11.zig");
+pub const X11Client = x11.X11Client;
+pub const X11Window = x11.X11Window;
+pub const X11Display = x11.X11Display;
+
+pub const wayland = @import("wayland.zig");
+pub const WaylandClient = wayland.WaylandClient;
+pub const WaylandWindow = wayland.WaylandWindow;
+pub const WaylandDisplay = wayland.WaylandDisplay;
+
 test {
     _ = linux_text;
     _ = windows_services;
@@ -1227,4 +1258,9 @@ test {
     _ = windows_window;
     _ = windows_platform;
     _ = ios;
+    _ = web;
+    _ = linux_platform;
+    _ = linux_native;
+    _ = x11;
+    _ = wayland;
 }

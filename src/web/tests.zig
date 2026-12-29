@@ -1,0 +1,202 @@
+const std = @import("std");
+const t = std.testing;
+const api = @import("../web.zig");
+const p = @import("../platform.zig");
+const h = api.host;
+const Mock = struct {
+    sample: api.WebViewport = .{},
+    job: u32 = 0,
+    mode: u32 = 0,
+    ms: f64 = 0,
+    fail_jobs: bool = false,
+    cancelled: usize = 0,
+    clipboard_id: u32 = 0,
+    fetch_id: u32 = 0,
+    frames: usize = 0,
+    scheduled: usize = 0,
+    inputs: usize = 0,
+    draws: usize = 0,
+    launched: bool = false,
+    fn invoke(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
+        const self: *Mock = @ptrCast(@alignCast(raw.?));
+        switch (op) {
+            .snapshot => @memcpy(packet.out, std.mem.asBytes(&self.sample.sample)),
+            .raf => self.scheduled += 1,
+            .render_end => self.draws += 1,
+            .now => return 4,
+            .idle_remaining => return 2.5,
+            .schedule => {
+                self.job = packet.id;
+                self.mode = packet.flags;
+                self.ms = packet.x;
+                if (self.fail_jobs) return 0;
+            },
+            .cancel => self.cancelled += 1,
+            .clipboard_read => self.clipboard_id = packet.id,
+            .fetch_init => self.fetch_id = packet.id,
+            else => {},
+        }
+        return 1;
+    }
+    fn backend(self: *Mock) !*api.WebPlatform {
+        return .create(t.allocator, t.io, .{ .host = .{ .context = self, .invoke = invoke } });
+    }
+    fn launch(self: *Mock) void {
+        self.launched = true;
+    }
+    fn frame(self: *Mock, _: p.types.RequestFrameOptions) void {
+        self.frames += 1;
+    }
+    fn input(self: *Mock, _: *const @import("../interactive.zig").PlatformInput) p.DispatchEventResult {
+        self.inputs += 1;
+        return .{ .propagate = false };
+    }
+};
+test "web: typed platform and window own callbacks, coalesce frames and reject a second window" {
+    var mock = Mock{};
+    const backend = try mock.backend();
+    defer backend.destroy();
+    const platform = backend.platform();
+    const id: p.types.WindowId = @fromBackingInt(1);
+    var params = (p.types.WindowOptions{}).toParams(null, p.types.DisplaySet{});
+    defer params.deinit();
+    try t.expectError(error.GraphicsInitializationPending, platform.openWindow(id, params));
+    platform.run(.init(&mock, Mock.launch));
+    try t.expect(mock.launched);
+    var window = try platform.openWindow(id, params);
+    var waker = (try window.frameWaker()).?;
+    defer waker.deinit();
+    {
+        defer window.deinit();
+        try t.expectEqual(id, platform.activeWindow().?);
+        try t.expectError(error.AlreadyOpen, platform.openWindow(id, params));
+        window.onRequestFrame(.init(&mock, Mock.frame));
+        try waker.invoke(.{});
+        try waker.invoke(.{});
+        try t.expectEqual(1, mock.scheduled);
+        _ = try backend.deliver(.frame, .{});
+        try t.expectEqual(1, mock.frames);
+        window.onInput(.init(&mock, Mock.input));
+        _ = try backend.deliver(.key_down, .{ .text = "A", .data = "a", .flags = 132 });
+        _ = try backend.deliver(.key_up, .{ .text = "A", .data = "a", .flags = 132 });
+        _ = try backend.deliver(.motion, .{ .x = 44, .y = 50 });
+        _ = try backend.deliver(.wheel, .{ .x = 2, .y = 3, .w = 3 });
+        try t.expectEqual(5, mock.inputs);
+        var scene = p.Scene.init(t.allocator);
+        defer scene.deinit();
+        try t.expectEqual(.presented, window.draw(&scene));
+        try t.expectEqual(1, mock.draws);
+        platform.hideCursorUntilMouseMoves();
+        try t.expect(!platform.isCursorVisible());
+        _ = try backend.deliver(.motion, .{});
+        try t.expect(platform.isCursorVisible());
+    }
+    try waker.invoke(.{});
+    try t.expectEqual(1, mock.scheduled);
+    try t.expectEqual(null, platform.activeWindow());
+    try t.expectError(error.ReopeningUnsupported, platform.openWindow(id, params));
+}
+
+test "web: browser dispatcher routes ordinary, idle and timer jobs and closes retained executors" {
+    const s = @import("../scheduler.zig");
+    const Future = struct {
+        pub const Output = u32;
+        pub fn poll(_: *@This(), _: s.Waker) s.Poll(u32) {
+            return .{ .ready = 17 };
+        }
+    };
+    var mock = Mock{};
+    const d = try api.WebDispatcher.init(t.allocator, t.io, .{ .context = &mock, .invoke = Mock.invoke });
+    const fg = try d.foreground();
+    defer fg.deinit();
+    const bg = fg.backgroundExecutor();
+    defer bg.deinit();
+    var run = try fg.spawn(Future{});
+    defer run.deinit();
+    try t.expectEqual(0, mock.mode);
+    try t.expect(d.deliver(mock.job));
+    try t.expect(!d.deliver(mock.job));
+    try t.expectEqual(17, run.poll(.noop).ready);
+    var idle = try fg.spawnWhenIdle(.fromMilliseconds(11), Future{});
+    defer idle.deinit();
+    try t.expectEqual(2, mock.mode);
+    try t.expectEqual(11, mock.ms);
+    try t.expectEqual(2_500_000, fg.idleTimeRemaining().?.nanoseconds);
+    try t.expect(d.deliver(mock.job));
+    try t.expectEqual(17, idle.poll(.noop).ready);
+    var timer = try bg.timer(.fromMilliseconds(133));
+    defer timer.deinit();
+    try t.expectEqual(1, mock.mode);
+    try t.expectEqual(133, mock.ms);
+    try t.expect(timer.poll(.noop) == .pending);
+    try t.expect(d.deliver(mock.job));
+    try t.expect(timer.poll(.noop) == .ready);
+    mock.fail_jobs = true;
+    var rejected = try fg.spawn(Future{});
+    defer rejected.deinit();
+    try t.expectEqual(error.ScheduleFailed, rejected.poll(.noop).failed);
+    try t.expectError(error.ScheduleFailed, bg.timer(.fromMilliseconds(3)));
+    mock.fail_jobs = false;
+    var abandoned = try fg.spawn(Future{});
+    defer abandoned.deinit();
+    d.deinit();
+    try t.expectEqual(error.DispatcherClosed, abandoned.poll(.noop).failed);
+    try t.expectEqual(1, mock.cancelled);
+    var late = try fg.spawn(Future{});
+    defer late.deinit();
+    try t.expectEqual(error.DispatcherClosed, late.poll(.noop).failed);
+}
+test "web: borrowed clipboard preferences, mixed entries, permission failure and late response" {
+    const clip = @import("../clipboard.zig");
+    var mock = Mock{};
+    const backend = try mock.backend();
+    defer backend.destroy();
+    {
+        var preferences = try clip.ClipboardImagePreferences.init(t.allocator, &.{.JPEG});
+        defer preferences.deinit();
+        backend.platform().setClipboardImagePreferences(preferences);
+    }
+    try t.expectEqualStrings("image/jpeg", backend.prefs.formats()[0].mimeType());
+    var task = backend.platform().readClipboardAsync(.standard);
+    defer task.deinit();
+    const id = mock.clipboard_id;
+    try t.expect(id != 0);
+    try t.expect(try backend.deliver(.job, .{ .id = mock.job }));
+    try t.expect(task.poll(.noop) == .pending);
+    try t.expect(try backend.deliver(.clip_image, .{ .id = id, .text = "web image/png", .data = "image bytes" }));
+    try t.expect(try backend.deliver(.clip_text, .{ .id = id, .text = "שלום" }));
+    try t.expect(try backend.deliver(.clip_complete, .{ .id = id }));
+    try t.expect(try backend.deliver(.job, .{ .id = mock.job }));
+    var output = task.poll(.noop).ready;
+    defer output.deinit();
+    try t.expectEqual(2, output.success.?.entries().len);
+    try t.expectEqualStrings("image/png", output.success.?.entries()[0].image.image_format.mimeType());
+    try t.expect(!try backend.deliver(.clip_text, .{ .id = id, .text = "late" }));
+    var denied = backend.readClipboardAsync(.standard);
+    defer denied.deinit();
+    try t.expect(try backend.deliver(.clip_complete, .{ .id = mock.clipboard_id, .flags = 2, .text = "denied" }));
+    try t.expect(try backend.deliver(.job, .{ .id = mock.job }));
+    var result = denied.poll(.noop).ready;
+    defer result.deinit();
+    try t.expectEqualStrings("denied", result.failure.denied.asStr());
+}
+test "web: pending fetch and clipboard reads end when a platform is released" {
+    const http = @import("../http_client.zig");
+    var mock = Mock{};
+    const backend = try mock.backend();
+    const client = try backend.fetchHttpClientWithUserAgent("GPUI test");
+    try t.expectEqualStrings("GPUI test", client.userAgent().?);
+    try t.expectError(error.InvalidUserAgent, client.withUserAgent("invalid\nagent"));
+    const req = try http.Request.get(t.allocator, "/payload").body(.{});
+    var task = try client.sendAsync(req);
+    defer task.deinit();
+    try t.expect(try backend.deliver(.job, .{ .id = mock.job }));
+    var paste = backend.readClipboardAsync(.standard);
+    defer paste.deinit();
+    try t.expect(try backend.deliver(.job, .{ .id = mock.job }));
+    try t.expect(task.poll(.noop) == .pending);
+    try t.expect(paste.poll(.noop) == .pending);
+    backend.destroy();
+    try t.expectEqual(error.DispatcherClosed, task.poll(.noop).failed);
+    try t.expectEqual(error.DispatcherClosed, paste.poll(.noop).failed);
+}

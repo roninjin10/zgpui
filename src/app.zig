@@ -17,6 +17,7 @@ const t = p.types;
 const clip = @import("clipboard.zig");
 const keys = @import("keystroke.zig");
 const executor = @import("executor.zig");
+const lifecycle = @import("application/events.zig");
 const application = @import("application.zig");
 const invalidations = @import("app/invalidations.zig");
 pub const WindowInvalidator = invalidations.WindowInvalidator;
@@ -667,6 +668,62 @@ pub const App = struct {
 
     pub fn activate(self: *App, ignoring_other_apps: bool) void {
         if (self.runtime) |runtime| runtime.platform.activate(ignoring_other_apps);
+    }
+
+    pub const restart = lifecycle.restart;
+    pub const setRestartPath = lifecycle.setRestartPath;
+    pub const setRestartArguments = lifecycle.setRestartArguments;
+
+    pub fn knowsDisplay(self: *const App, id: t.DisplayId) bool {
+        const rt = self.runtime orelse return false;
+        for (rt.events.displays) |item| if (item.id == id) return true;
+        return false;
+    }
+    pub fn displayRefreshInterval(self: *const App, id: t.DisplayId) ?std.Io.Duration {
+        const rt = self.runtime orelse return null;
+        for (rt.events.displays) |item| if (item.id == id) return item.refresh_interval;
+        return null;
+    }
+
+    pub fn onKeyboardLayoutChange(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .keyboard, callback);
+    }
+    pub fn onTextScaleFactorChange(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .text_scale, callback);
+    }
+    pub fn onThermalStateChange(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .thermal, callback);
+    }
+    pub fn onPowerModeChange(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .power, callback);
+    }
+    pub fn onSystemSleep(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .sleep, callback);
+    }
+    pub fn onSystemWake(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .wake, callback);
+    }
+    pub fn onAppLifecycle(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .lifecycle, callback);
+    }
+    pub fn onMemoryWarning(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .memory, callback);
+    }
+    pub fn observeDisplays(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .display, callback);
+    }
+    pub fn onSystemNotificationResponse(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .notification, callback);
+    }
+    pub fn onWindowClosed(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .closed, callback);
+    }
+    pub fn onAppRestart(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .restart, callback);
+    }
+    /// Return void, a Task(void), or a future whose Output is void.
+    pub fn onAppQuit(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .quit, callback);
     }
 
     pub fn quit(self: *App) void {

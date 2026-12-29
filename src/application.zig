@@ -22,6 +22,8 @@ const SvgServices = @import("svg.zig").SvgServices;
 const images = @import("image_loader.zig");
 const http = @import("http_client.zig");
 const fs = @import("file_system.zig");
+const signals = @import("application/events.zig");
+pub const SHUTDOWN_TIMEOUT = signals.SHUTDOWN_TIMEOUT;
 const commands = @import("application/commands.zig");
 const Host = @import("application/host.zig").Host;
 pub const AnyWindowHandle = @import("application/handles.zig").AnyWindowHandle;
@@ -62,6 +64,11 @@ pub const Application = struct {
         const epoch = try animation.syncedAnimationEpoch(cx);
         const system = try text.TextSystem.init(a, io, platform.textSystem());
         runtime.* = .{
+            .events = signals.Events.init(a, owner, platform) catch |err| {
+                var owned = system;
+                owned.deinit();
+                return err;
+            },
             .owner = owner,
             .platform = platform.clone(),
             .foreground = fg,
@@ -71,6 +78,7 @@ pub const Application = struct {
             .accessibility_force_disabled = options.accessibility_force_disabled,
         };
         errdefer runtime.platform.deinit();
+        errdefer runtime.events.deinit(a, platform);
         errdefer runtime.text_system.deinit();
         try runtime.installServices(options);
         var prefs = if (options.clipboard_image_preferences) |formats| try @import("clipboard.zig").ClipboardImagePreferences.init(a, formats) else null;
@@ -78,6 +86,7 @@ pub const Application = struct {
         cx.runtime = runtime;
         errdefer cx.runtime = null;
         try commands.install(cx, platform);
+        runtime.events.install(platform);
         if (prefs) |value| platform.setClipboardImagePreferences(value);
         if (options.windowing) |windowing| platform.setInitialWindowing(windowing);
         return .{ .runtime = runtime };
@@ -88,20 +97,12 @@ pub const Application = struct {
         const cx = rt.appContext();
         const a = cx.allocator;
         std.debug.assert(cx.depth == 0);
-        rt.shutting_down = true;
-        while (rt.windows.count() > 0) {
-            const host = rt.windows.values()[rt.windows.count() - 1];
-            std.debug.assert(!host.busy);
-            host.close();
-        }
+        if (!rt.events.shutdown(rt)) @panic("application released during callback");
         rt.windows.deinit(a);
         commands.uninstall(rt);
+        rt.events.deinit(a, rt.platform);
         rt.menus.deinit(a);
         cx.runtime = null;
-        rt.owner.beginShutdown() catch |err| switch (err) {
-            error.Quitting => {},
-            else => unreachable,
-        };
         if (cx.tryGlobal(SvgServices)) |services| services.shutdown();
         rt.owner.deinit();
         rt.text_system.deinit();
@@ -109,6 +110,30 @@ pub const Application = struct {
         rt.platform.deinit();
         a.destroy(rt);
         self.* = undefined;
+    }
+
+    /// Stop accepting windows, invoke shutdown observers once, close windows,
+    /// then wait for their futures under one shared deadline.
+    pub fn shutdown(self: *Application) !void {
+        if (!self.runtime.events.shutdown(self.runtime)) return error.Borrowed;
+        try self.check();
+    }
+
+    /// The callback receives a borrowed slice of URLs.
+    pub fn onOpenUrls(self: *Application, callback: anytype) !@import("subscription.zig").Subscription {
+        return signals.listen(self.runtime.appContext(), .urls, callback);
+    }
+    pub fn onReopen(self: *Application, callback: anytype) !@import("subscription.zig").Subscription {
+        return signals.listen(self.runtime.appContext(), .reopen, callback);
+    }
+    pub fn backgroundExecutor(self: *const Application) executor.BackgroundExecutor {
+        return self.runtime.foreground.backgroundExecutor();
+    }
+    pub fn foregroundExecutor(self: *const Application) executor.ForegroundExecutor {
+        return self.runtime.foreground.clone();
+    }
+    pub fn textSystem(self: *const Application) *text.TextSystem {
+        return &self.runtime.text_system;
     }
 
     pub fn handle(self: *const Application) app.ApplicationHandle {
@@ -123,10 +148,26 @@ pub const Application = struct {
         return self.runtime.owner.tryUpdate(callback);
     }
 
+    /// On success, transfer this Application to the returned handle.
+    /// Its last strong reference tears down the host and its windows.
+    /// On failure, the caller still owns the Application.
+    pub fn runEmbedded(self: *Application, callback: anytype) !app.ApplicationHandle {
+        try self.run(callback);
+        const handle_value = self.runtime.owner;
+        handle_value.cell.?.finalize = releaseEmbedded;
+        self.* = undefined;
+        return handle_value;
+    }
+    fn releaseEmbedded(cx: *App) void {
+        var owner: Application = .{ .runtime = cx.runtime.? };
+        owner.deinit();
+    }
+
     /// On success the platform owns the launch callback. Pointer captures
     /// remain borrowed. An asynchronous launch reports errors through check.
     pub fn run(self: *Application, callback: anytype) !void {
         const rt = self.runtime;
+        if (rt.shutting_down) return error.Quitting;
         if (rt.started) return error.AlreadyRunning;
         const Raw = @TypeOf(callback);
         const C = if (@typeInfo(Raw) == .@"fn") *const Raw else Raw;
@@ -135,11 +176,15 @@ pub const Application = struct {
             value: C,
 
             fn start(job: *@This()) void {
-                const cb = if (@typeInfo(C) == .pointer) job.value else &job.value;
-                job.weak.tryUpdate(cb) catch |err| {
+                job.weak.tryUpdate(job) catch |err| {
                     const cell = job.weak.cell orelse return;
                     if (cell.strong > 0) cell.app.recordEffectError(err);
                 };
+            }
+            pub fn call(job: *@This(), cx: *App) !void {
+                try cx.runtime.?.events.changed(cx);
+                const cb = if (@typeInfo(C) == .pointer) job.value else &job.value;
+                try common.unwrap(entity.invoke(cb, .{cx}));
             }
             pub fn deinit(job: *@This(), a: Allocator) void {
                 common.drop(a, &job.value);
@@ -191,6 +236,7 @@ pub const Runtime = struct {
     accessibility_force_disabled: bool = false,
     started: bool = false,
     shutting_down: bool = false,
+    events: signals.Events,
     menus: commands.Menus = .{},
     windows: std.AutoArrayHashMapUnmanaged(t.WindowId, *Host) = .empty,
 
@@ -262,8 +308,14 @@ pub const Runtime = struct {
     pub fn unregister(self: *Runtime, host: *Host) void {
         const removed = self.windows.orderedRemove(host.id);
         std.debug.assert(removed);
+        const id = host.id;
         host.destroy();
-        if (self.shutting_down or self.windows.count() != 0) return;
+        if (self.shutting_down) return;
+        const cx = self.appContext();
+        cx.startUpdate();
+        self.events.emit(cx, .{ .closed = id });
+        cx.finishUpdate();
+        if (self.windows.count() != 0) return;
         const should_quit = switch (self.quit_mode) {
             .platform_default => self.platform.quitsAfterLastWindowByDefault(),
             .last_window_closed => true,

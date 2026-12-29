@@ -40,7 +40,7 @@ Nested entity updates share one queue. Notifications coalesce until dispatch, wh
 
 ## Hosted windows and assets
 
-On macOS or Windows, run `zig build hello_world -- --window` to open a centered native window using Metal or Direct3D 11. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
+On macOS, Windows or Linux, run `zig build hello_world -- --window` to open a centered native window using Metal, Direct3D 11 or WebGPU. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
 
 ```zig
 var app = try gpui.gpui_platform.application(allocator, io);
@@ -63,6 +63,18 @@ Linux text uses Fontconfig, FreeType, HarfBuzz and FriBidi. The Linux test suite
 On iOS, the [platform module](src/ios.zig) expects a single UIKit scene with `GPUIIosSceneDelegate`. The factory always uses UIKit on iOS, including when called through the headless entry point. Device execution still needs verification.
 
 The [WebGPU backend](src/wgpu/README.md) supports offscreen readback, native surfaces and browser canvases. Native use needs the matching wgpu-native shared library. The linked guide includes checksums, ownership rules and optional GPU tests.
+
+On Linux, install the [X11 and Wayland development packages](src/linux_native/README.md#build-requirements) before building. For a visible window install the matching WebGPU runtime. The native factory selects a display using the process environment. To run without a compositor pass `--headless`. The [isolated desktop test](src/linux_native/README.md#isolated-linux-ci) uses Xvfb and Weston.
+
+Run `zig build web` to create the [browser example](web/README.md). Run `zig build web-test` with Chrome available to exercise both browser renderers. The web build uses single-threaded WebAssembly. Contextual text shaping requires a supplied text backend. The WebGL2 backend approximates some shadows, borders and glyph coverage.
+
+## Lifecycle and embedding
+
+The application owns the host and its native callback registrations. Keep the subscription returned by `onAppLifecycle`, `observeDisplays`, `onWindowClosed` or another observer, or call `detach()` on it. Callback arguments are borrowed through the call. A window close handler can open a replacement before the last-window quit policy runs. Restart observers can change the path and arguments for one restart. The application copies those strings.
+
+To host GPUI from another event loop, call `try application.runEmbedded(launch)` on a platform that returns after launch. Success transfers ownership to the returned `ApplicationHandle`. Release the handle with `deinit()` and avoid reusing the original application. A handle can open a window between updates. Inside an update use the supplied `App` instead. Weak async handles report `error.Released` after the last owner goes away.
+
+Quit handlers run once and can return a future with `Output = void`. Native teardown closes the windows and polls the futures under one 200 ms deadline. A timeout is reported through `application.check()` or `application.shutdown()`. The web host schedules the futures without blocking its event loop.
 
 ## Upgrading
 

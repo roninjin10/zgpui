@@ -612,6 +612,25 @@ pub fn Task(comptime T: type) type {
         pub fn cancel(self: *Self) void {
             if (self.* == .spawned) self.spawned.notify(true);
         }
+
+        /// A foreground driver can shut down with no remaining run-loop
+        /// turns. Reclaim an idle local future inline on its owner thread.
+        /// Queued and running futures, and futures on a scheduler's parked
+        /// list, still use ordinary cancellation through that scheduler.
+        pub fn deinitOnOwner(self: *Self) void {
+            defer self.deinit();
+            if (self.* != .spawned) return;
+            const h = self.spawned;
+            if (h.bound_thread != currentThreadId()) return;
+            h.lock();
+            const idle = h.state == .sleeping and !h.parked;
+            if (idle) {
+                h.cancelled = true;
+                h.state = .queued;
+            }
+            h.unlock();
+            if (idle) _ = h.run(true, null);
+        }
         pub fn deinit(self: *Self) void {
             self.release(true);
         }

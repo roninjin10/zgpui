@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>GPUI browser</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body {height:100%;margin:0;background:#172238;color:#f5f6ff;font:16px/1.5 system-ui;}
+  canvas {display:block;width:100%;height:100%;outline:none;}
+  [role=alert] {position:fixed;inset:1rem auto auto 1rem;padding:1rem;background:#481532;}
+</style>
+<canvas aria-label="Hello, GPUI! Click to count."></canvas>
+<noscript>This application requires JavaScript and WebAssembly.</noscript>
+<script type="module">
+const options=new URLSearchParams(location.search);
+try {
+    if(options.has("test")){
+        const {check}=await import("./check.mjs");
+        await check();
+    }else{
+        const {start}=await import("./host.mjs");
+        const app=await start({backend:options.get("backend")||"auto"});
+        window.addEventListener("pagehide",e=>{if(!e.persisted)app.stop();});
+    }
+}catch(error){
+    console.error(error);
+    const msg=document.createElement("p");
+    msg.setAttribute("role","alert");
+    msg.textContent=error.message;
+    document.body.append(msg);
+    if(options.has("test"))await fetch("/result",{method:"POST",body:"FAIL "+error.stack});
+}
+</script>
+</html>

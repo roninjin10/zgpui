@@ -463,3 +463,262 @@ test "ApplicationSession native services preserve ownership and settings through
     try handle.close(cx);
     try application.check();
 }
+
+test "ApplicationSession display deltas, event lifetimes, and release of replaced routes" {
+    const pt = @import("../platform_types.zig");
+    const Log = struct {
+        count: usize = 0,
+        fn display(event: pt.DisplayEvent, cx: *App) !void {
+            const log = try cx.globalMut(@This());
+            switch (log.count) {
+                0 => {
+                    try t.expectEqual(pt.DisplayId.init(72), event.added);
+                    try t.expect(cx.knowsDisplay(event.added));
+                },
+                1 => {
+                    try t.expect(event.changed.changes.refresh_interval);
+                    try t.expect(!event.changed.changes.bounds);
+                    try t.expectEqual(std.Io.Duration.fromMilliseconds(19), cx.displayRefreshInterval(event.changed.id).?);
+                },
+                2 => {
+                    try t.expectEqual(pt.DisplayId.init(72), event.removed);
+                    try t.expect(!cx.knowsDisplay(event.removed));
+                },
+                else => return error.ExtraDisplayEvent,
+            }
+            log.count += 1;
+        }
+        fn didReopen(cx: *App) !void {
+            (try cx.globalMut(@This())).count += 1;
+        }
+        fn didChange(phase: pt.AppLifecyclePhase, cx: *App) !void {
+            try t.expectEqual(.inactive, phase);
+            try didReopen(cx);
+        }
+        fn didRespond(reply: pt.SystemNotificationResponse, cx: *App) !void {
+            try t.expectEqualStrings("hello", reply.tag.asStr());
+            try didReopen(cx);
+        }
+        pub fn call(self: *@This(), urls: []const []const u8) !void {
+            try t.expectEqual(2, urls.len);
+            try t.expectEqualStrings("gpui:test", urls[1]);
+            self.count += 1;
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var log = Log{};
+    var older = try gp.Application.init(a, t.io, host.platform());
+    var old_route = try older.onOpenUrls(&log);
+    defer old_route.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    const cx = application.runtime.appContext();
+    try cx.setGlobal(Log{});
+    var display = try cx.observeDisplays(Log.display);
+    defer display.deinit();
+    var urls = try application.onOpenUrls(&log);
+    defer urls.deinit();
+    var lifecycle_sub = try cx.onAppLifecycle(Log.didChange);
+    defer lifecycle_sub.deinit();
+    var reopen = try application.onReopen(Log.didReopen);
+    defer reopen.deinit();
+    var notification = try cx.onSystemNotificationResponse(Log.didRespond);
+    defer notification.deinit();
+    var memory = try cx.onMemoryWarning(Log.didReopen);
+    older.deinit();
+    try host.simulateDisplayAdded(.init(72), .fromMilliseconds(16));
+    try host.simulateDisplayRefreshIntervalChange(.init(72), .fromMilliseconds(19));
+    try host.simulateDisplayRefreshIntervalChange(.init(72), .fromMilliseconds(19));
+    host.simulateDisplayRemoved(.init(72));
+    host.simulateDisplayRemoved(.init(72));
+    host.simulateOpenUrls(&.{ "file:///tmp/test", "gpui:test" });
+    host.simulateReopen();
+    host.simulateAppLifecycle(.inactive);
+    host.simulateMemoryWarning();
+    memory.deinit();
+    host.simulateMemoryWarning();
+    host.simulateSystemNotificationResponse(.{ .tag = .newStatic("hello") });
+    try application.check();
+    try t.expectEqual(7, cx.global(Log).count);
+    try t.expectEqual(1, log.count);
+    application.deinit();
+    host.simulateReopen();
+    host.simulateOpenUrls(&.{ "again", "gpui:test" });
+    try t.expectEqual(1, log.count);
+}
+
+test "ApplicationSession restart consumes owned arguments after observers, then clears them" {
+    const Before = struct {
+        fn change(cx: *App) !void {
+            try cx.setRestartPath("new-binary");
+            cx.restart();
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    var respond = try host.expectRestart();
+    defer respond.deinit();
+    var observe = try cx.onAppRestart(Before.change);
+    try cx.setRestartPath("old");
+    var scratch = "original".*;
+    try cx.setRestartArguments(&.{ "--config", &scratch });
+    @memset(&scratch, 0);
+    cx.restart();
+    observe.deinit();
+    try timer.scheduler().run();
+    var actual = respond.poll(.noop).ready;
+    defer actual.deinit();
+    try t.expectEqualStrings("new-binary", actual.path.?.bytes);
+    try t.expectEqualStrings("original", actual.arguments.items[1].bytes);
+    var next = try host.expectRestart();
+    defer next.deinit();
+    cx.restart();
+    try timer.scheduler().run();
+    var clear = next.poll(.noop).ready;
+    defer clear.deinit();
+    try t.expect(clear.path == null and clear.arguments.items.len == 0);
+    try host.check();
+    try application.check();
+}
+
+test "ApplicationSession close handlers can open a replacement and native quit waits for futures once" {
+    const Log = struct {
+        window: gp.WindowHandle(Counter) = undefined,
+        quits: usize = 0,
+        fn close(cx: *App, id: @import("../platform_types.zig").WindowId) !void {
+            const log = try cx.globalMut(@This());
+            try t.expectEqual(log.window.id, id);
+            try t.expect(!log.window.isOpen(cx));
+            log.window = try cx.openWindow(.{}, Counter.make);
+        }
+        fn quit(cx: *App) !scheduler.Timer {
+            const log = try cx.globalMut(@This());
+            try t.expect(log.window.isOpen(cx));
+            log.quits += 1;
+            return cx.runtime.?.foreground.inner.timer(.fromMilliseconds(20));
+        }
+        fn waitBriefly(_: *App) scheduler.Yield {
+            return .{ .remaining = 3 };
+        }
+        fn read(_: *const App) void {}
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    application.setQuitMode(.last_window_closed);
+    const cx = application.runtime.appContext();
+    const first = try cx.openWindow(.{}, Counter.make);
+    try cx.setGlobal(Log{ .window = first });
+    var closed = try cx.onWindowClosed(Log.close);
+    defer closed.deinit();
+    var quit = try cx.onAppQuit(Log.quit);
+    defer quit.deinit();
+    var second = try cx.onAppQuit(Log.waitBriefly);
+    defer second.deinit();
+    try first.close(cx);
+    try timer.scheduler().run();
+    try t.expect(!application.runtime.shutting_down);
+    try t.expect(cx.global(Log).window.isOpen(cx));
+    var handle = application.handle();
+    defer handle.deinit();
+    cx.quit();
+    try timer.scheduler().run();
+    try application.check();
+    try t.expectEqual(1, cx.global(Log).quits);
+    try t.expectEqual(0, application.runtime.windows.count());
+    try t.expectError(error.Quitting, handle.tryRead(Log.read));
+    try application.shutdown();
+    try t.expectEqual(1, cx.global(Log).quits);
+}
+
+test "ApplicationSession shutdown enforces a shared deadline and releases timed out work" {
+    const Pending = struct {
+        pub const Output = void;
+        dropped: *usize,
+        pub fn poll(_: *@This(), _: scheduler.Waker) scheduler.Poll(void) {
+            return .pending;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.dropped.* += 1;
+        }
+        fn wait(cx: *App) !@This() {
+            return .{ .dropped = try cx.globalMut(usize) };
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    try cx.setGlobal(@as(usize, 0));
+    var first = try cx.onAppQuit(Pending.wait);
+    defer first.deinit();
+    var second = try cx.onAppQuit(Pending.wait);
+    defer second.deinit();
+    cx.startUpdate();
+    try t.expectError(error.Borrowed, application.shutdown());
+    cx.finishUpdate();
+    // TestScheduler uses a deterministic poll budget. Parking with no
+    // pending timers exhausts it without advancing its virtual clock.
+    timer.scheduler().setTimeoutTicks(.{ .min = 32, .max = 32 });
+    try t.expectError(error.ShutdownTimeout, application.shutdown());
+    try t.expectEqual(2, cx.global(usize).*);
+    try t.expectEqual(200, gp.SHUTDOWN_TIMEOUT.toMilliseconds());
+}
+
+test "ApplicationSession embedded host follows strong handles and supports launch-time displays" {
+    const Probe = struct {
+        fn launch(cx: *App) !void {
+            try t.expect(cx.knowsDisplay(.init(88)));
+        }
+        fn read(_: *const App) void {}
+        pub fn call(self: *@This(), cx: *App) !void {
+            const fg = try self.handle.foregroundExecutor();
+            defer fg.deinit();
+            const bg = try self.handle.backgroundExecutor();
+            defer bg.deinit();
+            try t.expect(try self.handle.textSystem() == cx.textSystem());
+            try t.expectError(error.Borrowed, self.handle.openWindow(.{}, Counter.make));
+            self.handle.deinit();
+            try t.expect(self.view.isOpen(cx));
+        }
+        handle: app.ApplicationHandle,
+        view: gp.WindowHandle(Counter),
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    try host.connectDisplay(.init(88), null);
+    var first = try application.runEmbedded(Probe.launch);
+    var weak = first.toAsync();
+    defer weak.deinit();
+    var probe = Probe{ .handle = first.clone(), .view = try first.openWindow(.{}, Counter.make) };
+    first.deinit();
+    try probe.handle.tryUpdate(&probe);
+    try t.expectError(error.Released, weak.tryRead(Probe.read));
+    try t.expectError(error.Released, weak.openWindow(.{}, Counter.make));
+}

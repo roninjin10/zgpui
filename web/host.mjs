@@ -1,0 +1,348 @@
+// Small browser adapter for the synchronous ABI in src/web/host.zig.
+// A Uint8Array borrowed from WASM cannot survive reentry or an await.
+import {bindDOM} from "./events.mjs";
+import {createImports} from "./wgpu.mjs";
+import {createWebGL} from "./webgl.mjs";
+
+const encoder=new TextEncoder(), decoder=new TextDecoder();
+const bytes=value=>typeof value==="string"?encoder.encode(value):value;
+const text=value=>decoder.decode(value);
+function random(out){
+    for(let i=0;i<out.length;i+=65536)crypto.getRandomValues(out.subarray(i,i+65536));
+}
+function bindings(getMemory) {
+    // No real files, command-line arguments, network sockets or host environment.
+    const view=()=>new DataView(getMemory().buffer);
+    return {
+        clock_time_get(id,precision,pointer){
+            view().setBigUint64(pointer,BigInt(Math.trunc((id===0?Date.now():performance.now())*1e6)),true);
+            return 0;
+        },
+        random_get(addr,len){random(new Uint8Array(getMemory().buffer,addr,len));return 0;},
+        fd_write(fd,addr,n,count){
+            if(fd!==1 && fd!==2)return 8;
+            const mem=view();
+            let output="",size=0;
+            for(let i=0;i<n;++i){
+                const p=mem.getUint32(addr+8*i,true),len=mem.getUint32(addr+8*i+4,true);
+                output+=text(new Uint8Array(mem.buffer,p,len));size+=len;
+            }
+            (fd===1?console.info:console.error)(output);
+            mem.setUint32(count,size,true);
+            return 0;
+        },
+        proc_exit(status){throw new Error("GPUI exited with status "+status);},
+    };
+}
+function timers(send){
+    const jobs=new Map();
+    let deadline;
+    function cancel(id){jobs.get(id)?.();jobs.delete(id);}
+    function schedule(id,mode,ms,priority){
+        function run(limit){
+            if(!jobs.delete(id))return;
+            deadline=limit;
+            try{send(1,{id});}finally{deadline=undefined;}
+        }
+        if(mode===2 && globalThis.requestIdleCallback){
+            const handle=requestIdleCallback(run,ms<0?undefined:{timeout:ms});
+            jobs.set(id,()=>cancelIdleCallback(handle));
+        }else if(mode===0 && globalThis.scheduler?.postTask){
+            const ctrl=new AbortController();
+            jobs.set(id,()=>ctrl.abort());
+            scheduler.postTask(()=>run(),{signal:ctrl.signal,priority:priority<=1?"user-blocking":priority===2?"user-visible":"background"})
+                .catch(err=>{if(!ctrl.signal.aborted)globalThis.reportError(err);});
+        }else{
+            const handle=setTimeout(()=>run(),mode===1?ms:0);
+            jobs.set(id,()=>clearTimeout(handle));
+        }
+        return 1;
+    }
+    return {schedule,cancel,remaining:()=>deadline?.timeRemaining()??-1,
+        stop(){for(const id of jobs.keys())cancel(id);}};
+}
+function requests(send){
+    const pending=new Map();
+    function resume(id){
+        const job=pending.get(id);
+        if(job?.resume){job.resume();job.resume=null;}
+    }
+    function cancel(id){
+        const job=pending.get(id);
+        if(!job)return;
+        clearTimeout(job.timer);resume(id);
+        pending.delete(id);
+        job.ctrl.abort();
+    }
+    async function run(id,job){
+        let failed=0;
+        const live=()=>pending.get(id)===job;
+        if(job.ms>=0)job.timer=setTimeout(()=>{
+            failed=2;job.ctrl.abort();resume(id);
+        },Math.min(2147483647,job.ms));
+        try{
+            const result=await fetch(job.url,job.opts);
+            if(!live())return;
+            const headers=Array.from(result.headers,entry=>entry.join(":")).join("\n");
+            if(!send(60,{id,flags:result.status,text:headers}))throw Error("Invalid response headers");
+            if(result.body){
+                const reader=result.body.getReader();
+                while(live() && !failed){
+                    const {done,value}=await reader.read();
+                    if(done || !live())break;
+                    if(!send(61,{id,data:value}) && live())await new Promise(resolve=>{job.resume=resolve;});
+                }
+            }
+        }catch(err){
+            failed||=1;
+        }finally{
+            clearTimeout(job.timer);
+            if(live()){pending.delete(id);send(62,{id,flags:failed});}
+        }
+    }
+    function command(op,id,flags,ms,url,data){
+        const job=pending.get(id);
+        try{
+            switch(op){
+            case 50:{
+                const ctrl=new AbortController();
+                const opts={method:text(data),credentials:["omit","same-origin","include"][flags&3],
+                    redirect:flags&4?"manual":"follow",headers:new Headers(),signal:ctrl.signal};
+                pending.set(id,{ctrl,url,ms,opts});
+                break;
+            }
+            case 51:job.opts.headers.append(url,text(data));break;
+            case 52:
+                if(data.length)job.opts.body=data.slice();
+                run(id,job);
+                break;
+            case 53:resume(id);break;
+            case 54:cancel(id);break;
+            }
+        }catch{cancel(id);return 0;}
+        return 1;
+    }
+    return {command,stop(){for(const id of pending.keys())cancel(id);}};
+}
+// Rank representations using the normalized MIME essence. getType must
+// receive the exact key from the browser, including "web " and parameters.
+export async function clipboardEntries(items,preference,live,emit){
+    const rank=new Map(preference.map((key,index)=>[key,index]));
+    let emitted=false,unsupported=false;
+    for(const item of items){
+        if(!live())return;
+        const images=[],entries=[];
+        for(const key of item.types){
+            if(typeof key!=="string")continue;
+            if(key==="text/plain"){
+                try{
+                    const value=await (await item.getType(key)).text();
+                    if(value)entries.push([50,{text:value}]);
+                }catch{/* Keep supported sibling entries. */}
+            }else{
+                const mime=key.replace(/^web /,"").split(";",1)[0].trim().toLowerCase();
+                if(/^image\/[a-z0-9][a-z0-9!#function clipboard(send){^_.+-]{0,126}$/.test(mime)){
+                    images.push({key,rank:rank.get(mime)??Infinity,index:entries.length});
+                }else unsupported=true;
+            }
+        }
+        images.sort((a,b)=>a.rank-b.rank);
+        for(const {key,index} of images){
+            if(!live())return;
+            try{
+                const data=new Uint8Array(await (await item.getType(key)).arrayBuffer());
+                if(!data.length)continue;
+                entries.splice(index,0,[51,{text:key,data}]);break;
+            }catch{/* Try the next representation. */}
+        }
+        if(!live())return;
+        for(const [code,entry] of entries){emit(code,entry);emitted=true;}
+    }
+    return !emitted && unsupported?3:0;
+}
+function clipboard(send){
+    const pending=new Map();
+    async function read(id,preference){
+        const token={};
+        pending.set(id,token);
+        const live=()=>pending.get(id)===token;
+        let status=0,message="";
+        try{
+            const api=navigator.clipboard;
+            if(api?.read){
+                // Start the read before yielding the transient activation.
+                const items=await api.read();
+                status=await clipboardEntries(items,preference,live,(code,entry)=>send(code,{...entry,id}));
+            }else if(api?.readText){
+                const value=await api.readText();
+                if(live())send(50,{id,text:value});
+            }else status=1;
+        }catch(err){
+            status=err.name==="NotAllowedError"||err.name==="SecurityError"?2:3;
+            message=err.message??String(err);
+        }
+        // Even unsupported/denied synchronous reads must complete after begin.
+        await Promise.resolve();
+        if(live()){pending.delete(id);send(52,{id,flags:status,text:message});}
+    }
+    return {read,cancel:id=>pending.delete(id),stop:()=>pending.clear()};
+}
+function textSystem(send){
+    const canvas=document.createElement("canvas");
+    canvas.width=canvas.height=1;
+    const ctx=canvas.getContext("2d",{willReadFrequently:true});
+    const fonts=new Map();
+    function configure(css){
+        ctx.font="10px sans-serif";ctx.font=css;
+        ctx.direction="ltr";ctx.textAlign="left";ctx.textBaseline="alphabetic";
+        ctx.fillStyle="#fff";
+    }
+    function remove(name){const face=fonts.get(name);if(face){document.fonts.delete(face);fonts.delete(name);}}
+    function command(op,flags,x,y,w,h,value,data,out){
+        switch(op){
+        case 34:{
+            configure(text(data));
+            const m=ctx.measureText(value);
+            new Float32Array(out.buffer,out.byteOffset,5).set([m.width,-m.actualBoundingBoxLeft,m.actualBoundingBoxRight,m.actualBoundingBoxAscent,m.actualBoundingBoxDescent]);
+            break;
+        }
+        case 35:{
+            if(h<canvas.height)canvas.height=h;
+            if(canvas.width!==w)canvas.width=w;
+            if(canvas.height!==h)canvas.height=h;
+            configure(text(data));
+            ctx.clearRect(0,0,w,h);ctx.fillText(value,x,y);
+            const rgba=ctx.getImageData(0,0,w,h).data;
+            for(let i=0;i<rgba.length;i+=4){
+                if(!flags)out[i/4]=rgba[i+3];
+                else if(flags===1){out[i]=rgba[i+2];out[i+1]=rgba[i+1];out[i+2]=rgba[i];out[i+3]=rgba[i+3];}
+                else out[i]=out[i+1]=out[i+2]=out[i+3]=rgba[i+3];
+            }
+            break;
+        }
+        case 36:{
+            const face=new FontFace(value,data.slice().buffer);
+            if(face.status==="error"){face.loaded.catch(()=>{});return 0;}
+            remove(value);
+            fonts.set(value,face);document.fonts.add(face);
+            face.loaded.then(()=>{if(fonts.get(value)===face)send(3);}).catch(console.warn);
+            break;
+        }
+        case 37:remove(value);break;
+        }
+        return 1;
+    }
+    return {command,stop(){for(const name of fonts.keys())remove(name);}};
+}
+
+/**
+ * Mount one Zig application. Its gpui_start receives 1 for WebGPU or 2
+ * for WebGL2. The module must export gpui_stop and web.entry.exportHost().
+ * Stop the old application before replacing a canvas.
+ */
+export async function start({canvas=document.querySelector("canvas"),wasm=new URL("./hello_web.wasm",import.meta.url),
+    backend="auto",onFrame,onLog,onEvent}={}){
+    if(!canvas)throw Error("GPUI needs a canvas element");
+    if(!["webgpu","webgl2","auto"].includes(backend))throw Error("Unknown graphics backend");
+    let exports,gl,device,stopped=false,started=false,presented=false;
+    const memory=()=>exports.memory;
+    const view=(ptr,len)=>new Uint8Array(memory().buffer,ptr>>>0,len>>>0);
+    const gpu=createImports({getMemory:memory,getCanvas:id=>id===1?canvas:null});
+    function send(code,{id=0,flags=0,x=0,y=0,w=0,h=0,time=performance.now(),extra=0,text="",data=""}={}){
+        if(!exports || stopped)return 0;
+        const a=bytes(text),b=bytes(data);
+        const size=a.length+b.length;
+        if(size>0x7fffffff)throw RangeError("Event payload too large");
+        const ptr=exports.gpui_allocate(size);
+        if(size && !ptr)throw RangeError("Cannot allocate GPUI event");
+        let result;
+        try{
+            if(size){view(ptr,size).set(a);view(ptr,size).set(b,a.length);}
+            result=exports.gpui_event(code,id,flags,x,y,w,h,time,extra,ptr,a.length,b.length);
+        }finally{
+            if(size)exports.gpui_release(ptr,size);
+        }
+        onEvent?.(code,result);
+        if(presented){presented=false;onFrame?.(canvas);}
+        return result;
+    }
+    const dom=bindDOM(canvas,send),clock=timers(send),fetches=requests(send),clip=clipboard(send),fonts=textSystem(send);
+    function host(op,id,flags,x,y,w,h,time,extra,tp,tn,dp,dn,optr,on){
+        id>>>=0;
+        const t=view(tp,tn),d=view(dp,dn),out=view(optr,on);
+        switch(op){
+        case 1:return flags?Date.now():performance.now();
+        case 2:{
+            const message=text(t);
+            onLog?.(flags,message);
+            [console.error,console.warn,console.info,console.debug][flags]?.(message);
+            return 1;
+        }
+        case 3:random(out);return 1;
+        case 4:
+            encoder.encodeInto(navigator.userAgent+"\0"+navigator.platform+"\0",out);
+            return navigator.maxTouchPoints;
+        case 5:case 6:case 7:case 8:case 9:case 10:case 12:case 14:case 23:case 24:case 30:case 31:case 32:case 33:
+            return dom.command(op,{flags,x,y,w,h,text:text(t),data:text(d),out});
+        case 11:
+            if(flags===1)return bytes(document.title).length;
+            if(flags===2)return encoder.encodeInto(document.title,out).written;
+            document.title=text(t);return 1;
+        case 13:window.open(text(t),"_blank","noopener,noreferrer");return 1;
+        case 15:{
+            const error=document.createElement("p");
+            error.setAttribute("role","alert");error.textContent=text(t);canvas.after(error);
+            return 1;
+        }
+        case 20:return clock.schedule(id,flags,x,y);
+        case 21:clock.cancel(id);return 1;
+        case 22:return clock.remaining();
+        case 34:case 35:case 36:case 37:
+            try{return fonts.command(op,flags,x,y,w,h,text(t),d,out);}catch(err){console.warn(err);return 0;}
+        case 40:clip.read(id,text(t).split("\n"));return 1;
+        case 41:navigator.clipboard?.writeText(text(t)).catch(console.warn);return 1;
+        case 42:clip.cancel(id);return 1;
+        case 50:case 51:case 52:case 53:case 54:return fetches.command(op,id,flags,x,text(t),d);
+        case 60:
+            try{gl=createWebGL(canvas);return 1;}catch(err){console.warn(err);return 0;}
+        case 61:gl?.dispose();gl=undefined;return 1;
+        case 71:presented=true;return 1;
+        default:
+            if(op>=62 && op<=70)return gl.command(op,flags,x,y,w,h,t,d);
+            return 0;
+        }
+    }
+    function stop(){
+        if(stopped)return;
+        stopped=true;
+        try{if(started)exports.gpui_stop();}
+        finally{
+            gl?.dispose();gpu.discard(1);dom.dispose();clock.stop();fetches.stop();clip.stop();fonts.stop();
+        }
+    }
+    try{
+        const response=wasm instanceof WebAssembly.Module?null:await fetch(wasm);
+        if(response && !response.ok)throw Error("WebAssembly download failed ("+response.status+")");
+        const module=response?await WebAssembly.compile(await response.arrayBuffer()):wasm;
+        const wasi=bindings(memory);
+        wasi.clock_res_get=(clock,p)=>{new DataView(memory().buffer).setBigUint64(p,1000000n,true);return 0;};
+        wasi.environ_sizes_get=(p,s)=>{const v=new DataView(memory().buffer);v.setUint32(p,0,true);v.setUint32(s,0,true);return 0;};
+        wasi.environ_get=()=>0;
+        for(const entry of WebAssembly.Module.imports(module)){
+            if(entry.module==="wasi_snapshot_preview1" && !Object.hasOwn(wasi,entry.name)){
+                // Browser has no preopened descriptors or blocking wait.
+                if(/^(fd_|path_|poll_oneoff$)/.test(entry.name))wasi[entry.name]=()=>52;
+            }
+        }
+        const instance=await WebAssembly.instantiate(module,{wasi_snapshot_preview1:wasi,gpui:{host},env:gpu.imports});
+        exports=instance.exports;
+        if(backend!=="webgl2"){
+            try{device=await gpu.prepare(1);}
+            catch(err){if(backend==="webgpu")throw err;}
+        }
+        if(exports.gpui_start(device?1:2)!==0)throw Error("GPUI startup failed");
+        started=true;
+        if(presented){presented=false;onFrame?.(canvas);}
+        return {stop,canvas,ime:dom.ime,exports,backend:device?"webgpu":"webgl2",device,liveHandles:gpu.liveHandles};
+    }catch(err){stop();throw err;}
+}

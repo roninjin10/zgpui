@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Run X11, Wayland and browser hosts, wire application lifecycle, embedded handles, display and restart events, bound quit futures and release macOS idle observers on teardown.
 - Connect Win32, UIKit, WebGPU, portable raster codecs and App platform services. Add Vulkan CI coverage and a pinned backend ownership test.
 - Added a native macOS application factory, headless event-loop example, window-aware actions, shortcut timeouts, menu validation, Apple credential storage and Windows desktop services.
 - Added animated images, SVG icons and offline rasterization. Application options now accept custom asset, file, HTTP and decoder providers.

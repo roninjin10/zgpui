@@ -35,6 +35,8 @@ const Link = struct {
                     const link: *Link = @ptrCast(@alignCast(ctx.?));
                     const host = link.owner orelse return fallback;
                     if (host.closing) return fallback;
+                    var app_guard = host.rt.owner.clone();
+                    defer app_guard.deinit();
                     const cx = host.window.app;
                     cx.startUpdate();
                     defer cx.finishUpdate();

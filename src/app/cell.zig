@@ -27,6 +27,9 @@ pub const Cell = struct {
     origin: ?BorrowOrigin = null,
     last_conflict: ?BorrowConflict = null,
     quitting: bool = false,
+    // Set only when runEmbedded transfers the application's owner to
+    // its caller. The hook consumes the last strong reference.
+    finalize: ?*const fn (*App) void = null,
 
     pub fn toAsync(self: *Cell) AsyncApp {
         self.weak += 1;
@@ -39,6 +42,12 @@ pub const Cell = struct {
     }
 
     fn release(self: *Cell) void {
+        if (self.strong == 1) {
+            if (self.finalize) |finalize| {
+                self.finalize = null;
+                return finalize(&self.app);
+            }
+        }
         self.strong -= 1;
         if (self.strong != 0) return;
         std.debug.assert(self.origin == null);
@@ -141,6 +150,34 @@ fn Handle(comptime weak: bool) type {
 
         pub const update = tryUpdate;
         pub const updateApp = tryUpdate;
+
+        const gp = @import("../application.zig");
+
+        /// Open immediately between turns of the native loop. During a
+        /// mutable callback use the App provided to the callback.
+        pub fn openWindow(self: *const Self, options: @import("../platform_types.zig").WindowOptions, builder: anytype) anyerror!gp.WindowHandle(gp.RootType(@TypeOf(builder))) {
+            const cell = try self.borrow(.{ .kind = .mutable, .location = @src() });
+            defer cell.end();
+            return cell.app.openWindow(options, builder);
+        }
+
+        fn runtime(self: *const Self) !*gp.Runtime {
+            const cell = self.cell orelse return error.Released;
+            if (cell.strong == 0) return error.Released;
+            if (cell.quitting) return error.Quitting;
+            return cell.app.runtime orelse error.NoApplication;
+        }
+        /// Owned executor. Can be obtained even during an App update.
+        pub fn foregroundExecutor(self: *const Self) !@import("../executor.zig").ForegroundExecutor {
+            return (try self.runtime()).foreground.clone();
+        }
+        pub fn backgroundExecutor(self: *const Self) !@import("../executor.zig").BackgroundExecutor {
+            return (try self.runtime()).foreground.backgroundExecutor();
+        }
+        /// Borrowed. A strong handle must outlive its use.
+        pub fn textSystem(self: *const Self) !*@import("../text_system.zig").TextSystem {
+            return &(try self.runtime()).text_system;
+        }
 
         pub fn readEntity(self: *const Self, entity: anytype, callback: anytype) Checked(@TypeOf(@as(*const App, undefined).readEntity(entity, callback))) {
             const cell = try self.borrow(.{ .kind = .shared, .location = @src() });

@@ -125,10 +125,23 @@ const Block = extern struct {
 const Delivery = struct {
     channel: *Channel,
     callback: Callback,
+    first_poll: bool = true,
 
     pub const Output = void;
     pub fn poll(self: *Delivery, waker: scheduler.Waker) scheduler.Poll(void) {
         const channel = self.channel;
+        // Arm the receiver synchronously so observers installed and then
+        // removed without starting the host run loop own no queued work.
+        // Always defer callbacks, even a post racing with registration.
+        if (self.first_poll) {
+            self.first_poll = false;
+            channel.mutex.lock();
+            const pending = channel.pending != 0;
+            if (!pending) channel.sleeping = waker.clone();
+            channel.mutex.unlock();
+            if (pending) waker.wakeByRef();
+            return .pending;
+        }
         while (true) {
             channel.mutex.lock();
             if (channel.closed) {
@@ -180,7 +193,12 @@ pub const ProcessInfoObserver = struct {
         errdefer send(void, center, "removeObserver:", .{token});
         channel.retain();
         errdefer channel.release();
-        const task = try executor.spawn(Delivery{ .channel = channel, .callback = callback });
+        const backend = executor.scheduler();
+        var builder = scheduler.RunnableBuilder.init(backend.allocator, backend.io);
+        builder.bound_thread = executor.owner;
+        const pair = try builder.spawn(Delivery{ .channel = channel, .callback = callback }, executor.destination);
+        pair.runnable.run();
+        const task = pair.task;
         return .{ .center = native.retain(center), .token = native.retain(token), .channel = channel, .task = task };
     }
 
@@ -193,7 +211,7 @@ pub const ProcessInfoObserver = struct {
         native.release(self.token);
         native.release(self.center);
         self.channel.release();
-        self.task.deinit();
+        self.task.deinitOnOwner();
         self.* = undefined;
     }
 };
@@ -244,8 +262,8 @@ test "Apple display thermal mapping, native process reads and default center reg
     var b = try observePowerMode(t.allocator, fg, power.callback());
     a.deinit();
     b.deinit();
-    try rt.scheduler().run();
     try t.expect(thermal.destroyed and power.destroyed);
+    try rt.scheduler().run();
 }
 
 test "Apple display notifications defer, filter, count bursts and cancel on observer teardown" {

@@ -40,7 +40,9 @@ pub fn build(b: *std.Build) void {
     }
     if (target.result.os.tag == .linux) {
         gpui.link_libc = true;
-        gpui.linkSystemLibrary("dl", .{});
+        for ([_][]const u8{ "dl", "X11", "X11-xcb", "xcb", "xcb-dri3", "Xi", "Xext", "Xcursor", "Xrandr", "xkbcommon", "xkbcommon-x11", "wayland-client", "wayland-cursor" }) |lib| {
+            gpui.linkSystemLibrary(lib, .{});
+        }
     }
     if (target.result.os.tag == .windows) {
         for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32", "shell32", "shlwapi", "windowscodecs", "propsys", "advapi32", "ntdll", "winmm", "dwmapi", "shcore", "gdi32", "imm32", "oleaut32", "uiautomationcore", "uxtheme", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0" }) |lib| {
@@ -52,8 +54,9 @@ pub fn build(b: *std.Build) void {
     const tests = b.step("test", "Run library and consumer tests");
     tests.dependOn(&run_tests.step);
 
+    @import("build/web.zig").add(b);
     const check = b.step("check", "Check library, examples, and formatting");
-    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("examples"), b.path("build"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("web/example.zig"), b.path("examples"), b.path("build"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     check.dependOn(&fmt.step);
     check.dependOn(&unit_tests.step);
     b.default_step.dependOn(check);
@@ -74,7 +77,7 @@ pub fn build(b: *std.Build) void {
             const capture = b.addRunArtifact(example);
             capture.addPassthruArgs();
             b.step(name, "Render hello_world, with --window or --headless on desktop or a PNG path on macOS").dependOn(&capture.step);
-            if (target.result.os.tag == .macos or target.result.os.tag == .windows) {
+            if (target.result.os.tag == .macos or target.result.os.tag == .windows or target.result.os.tag == .linux) {
                 const hosted = b.addRunArtifact(example);
                 hosted.addArg("--headless");
                 tests.dependOn(&hosted.step);
