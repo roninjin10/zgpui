@@ -1,0 +1,352 @@
+//! OpenType features, cascades, variable instances and SFNT export.
+//! Apache-2.0 Zig rewrite of crates/gpui_platform_apple/src/open_type.rs
+//! and the font-data loader in crates/gpui_platform_apple/src/text_system.rs.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const cf = @import("native.zig");
+const Ref = cf.Ref;
+const f = @import("../font.zig");
+const p = @import("../text_system/platform.zig");
+const eql = std.mem.eql;
+const log = std.log.scoped(.apple_text);
+
+pub const AddedFace = struct {
+    family: []const u8,
+    descriptor: Ref,
+    weight: f64,
+    italic: bool,
+
+    pub fn deinit(self: *AddedFace, a: Allocator) void {
+        a.free(self.family);
+        cf.CFRelease(self.descriptor);
+        self.* = undefined;
+    }
+};
+
+/// Core Text's descriptors keep the copied CFData alive, including every
+/// named instance and every collection member. Never register with the OS.
+pub fn loadFaces(a: Allocator, faces: *std.ArrayList(AddedFace), bytes: []const u8) !void {
+    if (bytes.len == 0) return error.InvalidFontData;
+    const data = cf.CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.OutOfMemory;
+    defer cf.CFRelease(data);
+    const descriptors = cf.CTFontManagerCreateFontDescriptorsFromData(data) orelse return error.InvalidFontData;
+    defer cf.CFRelease(descriptors);
+    if (cf.count(descriptors) == 0) return error.InvalidFontData;
+    try faces.ensureUnusedCapacity(a, cf.count(descriptors));
+    for (0..cf.count(descriptors)) |i| {
+        const desc = cf.at(descriptors, i);
+        const native = cf.CTFontCreateWithFontDescriptor(desc, 16, null) orelse {
+            log.warn("Core Text could not open added face {d}", .{i});
+            continue;
+        };
+        defer cf.CFRelease(native);
+        const name = cf.CTFontCopyName(native, cf.kCTFontPostScriptNameKey) orelse {
+            log.warn("skipping added face {d} without a PostScript name", .{i});
+            continue;
+        };
+        defer cf.CFRelease(name);
+        const family = try cf.fontName(a, native, cf.kCTFontFamilyNameKey) orelse {
+            log.warn("skipping added face {d} without a family name", .{i});
+            continue;
+        };
+        faces.appendAssumeCapacity(.{
+            .descriptor = cf.CFRetain(desc),
+            .family = family,
+            .weight = normalizedWeight(native),
+            .italic = isItalic(native),
+        });
+    }
+}
+
+pub fn isItalic(native: Ref) bool {
+    return cf.CTFontGetSymbolicTraits(native) & 1 != 0;
+}
+
+pub fn hasNumericTraits(traits: Ref) bool {
+    for ([_]Ref{ cf.kCTFontSymbolicTrait, cf.kCTFontWidthTrait, cf.kCTFontWeightTrait, cf.kCTFontSlantTrait }) |key| {
+        if (cf.numeric(traits, key) == null) return false;
+    }
+    return true;
+}
+
+fn normalizedWeight(native: Ref) f64 {
+    const traits = cf.CTFontCopyTraits(native) orelse return 0;
+    defer cf.CFRelease(traits);
+    return cf.numeric(traits, cf.kCTFontWeightTrait) orelse 0;
+}
+
+const weight_tag: i64 = tag("wght");
+pub const WeightAxis = struct {
+    min: f64,
+    max: f64,
+    current: f64,
+
+    pub fn of(native: Ref) !?WeightAxis {
+        const axes = cf.CTFontCopyVariationAxes(native) orelse return null;
+        defer cf.CFRelease(axes);
+        for (0..cf.count(axes)) |i| {
+            const axis = cf.at(axes, i);
+            if (cf.CFGetTypeID(axis) != cf.CFDictionaryGetTypeID()) continue;
+            if ((cf.numeric(axis, cf.kCTFontVariationAxisIdentifierKey) orelse continue) != @as(f64, @floatFromInt(weight_tag))) continue;
+            const min = cf.numeric(axis, cf.kCTFontVariationAxisMinimumValueKey) orelse return null;
+            const max = cf.numeric(axis, cf.kCTFontVariationAxisMaximumValueKey) orelse return null;
+            var current = cf.numeric(axis, cf.kCTFontVariationAxisDefaultValueKey) orelse return null;
+            if (!std.math.isFinite(min) or !std.math.isFinite(max) or min > max) return null;
+            if (cf.CTFontCopyVariation(native)) |variation| {
+                defer cf.CFRelease(variation);
+                const key = try cf.number(weight_tag);
+                defer cf.CFRelease(key);
+                current = cf.numeric(variation, key) orelse current;
+            }
+            return .{ .min = min, .max = max, .current = current };
+        }
+        return null;
+    }
+
+    pub fn atWeight(self: WeightAxis, weight: f.FontWeight) ?WeightAxis {
+        if (!std.math.isFinite(weight.value)) return null;
+        var result = self;
+        result.current = std.math.clamp(@as(f64, weight.value), self.min, self.max);
+        return if (result.current != self.current) result else null;
+    }
+
+    pub fn apply(self: WeightAxis, native: Ref) !Ref {
+        const key = try cf.number(weight_tag);
+        defer cf.CFRelease(key);
+        const value = try cf.number(self.current);
+        defer cf.CFRelease(value);
+        const variation = try cf.dictionary(&.{key}, &.{value});
+        defer cf.CFRelease(variation);
+        const desc = try cf.descriptor(&.{cf.kCTFontVariationAttribute}, &.{variation});
+        defer cf.CFRelease(desc);
+        return cf.CTFontCreateCopyWithAttributes(native, 0, null, desc) orelse error.InvalidFont;
+    }
+};
+
+pub fn configure(a: Allocator, native: Ref, request: f.Font, faces: []const AddedFace) !Ref {
+    const settings = try cf.array();
+    defer cf.CFRelease(settings);
+    for (request.features.tagValueList()) |feature| {
+        const name = try cf.string(&feature.tag.bytes);
+        defer cf.CFRelease(name);
+        const value = try cf.number(@as(i32, @bitCast(feature.value)));
+        defer cf.CFRelease(value);
+        const entry = try cf.dictionary(&.{ cf.kCTFontOpenTypeFeatureTag, cf.kCTFontOpenTypeFeatureValue }, &.{ name, value });
+        defer cf.CFRelease(entry);
+        cf.CFArrayAppendValue(settings, entry);
+    }
+    const families = if (request.fallbacks) |list| list.fallbackList() else &.{};
+    const cascade = if (families.len != 0) try fallbackArray(a, native, families, faces) else null;
+    defer cf.release(cascade);
+    const desc = if (cascade) |list|
+        try cf.descriptor(&.{ cf.kCTFontFeatureSettingsAttribute, cf.kCTFontCascadeListAttribute }, &.{ settings, list })
+    else
+        try cf.descriptor(&.{cf.kCTFontFeatureSettingsAttribute}, &.{settings});
+    defer cf.CFRelease(desc);
+    return cf.CTFontCreateCopyWithAttributes(native, 0, null, desc) orelse error.InvalidFont;
+}
+
+const Preference = struct {
+    weight: f64,
+    italic: bool,
+
+    fn less(self: Preference, x: *const AddedFace, y: *const AddedFace) bool {
+        if (x.italic != y.italic) return x.italic == self.italic;
+        return @abs(x.weight - self.weight) < @abs(y.weight - self.weight);
+    }
+};
+
+fn fallbackArray(a: Allocator, native: Ref, families: []const []const u8, faces: []const AddedFace) !Ref {
+    const result = try cf.array();
+    errdefer cf.CFRelease(result);
+    const preferred = Preference{ .weight = normalizedWeight(native), .italic = isItalic(native) };
+    const weight = try cf.number(preferred.weight);
+    defer cf.CFRelease(weight);
+    const slant = try cf.number(@as(f64, if (preferred.italic) 1 else 0));
+    defer cf.CFRelease(slant);
+    const traits = try cf.dictionary(&.{ cf.kCTFontWeightTrait, cf.kCTFontSlantTrait }, &.{ weight, slant });
+    defer cf.CFRelease(traits);
+    var matches: std.ArrayList(*const AddedFace) = .empty;
+    defer matches.deinit(a);
+    for (families) |family| {
+        matches.clearRetainingCapacity();
+        for (faces) |*face| {
+            if (eql(u8, face.family, family)) try matches.append(a, face);
+        }
+        if (matches.items.len != 0) {
+            // Preserve registration order for equally good matches.
+            std.mem.sort(*const AddedFace, matches.items, preferred, Preference.less);
+            for (matches.items) |face| cf.CFArrayAppendValue(result, face.descriptor);
+        } else {
+            const name = try cf.string(family);
+            defer cf.CFRelease(name);
+            const desc = try cf.descriptor(&.{ cf.kCTFontFamilyNameAttribute, cf.kCTFontTraitsAttribute }, &.{ name, traits });
+            defer cf.CFRelease(desc);
+            cf.CFArrayAppendValue(result, desc);
+        }
+    }
+    if (defaultCascade(native)) |defaults| {
+        defer cf.CFRelease(defaults);
+        for (0..cf.count(defaults)) |i| {
+            const desc = cf.at(defaults, i);
+            const url = cf.CTFontDescriptorCopyAttribute(desc, cf.kCTFontURLAttribute) orelse continue;
+            defer cf.CFRelease(url);
+            if (cf.CFGetTypeID(url) == cf.CFURLGetTypeID()) cf.CFArrayAppendValue(result, desc);
+        }
+    }
+    return result;
+}
+
+fn defaultCascade(native: Ref) ?Ref {
+    const languages = cf.CFLocaleCopyPreferredLanguages();
+    defer cf.release(languages);
+    return cf.CTFontCopyDefaultCascadeListForLanguages(native, languages);
+}
+
+fn encode(character: u21, units: *[2]u16) !usize {
+    if (!std.unicode.utf8ValidCodepoint(character)) return error.InvalidCodepoint;
+    if (character <= 0xffff) {
+        units[0] = @intCast(character);
+        return 1;
+    }
+    const offset = character - 0x10000;
+    units[0] = @intCast(0xd800 + (offset >> 10));
+    units[1] = @intCast(0xdc00 + (offset & 1023));
+    return 2;
+}
+
+pub fn glyphForChar(native: Ref, character: u21) !?f.GlyphId {
+    var units: [2]u16 = undefined;
+    const len = try encode(character, &units);
+    var glyphs = [2]u16{ 0, 0 };
+    _ = cf.CTFontGetGlyphsForCharacters(native, &units, &glyphs, @intCast(len));
+    return if (glyphs[0] == 0) null else f.GlyphId.init(glyphs[0]);
+}
+
+/// Try Core Text's preferred match, then explicit and language-specific
+/// cascades. The candidate predicate excludes previously attempted faces.
+pub fn findFallback(native: Ref, character: u21, candidates: anytype) !?f.FontId {
+    var units: [2]u16 = undefined;
+    const len = try encode(character, &units);
+    const string = cf.CFStringCreateWithCharacters(null, &units, @intCast(len)) orelse return error.OutOfMemory;
+    defer cf.CFRelease(string);
+    if (cf.CTFontCreateForString(native, string, .init(0, len))) |candidate| {
+        defer cf.CFRelease(candidate);
+        if (try candidates.accept(candidate, character)) |id| return id;
+    }
+    const size = cf.CTFontGetSize(native);
+    if (cf.CTFontCopyFontDescriptor(native)) |desc| {
+        defer cf.CFRelease(desc);
+        if (cf.CTFontDescriptorCopyAttribute(desc, cf.kCTFontCascadeListAttribute)) |cascade| {
+            defer cf.CFRelease(cascade);
+            if (cf.CFGetTypeID(cascade) == cf.CFArrayGetTypeID()) {
+                if (try searchCascade(cascade, size, character, candidates)) |id| return id;
+            }
+        }
+    }
+    const defaults = defaultCascade(native) orelse return null;
+    defer cf.CFRelease(defaults);
+    return searchCascade(defaults, size, character, candidates);
+}
+
+fn searchCascade(cascade: Ref, size: f64, character: u21, candidates: anytype) !?f.FontId {
+    for (0..cf.count(cascade)) |i| {
+        const desc = cf.at(cascade, i);
+        if (cf.CFGetTypeID(desc) != cf.CTFontDescriptorGetTypeID()) continue;
+        const candidate = cf.CTFontCreateWithFontDescriptor(desc, size, null) orelse continue;
+        defer cf.CFRelease(candidate);
+        if (try candidates.accept(candidate, character)) |id| return id;
+    }
+    return null;
+}
+
+fn tag(bytes: *const [4]u8) u32 {
+    return std.mem.readInt(u32, bytes, .big);
+}
+
+/// Keep table data borrowed by FontFaceInfo alive until parsing completes.
+const Tables = struct {
+    native: Ref,
+    retained: Ref,
+
+    pub fn table(self: Tables, name: [4]u8) ?[]const u8 {
+        const data = cf.CTFontCopyTable(self.native, tag(&name), 0) orelse return null;
+        defer cf.CFRelease(data);
+        cf.CFArrayAppendValue(self.retained, data);
+        return cf.dataBytes(data);
+    }
+};
+
+pub fn faceInfo(a: Allocator, native: Ref) !f.FontFaceInfo {
+    const tables = Tables{ .native = native, .retained = try cf.array() };
+    defer cf.CFRelease(tables.retained);
+    return f.FontFaceInfo.fromTables(a, tables, .{ .colr = .layers_and_paint_graphs, .bitmaps = .drawn });
+}
+
+fn put32(bytes: []u8, value: u32) void {
+    std.mem.writeInt(u32, bytes[0..4], value, .big);
+}
+
+pub fn checksum(bytes: []const u8) u32 {
+    var total: u32 = 0;
+    const chunks = std.mem.bytesAsSlice([4]u8, bytes);
+    for (chunks) |*word| total +%= std.mem.readInt(u32, word, .big);
+    return total;
+}
+
+/// Rebuild one face from its Core Text tables, even for TTC members. A DSIG
+/// covers the original file and cannot be carried into the new directory.
+pub fn serializeFace(a: Allocator, native: Ref) !?p.FontData {
+    const available = cf.CTFontCopyAvailableTables(native, 0) orelse return null;
+    defer cf.CFRelease(available);
+    const tags = try a.alloc(u32, cf.count(available));
+    defer a.free(tags);
+    var n: usize = 0;
+    var cff = false;
+    var has_head = false;
+    for (0..tags.len) |i| {
+        // CTFontCopyAvailableTables stores unboxed integers in pointer slots.
+        const value: u32 = @truncate(@intFromPtr(cf.CFArrayGetValueAtIndex(available, @intCast(i))));
+        if (value == tag("DSIG")) continue;
+        tags[n] = value;
+        n += 1;
+        if (value == tag("head")) has_head = true;
+        if (value == tag("CFF ") or value == tag("CFF2")) cff = true;
+    }
+    if (!has_head or n >= 4096) return null;
+    std.mem.sortUnstable(u32, tags[0..n], {}, std.sort.asc(u32));
+    const selector = std.math.log2_int(usize, n);
+    const search_range = @as(usize, 16) << selector;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try bytes.resize(a, 12 + 16 * n);
+    put32(bytes.items, if (cff) tag("OTTO") else 0x00010000);
+    for ([_]usize{ n, search_range, selector, 16 * n - search_range }, 0..) |value, i| {
+        std.mem.writeInt(u16, bytes.items[4 + 2 * i ..][0..2], @intCast(value), .big);
+    }
+    var adjustment: usize = 0;
+    for (tags[0..n], 0..) |value, i| {
+        const data = cf.CTFontCopyTable(native, value, 0) orelse return null;
+        defer cf.CFRelease(data);
+        const table = cf.dataBytes(data);
+        const offset = bytes.items.len;
+        if (table.len > std.math.maxInt(u32) - offset) return null;
+        const end = std.mem.alignForward(usize, offset + table.len, 4);
+        if (end > std.math.maxInt(u32)) return null;
+        try bytes.resize(a, end);
+        @memcpy(bytes.items[offset..][0..table.len], table);
+        @memset(bytes.items[offset + table.len ..], 0);
+        if (value == tag("head")) {
+            if (table.len < 12) return null;
+            adjustment = offset + 8;
+            put32(bytes.items[adjustment..], 0);
+        }
+        const record = bytes.items[12 + 16 * i ..][0..16];
+        put32(record, value);
+        put32(record[4..], checksum(bytes.items[offset..]));
+        put32(record[8..], @intCast(offset));
+        put32(record[12..], @intCast(table.len));
+    }
+    put32(bytes.items[adjustment..], 0xb1b0afba -% checksum(bytes.items));
+    return try p.FontData.init(a, bytes.items, 0);
+}

@@ -1,0 +1,555 @@
+//! Metal sprite storage. Zig rewrite under Apache-2.0 of
+//! crates/gpui_renderer_metal/src/metal_atlas.rs, zed-industries/gpui
+//! 8033604e6b36262fd4548998ff5d0091d824ff37. Atlas mutations are confined
+//! to the renderer thread. A guard may finish on a Metal completion thread.
+const std = @import("std");
+const a = @import("../atlas.zig");
+const m = @import("native.zig");
+const Allocator = std.mem.Allocator;
+const Size = a.DeviceSize;
+const Tile = a.AtlasTile;
+const TextureId = a.AtlasTextureId;
+const Kind = a.AtlasTextureKind;
+const Id = m.Id;
+const dims = a.deviceSize;
+
+const Frontier = struct { oldest: ?u64 = null, newest: ?u64 = null };
+
+/// Only this small list is shared with completion handlers. A guard keeps
+/// the tracker alive even after renderer, scene and atlas have been dropped.
+const Frames = struct {
+    allocator: Allocator,
+    lock: m.Lock = .{},
+    refs: usize = 1,
+    last: u64 = 0,
+    device_lost: std.atomic.Value(bool) = .init(false),
+    active: std.ArrayList(u64) = .empty,
+
+    fn init(allocator: Allocator) !*Frames {
+        const frames = try allocator.create(Frames);
+        frames.* = .{ .allocator = allocator };
+        return frames;
+    }
+
+    fn begin(self: *Frames) !FrameGuard {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.last == std.math.maxInt(u64)) return error.FrameIdExhausted;
+        try self.active.append(self.allocator, self.last + 1);
+        self.last += 1;
+        self.refs += 1;
+        return .{ .frames = self, .id = self.last };
+    }
+
+    fn frontier(self: *Frames) Frontier {
+        self.lock.lock();
+        defer self.lock.unlock();
+        if (self.active.items.len == 0) return .{};
+        return .{ .oldest = self.active.items[0], .newest = self.active.getLast() };
+    }
+
+    fn reset(self: *Frames) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.active.clearRetainingCapacity();
+    }
+
+    fn release(self: *Frames, id: ?u64) void {
+        self.lock.lock();
+        if (id) |number| {
+            if (std.mem.indexOfScalar(u64, self.active.items, number)) |index| _ = self.active.orderedRemove(index);
+        }
+        self.refs -= 1;
+        const done = self.refs == 0;
+        self.lock.unlock();
+        if (done) {
+            self.active.deinit(self.allocator);
+            self.allocator.destroy(self);
+        }
+    }
+};
+
+/// Move-only. Drop once on completion or cancellation, in any order.
+pub const FrameGuard = struct {
+    frames: *Frames,
+    id: u64,
+
+    pub fn markDeviceLost(self: FrameGuard) void {
+        self.frames.device_lost.store(true, .release);
+    }
+
+    pub fn deinit(self: *FrameGuard) void {
+        self.frames.release(self.id);
+        self.* = undefined;
+    }
+};
+
+const Upload = struct {
+    kind: Kind,
+    size: Size,
+    bytes: []const u8,
+    stride: usize,
+
+    fn init(kind: Kind, size: Size, bytes: []const u8) !Upload {
+        if (kind == .subpixel) return error.UnsupportedSubpixelRendering;
+        if (size.width.value <= 0 or size.height.value <= 0) return error.InvalidAtlasSize;
+        if (size.width.value > m.max_dimension or size.height.value > m.max_dimension) return error.TextureTooLarge;
+        const stride = try std.math.mul(usize, size.width.toUsize(), kind.bytesPerPixel());
+        const len = try std.math.mul(usize, size.height.toUsize(), stride);
+        if (bytes.len < len) return error.ShortBuffer;
+        return .{ .kind = kind, .size = size, .bytes = bytes[0..len], .stride = stride };
+    }
+
+    fn region(self: Upload, kind: Kind, extent: Size, origin: a.DevicePoint) !m.Region {
+        if (kind != self.kind) return error.TextureKindMismatch;
+        if (origin.x.value < 0 or origin.y.value < 0 or
+            origin.x.value > extent.width.value - self.size.width.value or
+            origin.y.value > extent.height.value - self.size.height.value) return error.UploadOutOfBounds;
+        return .init(origin, self.size);
+    }
+};
+
+/// Pending frees belong to a single physical texture. Dropping that page
+/// drops its entire queue, so recycled slots cannot inherit old frees.
+const Layout = struct {
+    const Pending = struct { frame: u64, tile: a.TileId };
+    rectangles: a.AtlasAllocator,
+    pending: std.ArrayList(Pending) = .empty,
+    live: usize = 0,
+
+    fn init(allocator: Allocator, size: Size) !Layout {
+        return .{ .rectangles = try .init(allocator, size) };
+    }
+
+    fn deinit(self: *Layout) void {
+        self.pending.deinit(self.rectangles.allocator);
+        self.rectangles.deinit();
+    }
+
+    fn allocate(self: *Layout, size: Size, last: u32) !?a.Allocation {
+        if (self.rectangles.count() >= a.max_packed_tiles_per_texture) return null;
+        // Reserve before mutating the allocator so remove never needs to allocate.
+        try self.pending.ensureTotalCapacity(self.rectangles.allocator, self.rectangles.count() + 1);
+        self.rectangles.last_id = last;
+        const allocation = try self.rectangles.allocate(size) orelse return null;
+        self.live += 1;
+        return allocation;
+    }
+
+    fn remove(self: *Layout, tile: a.TileId, newest: ?u64) void {
+        if (!self.rectangles.retire(tile)) return;
+        self.live -= 1;
+        if (newest) |frame| {
+            self.pending.appendAssumeCapacity(.{ .frame = frame, .tile = tile });
+        } else {
+            _ = self.rectangles.deallocate(tile);
+        }
+    }
+
+    fn reclaim(self: *Layout, oldest: ?u64) void {
+        var count: usize = 0;
+        for (self.pending.items) |p| {
+            if (oldest == null or p.frame < oldest.?) {
+                _ = self.rectangles.deallocate(p.tile);
+            } else {
+                self.pending.items[count] = p;
+                count += 1;
+            }
+        }
+        self.pending.shrinkRetainingCapacity(count);
+    }
+
+    fn accepts(self: *const Layout, tile: Tile) bool {
+        const rect = self.rectangles.lookup(tile.tile_id) orelse return false;
+        const b = tile.bounds.toGeometry();
+        return !b.isEmpty() and b.left().value >= rect.left().value and b.top().value >= rect.top().value and
+            b.left().value <= rect.right().value - b.size.width.value and
+            b.top().value <= rect.bottom().value - b.size.height.value;
+    }
+};
+
+const Texture = struct {
+    info: a.TextureInfo,
+    handle: Id,
+    layout: Layout,
+
+    fn deinit(self: *Texture) void {
+        self.layout.deinit();
+        m.release(self.handle);
+    }
+
+    fn upload(self: *Texture, origin: a.DevicePoint, data: Upload) !void {
+        const region = try data.region(self.info.id.kind, self.info.size, origin);
+        m.send(void, self.handle, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", .{ region, 0, data.bytes.ptr, data.stride });
+    }
+};
+
+/// Native backend for atlas.AtlasState. Slots and tile identities are
+/// separate, so even a cropped image from a stale scene can be rejected.
+pub const MetalAtlasTextures = struct {
+    const List = a.AtlasTextureList(Texture);
+    allocator: Allocator,
+    device: Id,
+    storage: m.Storage,
+    pages: [2]List = @splat(.{}),
+    last_tile: u32 = 0,
+    frames: *Frames,
+    last_oldest: ?u64 = null,
+    has_pending: bool = false,
+
+    pub fn init(allocator: Allocator, device: Id, shared: bool) !MetalAtlasTextures {
+        const frames = try Frames.init(allocator);
+        return .{ .allocator = allocator, .device = m.retain(device), .storage = if (shared) .shared else .managed, .frames = frames };
+    }
+
+    pub fn deinit(self: *MetalAtlasTextures) void {
+        self.reset();
+        for (&self.pages) |*list| list.deinit(self.allocator);
+        self.frames.release(null);
+        m.release(self.device);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *MetalAtlasTextures) void {
+        for (&self.pages) |*list| {
+            var it = list.iterMut();
+            while (it.next()) |page| page.deinit();
+            list.textures.clearRetainingCapacity();
+            list.free_list.clearRetainingCapacity();
+        }
+        self.frames.reset();
+        self.last_oldest = null;
+        self.has_pending = false;
+    }
+
+    pub fn maxTextureDimension(_: *const MetalAtlasTextures) a.DevicePixels {
+        return .init(m.max_dimension);
+    }
+
+    fn texture(self: *const MetalAtlasTextures, id: TextureId) ?*Texture {
+        if (id.kind == .subpixel) return null;
+        return self.pages[@backingInt(id.kind)].get(id.index);
+    }
+
+    pub fn textureBytes(self: *const MetalAtlasTextures, id: TextureId) usize {
+        return (self.texture(id) orelse return 0).info.byte_size;
+    }
+
+    pub fn isTileLive(self: *const MetalAtlasTextures, tile: Tile) bool {
+        return (self.texture(tile.texture_id) orelse return false).layout.accepts(tile);
+    }
+
+    fn reclaim(self: *MetalAtlasTextures) void {
+        if (!self.has_pending) return;
+        const oldest = self.frames.frontier().oldest;
+        if (oldest != null and self.last_oldest == oldest) return;
+        self.last_oldest = oldest;
+        self.has_pending = false;
+        for (&self.pages) |*list| {
+            var it = list.iterMut();
+            while (it.next()) |page| {
+                page.layout.reclaim(oldest);
+                if (page.layout.pending.items.len != 0) self.has_pending = true;
+            }
+        }
+    }
+
+    fn allocate(self: *MetalAtlasTextures, kind: Kind, image: bool, size: Size) !Tile {
+        const list = &self.pages[@backingInt(kind)];
+        const dedicated = a.isDedicatedSize(size);
+        if (!dedicated) {
+            var it = list.iterMut();
+            while (it.nextBack()) |page| {
+                if (page.info.dedicated or page.info.is_image != image) continue;
+                const allocation = try page.layout.allocate(size, self.last_tile) orelse continue;
+                return .{ .texture_id = page.info.id, .tile_id = allocation.id, .bounds = .fromGeometry(allocation.rectangle) };
+            }
+        }
+        const extent = if (dedicated) size else dims(a.default_atlas_size, a.default_atlas_size);
+        var layout = try Layout.init(self.allocator, extent);
+        errdefer layout.deinit();
+        const allocation = (try layout.allocate(size, self.last_tile)) orelse return error.InvalidAtlasSize;
+        const pool = m.objc_autoreleasePoolPush();
+        defer m.objc_autoreleasePoolPop(pool);
+        const handle = try m.newTexture(self.device, extent, if (kind == .monochrome) .a8 else .bgra8, .read, self.storage);
+        errdefer m.release(handle);
+        const bytes = @max(m.send(usize, handle, "allocatedSize", .{}), kind.byteCount(extent));
+        const index = try list.insert(self.allocator, .{
+            .info = .{ .id = .{ .kind = kind, .index = 0 }, .generation = allocation.id.value, .size = extent, .dedicated = dedicated, .is_image = image, .byte_size = bytes },
+            .layout = layout,
+            .handle = handle,
+        });
+        const page = list.get(index).?;
+        page.info.id.index = index;
+        return .{ .texture_id = page.info.id, .tile_id = allocation.id, .bounds = .fromGeometry(allocation.rectangle) };
+    }
+
+    pub fn insert(self: *MetalAtlasTextures, kind: Kind, image: bool, size: Size, bytes: []const u8) !Tile {
+        if (self.frames.device_lost.load(.acquire)) return error.DeviceLost;
+        const data = try Upload.init(kind, size, bytes);
+        if (self.last_tile == std.math.maxInt(u32)) return error.AtlasIdExhausted;
+        self.reclaim();
+        const tile = try self.allocate(kind, image, size);
+        self.last_tile = tile.tile_id.value;
+        errdefer self.remove(tile);
+        try self.texture(tile.texture_id).?.upload(tile.bounds.origin.toGeometry(), data);
+        return tile;
+    }
+
+    pub fn remove(self: *MetalAtlasTextures, tile: Tile) void {
+        const id = tile.texture_id;
+        const page = self.texture(id) orelse return;
+        const newest = self.frames.frontier().newest;
+        page.layout.remove(tile.tile_id, newest);
+        if (page.layout.live == 0) {
+            // Encoded commands retain the old texture independently.
+            var dropped = self.pages[@backingInt(id.kind)].remove(id.index).?;
+            dropped.deinit();
+        } else if (newest != null) self.has_pending = true;
+    }
+};
+
+/// Renderer-thread strong reference. The borrowed platform interface is
+/// stable until the final deinit. Retain it explicitly to outlive a renderer.
+pub const MetalAtlas = struct {
+    state: a.AtlasState(MetalAtlasTextures),
+    refs: usize = 1,
+
+    pub fn init(allocator: Allocator, device: Id, shared: bool) !*MetalAtlas {
+        const self = try allocator.create(MetalAtlas);
+        errdefer allocator.destroy(self);
+        var backend = try MetalAtlasTextures.init(allocator, device, shared);
+        errdefer backend.deinit();
+        self.* = .{ .state = try .initWithBackend(allocator, backend) };
+        return self;
+    }
+
+    pub fn retain(self: *MetalAtlas) *MetalAtlas {
+        self.refs += 1;
+        return self;
+    }
+
+    pub fn deinit(self: *MetalAtlas) void {
+        self.refs -= 1;
+        if (self.refs == 0) {
+            const alloc = self.state.allocator;
+            self.state.deinit();
+            alloc.destroy(self);
+        }
+    }
+
+    pub fn platform(self: *MetalAtlas) a.PlatformAtlas {
+        return self.state.platform();
+    }
+
+    pub fn deviceLost(self: *const MetalAtlas) bool {
+        return self.state.backend.frames.device_lost.load(.acquire);
+    }
+
+    pub fn beginFrame(self: *MetalAtlas) !FrameGuard {
+        if (self.deviceLost()) return error.DeviceLost;
+        const guard = try self.state.backend.frames.begin();
+        self.state.backend.reclaim();
+        return guard;
+    }
+
+    /// Borrowed until the page's last key is removed or the device is lost.
+    pub fn metalTexture(self: *const MetalAtlas, id: TextureId) ?Id {
+        return (self.state.backend.texture(id) orelse return null).handle;
+    }
+
+    pub fn isTileLive(self: *const MetalAtlas, tile: Tile) bool {
+        return self.state.backend.isTileLive(tile);
+    }
+
+    pub fn handleDeviceLost(self: *MetalAtlas) void {
+        self.state.handleDeviceLost();
+    }
+};
+
+const testing = std.testing;
+
+test "Metal upload validation precedes allocation and checks each row and edge" {
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        for ([_]Size{ dims(0, 1), dims(1, 0), dims(std.math.minInt(i32), 1), dims(1, -1) }) |size|
+            try testing.expectError(error.InvalidAtlasSize, Upload.init(kind, size, &.{}));
+        try testing.expectError(error.TextureTooLarge, Upload.init(kind, dims(1, 16385), &.{}));
+        try testing.expectError(error.ShortBuffer, Upload.init(kind, dims(1, 1), &.{}));
+        const upload = try Upload.init(kind, dims(3, 2), &@as([25]u8, @splat(127)));
+        try testing.expectEqual(3 * kind.bytesPerPixel(), upload.stride);
+        try testing.expectEqual(2 * upload.stride, upload.bytes.len);
+        const region = try upload.region(kind, dims(5, 5), .init(.init(2), .init(3)));
+        try testing.expectEqual(m.Region{ .x = 2, .y = 3, .width = 3, .height = 2 }, region);
+        for ([_]i32{ -1, 3, std.math.maxInt(i32) }) |x|
+            try testing.expectError(error.UploadOutOfBounds, upload.region(kind, dims(5, 5), .init(.init(x), .init(0))));
+        try testing.expectError(error.TextureKindMismatch, upload.region(.subpixel, dims(5, 5), .{}));
+    }
+    try testing.expectError(error.UnsupportedSubpixelRendering, Upload.init(.subpixel, dims(1, 1), &.{}));
+}
+
+fn exerciseLayout(allocator: Allocator) !void {
+    const frames = try Frames.init(allocator);
+    defer frames.release(null);
+    var layout = try Layout.init(allocator, dims(1024, 1024));
+    defer layout.deinit();
+    _ = (try layout.allocate(dims(64, 64), 0)).?;
+    const medium = dims(500, 500);
+    const removed = (try layout.allocate(medium, 1)).?;
+    _ = (try layout.allocate(medium, 2)).?;
+    {
+        var guard = try frames.begin();
+        defer guard.deinit();
+        layout.remove(removed.id, frames.frontier().newest);
+        layout.remove(removed.id, null);
+        try testing.expectEqual(2, layout.live);
+        try testing.expect(layout.rectangles.lookup(removed.id) == null);
+        var cancelled = try frames.begin();
+        cancelled.deinit();
+        layout.reclaim(frames.frontier().oldest);
+        try testing.expect(try layout.allocate(medium, 3) == null);
+    }
+    layout.reclaim(frames.frontier().oldest);
+    const replacement = (try layout.allocate(medium, 3)).?;
+    try testing.expectEqual(removed.rectangle, replacement.rectangle);
+    try testing.expect(removed.id.value != replacement.id.value);
+}
+
+test "Metal packed tile reuse waits for every earlier frame even under allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseLayout, .{});
+}
+
+test "Metal randomized out of order completions, loss and guard lifetime" {
+    const frames = try Frames.init(testing.allocator);
+    var active: [32]?FrameGuard = @splat(null);
+    var rng = std.Random.DefaultPrng.init(0x8033604e);
+    const random = rng.random();
+    var reset_at: u64 = 0;
+    for (0..4000) |_| {
+        const index = random.uintLessThan(usize, active.len);
+        if (active[index]) |*guard| {
+            guard.deinit();
+            active[index] = null;
+        } else active[index] = try frames.begin();
+        if (random.uintLessThan(u8, 100) == 0) {
+            frames.reset();
+            reset_at = frames.last;
+        }
+        var expected: Frontier = .{};
+        for (active) |slot| {
+            const live = slot orelse continue;
+            if (live.id <= reset_at) continue;
+            expected.oldest = @min(expected.oldest orelse live.id, live.id);
+            expected.newest = @max(expected.newest orelse live.id, live.id);
+        }
+        try testing.expectEqual(expected, frames.frontier());
+    }
+    frames.release(null);
+    for (&active) |*slot| if (slot.*) |*guard| guard.deinit();
+}
+
+test "Metal native atlas row layout, dedicated pages, eviction, stale tiles and reset" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    const atlas = try MetalAtlas.init(testing.allocator, device, m.ios or m.appleGpu(device));
+    defer atlas.deinit();
+    const b = &atlas.state.backend;
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        const zeros: [1024 * 3 * 4]u8 = @splat(0);
+        const header = try b.insert(kind, true, dims(512, 3), &zeros);
+        _ = try b.insert(kind, true, dims(512, 3), &zeros);
+        _ = try b.insert(kind, true, dims(2, 2), &zeros);
+        var pixels: [24]u8 = undefined;
+        for (&pixels, 1..) |*v, i| v.* = @intCast(i);
+        const tile = try b.insert(kind, true, dims(3, 2), &pixels);
+        try testing.expectEqual(header.texture_id, tile.texture_id);
+        try testing.expectEqual(2, tile.bounds.origin.x.value);
+        try testing.expectEqual(3, tile.bounds.origin.y.value);
+        const handle = atlas.metalTexture(tile.texture_id).?;
+        var out: [24]u8 = undefined;
+        const stride = kind.bytesPerPixel() * 3;
+        m.send(void, handle, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", .{ &out, stride, m.Region.init(tile.bounds.origin.toGeometry(), dims(3, 2)), 0 });
+        try testing.expectEqualSlices(u8, pixels[0 .. stride * 2], out[0 .. stride * 2]);
+        const large = try b.insert(kind, true, dims(1400, 1), &zeros);
+        try testing.expect(!large.texture_id.eql(tile.texture_id));
+        try testing.expectEqual(dims(1400, 1), m.textureSize(atlas.metalTexture(large.texture_id).?));
+        try testing.expect(b.textureBytes(large.texture_id) >= 1400 * kind.bytesPerPixel());
+        b.remove(large);
+        try testing.expect(atlas.metalTexture(large.texture_id) == null);
+        try testing.expect(b.isTileLive(tile));
+    }
+    atlas.handleDeviceLost();
+    const platform = atlas.platform();
+    try testing.expect(platform.takeGlyphsInvalidated());
+    const key: a.AtlasKey = .{ .image = .{ .image_id = .next() } };
+    const data: a.AtlasData = .{ .size = dims(1, 1), .bytes = &.{ 0, 0, 255, 255 } };
+    const old = (try platform.getOrInsertWith(key, .borrowed(&data))).?;
+    var frame = try atlas.beginFrame();
+    defer frame.deinit();
+    platform.remove(key);
+    try testing.expect(atlas.metalTexture(old.texture_id) == null);
+    const fresh = (try platform.getOrInsertWith(key, .borrowed(&data))).?;
+    try testing.expectEqual(old.texture_id, fresh.texture_id);
+    try testing.expect(!atlas.isTileLive(old) and atlas.isTileLive(fresh));
+    atlas.handleDeviceLost();
+    try testing.expect(!platform.contains(key) and !atlas.isTileLive(fresh));
+}
+
+test "Metal page tile limit is enforced independently of pixel area" {
+    var layout = try Layout.init(testing.allocator, dims(1024, 1024));
+    defer layout.deinit();
+    for (0..a.max_packed_tiles_per_texture) |i| {
+        const allocation = (try layout.allocate(dims(1, 1), @intCast(i))).?;
+        try testing.expectEqual(i + 1, allocation.id.value);
+    }
+    const limit = a.max_packed_tiles_per_texture;
+    try testing.expect(try layout.allocate(dims(1, 1), limit) == null);
+    layout.remove(.deserialize(1), 7);
+    layout.reclaim(7);
+    try testing.expect(try layout.allocate(dims(1, 1), limit) == null);
+    layout.reclaim(8);
+    const reused = (try layout.allocate(dims(1, 1), limit)).?;
+    try testing.expectEqual(0, reused.rectangle.origin.x.value);
+    try testing.expectEqual(limit + 1, reused.id.value);
+}
+
+test "Metal frame guards complete on another thread, report loss, and outlive the owner" {
+    const Worker = struct {
+        fn run(guards: []FrameGuard) void {
+            var i = guards.len;
+            while (i != 0) {
+                i -= 1;
+                if (i == 0) guards[i].markDeviceLost();
+                guards[i].deinit();
+            }
+        }
+    };
+    const frames = try Frames.init(testing.allocator);
+    defer frames.release(null);
+    var guards: [128]FrameGuard = undefined;
+    var initialized: usize = 0;
+    defer for (guards[0..initialized]) |*guard| guard.deinit();
+    for (&guards) |*guard| {
+        guard.* = try frames.begin();
+        initialized += 1;
+    }
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{guards[0..]});
+    initialized = 0;
+    {
+        defer thread.join();
+        for (0..128) |_| {
+            var other = try frames.begin();
+            other.deinit();
+        }
+    }
+    try testing.expect(frames.device_lost.load(.acquire));
+    try testing.expectEqual(Frontier{}, frames.frontier());
+    const late = try Frames.init(testing.allocator);
+    var final = late.begin() catch |err| {
+        late.release(null);
+        return err;
+    };
+    late.release(null);
+    final.deinit();
+}

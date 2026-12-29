@@ -781,8 +781,12 @@ pub const quad = window.quad;
 pub const fill = window.fill;
 pub const outline = window.outline;
 
+const is_apple = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios;
+pub const apple_text = if (is_apple) @import("apple_text.zig") else void;
+pub const metal = if (is_apple) @import("metal.zig") else void;
+pub const macos_services = if (@import("builtin").os.tag == .macos) @import("macos_services.zig") else void;
 pub const macos_events = if (@import("builtin").os.tag == .macos) @import("macos_events.zig") else void;
-pub const apple_display = if (@import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios) @import("apple_display.zig") else void;
+pub const apple_display = if (is_apple) @import("apple_display.zig") else void;
 
 pub const window_pointer = @import("window_pointer.zig");
 pub const PointerRecord = window_pointer.PointerRecord;
@@ -823,6 +827,9 @@ pub const detachAndLogErr = executor.detachAndLogErr;
 pub const detachAndLogErrWithBacktrace = executor.detachAndLogErrWithBacktrace;
 
 test {
+    _ = macos_services;
+    _ = apple_text;
+    if (is_apple) _ = metal.SceneTests(scene);
     _ = macos_events;
     _ = apple_display;
     _ = @import("element/integration.zig");

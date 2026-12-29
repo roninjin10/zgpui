@@ -17,18 +17,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    if (target.result.os.tag == .macos) {
+    if (target.result.os.tag == .macos or target.result.os.tag == .ios) {
         gpui.link_libc = true;
         gpui.linkSystemLibrary("objc", .{});
-        for ([_][]const u8{ "AppKit", "Foundation", "Carbon", "CoreFoundation", "CoreGraphics", "ColorSync", "QuartzCore", "CoreVideo", "Metal" }) |framework| {
+        // These classes are resolved through the Objective-C runtime.
+        gpui.linkFramework("Foundation", .{ .needed = true });
+        gpui.linkFramework("QuartzCore", .{ .needed = true });
+        for ([_][]const u8{ "CoreFoundation", "CoreText", "CoreGraphics", "CoreVideo", "Metal" }) |framework| {
             gpui.linkFramework(framework, .{});
         }
-    }
-    if (target.result.os.tag == .ios) {
-        gpui.link_libc = true;
-        gpui.linkSystemLibrary("objc", .{});
-        for ([_][]const u8{ "Foundation", "CoreFoundation", "QuartzCore" }) |framework| {
-            gpui.linkFramework(framework, .{});
+        if (target.result.os.tag == .macos) {
+            for ([_][]const u8{ "AppKit", "Carbon", "ColorSync", "UniformTypeIdentifiers", "UserNotifications" }) |framework| {
+                gpui.linkFramework(framework, .{ .needed = true });
+            }
         }
     }
     const unit_tests = b.addTest(.{ .root_module = gpui });

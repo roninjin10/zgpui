@@ -1,0 +1,246 @@
+//! Core Text line shaping and UTF-16 / UTF-8 mapping. Apache-2.0 Zig
+//! rewrite of crates/gpui_platform_apple/src/text_system.rs.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const cf = @import("native.zig");
+const Ref = cf.Ref;
+const f = @import("../font.zig");
+const l = @import("../line_layout.zig");
+const g = @import("../geometry.zig");
+const raster = @import("raster.zig");
+const fonts = @import("fonts.zig");
+
+pub const Tabs = std.AutoHashMapUnmanaged(raster.Key, Ref);
+
+fn attributed(chars: []const u16) !Ref {
+    // CFStringCreateWithCharacters preserves a leading U+FEFF and therefore
+    // keeps Core Text's indices in the same space as the requested runs.
+    const string = cf.CFStringCreateWithCharacters(null, chars.ptr, @intCast(chars.len)) orelse return error.OutOfMemory;
+    defer cf.CFRelease(string);
+    const result = cf.CFAttributedStringCreateMutable(null, 0) orelse return error.OutOfMemory;
+    cf.CFAttributedStringReplaceString(result, .{}, string);
+    return result;
+}
+
+fn paragraphStyle(native: Ref) !Ref {
+    const space = try attributed(&.{' '});
+    defer cf.CFRelease(space);
+    cf.CFAttributedStringSetAttribute(space, .init(0, 1), cf.kCTFontAttributeName, native);
+    const line = cf.CTLineCreateWithAttributedString(space) orelse return error.InvalidLine;
+    defer cf.CFRelease(line);
+    const interval = 4 * cf.lineWidth(line);
+    const stops = try cf.array();
+    defer cf.CFRelease(stops);
+    const settings = [_]cf.Setting{
+        .{ .spec = .tab_stops, .value_size = @sizeOf(Ref), .value = @ptrCast(&stops) },
+        .{ .spec = .default_tab_interval, .value_size = @sizeOf(f64), .value = &interval },
+    };
+    return cf.CTParagraphStyleCreate(&settings, settings.len) orelse error.OutOfMemory;
+}
+
+const Requested = struct { end: usize, font: Ref, id: f.FontId };
+
+fn sourceFor(requested: []const Requested, index: usize) ?Requested {
+    var lo: usize = 0;
+    var hi = requested.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (requested[mid].end <= index) lo = mid + 1 else hi = mid;
+    }
+    if (lo == requested.len) return null;
+    return requested[lo];
+}
+
+/// Direct pointers are optional for every CTRun array independently.
+/// Bounded scratch storage keeps long runs off the allocation path.
+const Scratch = struct {
+    const chunk = 128;
+    indices: [chunk]isize = undefined,
+    glyphs: [chunk]u16 = undefined,
+    positions: [chunk]cf.Point = undefined,
+};
+
+const Output = struct {
+    allocator: Allocator,
+    state: *fonts.State,
+    layout: *l.LineLayout,
+    requested: []const Requested,
+    offsets: ?[]const usize,
+    units: usize,
+    missing: std.ArrayList(usize) = .empty,
+    report_missing: bool,
+
+    fn appendRun(self: *Output, run: Ref) !void {
+        const count: usize = @intCast(cf.CTRunGetGlyphCount(run));
+        if (count == 0) return;
+        const native = cf.CFDictionaryGetValue(cf.CTRunGetAttributes(run), cf.kCTFontAttributeName) orelse return error.InvalidLine;
+        if (cf.CFGetTypeID(native) != cf.CTFontGetTypeID()) return error.InvalidLine;
+        const indices = cf.CTRunGetStringIndicesPtr(run);
+        const glyphs = cf.CTRunGetGlyphsPtr(run);
+        const positions = cf.CTRunGetPositionsPtr(run);
+        var scratch = Scratch{};
+        var id: f.FontId = undefined;
+        var last_resort = false;
+        var output: *l.ShapedGlyphs = undefined;
+        var start: usize = 0;
+        while (start < count) : (start += Scratch.chunk) {
+            const len = @min(count - start, Scratch.chunk);
+            const range = cf.Range.init(start, len);
+            const ix = if (indices) |ptr| ptr[start..][0..len] else blk: {
+                cf.CTRunGetStringIndices(run, range, &scratch.indices);
+                break :blk scratch.indices[0..len];
+            };
+            const ids = if (glyphs) |ptr| ptr[start..][0..len] else blk: {
+                cf.CTRunGetGlyphs(run, range, &scratch.glyphs);
+                break :blk scratch.glyphs[0..len];
+            };
+            const points = if (positions) |ptr| ptr[start..][0..len] else blk: {
+                cf.CTRunGetPositions(run, range, &scratch.positions);
+                break :blk scratch.positions[0..len];
+            };
+            if (start == 0) {
+                const source = if (ix[0] >= 0) sourceFor(self.requested, @intCast(ix[0])) else null;
+                if (source != null and cf.CFEqual(source.?.font, native) != 0) {
+                    // PostScript names alone cannot distinguish feature sets
+                    // or variable weights on the same requested face.
+                    id = source.?.id;
+                } else {
+                    const name = try cf.fontName(self.allocator, native, cf.kCTFontPostScriptNameKey) orelse &.{};
+                    defer self.allocator.free(name);
+                    last_resort = std.mem.eql(u8, name, fonts.last_resort);
+                    id = try self.state.idForNative(native, name);
+                }
+                const runs = &self.layout.runs;
+                if (runs.items.len == 0 or !runs.items[runs.items.len - 1].font_id.eql(id)) {
+                    if (runs.items.len != 0 and runs.items[runs.items.len - 1].glyphs.items().len == 0) {
+                        runs.items[runs.items.len - 1].font_id = id;
+                    } else try runs.append(self.allocator, .{ .font_id = id });
+                }
+                output = &runs.items[runs.items.len - 1].glyphs;
+                try output.buffer.ensureUnusedCapacity(self.allocator, count);
+            }
+            const info = self.state.fonts.items[id.value].info;
+            for (ix, ids, points) |unit, glyph, point| {
+                if (glyph == 0xffff) continue; // kCGFontIndexInvalid, e.g. BOM
+                if (unit < 0 or unit >= self.units) return error.InvalidGlyphIndex;
+                const index: usize = @intCast(unit);
+                const byte = if (self.offsets) |map| map[index] else index;
+                if (self.report_missing and (last_resort or glyph == 0)) try self.missing.append(self.allocator, byte);
+                try output.push(self.allocator, .{
+                    .id = .init(glyph),
+                    .position = .{ .x = g.px(@floatCast(point.x)), .y = g.px(@floatCast(-point.y)) },
+                    .index = byte,
+                    .is_emoji = info.isColorGlyph(.init(glyph)),
+                });
+            }
+        }
+    }
+};
+
+/// Called under the backend state lock. The returned line and any batch
+/// transferred to the sink own their storage independently of Core Text.
+pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
+    try raster.validateSize(size);
+    var result = l.LineLayout{ .len = text.len, .font_size = size };
+    errdefer result.deinit(a);
+
+    var stack_units: [256]u16 = undefined;
+    const units = if (text.len <= stack_units.len) stack_units[0..text.len] else try a.alloc(u16, text.len);
+    defer if (text.len > stack_units.len) a.free(units);
+    const unit_count = try std.unicode.utf8ToUtf16Le(units, text);
+    const string = try attributed(units[0..unit_count]);
+    defer cf.CFRelease(string);
+
+    // Provide constant-time random access for RTL text and reordered marks.
+    // For all-ASCII text UTF-16 offsets already equal UTF-8 byte indices.
+    var stack_offsets: [256]usize = undefined;
+    const offsets: ?[]usize = if (unit_count == text.len) null else if (unit_count <= stack_offsets.len) stack_offsets[0..unit_count] else try a.alloc(usize, unit_count);
+    defer if (offsets != null and unit_count > stack_offsets.len) a.free(offsets.?);
+    if (offsets) |map| {
+        var i: usize = 0;
+        for (text, 0..) |byte, index| {
+            if (byte & 0xc0 == 0x80) continue;
+            map[i] = index;
+            i += 1;
+            if (byte >= 0xf0) {
+                map[i] = index;
+                i += 1;
+            }
+        }
+        std.debug.assert(i == unit_count);
+    }
+    var stack_requests: [8]Requested = undefined;
+    const requested = if (runs.len <= stack_requests.len) stack_requests[0..runs.len] else try a.alloc(Requested, runs.len);
+    defer if (runs.len > stack_requests.len) a.free(requested);
+    var retained: usize = 0;
+    defer for (requested[0..retained]) |entry| cf.CFRelease(entry.font);
+
+    var start: usize = 0;
+    var utf16: usize = 0;
+    var nudge = false;
+    for (runs, requested) |run, *entry| {
+        if (run.len > text.len - start) return error.InvalidFontRun;
+        const end = start + run.len;
+        if (end < text.len and text[end] & 0xc0 == 0x80) return error.InvalidFontRun;
+        const bytes = text[start..end];
+        const len = if (offsets == null) bytes.len else try std.unicode.calcUtf16LeLen(bytes);
+        const loaded = try backend.state.get(run.font_id);
+        const metrics = loaded.metrics;
+        const scale = size.value / @as(f32, @floatFromInt(metrics.units_per_em));
+        result.ascent.value = @max(result.ascent.value, metrics.ascent * scale);
+        result.descent.value = @max(result.descent.value, -metrics.descent * scale);
+
+        // Alternating by one f32 ULP breaks ligatures across runs even
+        // when both resolve to the same fallback. SF tracks by exact size.
+        const actual = if (nudge) g.px(std.math.nextAfter(f32, size.value, std.math.inf(f32))) else size;
+        try raster.validateSize(actual);
+        const key = raster.Key.init(run.font_id, actual);
+        const font = backend.sized.lookup(backend.io, key) orelse try backend.sized.insert(backend.allocator, backend.io, key, loaded.native);
+        entry.* = .{ .end = utf16 + len, .font = font, .id = run.font_id };
+        retained += 1;
+        if (len > 0) {
+            cf.CFAttributedStringSetAttribute(string, .init(utf16, len), cf.kCTFontAttributeName, font);
+            if (utf16 != 0 or !std.mem.eql(u8, bytes, "\u{feff}")) nudge = !nudge;
+        }
+        start = end;
+        utf16 += len;
+    }
+
+    if (runs.len != 0) {
+        const key = raster.Key.init(runs[0].font_id, size);
+        const style = backend.tabs.get(key) orelse blk: {
+            try backend.tabs.ensureUnusedCapacity(backend.allocator, 1);
+            const value = try paragraphStyle(requested[0].font);
+            backend.tabs.putAssumeCapacityNoClobber(key, value);
+            break :blk value;
+        };
+        if (unit_count != 0) cf.CFAttributedStringSetAttribute(string, .init(0, unit_count), cf.kCTParagraphStyleAttributeName, style);
+    }
+    const line = cf.CTLineCreateWithAttributedString(string) orelse return error.InvalidLine;
+    defer cf.CFRelease(line);
+    const native_runs = cf.CTLineGetGlyphRuns(line);
+    try result.runs.ensureTotalCapacity(a, cf.count(native_runs));
+    var output = Output{
+        .allocator = a,
+        .state = &backend.state,
+        .layout = &result,
+        .requested = requested,
+        .offsets = offsets,
+        .units = unit_count,
+        .report_missing = backend.sink != null,
+    };
+    defer output.missing.deinit(a);
+    for (0..cf.count(native_runs)) |i| try output.appendRun(cf.at(native_runs, i));
+    if (result.runs.getLastOrNull()) |last| {
+        if (last.glyphs.items().len == 0) {
+            var empty = result.runs.pop().?;
+            empty.deinit(a);
+        }
+    }
+    result.width.value = @floatCast(cf.lineWidth(line));
+    if (backend.sink) |sink| {
+        const reports = try f.MissingGlyph.forTextIndices(a, text, runs, output.missing.items, &backend.state);
+        if (reports.len != 0) sink.report(a, reports);
+    }
+    return result;
+}
