@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added focus lifetimes and navigation, dispatch trees, capture and bubble listeners, and replay of pending shortcuts.
+- Added typed keyboard, pointer, file-drop and touch events, gesture recognition, scroll physics, and persistent sum trees.
 - Added shared strings and URIs, reference-counted immutable data, and generated partial updates with cascades.
 - Added generational entities, weak handles, reserved slots, scoped leases, and access tracking.
 - Added cancellable subscriptions with deferred activation, scoped arena storage, and priority queues.
