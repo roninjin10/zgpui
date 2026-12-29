@@ -395,7 +395,14 @@ pub const GlobalThreadTimings = struct {
 pub var GLOBAL_THREAD_TIMINGS: GlobalThreadTimings = .{};
 threadlocal var current_thread: ?*GuardedTaskTimings = null;
 const Tls = struct {
-    var key: ?std.c.pthread_key_t = null;
+    // FreeBSD sys/_pthreadtypes.h defines the key as int. Zig 0.17.1
+    // currently leaves std.c.pthread_key_t void on this target.
+    const pthread = if (builtin.os.tag == .freebsd) struct {
+        const pthread_key_t = c_int;
+        extern "c" fn pthread_key_create(key: *c_int, destroy_value: *const fn (*anyopaque) callconv(.c) void) c_int;
+        extern "c" fn pthread_setspecific(key: c_int, value: ?*anyopaque) c_int;
+    } else std.c;
+    var key: ?pthread.pthread_key_t = null;
 
     fn destroy(ptr: *anyopaque) callconv(.c) void {
         unregister(@ptrCast(@alignCast(ptr)));
@@ -417,11 +424,12 @@ pub fn initThread(a: Allocator, name: ?[]const u8, clock: Clock) !void {
     defer registry.lock.unlock();
     if (comptime std.Thread.use_pthreads) {
         if (Tls.key == null) {
-            var key: std.c.pthread_key_t = undefined;
-            if (std.c.pthread_key_create(&key, Tls.destroy) != .SUCCESS) return error.ThreadLocalStorageUnavailable;
+            var key: Tls.pthread.pthread_key_t = undefined;
+            const result = Tls.pthread.pthread_key_create(&key, Tls.destroy);
+            if (if (comptime builtin.os.tag == .freebsd) result != 0 else result != .SUCCESS) return error.ThreadLocalStorageUnavailable;
             Tls.key = key;
         }
-        if (std.c.pthread_setspecific(Tls.key.?, worker) != 0) return error.ThreadLocalStorageUnavailable;
+        if (Tls.pthread.pthread_setspecific(Tls.key.?, worker) != 0) return error.ThreadLocalStorageUnavailable;
     }
     current_thread = worker;
     worker.next = registry.first;
@@ -442,7 +450,7 @@ fn unregister(worker: *GuardedTaskTimings) void {
 pub fn deinitThread() void {
     const worker = current_thread orelse return;
     if (comptime std.Thread.use_pthreads) {
-        if (std.c.pthread_setspecific(Tls.key.?, null) != 0) @panic("failed to release profiler TLS");
+        if (Tls.pthread.pthread_setspecific(Tls.key.?, null) != 0) @panic("failed to release profiler TLS");
     }
     current_thread = null;
     unregister(worker);
@@ -451,7 +459,7 @@ fn currentWorker() !*GuardedTaskTimings {
     if (current_thread == null) {
         var buffer: [std.Thread.max_name_len:0]u8 = undefined;
         var name: ?[]const u8 = null;
-        if (comptime std.Thread.use_pthreads and (builtin.os.tag == .macos or builtin.os.tag == .linux)) {
+        if (comptime std.Thread.use_pthreads and (builtin.os.tag == .macos or builtin.os.tag == .linux or builtin.os.tag == .freebsd)) {
             if (std.c.pthread_getname_np(std.c.pthread_self(), &buffer, buffer.len + 1) == 0 and buffer[0] != 0)
                 name = std.mem.sliceTo(&buffer, 0);
         }
@@ -789,8 +797,10 @@ test "registry snapshots retain a worker through concurrent thread teardown" {
     const Context = struct {
         ready: std.Io.Event = .unset,
         finish: std.Io.Event = .unset,
+        worker: *GuardedTaskTimings = undefined,
         fn run(self: *@This()) void {
             initThread(testing.allocator, "worker", systemClock(testing.io)) catch unreachable;
+            self.worker = current_thread.?;
             defer if (!std.Thread.use_pthreads) deinitThread();
             updateRunningTask(common.systemNow(), .from(@src())) catch unreachable;
             self.ready.set(testing.io);
@@ -809,9 +819,15 @@ test "registry snapshots retain a worker through concurrent thread teardown" {
     defer GlobalThreadTimings.releaseAll(a, refs);
     ctx.finish.set(testing.io);
     thread.join();
-    try testing.expectEqual(0, GLOBAL_THREAD_TIMINGS.count);
-    try testing.expectEqualStrings("worker", refs[0].data.thread_name.?);
-    try testing.expect(refs[0].data.running == null);
+    // GCD and other thread pools can retain registered workers between
+    // tasks. Check this exact worker under the registry lock, independently
+    // of registration order and the lifetime of unrelated threads.
+    const retained = std.mem.findScalar(*GuardedTaskTimings, refs, ctx.worker) orelse return error.MissingWorker;
+    const after = try GLOBAL_THREAD_TIMINGS.retainAll(a);
+    defer GlobalThreadTimings.releaseAll(a, after);
+    try testing.expect(std.mem.findScalar(*GuardedTaskTimings, after, ctx.worker) == null);
+    try testing.expectEqualStrings("worker", refs[retained].data.thread_name.?);
+    try testing.expect(refs[retained].data.running == null);
 }
 
 fn taskAllocations(a: Allocator) !void {

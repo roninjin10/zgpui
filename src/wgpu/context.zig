@@ -188,7 +188,7 @@ pub const CreatedSurface = struct {
 // last device reference from a spontaneous driver callback. Poll with bounded
 // backoff while GPU work still references retired pages, even in an idle app.
 const Reclaimer = struct {
-    const threaded = builtin.link_libc and !builtin.single_threaded and (builtin.os.tag == .linux or builtin.os.tag == .macos);
+    const threaded = builtin.link_libc and !builtin.single_threaded and (builtin.os.tag == .linux or builtin.os.tag == .freebsd or builtin.os.tag == .macos);
     const State = enum(u8) { idle, pending, polling, stopped };
     state: std.atomic.Value(State) = .init(.idle),
     lock: std.atomic.Mutex = .unlocked,
@@ -281,7 +281,7 @@ pub const WgpuContext = struct {
         const self = try a.create(WgpuContext);
         {
             errdefer a.destroy(self);
-            if (builtin.os.tag == .linux and (!builtin.link_libc or (builtin.abi == .musl and builtin.link_mode == .static))) return error.DynamicLibcRequired;
+            if (@import("../linux_platform/unix.zig").desktop and (!builtin.link_libc or ((builtin.abi == .musl or builtin.os.tag == .freebsd) and builtin.link_mode == .static))) return error.DynamicLibcRequired;
             if (std.mem.indexOfScalar(u8, opts.library_path, 0) != null) return error.InvalidLibraryPath;
             var lib = try api.Library.open(opts.library_path);
             errdefer lib.close();

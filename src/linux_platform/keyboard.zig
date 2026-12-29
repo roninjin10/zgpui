@@ -303,7 +303,7 @@ test "linux XIM clearing is not a document edit and preserves late selections" {
 
 test "linux libxkbcommon resolves a server keymap with no include paths" {
     const builtin = @import("builtin");
-    if (builtin.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (!@import("unix.zig").desktop or !builtin.link_libc) return error.SkipZigTest;
     var xkb = try Xkb.init();
     defer xkb.deinit();
     const context = try xkb.newContext();

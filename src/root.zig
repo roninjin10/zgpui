@@ -610,6 +610,13 @@ pub const TimerResolutionGuard = platform_types.TimerResolutionGuard;
 pub const RunnableVariant = platform_types.RunnableVariant;
 pub const PromptButton = platform_types.PromptButton;
 pub const PromptLevel = platform_types.PromptLevel;
+pub const Prompt = window.prompts.Prompt;
+pub const PromptHandle = window.prompts.PromptHandle;
+pub const PromptResponse = window.prompts.PromptResponse;
+pub const PromptReceiver = window.prompts.PromptReceiver;
+pub const RenderablePromptHandle = window.prompts.RenderablePromptHandle;
+pub const FallbackPromptRenderer = window.prompts.FallbackPromptRenderer;
+pub const fallbackPromptRenderer = window.prompts.fallbackPromptRenderer;
 pub const PathPromptOptions = platform_types.PathPromptOptions;
 pub const SystemNotification = platform_types.SystemNotification;
 pub const SystemNotificationAction = platform_types.SystemNotificationAction;
@@ -786,7 +793,7 @@ pub const fill = window.fill;
 pub const outline = window.outline;
 
 const host_os = @import("builtin").os.tag;
-pub const linux_text = if (host_os == .linux) @import("linux_text.zig") else void;
+pub const linux_text = if (host_os == .linux or host_os == .freebsd) @import("linux_text.zig") else void;
 pub const windows_services = if (host_os == .windows) @import("windows_services.zig") else void;
 pub const windows_text = if (host_os == .windows) @import("windows_text.zig") else void;
 pub const d3d11 = if (host_os == .windows) @import("d3d11.zig") else void;
@@ -1147,7 +1154,7 @@ pub const linux_platform = @import("linux_platform.zig");
 pub const LinuxPlatform = linux_platform.LinuxPlatform;
 pub const LinuxDispatcher = linux_platform.LinuxDispatcher;
 
-pub const linux_accessibility = if (host_os == .linux or host_os == .macos) @import("linux_accessibility.zig") else void;
+pub const linux_accessibility = if (host_os == .linux or host_os == .freebsd or host_os == .macos) @import("linux_accessibility.zig") else void;
 pub const linux_native = @import("linux_native.zig");
 pub const linuxPlatform = linux_native.linuxPlatform;
 pub const linuxPlatformWithOptions = linux_native.linuxPlatformWithOptions;
@@ -1186,7 +1193,6 @@ pub const WindowContext = window_context.WindowContext;
 pub const StrongWindowContext = window_context.StrongWindowContext;
 pub const ScopedWindowContext = window_context.ScopedWindowContext;
 pub const VisualContext = window_context.VisualContext;
-pub const PromptReceiver = window_context.PromptReceiver;
 pub const PromptBuilder = window_context.PromptBuilder;
 
 pub const inspector = @import("inspector.zig");
@@ -1254,6 +1260,19 @@ pub const testWindowOptions = test_context.testWindowOptions;
 
 pub const visual_test_context = @import("visual_test_context.zig");
 pub const VisualTestAppContext = visual_test_context.VisualTestAppContext;
+
+pub const bench_context = @import("bench_context.zig");
+pub const BenchAppContext = bench_context.BenchAppContext;
+pub const BenchWindowContext = bench_context.BenchWindowContext;
+pub const BenchPlatform = bench_context.BenchPlatform;
+pub const BenchReport = bench_context.BenchReport;
+pub const benchPlatform = bench_context.benchPlatform;
+pub const metalRendererFactory = bench_context.metalRendererFactory;
+
+pub const bench_metrics = @import("bench_metrics.zig");
+pub const BenchMeasurement = bench_metrics.BenchMeasurement;
+pub const CountingAllocator = bench_metrics.CountingAllocator;
+pub const MetricReport = bench_metrics.MetricReport;
 
 test {
     _ = linux_text;
@@ -1356,7 +1375,7 @@ test {
     _ = ios;
     _ = web;
     // The Linux dispatch loop requires POSIX poll and a Unix dynamic loader.
-    if (host_os == .linux or host_os == .macos) {
+    if (host_os == .linux or host_os == .freebsd or host_os == .macos) {
         _ = linux_platform;
         _ = linux_accessibility;
         _ = linux_native;
@@ -1370,4 +1389,6 @@ test {
     _ = debug_overlay;
     _ = test_context;
     _ = visual_test_context;
+    _ = bench_context;
+    _ = bench_metrics;
 }

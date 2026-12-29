@@ -4,6 +4,7 @@
 //! request subscribes before sending and verifies both sender and object path.
 const std = @import("std");
 const builtin = @import("builtin");
+const unix = @import("unix.zig");
 const p = @import("../platform.zig");
 const t = p.types;
 const s = @import("../scheduler.zig");
@@ -276,7 +277,7 @@ extern "c" var environ: [*:null]const ?[*:0]const u8;
 
 fn childEnvironment(a: Allocator, environment: ?Environment, token: ?[]const u8) !?std.process.Environ.Map {
     if (environment == null and token == null) return null;
-    if (builtin.os.tag != .linux or !builtin.link_libc) return error.DynamicLibcRequired;
+    if (!unix.desktop or !builtin.link_libc) return error.DynamicLibcRequired;
     const block: std.process.Environ = .{ .block = .{ .slice = std.mem.span(environ) } };
     var map = try block.createMap(a);
     errdefer map.deinit();
@@ -294,16 +295,16 @@ const Launcher = struct {
     io: std.Io,
 
     fn status(pid: std.posix.pid_t, flags: u32) !?bool {
-        const linux = std.os.linux;
+        const sys = unix.system;
         var raw: i32 = undefined;
         while (true) {
-            const result = linux.waitpid(pid, &raw, flags);
-            switch (linux.errno(result)) {
+            const result = sys.waitpid(pid, &raw, @intCast(flags));
+            switch (sys.errno(result)) {
                 .INTR => continue,
                 .SUCCESS => {
                     if (result == 0) return null;
                     const code: u32 = @bitCast(raw);
-                    return linux.W.IFEXITED(code) and linux.W.EXITSTATUS(code) == 0;
+                    return sys.W.IFEXITED(code) and sys.W.EXITSTATUS(code) == 0;
                 },
                 .CHILD => return error.NoChild,
                 else => return error.WaitFailed,
@@ -321,7 +322,7 @@ const Launcher = struct {
         thread.detach();
     }
     fn poll(self: Launcher) !?bool {
-        return status(self.pid, std.os.linux.W.NOHANG);
+        return status(self.pid, unix.system.W.NOHANG);
     }
     fn pause(self: Launcher) !void {
         try self.io.sleep(.fromMilliseconds(50), .awake);
@@ -368,7 +369,7 @@ const Open = struct {
                 continue;
             };
             // All standard streams are inherited, leaving just the PID.
-            const success = if (builtin.os.tag == .linux)
+            const success = if (unix.desktop)
                 try waitForLauncher(&self.common.closing, Launcher{ .pid = child.id.?, .io = self.common.io })
             else
                 (try child.wait(self.common.io)).success();
@@ -461,7 +462,7 @@ pub fn open(common: *Common, kind: OpenKind, target: []const u8, environment: ?E
 }
 
 pub fn restart(common: *Common, binary: ?[]const u8, arguments: []const []const u8) !void {
-    if (builtin.os.tag != .linux) return error.Unsupported;
+    if (!unix.desktop) return error.Unsupported;
     const script =
         \\while kill -0 "$0" 2>/dev/null; do sleep 0.1; done
         \\app_path="$1"
@@ -473,7 +474,7 @@ pub fn restart(common: *Common, binary: ?[]const u8, arguments: []const []const 
     const path = binary orelse buf[0..try std.process.executablePath(common.io, &buf)];
     const argv = try common.allocator.alloc([]const u8, 6 + arguments.len);
     defer common.allocator.free(argv);
-    argv[0..6].* = .{ "/usr/bin/env", "bash", "-c", script, try std.fmt.bufPrint(&pid, "{d}", .{std.os.linux.getpid()}), path };
+    argv[0..6].* = .{ "/usr/bin/env", if (builtin.os.tag == .freebsd) "sh" else "bash", "-c", script, try std.fmt.bufPrint(&pid, "{d}", .{unix.system.getpid()}), path };
     @memcpy(argv[6..], arguments);
     for (argv) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.EmbeddedNul;
     // Intentionally orphan the new process group. It waits for this PID.

@@ -76,6 +76,9 @@ pub const TreeError = error{
 pub const Error = TreeError;
 
 pub const TreeConfig = struct {
+    /// zgpui: Select sizing and placement from GPUI's pinned Taffy release.
+    /// Configure at initialization so a cache never spans different policies.
+    taffy_0_16_1: bool = false,
     use_rounding: bool = true,
     /// Number of node slots to pre-allocate in `with_capacity`.
     initial_capacity: usize = 0,
@@ -398,6 +401,7 @@ const ScratchStack = @import("../util/scratch_stack.zig").ScratchStack;
 pub const Tree = struct {
     allocator: std.mem.Allocator,
     nodes: NodeStore,
+    taffy_0_16_1: bool = false,
     use_rounding: bool = true,
     /// Measure callback active for the current compute run. `compute_layout`
     /// uses Taffy's default (zero-size) measure; `compute_layout_with_measure`
@@ -449,6 +453,7 @@ pub const Tree = struct {
     pub fn init_with_config(allocator: std.mem.Allocator, config: TreeConfig) Tree {
         var result = init(allocator);
         result.use_rounding = config.use_rounding;
+        result.taffy_0_16_1 = config.taffy_0_16_1;
         if (config.initial_capacity > 0) result.nodes.reserve(@intCast(config.initial_capacity)) catch @panic("Taffy tree allocation failed");
         return result;
     }

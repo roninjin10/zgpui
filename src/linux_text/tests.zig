@@ -805,7 +805,7 @@ test "Linux randomized mixed scripts, styles and separators retain finite absolu
 }
 
 test "Linux desktop Fontconfig discovery, generic faces, lazy file loading and system fallback" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     var backend = try Linux.init(a, t.io, "IBM Plex Sans");
     defer backend.deinit();
     const api = backend.platform();

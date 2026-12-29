@@ -1,7 +1,7 @@
 //! Zig rewrite under Apache-2.0 of crates/gpui_platform_linux/src/linux/wayland.rs
 //! and wayland/*.rs, zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
 //!
-//! Linux builds link -lc -lwayland-client -lwayland-cursor -lxkbcommon.
+//! Linux and FreeBSD builds link -lc -lwayland-client -lwayland-cursor -lxkbcommon.
 //! Set LinuxPlatform.Options.wayland to factory(linux_platform, &config).
 //! For embedding, init WaylandClient on the UI thread with an explicit
 //! environment or transferred fd. Pair prepare and dispatch on the same thread.
@@ -47,7 +47,7 @@ test {
     _ = native;
     _ = cursor;
     _ = clipboard;
-    if (builtin.os.tag == .linux) {
+    if (@import("linux_platform/unix.zig").desktop) {
         _ = @import("wayland/weston.zig");
         std.testing.refAllDecls(WaylandClient);
         std.testing.refAllDecls(WaylandWindow);

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a shared runner for the 47 examples, the 27-scene visual suite, image comparison tools and benchmark contexts. Add in-window and custom prompts, FreeBSD support and focused Rust layout comparisons. Integrate native view adapters, cancel outstanding Apple work at shutdown and defer system image format discovery until first use.
 - Integrate window and test contexts, event propagation, native views, system tabs, interactive inspection, frame profiling and Linux AT-SPI2. Drain final entity releases in bounded batches without heap allocation.
 - Expose window services, display and appearance observers, close vetoes and keystroke dispatch. Fix stale hover styles after layout changes and add seeded render comparisons. Avoid Linux debug relocations for dynamically loaded WebGPU and isolate POSIX test code on Windows.
 - Run X11, Wayland and browser hosts, wire application lifecycle, embedded handles, display and restart events, bound quit futures and release macOS idle observers on teardown.

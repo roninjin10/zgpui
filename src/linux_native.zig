@@ -1,6 +1,6 @@
 //! Native desktop wiring for crates/gpui_platform_linux/src/linux.rs,
 //! linux/{x11,wayland}/window.rs at GPUI 8033604e (Apache-2.0).
-//! See linux_native/README.md for Linux link flags and isolated CI tests.
+//! See linux_native/README.md for Linux and FreeBSD link flags and isolated CI tests.
 //! Create, run and release a platform on its UI thread. The allocator and
 //! Io must be thread-safe and outlive windows, services and queued tasks.
 const std = @import("std");
@@ -51,7 +51,7 @@ pub const Desktop = struct {
     wl_config: wayland.Config,
 
     pub fn create(a: Allocator, io: std.Io, allowed_modes: Modes, options: Options) !*Desktop {
-        if (builtin.os.tag != .linux) return error.LinuxPlatformRequired;
+        if (!@import("linux_platform/unix.zig").desktop) return error.LinuxPlatformRequired;
         if (!builtin.link_libc) return error.DynamicLibcRequired;
         const self = try a.create(Desktop);
         errdefer a.destroy(self);
@@ -148,7 +148,7 @@ pub fn visualTestPlatform(a: Allocator, io: std.Io, options: Options) !p.Platfor
 }
 
 test "linux native concrete desktop bindings" {
-    if (builtin.os.tag == .linux) {
+    if (@import("linux_platform/unix.zig").desktop) {
         std.testing.refAllDecls(@This());
         std.testing.refAllDecls(Desktop);
         std.testing.refAllDecls(Graphics);

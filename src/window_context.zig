@@ -27,7 +27,8 @@
 //! Async factories take *WindowContext and may return a plain value, a
 //! fallible value, or a scheduler future. spawnIn also supplies a borrowed
 //! *const WeakEntity(T) first. Task captures use deinit() with no allocator.
-//! A custom prompt presenter can be installed with App.setGlobal(PromptBuilder).
+//! Use App.setPromptBuilder for a rendered view. The legacy task presenter
+//! installed with App.setGlobal(PromptBuilder) remains available in default mode.
 //! Its context is borrowed and must outlive its registration.
 const std = @import("std");
 const e = @import("entity.zig");
@@ -610,8 +611,8 @@ fn HandleContext(comptime Owner: type) type {
             return tasks.submit(self, priority, {}, f);
         }
 
-        /// A missing window or unsupported platform yields a cancelled
-        /// receiver, exactly like dropping the answer sender.
+        /// Use the same native or in-window renderer as Window.prompt.
+        /// A missing window or failed presentation cancels the receiver.
         pub fn prompt(self: *const Self, level: p.PromptLevel, message: []const u8, detail: ?[]const u8, answers: []const p.PromptButton) PromptReceiver {
             const Prompt = struct {
                 level: p.PromptLevel,
@@ -619,17 +620,10 @@ fn HandleContext(comptime Owner: type) type {
                 detail: ?[]const u8,
                 answers: []const p.PromptButton,
                 pub fn call(job: @This(), window: *Window, cx: *App) PromptReceiver {
-                    const builder = if (cx.tryGlobal(PromptBuilder)) |b| b.* else null;
-                    if (builder == null or builder.?.mode == .fallback) {
-                        if (window.host.?.native.prompt(job.level, job.message, job.detail, job.answers)) |task|
-                            return .{ .task = task };
-                    }
-                    const presenter = builder orelse return .{};
-                    const task = presenter.present(presenter.context, job.level, job.message, job.detail, job.answers, window, cx) catch |err| {
+                    return window.prompt(job.level, job.message, job.detail, job.answers, cx) catch |err| {
                         cx.recordEffectError(err);
                         return .{};
                     };
-                    return .{ .task = task };
                 }
             };
             return self.update(Prompt{ .level = level, .message = message, .detail = detail, .answers = answers }) catch .{};

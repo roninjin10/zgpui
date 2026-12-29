@@ -100,6 +100,7 @@ pub fn MacPlatform(comptime p: type, comptime w: type, comptime apple: type) typ
         a: Allocator,
         io: std.Io,
         foreground: executor.ForegroundExecutor,
+        owned_dispatcher: ?*apple.AppleDispatcher = null,
         text: AppleTextSystem,
         renderer: metal.Context,
         keychain: CredentialStore(p),
@@ -125,11 +126,16 @@ pub fn MacPlatform(comptime p: type, comptime w: type, comptime apple: type) typ
         /// The caller owns the returned pointer and releases it with deinit.
         pub fn init(a: Allocator, io: std.Io, headless: bool, store: CredentialStore(p)) !*Self {
             try n.checkMain();
-            const dispatcher = try apple.AppleDispatcher.init(a, io);
-            defer dispatcher.deinit();
+            const dispatcher = try apple.AppleDispatcher.initHosted(a, io);
+            errdefer {
+                dispatcher.shutdown();
+                dispatcher.deinit();
+            }
             const foreground = try executor.ForegroundExecutor.init(dispatcher.dispatcher());
             defer foreground.deinit();
-            return initWithExecutor(a, io, foreground, headless, store);
+            const self = try initWithExecutor(a, io, foreground, headless, store);
+            self.owned_dispatcher = dispatcher;
+            return self;
         }
 
         /// The supplied foreground session is borrowed and cloned on success.
@@ -164,6 +170,10 @@ pub fn MacPlatform(comptime p: type, comptime w: type, comptime apple: type) typ
             self.app.deinit();
             if (self.thermal) |*observer| observer.deinit();
             if (self.power) |*observer| observer.deinit();
+            if (self.owned_dispatcher) |owner| {
+                owner.shutdown();
+                owner.deinit();
+            }
             self.notifications.deinit();
             self.callbacks.deinit();
             self.menus.deinit(self.a);

@@ -515,13 +515,15 @@ pub const LinuxPlatform = struct {
     fn desktop(self: *LinuxPlatform) bool {
         return self.options.desktop_services and (self.options.wayland != null or self.options.x11 != null);
     }
+    // Upstream subscribes to logind PrepareForSleep only on Linux.
+    // PowerProfiles and ordinary desktop services remain shared.
     pub fn onSystemSleep(self: *LinuxPlatform, cb: p.VoidCallback) void {
         self.common.callbacks.system_sleep.replace(cb);
-        if (self.desktop()) self.common.sleep_listener.start(self.common, power.listenForSleep);
+        if (builtin.os.tag == .linux and self.desktop()) self.common.sleep_listener.start(self.common, power.listenForSleep);
     }
     pub fn onSystemWake(self: *LinuxPlatform, cb: p.VoidCallback) void {
         self.common.callbacks.system_wake.replace(cb);
-        if (self.desktop()) self.common.sleep_listener.start(self.common, power.listenForSleep);
+        if (builtin.os.tag == .linux and self.desktop()) self.common.sleep_listener.start(self.common, power.listenForSleep);
     }
     pub fn onPowerModeChange(self: *LinuxPlatform, cb: p.VoidCallback) void {
         self.common.callbacks.power_mode_change.replace(cb);
@@ -660,4 +662,6 @@ test "linux platform APIs" {
     std.testing.refAllDecls(helpers);
     _ = @import("linux_platform/tests.zig");
     _ = display_tests;
+    _ = @import("linux_platform/drm.zig");
+    _ = @import("linux_platform/unix.zig");
 }

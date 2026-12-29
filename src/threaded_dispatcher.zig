@@ -551,6 +551,7 @@ fn setThreadName(name: []const u8) void {
     const terminated = buf[0..len :0];
     switch (builtin.os.tag) {
         .macos, .ios, .tvos, .watchos, .visionos => _ = std.c.pthread_setname_np(terminated.ptr),
+        .freebsd => std.c.pthread_set_name_np(std.c.pthread_self(), terminated.ptr),
         .linux => _ = std.posix.prctl(.SET_NAME, .{@intFromPtr(terminated.ptr)}) catch {},
         .windows => {
             const win = std.os.windows;

@@ -116,7 +116,7 @@ fn flush(client: x.X11Client) !void {
 }
 
 test "Xvfb checked window setup, event pump, frame lifecycle and renderer recovery" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const name = try displayName();
     var fixture = Fixture{ .atlas = try .init(a) };
     defer fixture.atlas.deinit();
@@ -206,7 +206,7 @@ test "Xvfb checked window setup, event pump, frame lifecycle and renderer recove
 }
 
 test "Xvfb external clipboard, INCR, PRIMARY, image and local metadata" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const name = try displayName();
     const d = n.XOpenDisplay(name.ptr) orelse return error.ConnectFailed;
     defer _ = n.XCloseDisplay(d);

@@ -10,7 +10,7 @@ const c = @import("client.zig");
 const window = @import("window.zig");
 const w = @import("protocol.zig");
 const n = @import("native.zig");
-const sys = std.os.linux;
+const sys = @import("../linux_platform/unix.zig").system;
 const expect = std.testing.expect;
 extern fn getenv([*:0]const u8) ?[*:0]const u8;
 
@@ -165,7 +165,7 @@ const Peer = struct {
         buf[1] = len << 16 | opcode;
         @memcpy(buf[2..][0..words.len], words);
         const bytes = std.mem.sliceAsBytes(buf[0 .. words.len + 2]);
-        try std.testing.expectEqual(bytes.len, sys.write(self.fd, bytes.ptr, bytes.len));
+        try std.testing.expect(sys.write(self.fd, bytes.ptr, bytes.len) == bytes.len);
     }
     fn offer(self: Peer, device: w.Obj, id: u32, mime: []const u8) !void {
         try self.packet(device, 0, &.{id});
@@ -178,7 +178,7 @@ const Peer = struct {
     // descriptor crossing the socket is the write end of data_offer.receive.
     fn transfer(self: Peer, client: c.WaylandClient, bytes: []const u8) !void {
         if (w.wl_display_flush(client.state.display) < 0) return error.FlushFailed;
-        const Rights = extern struct { header: sys.cmsghdr, fd: i32 };
+        const Rights = extern struct { header: sys.cmsghdr, fd: i32 align(@sizeOf(usize)) };
         var buf: [4096]u8 = undefined;
         var iov = [_]std.posix.iovec{.{ .base = &buf, .len = buf.len }};
         while (true) {
@@ -188,9 +188,10 @@ const Peer = struct {
             if (sys.errno(size) == .INTR) continue;
             if (size == 0 or sys.errno(size) != .SUCCESS) return error.MissingOfferPipe;
             if (message.controllen == 0) continue;
+            try expect(message.controllen >= @offsetOf(Rights, "fd") + @sizeOf(i32));
             try expect(rights.header.level == sys.SOL.SOCKET and rights.header.type == sys.SCM.RIGHTS);
             defer n.close(rights.fd);
-            try std.testing.expectEqual(bytes.len, sys.write(rights.fd, bytes.ptr, bytes.len));
+            try std.testing.expect(sys.write(rights.fd, bytes.ptr, bytes.len) == bytes.len);
             return;
         }
     }

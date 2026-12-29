@@ -10,8 +10,9 @@ const clip = @import("../clipboard.zig");
 const binding = @import("../platform/binding.zig");
 const linux = @import("../linux_platform.zig");
 const Allocator = std.mem.Allocator;
-pub const Environment = t.GraphicalEnvironmentFor(.linux);
-pub const Request = t.WindowingRequestFor(.linux);
+const desktop_os: t.OperatingSystem = if (@import("builtin").os.tag == .freebsd) .freebsd else .linux;
+pub const Environment = t.GraphicalEnvironmentFor(desktop_os);
+pub const Request = t.WindowingRequestFor(desktop_os);
 pub const Backend = enum { wayland, x11 };
 
 pub fn selectBackend(modes: t.WindowingModes, env: Environment) ?Backend {

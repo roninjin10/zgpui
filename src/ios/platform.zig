@@ -80,6 +80,7 @@ pub const IosPlatform = struct {
     allocator: Allocator,
     application: Application,
     foreground: executor.ForegroundExecutor,
+    owned_dispatcher: ?*dispatcher.AppleDispatcher = null,
     text: AppleTextSystem,
     renderer: metal.Context,
     keychain: CredentialStore,
@@ -96,11 +97,17 @@ pub const IosPlatform = struct {
     pub fn init(a: Allocator, io: std.Io, store: CredentialStore) !p.Platform {
         if (@import("builtin").os.tag != .ios) return error.UnsupportedPlatform;
         if (!n.onMain()) return error.NotMainThread;
-        const backend = try dispatcher.AppleDispatcher.init(a, io);
-        defer backend.deinit();
+        const backend = try dispatcher.AppleDispatcher.initHosted(a, io);
+        errdefer {
+            backend.shutdown();
+            backend.deinit();
+        }
         const foreground = try executor.ForegroundExecutor.init(backend.dispatcher());
         defer foreground.deinit();
-        return initWithExecutor(a, io, foreground, store);
+        const platform = try initWithExecutor(a, io, foreground, store);
+        const self: *IosPlatform = @ptrCast(@alignCast(platform.impl.context));
+        self.owned_dispatcher = backend;
+        return platform;
     }
 
     /// Borrow an existing foreground session, retaining it on success.
@@ -144,6 +151,10 @@ pub const IosPlatform = struct {
         if (self.thermal) |*observer| observer.deinit();
         if (self.power) |*observer| observer.deinit();
         self.application.deinit();
+        if (self.owned_dispatcher) |owner| {
+            owner.shutdown();
+            owner.deinit();
+        }
         self.displays_changed.deinit();
         self.thermal_callback.deinit();
         self.power_callback.deinit();

@@ -1,22 +1,7 @@
 const std = @import("std");
 
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
-    const zafi_options = b.addOptions();
-    zafi_options.addOption(bool, "serde", false);
-    const zafi = b.createModule(.{
-        .root_source_file = b.path("vendor/zafi/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "zafi_options", .module = zafi_options.createModule() }},
-    });
-    const gpui = b.addModule("zgpui", .{
-        .root_source_file = b.path("src/root.zig"),
-        .imports = &.{.{ .name = "zafi", .module = zafi }},
-        .target = target,
-        .optimize = optimize,
-    });
+fn configure(b: *std.Build, gpui: *std.Build.Module) void {
+    const target = gpui.resolved_target.?;
     @import("build/svg.zig").add(b, gpui);
     @import("build/image_codec.zig").add(b, gpui);
     if (target.result.os.tag == .macos or target.result.os.tag == .ios) {
@@ -38,9 +23,17 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
-    if (target.result.os.tag == .linux) {
+    if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
         gpui.link_libc = true;
-        for ([_][]const u8{ "dl", "X11", "X11-xcb", "xcb", "xcb-dri3", "Xi", "Xext", "Xcursor", "Xrandr", "xkbcommon", "xkbcommon-x11", "wayland-client", "wayland-cursor" }) |lib| {
+        if (target.result.os.tag == .linux) {
+            gpui.linkSystemLibrary("dl", .{});
+        } else {
+            // FreeBSD ports install X11, Wayland and xkbcommon under LOCALBASE.
+            // Do not put a host path on a cross target's library search path.
+            if (target.query.isNativeOs()) gpui.addLibraryPath(.{ .cwd_relative = "/usr/local/lib" });
+            gpui.linkSystemLibrary("pthread", .{});
+        }
+        for ([_][]const u8{ "X11", "X11-xcb", "xcb", "xcb-dri3", "Xi", "Xext", "Xcursor", "Xrandr", "xkbcommon", "xkbcommon-x11", "wayland-client", "wayland-cursor" }) |lib| {
             gpui.linkSystemLibrary(lib, .{});
         }
     }
@@ -48,6 +41,54 @@ pub fn build(b: *std.Build) void {
         for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32", "shell32", "shlwapi", "windowscodecs", "propsys", "advapi32", "ntdll", "winmm", "dwmapi", "shcore", "gdi32", "imm32", "oleaut32", "uiautomationcore", "uxtheme", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0" }) |lib| {
             gpui.linkSystemLibrary(lib, .{});
         }
+    }
+}
+
+fn galleryModule(b: *std.Build, gpui: *std.Build.Module) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("examples/gallery.zig"),
+        .target = gpui.resolved_target,
+        .optimize = gpui.optimize,
+        .imports = &.{.{ .name = "zgpui", .module = gpui }},
+    });
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const zafi_options = b.addOptions();
+    zafi_options.addOption(bool, "serde", false);
+    const zafi = b.createModule(.{
+        .root_source_file = b.path("vendor/zafi/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zafi_options", .module = zafi_options.createModule() }},
+    });
+    const gpui = b.addModule("zgpui", .{
+        .root_source_file = b.path("src/root.zig"),
+        .imports = &.{.{ .name = "zafi", .module = zafi }},
+        .target = target,
+        .optimize = optimize,
+    });
+    configure(b, gpui);
+    if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
+        // Type-check all tests, including real display bindings, without
+        // resolving a cross target's system libraries. Only the unlinked
+        // check step uses this module. Native applications still link below.
+        const semantic = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        for (gpui.import_table.keys(), gpui.import_table.values()) |name, module|
+            semantic.addImport(name, module);
+        const compile_tests = b.addTest(.{ .root_module = semantic });
+        const check_unix = b.step("check-unix", "Type-check Linux or FreeBSD tests and examples without a display SDK");
+        check_unix.dependOn(&compile_tests.step);
+        const examples = galleryModule(b, semantic);
+        check_unix.dependOn(&b.addExecutable(.{ .name = "gallery", .root_module = examples }).step);
+        check_unix.dependOn(&b.addTest(.{ .root_module = examples }).step);
     }
     const unit_tests = b.addTest(.{ .root_module = gpui });
     const run_tests = b.addRunArtifact(unit_tests);
@@ -60,6 +101,30 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&fmt.step);
     check.dependOn(&unit_tests.step);
     b.default_step.dependOn(check);
+    const visual = b.createModule(.{
+        .root_source_file = b.path("src/visual_tests.zig"),
+        .imports = &.{.{ .name = "zafi", .module = zafi }},
+        .target = target,
+        .optimize = optimize,
+    });
+    configure(b, visual);
+    @import("build/visual.zig").add(b, visual);
+
+    const gallery = galleryModule(b, gpui);
+    const catalog = b.addExecutable(.{ .name = "gallery", .root_module = gallery });
+    const browse = b.addRunArtifact(catalog);
+    browse.addPassthruArgs();
+    b.step("gallery", "List examples or run NAME [--headless]").dependOn(&browse.step);
+    b.step("install-gallery", "Install the example runner").dependOn(&b.addInstallArtifact(catalog, .{}).step);
+    const example_tests = b.step("examples-test", "Run tests embedded in the example catalog");
+    example_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = gallery })).step);
+    for (@typeInfo(@import("examples/gallery.zig").Examples).@"struct".decl_names) |entry| {
+        if (std.mem.eql(u8, entry, "hello_world")) continue;
+        const run = b.addRunArtifact(catalog);
+        run.addArg(entry);
+        run.addPassthruArgs();
+        b.step(entry, b.fmt("Run {s} [--headless]", .{entry})).dependOn(&run.step);
+    }
 
     for ([_][]const u8{ "actions", "keymap", "entities", "hello_world" }) |name| {
         const example = b.addExecutable(.{
@@ -77,7 +142,7 @@ pub fn build(b: *std.Build) void {
             const capture = b.addRunArtifact(example);
             capture.addPassthruArgs();
             b.step(name, "Render hello_world, with --window or --headless on desktop or a PNG path on macOS").dependOn(&capture.step);
-            if (target.result.os.tag == .macos or target.result.os.tag == .windows or target.result.os.tag == .linux) {
+            if (target.result.os.tag == .macos or target.result.os.tag == .windows or target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
                 const hosted = b.addRunArtifact(example);
                 hosted.addArg("--headless");
                 tests.dependOn(&hosted.step);

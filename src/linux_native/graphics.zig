@@ -46,7 +46,12 @@ fn deviceNumber(major: u64, minor: u64) u64 {
 /// XCB owns the temporary DRI3 fd. Query its device number during create
 /// before the window backend closes it. Absence of DRI3 is normal on Xvfb.
 fn x11GpuHint(io: std.Io, fd: i32) ?Hint {
-    if (builtin.os.tag != .linux or fd < 0) return null;
+    if (fd < 0) return null;
+    if (builtin.os.tag == .freebsd) {
+        const hint = @import("../linux_platform/drm.zig").hint(.{ .fd = fd }) orelse return null;
+        return .{ .vendor_id = hint.vendor_id, .device_id = hint.device_id };
+    }
+    if (builtin.os.tag != .linux) return null;
     const os = std.os.linux;
     var stat: os.Statx = undefined;
     if (os.statx(fd, "", os.AT.EMPTY_PATH, .BASIC_STATS, &stat) != 0) return null;

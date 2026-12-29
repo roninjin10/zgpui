@@ -1,7 +1,7 @@
 //! Zig rewrite under Apache-2.0 of crates/gpui_platform_linux/src/linux/wayland/
 //! clipboard.rs and client.rs selection, file drop and drag dispatch.
 const std = @import("std");
-const sys = std.os.linux;
+const sys = @import("../linux_platform/unix.zig").system;
 const Allocator = std.mem.Allocator;
 const clip = @import("../clipboard.zig");
 const ev = @import("../interactive.zig");
@@ -77,23 +77,9 @@ pub fn parseUris(a: Allocator, bytes: []const u8) !ev.ExternalPaths {
     }
     return .init(try paths.toOwnedSlice(a));
 }
-/// LinuxPlatform polls a single backend descriptor. During a drag or copy,
-/// fold the nonblocking pipes into that descriptor alongside the display.
-/// Registrations are removed explicitly since the sender can retain a dup.
-const Watch = struct {
-    set: ?i32 = null,
+const readiness = @import("readiness.zig");
+const Watch = readiness.Watch;
 
-    fn add(self: *Watch, set: i32, fd: i32, events: u32) bool {
-        if (self.set != null) return true;
-        var entry: sys.epoll_event = .{ .events = events, .data = .{ .u64 = 0 } };
-        if (sys.epoll_ctl(set, sys.EPOLL.CTL_ADD, fd, &entry) != 0) return false;
-        self.set = set;
-        return true;
-    }
-    fn remove(self: Watch, fd: i32) void {
-        if (self.set) |set| _ = sys.epoll_ctl(set, sys.EPOLL.CTL_DEL, fd, null);
-    }
-};
 const Reader = struct {
     fd: i32,
     watch: Watch = .{},
@@ -125,7 +111,7 @@ const Reader = struct {
                 else => return error.ReadFailed,
             }
             if (count == 0) return true;
-            try self.bytes.appendSlice(a, buffer[0..count]);
+            try self.bytes.appendSlice(a, buffer[0..@intCast(count)]);
             // The upstream timeout is an inactivity timeout, even for a
             // selection delivered in many small writes.
             self.deadline = n.now().addDuration(timeout);
@@ -133,6 +119,48 @@ const Reader = struct {
         return false;
     }
 };
+const PipeSignals = struct {
+    blocked: sys.sigset_t,
+    previous: sys.sigset_t,
+    pending: sys.sigset_t,
+    const bsd = @import("builtin").os.tag == .freebsd;
+
+    extern "c" fn sigpending(set: *sys.sigset_t) c_int;
+    extern "c" fn sigtimedwait(set: *const sys.sigset_t, info: ?*anyopaque, timeout_value: *const sys.timespec) c_int;
+
+    fn block() ?PipeSignals {
+        var self: PipeSignals = undefined;
+        if (bsd) {
+            if (sys.sigemptyset(&self.blocked) != 0 or sys.sigaddset(&self.blocked, .PIPE) != 0) return null;
+            if (sys.pthread_sigmask(sys.SIG.BLOCK, &self.blocked, &self.previous) != 0) return null;
+            if (sigpending(&self.pending) == 0) return self;
+        } else {
+            self.blocked = sys.sigemptyset();
+            sys.sigaddset(&self.blocked, .PIPE);
+            if (sys.sigprocmask(sys.SIG.BLOCK, &self.blocked, &self.previous) != 0) return null;
+            if (sys.syscall2(.rt_sigpending, @intFromPtr(&self.pending), @sizeOf(sys.sigset_t)) == 0) return self;
+        }
+        self.restore();
+        return null;
+    }
+    fn restore(self: *PipeSignals) void {
+        if (bsd) {
+            var unused: sys.sigset_t = undefined;
+            _ = sys.pthread_sigmask(sys.SIG.SETMASK, &self.previous, &unused);
+        } else _ = sys.sigprocmask(sys.SIG.SETMASK, &self.previous, null);
+    }
+    fn consume(self: *PipeSignals) void {
+        const zero: sys.timespec = .{ .sec = 0, .nsec = 0 };
+        if (bsd) {
+            if (sys.sigismember(&self.pending, .PIPE) != 0) return;
+            while (sys.errno(sigtimedwait(&self.blocked, null, &zero)) == .INTR) {}
+        } else {
+            if (sys.sigismember(&self.pending, .PIPE)) return;
+            while (sys.errno(sys.syscall4(.rt_sigtimedwait, @intFromPtr(&self.blocked), 0, @intFromPtr(&zero), @sizeOf(sys.sigset_t))) == .INTR) {}
+        }
+    }
+};
+
 const Transfer = struct {
     fd: i32,
     watch: Watch = .{},
@@ -147,13 +175,8 @@ const Transfer = struct {
         // An application may leave SIGPIPE at its default disposition. A
         // cancelled paste must not kill the UI. Mask it only on this thread,
         // preserving a signal that was already pending before our write.
-        var blocked = sys.sigemptyset();
-        sys.sigaddset(&blocked, .PIPE);
-        var previous: sys.sigset_t = undefined;
-        if (sys.sigprocmask(sys.SIG.BLOCK, &blocked, &previous) != 0) return true;
-        defer _ = sys.sigprocmask(sys.SIG.SETMASK, &previous, null);
-        var pending: sys.sigset_t = undefined;
-        if (sys.syscall2(.rt_sigpending, @intFromPtr(&pending), @sizeOf(sys.sigset_t)) != 0) return true;
+        var signals = PipeSignals.block() orelse return true;
+        defer signals.restore();
         while (self.offset < self.bytes.len) {
             const b = self.bytes[self.offset..];
             const count = sys.write(self.fd, b.ptr, b.len);
@@ -162,16 +185,13 @@ const Transfer = struct {
                 .AGAIN => return false,
                 .SUCCESS => {},
                 .PIPE => {
-                    if (!sys.sigismember(&pending, .PIPE)) {
-                        const zero: sys.timespec = .{ .sec = 0, .nsec = 0 };
-                        while (sys.errno(sys.syscall4(.rt_sigtimedwait, @intFromPtr(&blocked), 0, @intFromPtr(&zero), @sizeOf(sys.sigset_t))) == .INTR) {}
-                    }
+                    signals.consume();
                     return true;
                 },
                 else => return true,
             }
             if (count == 0) return true;
-            self.offset += count;
+            self.offset += @intCast(count);
         }
         return true;
     }
@@ -313,8 +333,7 @@ pub const Clipboard = struct {
     outgoing: std.ArrayList(Transfer) = .empty,
     drag: ?Drag = null,
     external: ?External = null,
-    poll_set: ?i32 = null,
-    display_events: i16 = 0,
+    poll_set: ?readiness.Set = null,
     pub fn init(a: Allocator) !Clipboard {
         return .{ .pid = try std.fmt.allocPrintSentinel(a, "pid/{d}", .{sys.getpid()}, 0) };
     }
@@ -329,7 +348,7 @@ pub const Clipboard = struct {
         self.dropDevices(a);
         for (self.outgoing.items) |transfer| transfer.deinit(a);
         self.outgoing.deinit(a);
-        if (self.poll_set) |set| n.close(set);
+        if (self.poll_set) |set| set.deinit();
         a.free(self.pid);
     }
     pub fn invalidate(self: *Clipboard) void {
@@ -497,39 +516,17 @@ pub const Clipboard = struct {
     /// fall back to a bounded retry in the caller.
     pub fn pollFd(self: *Clipboard, display: i32, events: i16) ?i32 {
         if (!self.busy()) return null;
-        if (self.poll_set == null) {
-            const fd = sys.epoll_create1(sys.EPOLL.CLOEXEC);
-            if (sys.errno(fd) != .SUCCESS) return null;
-            self.poll_set = @intCast(fd);
-        }
-        const set = self.poll_set.?;
-        if (self.display_events != events) {
-            var entry: sys.epoll_event = .{ .events = @intCast(events), .data = .{ .u64 = 1 } };
-            const op: u32 = if (self.display_events == 0) sys.EPOLL.CTL_ADD else sys.EPOLL.CTL_MOD;
-            if (sys.epoll_ctl(set, op, display, &entry) != 0) return null;
-            self.display_events = events;
-        }
-        for (self.outgoing.items) |*out| if (!out.watch.add(set, out.fd, sys.EPOLL.OUT)) return null;
+        if (self.poll_set == null) self.poll_set = readiness.Set.init() catch return null;
+        const set = &self.poll_set.?;
+        if (!set.display(display, events)) return null;
+        for (self.outgoing.items) |*out| if (!out.watch.add(set.fd, out.fd, sys.POLL.OUT)) return null;
         if (self.drag) |*drag| if (drag.reader) |*reader| {
-            if (!reader.watch.add(set, reader.fd, sys.EPOLL.IN)) return null;
+            if (!reader.watch.add(set.fd, reader.fd, sys.POLL.IN)) return null;
         };
-        return set;
+        return set.fd;
     }
     pub fn displayReady(self: *Clipboard, ready: i16) i16 {
-        if (ready & sys.POLL.IN == 0) return ready;
-        var events: [32]sys.epoll_event = undefined;
-        while (true) {
-            const count = sys.epoll_wait(self.poll_set.?, &events, events.len, 0);
-            switch (sys.errno(count)) {
-                .INTR => continue,
-                .SUCCESS => {},
-                else => return sys.POLL.ERR,
-            }
-            for (events[0..count]) |entry| if (entry.data.u64 == 1) {
-                return @intCast(entry.events & (sys.EPOLL.IN | sys.EPOLL.OUT | sys.EPOLL.ERR | sys.EPOLL.HUP));
-            };
-            return 0;
-        }
+        return self.poll_set.?.displayReady(ready);
     }
     pub fn pump(self: *Clipboard, c: anytype) void {
         var i: usize = 0;
@@ -624,7 +621,7 @@ test "Wayland URI transfers unwind every partial allocation" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
 }
 test "Wayland Linux transfer handles partial writes, EOF, cancelled readers and timeouts" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const a = std.testing.allocator;
     var fds: [2]i32 = undefined;
     if (sys.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
@@ -653,7 +650,7 @@ test "Wayland Linux transfer handles partial writes, EOF, cancelled readers and 
 }
 
 test "Wayland Linux clipboard pipe wakes the display poll without reading the display" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const a = std.testing.allocator;
     var display: [2]i32 = undefined;
     if (sys.socketpair(sys.AF.UNIX, sys.SOCK.STREAM | sys.SOCK.CLOEXEC, 0, &display) != 0) return error.SocketPairFailed;

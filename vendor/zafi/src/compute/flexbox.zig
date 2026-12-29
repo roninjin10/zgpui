@@ -162,6 +162,8 @@ pub const FlexLine = struct {
 
 /// Values that can be cached during the flexbox algorithm
 pub const AlgoConstants = struct {
+    /// zgpui: GPUI uses Taffy 0.16.1 sizing and rounding order.
+    pinned: bool = false,
     /// The direction of the current segment being laid out
     dir: flex.FlexDirection,
     /// The layout direction of the current segment being laid out
@@ -787,7 +789,6 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
     known_dimensions: Size(?f32),
     known_dimensions_are_definite: Size(bool),
     parent_size: Size(?f32)) !AlgoConstants {
-    _ = tree_ref;
     const dir = node_style.get(.flex_direction);
     const is_row = dir.is_row();
     const is_column = dir.is_column();
@@ -840,6 +841,7 @@ inline fn compute_constants(comptime Tree: type, tree_ref: *Tree,
     const inner_container_size = geometry.SIZE_F32_ZERO;
 
     return AlgoConstants{
+        .pinned = LayoutTree(Tree).uses_taffy_0_16_1(tree_ref),
         .dir = dir,
         .layout_direction = layout_direction,
         .is_row = is_row,
@@ -1272,7 +1274,7 @@ inline fn determine_flex_base_size(comptime Tree: type, tree_ref: *Tree,
         // The hypothetical main size is the item's flex base size clamped according to its
         // used min and max main sizes (and flooring the content box size at zero).
 
-        child.inner_flex_basis =
+        child.inner_flex_basis = if (constants.pinned) child.flex_basis - padding_border_sum else
             child.flex_basis - child.padding.main_axis_sum(constants.dir) - child.border.main_axis_sum(constants.dir);
 
         const padding_border_axes_sums = to_optional_size(child.padding.add(child.border).sum_axes());
@@ -1290,7 +1292,8 @@ inline fn determine_flex_base_size(comptime Tree: type, tree_ref: *Tree,
 
         child.resolved_minimum_main_size = style_min_main_size orelse blk: {
             const min_content_main_size = blk2: {
-                var child_available_space = Size(AvailableSpace){ .width = .min_content, .height = .max_content };
+                // zgpui: Taffy's auto minimum probes min-content along the main axis.
+                var child_available_space = Size(AvailableSpace){ .width = .min_content, .height = if (constants.pinned) .min_content else .max_content };
                 child_available_space.set_cross(dir, cross_axis_available_space);
 
                 break :blk2 try TreeApi.measure_child_size(tree_ref, 
@@ -1578,7 +1581,7 @@ fn determine_container_main_size(comptime Tree: type, tree_ref: *Tree,
                 if (lines.len > 1) {
                     break :blk math.f32_max(size, main_axis_available_space);
                 }
-                if (constants.is_row) {
+                if (!constants.pinned and constants.is_row) {
                     // A row whose width is unknown is fit-content sized:
                     // min(max-content, available), where the max-content size counts
                     // each item's content, not just its flex base size. Chrome and
@@ -1661,7 +1664,7 @@ fn container_max_content_size(comptime Tree: type, tree_ref: *Tree, available_sp
                 math.option_maybe_min(style_max, flex_basis_max) orelse flex_basis_max orelse std.math.inf(f32);
 
             const content_contribution = content_contribution: {
-                if (!constants.is_row) {
+                if (!constants.pinned and !constants.is_row) {
                     // A column container's intrinsic main (block) size is the sum of its
                     // items' hypothetical main sizes: the flex base size clamped by the
                     // max size and the automatic minimum. Chrome and Firefox both do this;
@@ -1837,7 +1840,8 @@ fn container_max_content_size(comptime Tree: type, tree_ref: *Tree, available_sp
 }
 
 fn item_main_length(child: *const FlexItem, constants: *const AlgoConstants) f32 {
-    const padding_border_sum = (child.padding.main_axis_sum(constants.dir) + child.border.main_axis_sum(constants.dir));
+    const padding_border_sum = if (constants.pinned) child.padding.add(child.border).main_axis_sum(constants.dir) else
+        child.padding.main_axis_sum(constants.dir) + child.border.main_axis_sum(constants.dir);
     const basis = math.f32_maybe_max(child.flex_basis, child.min_size.main(constants.dir));
     return @max(basis + child.margin.main_axis_sum(constants.dir), padding_border_sum);
 }
@@ -2061,7 +2065,8 @@ inline fn determine_hypothetical_cross_size(comptime Tree: type, tree_ref: *Tree
             continue;
         }
 
-        const padding_border_sum = child.padding.cross_axis_sum(constants.dir) + child.border.cross_axis_sum(constants.dir);
+        const padding_border_sum = if (constants.pinned) child.padding.add(child.border).cross_axis_sum(constants.dir) else
+            child.padding.cross_axis_sum(constants.dir) + child.border.cross_axis_sum(constants.dir);
 
         // The available space passed to the child excludes the child's margins
         const child_known_main: AvailableSpace = .{ .definite = @max(constants.container_size.main(constants.dir) - child.margin.main_axis_sum(constants.dir), 0.0) };
@@ -2103,7 +2108,7 @@ inline fn determine_hypothetical_cross_size(comptime Tree: type, tree_ref: *Tree
 
         // An auto cross size of an item with a preferred aspect ratio is
         // transferred from its used main size (Taffy #804).
-        const ratio_cross: ?f32 = if (child_cross == null and child.size_style.cross(constants.dir).is_auto())
+        const ratio_cross: ?f32 = if (!constants.pinned and child_cross == null and child.size_style.cross(constants.dir).is_auto())
             if (child.aspect_ratio) |ratio|
                 (if (constants.is_row) child.target_size.width / ratio else child.target_size.height * ratio)
             else
@@ -2300,8 +2305,9 @@ inline fn handle_align_content_stretch(flex_lines: []FlexLine, node_size: Size(?
                 0.0) orelse 0.0;
 
         const total_cross_axis_gap = sum_axis_gaps(constants.gap.cross(constants.dir), flex_lines.len);
-        var lines_total_cross: f32 = total_cross_axis_gap;
+        var lines_total_cross: f32 = if (constants.pinned) 0 else total_cross_axis_gap;
         for (flex_lines) |line| lines_total_cross += line.cross_size;
+        if (constants.pinned) lines_total_cross += total_cross_axis_gap;
 
         if (lines_total_cross < container_min_inner_cross and flex_lines.len > 0) {
             const remaining = container_min_inner_cross - lines_total_cross;
@@ -2377,8 +2383,10 @@ inline fn determine_used_cross_size(comptime Tree: type, tree_ref: *Tree,
 inline fn distribute_remaining_free_space(flex_lines: []FlexLine, constants: *const AlgoConstants) void {
     for (flex_lines) |*line| {
         const total_main_axis_gap = sum_axis_gaps(constants.gap.main(constants.dir), line.items.len);
-        var used_space: f32 = total_main_axis_gap;
+        // zgpui: Adding gaps after summing sizes preserves half-pixel ties.
+        var used_space: f32 = if (constants.pinned) 0 else total_main_axis_gap;
         for (line.items) |*child| used_space += child.outer_target_size.main(constants.dir);
+        if (constants.pinned) used_space += total_main_axis_gap;
         var free_space = constants.inner_container_size.main(constants.dir) - used_space;
         var num_auto_margins: usize = 0;
 
@@ -2470,7 +2478,7 @@ inline fn resolve_cross_axis_auto_margins(flex_lines: []FlexLine, constants: *co
 
             const start_auto = child.margin_is_auto.cross_start(constants.dir);
             const end_auto = child.margin_is_auto.cross_end(constants.dir);
-            if ((start_auto or end_auto) and free_space < 0) {
+            if (!constants.pinned and (start_auto or end_auto) and free_space < 0) {
                 // 13. An item that does not fit its line: the auto margin on the
                 // inline/block-start side is zero, and the opposite margin is set
                 // so the outer size equals the line. `cross_start` here is the

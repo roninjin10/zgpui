@@ -1,0 +1,95 @@
+name: Visual comparison with Rust GPUI
+on:
+  push:
+    branches: ['ci/visual-*']
+  workflow_dispatch:
+    inputs:
+      report_only:
+        type: boolean
+        description: Save measurements without enforcing identical renders
+        default: false
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-linux
+            sha: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+          - os: macos-15
+            target: aarch64-macos
+            sha: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+          - os: windows-2025
+            target: x86_64-windows
+            sha: b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    env:
+      GPUI_REVISION: 8033604e6b36262fd4548998ff5d0091d824ff37
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          platform: ${{ matrix.target }}
+          sha: ${{ matrix.sha }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: zed-industries/gpui
+          ref: ${{ env.GPUI_REVISION }}
+          path: upstream
+          persist-credentials: false
+      - name: Provision the same pinned CJK font for both renderers
+        run: |
+          bash upstream/crates/gpui_visual_tests/fonts/fetch-cjk-font.sh
+          cp upstream/crates/gpui_visual_tests/fonts/noto/NotoSansCJKsc-Regular.otf src/visual_tests/fonts/noto/
+      - name: Install wgpu-native for Vulkan
+        if: runner.os == 'Linux'
+        run: |
+          curl -fL --retry 3 https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o wgpu.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  wgpu.zip" | sha256sum -c -
+          unzip -q wgpu.zip lib/libwgpu_native.so
+          echo "ZGPUI_WGPU_LIBRARY=$PWD/lib/libwgpu_native.so" >> "$GITHUB_ENV"
+      - name: Compile the Zig catalog and comparator
+        run: zig build install-visual -j2 --summary all
+      - name: Render with Zig
+        run: zig-out/bin/render_scenes --out "target/current/$RUNNER_OS"
+      - name: Render the same scenes with Rust GPUI
+        working-directory: upstream
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          GITHUB_SHA="$GPUI_REVISION" cargo +1.100.0 run --locked -p gpui_visual_tests --features test-support --bin render_scenes -- --out "../target/reference/$RUNNER_OS"
+      - name: Compare all images
+        env:
+          REPORT_ONLY: ${{ github.event_name == 'push' || inputs.report_only }}
+        run: |
+          status=0
+          zig-out/bin/compare_scenes --baseline target/reference --current target/current --out target/report || status=$?
+          test "$status" -le 1 || exit "$status"
+          cat target/report/report.md >> "$GITHUB_STEP_SUMMARY"
+          if test "$status" -ne 0; then
+            echo "::warning::Zig images differ from Rust GPUI"
+            test "$REPORT_ONLY" = true || exit "$status"
+          fi
+      - name: Verify readback invariants
+        if: always() && !cancelled()
+        run: zig build visual-test -j2 --summary all
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always() && !cancelled()
+        with:
+          name: visual-${{ runner.os }}
+          path: |
+            target/report
+            target/tmp/visual_invariants
+            target/reference
+            target/current
+          retention-days: 7

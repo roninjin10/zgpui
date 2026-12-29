@@ -98,6 +98,13 @@ fn makeRoot(_: *Window, cx: *gpui.App) !gpui.Entity(HelloWorld) {
     return cx.create(HelloWorld{ .text = .newStatic("World") });
 }
 
+pub fn launch(cx: *gpui.App, headless: bool) !void {
+    _ = try cx.openWindow(.{
+        .window_bounds = .centered(null, viewport, cx.platform().displayContext()),
+    }, makeRoot);
+    if (!headless) cx.activate(true);
+}
+
 fn hosted(init: std.process.Init, headless: bool) !void {
     var application = try gpui.gpui_platform.init(init.gpa, init.io, headless, .{ .quit_mode = .last_window_closed });
     defer application.deinit();
@@ -122,7 +129,7 @@ fn hosted(init: std.process.Init, headless: bool) !void {
             } else cx.activate(true);
         }
     };
-    var launch = Launch{ .virtual = headless };
-    try application.run(&launch);
-    if (!launch.launched) return error.ApplicationDidNotLaunch;
+    var job = Launch{ .virtual = headless };
+    try application.run(&job);
+    if (!job.launched) return error.ApplicationDidNotLaunch;
 }

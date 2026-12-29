@@ -13,7 +13,7 @@ const Ptr = *anyopaque;
 const Z = [*:0]const u8;
 
 fn isolated(comptime backend: linux.Backend) ![:0]const u8 {
-    if (builtin.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (!@import("unix.zig").desktop or !builtin.link_libc) return error.SkipZigTest;
     const expected = std.mem.span(std.c.getenv("GPUI_TEST_ISOLATED_DISPLAY") orelse return error.SkipZigTest);
     const compositor = std.mem.span(std.c.getenv("GPUI_TEST_COMPOSITOR") orelse return error.SkipZigTest);
     if (!std.mem.eql(u8, compositor, if (backend == .x11) "X11" else "Wayland")) return error.SkipZigTest;

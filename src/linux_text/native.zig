@@ -206,7 +206,7 @@ pub const Api = struct {
 
     pub fn init(system: bool) !Api {
         // Zig's standalone ELF loader cannot resolve a native library's dependencies.
-        if (builtin.os.tag == .linux and (!builtin.link_libc or builtin.link_mode == .static))
+        if (@import("../linux_platform/unix.zig").desktop and (!builtin.link_libc or builtin.link_mode == .static))
             return error.DynamicLibcRequired;
         var api: Api = .{};
         errdefer api.deinit();

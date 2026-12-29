@@ -314,6 +314,7 @@ fn compute_in_flow_root_layout(comptime Tree: type, tree_ref: *Tree,
     const root_style = TreeApi.get_style(tree_ref, root);
 
     // The available space passed to the root excludes the root's margins
+    const pinned = TreeApi.uses_taffy_0_16_1(tree_ref);
     const root_available_space = blk: {
         const m = common.resolve_rect_or_zero(root_style.get(.margin), available_space.width.into_option());
         break :blk geometry.Size(AvailableSpace){
@@ -329,11 +330,12 @@ fn compute_in_flow_root_layout(comptime Tree: type, tree_ref: *Tree,
         const aspect_ratio = root_style.get(.aspect_ratio);
         const padding = common.resolve_length_rect(root_style.get(.padding), parent_size.width);
         const border = common.resolve_length_rect(root_style.get(.border), parent_size.width);
-        const padding_border_size = geometry.Size(f32){ .width = padding.left + padding.right + border.left + border.right, .height = padding.top + padding.bottom + border.top + border.bottom };
+        const padding_border_size = if (pinned) padding.add(border).sum_axes() else geometry.Size(f32){ .width = padding.left + padding.right + border.left + border.right, .height = padding.top + padding.bottom + border.top + border.bottom };
         const box_sizing_adjustment = if (root_style.get(.box_sizing) == .content_box) padding_border_size else geometry.Size(f32){ .width = 0, .height = 0 };
 
         const min_size = addSize(applyAspectRatio(resolveAutoSize(root_style.get(.min_size), parent_size), aspect_ratio), box_sizing_adjustment);
-        const max_size = addSize(resolveAutoSize(root_style.get(.max_size), parent_size), box_sizing_adjustment);
+        const max_dimensions = resolveAutoSize(root_style.get(.max_size), parent_size);
+        const max_size = addSize(if (pinned) applyAspectRatio(max_dimensions, aspect_ratio) else max_dimensions, box_sizing_adjustment);
         const clamped_style_size = clampSize(addSize(applyAspectRatio(resolveDimensionSize(root_style.get(.size), parent_size), aspect_ratio), box_sizing_adjustment), min_size, max_size);
         const min_max_definite_size = geometry.Size(?f32){
             .width = if (min_size.width) |min| if (max_size.width) |max| if (max <= min) min else null else null else null,
@@ -346,7 +348,7 @@ fn compute_in_flow_root_layout(comptime Tree: type, tree_ref: *Tree,
         };
         known_dimensions = orSize(orSize(orSize(known_dimensions, min_max_definite_size), clamped_style_size), available_space_based_size);
         known_dimensions = maybeMaxSize(known_dimensions, padding_border_size);
-    } else if (root_style.get(.display) == .flex and
+    } else if (!pinned and root_style.get(.display) == .flex and
         root_style.get(.size).width.resolve(available_space.width.into_option()) == null)
     {
         // A flex root's auto width is shrink-to-fit. As for an

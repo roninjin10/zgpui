@@ -237,6 +237,9 @@ const EntityListeners = sub.SubscriberSet(EntityId, Listener);
 const TypeListeners = sub.SubscriberSet(Token, Listener);
 
 pub const App = struct {
+    const prompts = @import("window/prompt.zig");
+    pub const setPromptBuilder = prompts.setPromptBuilder;
+    pub const resetPromptBuilder = prompts.resetPromptBuilder;
     pub const setInspectorRenderer = @import("inspector.zig").setInspectorRenderer;
     pub const registerInspectorElement = @import("inspector.zig").registerInspectorElement;
 
@@ -250,6 +253,7 @@ pub const App = struct {
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
+    prompt_builder: ?prompts.PromptBuilder = .default,
     runtime: ?*application.Runtime = null,
     text_rendering: @import("font.zig").TextRenderingMode = .platform_default,
     app_name: ?[]const u8 = null,
@@ -359,6 +363,7 @@ pub const App = struct {
         self.release_listeners.deinit();
         self.new_observers.deinit();
         self.global_observers.deinit();
+        self.resetPromptBuilder();
         self.clearGlobals();
         self.globals.deinit(a);
         self.keymap.deinit();

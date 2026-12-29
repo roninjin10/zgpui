@@ -29,9 +29,8 @@ fn nonblocking(fd: i32) !void {
 
 pub fn createPipe() ![2]i32 {
     var fds: [2]i32 = undefined;
-    if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
+    if (@import("unix.zig").desktop) {
+        if (posix.errno(sys.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
     } else {
         if (sys.pipe(&fds) != 0) return error.PipeFailed;
         errdefer for (fds) |fd| close(fd);
@@ -67,7 +66,18 @@ pub fn readFdWithTimeout(a: Allocator, fd: i32, timeout: Duration) ![]u8 {
 }
 
 fn configure(_: []const u8, priority: s.ThreadPriority) void {
-    if (builtin.os.tag == .linux and priority == .high) {
+    if (priority != .high) return;
+    if (builtin.os.tag == .freebsd) {
+        // FreeBSD sys/sched.h. Match GPUI's best-effort request on this
+        // worker only. A denied or out-of-range priority is non-fatal.
+        const sched = struct {
+            const fifo = 1;
+            const Param = extern struct { sched_priority: c_int };
+            extern "c" fn pthread_setschedparam(thread: std.c.pthread_t, policy: c_int, param: *const Param) c_int;
+        };
+        const rc = sched.pthread_setschedparam(std.c.pthread_self(), sched.fifo, &.{ .sched_priority = 65 });
+        if (rc != 0) std.log.warn("could not set SCHED_FIFO priority 65 ({d})", .{rc});
+    } else if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         const rc = linux.sched_setscheduler(0, .{ .mode = .FIFO }, &.{ .priority = 65 });
         if (linux.errno(rc) != .SUCCESS) std.log.warn("could not set SCHED_FIFO priority 65 ({t})", .{linux.errno(rc)});

@@ -9,7 +9,8 @@ const Format = clip.ImageFormat;
 const Preferences = clip.ClipboardImagePreferences;
 const Kind = clip.ClipboardKind;
 const Allocator = std.mem.Allocator;
-const linux = std.os.linux;
+const unix = @import("../linux_platform/unix.zig");
+const sys = unix.system;
 const timeout = std.Io.Duration.fromMilliseconds(4000);
 const incremental_timeout = std.Io.Duration.fromMilliseconds(10);
 const handover_timeout = std.Io.Duration.fromMilliseconds(100);
@@ -314,17 +315,16 @@ pub const Clipboard = struct {
         errdefer a.destroy(self);
         const ctx = try Context.init(name, root);
         errdefer ctx.deinit();
-        const fd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (linux.errno(fd) != .SUCCESS) return error.WakeDescriptorFailed;
-        errdefer _ = linux.close(@intCast(fd));
-        self.* = .{ .a = a, .io = io, .name = try a.dupeSentinel(u8, name, 0), .root = root, .ctx = ctx, .atoms = atoms, .wake_fd = @intCast(fd) };
+        const fd = unix.wakeCounter() catch return error.WakeDescriptorFailed;
+        errdefer _ = sys.close(fd);
+        self.* = .{ .a = a, .io = io, .name = try a.dupeSentinel(u8, name, 0), .root = root, .ctx = ctx, .atoms = atoms, .wake_fd = fd };
         errdefer a.free(self.name);
         self.thread = try std.Thread.spawn(.{}, serve, .{self});
         return self;
     }
     fn join(self: *Clipboard) void {
         self.thread.join();
-        _ = linux.close(self.wake_fd);
+        _ = sys.close(self.wake_fd);
         self.ctx.deinit();
         for (&self.selections) |*selection| selection.deinit(self.a);
         self.a.free(self.name);
@@ -422,7 +422,7 @@ pub const Clipboard = struct {
     }
     fn wake(self: *Clipboard) void {
         const value: u64 = 1;
-        while (linux.errno(linux.write(self.wake_fd, std.mem.asBytes(&value), 8)) == .INTR) {}
+        while (sys.errno(sys.write(self.wake_fd, std.mem.asBytes(&value), 8)) == .INTR) {}
     }
     fn waitForRequests(self: *Clipboard, deadline: ?i64) !void {
         const c = self.ctx.c;
@@ -434,7 +434,7 @@ pub const Clipboard = struct {
         if (result < 0 or (fds[0].revents | fds[1].revents) & 0x38 != 0) return error.Disconnected;
         if (fds[1].revents & 1 != 0) {
             var value: u64 = 0;
-            _ = linux.read(self.wake_fd, std.mem.asBytes(&value), 8);
+            _ = sys.read(self.wake_fd, std.mem.asBytes(&value), 8);
         }
     }
     fn serve(self: *Clipboard) void {

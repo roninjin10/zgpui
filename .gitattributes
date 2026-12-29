@@ -10,3 +10,5 @@
 vendor/zafi/src/** whitespace=-blank-at-eol
 # Keep the upstream OFL notices with the corresponding font fixtures.
 src/linux_text/fixtures/**/*.txt whitespace=-blank-at-eol
+src/visual_tests/fonts/**/*.txt whitespace=-blank-at-eol
+examples/fonts/**/*.txt whitespace=-blank-at-eol

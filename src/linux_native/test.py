@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Linux native tests under a temporary X server and compositor."""
+"""Run Linux and FreeBSD native tests under a temporary X server and compositor."""
 import argparse
 import os
 from pathlib import Path
@@ -14,25 +14,28 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 SOCKET = "wayland-zgpui-ci"
 MARKER = "ZGPUI_LINUX_NATIVE_PASS"
-LIBS = (
-    "-lc -ldl -lX11 -lX11-xcb -lxcb -lxcb-dri3 -lXi -lXext -lXcursor "
+FREEBSD = sys.platform.startswith("freebsd")
+LIBS = (["-lc", "-lpthread", "-L/usr/local/lib"] if FREEBSD else ["-lc", "-ldl"]) + (
+    "-lX11 -lX11-xcb -lxcb -lxcb-dri3 -lXi -lXext -lXcursor "
     "-lXrandr -lxkbcommon -lxkbcommon-x11 -lwayland-client -lwayland-cursor"
 ).split()
 
 
 def clean_environment(tmp, library):
     """Pass no session sockets, bus addresses, tokens or driver overrides."""
-    manifests = Path("/usr/share/vulkan/icd.d")
-    for suffix in ["." + platform.machine(), ""]:
+    manifests = Path("/usr/local/share/vulkan/icd.d" if FREEBSD else "/usr/share/vulkan/icd.d")
+    machine = platform.machine()
+    names = {"amd64": "x86_64", "arm64": "aarch64"}
+    for suffix in ["." + machine, "." + names.get(machine, machine), ""]:
         icd = manifests / ("lvp_icd" + suffix + ".json")
         if icd.is_file():
             break
     else:
-        raise RuntimeError("Install mesa-vulkan-drivers with the lavapipe ICD")
+        raise RuntimeError("Install the Mesa lavapipe Vulkan ICD")
     for name in ["runtime", "home", "config", "cache", "data"]:
         (tmp / name).mkdir(mode=0o700)
     return {
-        "PATH": "/usr/bin:/bin",
+        "PATH": "/usr/local/bin:/usr/bin:/bin" if FREEBSD else "/usr/bin:/bin",
         "HOME": str(tmp / "home"),
         "XDG_RUNTIME_DIR": str(tmp / "runtime"),
         "XDG_CONFIG_HOME": str(tmp / "config"),
@@ -123,8 +126,8 @@ def in_xvfb():
 
 
 def main():
-    if sys.platform != "linux":
-        raise SystemExit("This fixture requires Linux")
+    if sys.platform != "linux" and not FREEBSD:
+        raise SystemExit("This fixture requires Linux or FreeBSD")
     if sys.argv[1:] == ["--in-xvfb"]:
         return in_xvfb()
     parser = argparse.ArgumentParser(description=__doc__)

@@ -258,13 +258,11 @@ pub extern fn free(?*anyopaque) void;
 pub extern fn getpid() c_int;
 pub extern fn getenv([*:0]const u8) ?[*:0]const u8;
 pub const Poll = extern struct { fd: c_int, events: i16 = 1, revents: i16 = 0 };
-pub extern fn poll([*]Poll, c_ulong, c_int) c_int;
-const Timespec = extern struct { sec: c_long, nsec: c_long };
-extern fn clock_gettime(c_int, *Timespec) c_int;
+pub extern fn poll([*]Poll, std.c.nfds_t, c_int) c_int;
 
 pub fn now() i64 {
-    var ts: Timespec = undefined;
-    if (clock_gettime(1, &ts) != 0) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) return 0;
     return ts.sec * std.time.ns_per_s + ts.nsec;
 }
 

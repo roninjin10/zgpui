@@ -1,4 +1,4 @@
-# Native GPUI on Linux
+# Native GPUI on Linux and FreeBSD
 
 `src/linux_native.zig` connects the [GPUI Linux platform](https://github.com/zed-industries/gpui/tree/8033604e6b36262fd4548998ff5d0091d824ff37/crates/gpui_platform_linux/src)
 to X11, Wayland, Linux text, application input and [WebGPU](../wgpu/README.md).
@@ -56,6 +56,52 @@ publishes the new device and the other windows reconfigure on it.
 Recovery rejects software adapters, as in GPUI. On a software-only system,
 a persistently lost device requires a new display session. No process-wide
 sleep, clipboard selection or synthetic input is needed for recovery.
+
+## FreeBSD
+
+Use FreeBSD 14 or newer. The public factories keep GPUI's Linux backend
+names and report `.freebsd` to the app. The default quit policy exits on
+closing the last window. For native builds the build script searches
+`/usr/local/lib` and links pthread and libc. The X11 and Wayland libraries
+listed below apply on both systems. FreeBSD does not need `-ldl`.
+
+Install X11 and XCB including DRI3, Xi, Xext, Xcursor, Xrandr, xkbcommon
+including X11 support, Wayland client and cursor libraries, plus Fontconfig,
+FreeType, HarfBuzz and FriBidi. Install DejaVu for the system font tests.
+Graphical windows also need a FreeBSD build of the matching
+[wgpu-native ABI](../wgpu/README.md) and a Vulkan driver. Pass the absolute
+library path in `Options.graphics.library_path` if it is outside the
+runtime loader search path. The optional libdrm GPU preference uses DRI3
+or Wayland device IDs. Missing PCI metadata leaves adapter selection to
+WebGPU. D-Bus, libsecret and XDG portals enable desktop services.
+The Linux-only logind sleep listener stays off on FreeBSD.
+
+The Wayland client uses [kqueue](https://github.com/freebsd/freebsd-src/blob/releng/14.0/sys/sys/event.h)
+for display and transfer readiness, [descriptor passing](https://github.com/freebsd/freebsd-src/blob/releng/14.3/sys/sys/socket.h)
+and thread-local SIGPIPE handling. X11 and AT-SPI wake their workers with
+[FreeBSD eventfd](https://github.com/freebsd/freebsd-src/blob/releng/14.3/sys/sys/eventfd.h).
+Worker scheduling is best-effort. The dispatcher requests the upstream
+FIFO priority for high-priority workers and continues on rejection.
+
+### FreeBSD checks
+
+The following commands analyze the library tests and the public
+hello-world, layer-shell and session-switching entry points. They require
+no display SDK on the build host and do not link or run target code.
+
+```sh
+zig build check-unix -j2 -Dtarget=x86_64-freebsd
+zig build check-unix -j2 -Dtarget=aarch64-freebsd
+```
+
+On FreeBSD itself, run `zig build check -j2` and
+`GPUI_HEADLESS=1 zig build test -j2`. The tests exercise the native
+event loop, virtual window lifetime, thread wakeups, nonblocking transfer
+pipes, descriptor passing over a private socket pair and text shaping.
+The isolated compositor fixture below also accepts FreeBSD when
+`xvfb-run`, Weston with the X11 backend and kiosk shell, and Mesa's
+lavapipe ICD are available. It requires a native shared library and
+keeps all session directories and X credentials in a temporary directory.
 
 ## Build requirements
 

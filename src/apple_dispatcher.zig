@@ -9,7 +9,9 @@
 //! dispatcher views retain the backend. Deinit each owned handle once.
 //! The allocator, Io and any borrowed profiler must be thread-safe and live
 //! through all callbacks, including detached tasks and abandoned timers.
-//! GCD owns submitted callbacks until delivery. Deinit does not revoke them.
+//! Standalone dispatchers preserve submitted callbacks until delivery.
+//! Apple platform owners use initHosted and shutdown before releasing their
+//! dispatcher. They can revoke queued callbacks after the run loop exits.
 //! Close dedicated sessions and drive the main queue before waiting for
 //! callbacks at teardown. No window system is needed for MainRunLoop.
 
@@ -131,6 +133,7 @@ pub const AppleDispatcher = struct {
     refs: std.atomic.Value(usize) = .init(1),
     callbacks: *Callbacks,
     blocking: Io.Group = .init,
+    host: ?Host = null,
 
     pub fn init(allocator: Allocator, io: Io) !*AppleDispatcher {
         return initWithOptions(allocator, io, .{});
@@ -150,6 +153,29 @@ pub const AppleDispatcher = struct {
             .callbacks = Callbacks.dispatch_group_create() orelse return error.CreateDispatchGroupFailed,
         };
         return self;
+    }
+
+    /// Use only for a platform-owned session. The caller retains its initial
+    /// reference until shutdown on the main thread. Borrowed foreground
+    /// executors deliberately do not transfer this responsibility.
+    pub fn initHosted(allocator: Allocator, io: Io) !*AppleDispatcher {
+        if (!loop.isMainThread()) return error.NotMainThread;
+        const self = try init(allocator, io);
+        errdefer self.deinit();
+        const live = try @import("scheduler/core.zig").LiveTasks.init(allocator, io);
+        errdefer live.release();
+        self.host = .{ .dispatcher = self, .live = live, .workers = Callbacks.dispatch_group_create() orelse return error.CreateDispatchGroupFailed };
+        self.host.?.register();
+        return self;
+    }
+
+    /// End a platform-owned session after closing dedicated sessions and
+    /// stopping external producers. Drop local work here, on its origin thread,
+    /// without polling futures or processing native events. Already running
+    /// workers must finish or honor cooperative cancellation before return.
+    pub fn shutdown(self: *AppleDispatcher) void {
+        if (!loop.isMainThread()) @panic("Apple dispatcher shutdown must run on main");
+        if (self.host) |*host| host.close() else @panic("only the owning platform may shut down a dispatcher");
     }
 
     /// Borrow the platform interface. Clone the view to keep it independently.
@@ -208,6 +234,11 @@ pub const AppleDispatcher = struct {
 
     fn destroy(self: *AppleDispatcher) void {
         self.blocking.await(self.io) catch {};
+        if (self.host) |*host| {
+            std.debug.assert(host.phase == .closed);
+            gcd.release(@ptrCast(host.workers));
+            host.live.release();
+        }
         gcd.release(@ptrCast(self.callbacks));
         self.allocator.destroy(self);
     }
@@ -224,11 +255,19 @@ pub const AppleDispatcher = struct {
     }
 
     fn sendBackground(ctx: *anyopaque, r: Runnable, p: s.Priority) void {
-        from(ctx).submit(globalQueue(p), r);
+        const self = from(ctx);
+        if (self.host) |*host| return host.enqueue(switch (p) {
+            .high => .high,
+            .medium => .medium,
+            .low => .low,
+            .realtime_audio => @panic("Realtime audio requires a dedicated thread"),
+        }, r);
+        self.submit(globalQueue(p), r);
     }
 
     fn sendMain(ctx: *anyopaque, r: Runnable, _: s.Priority) void {
         const self = from(ctx);
+        if (self.host) |*host| return host.enqueue(.main, r);
         if (self.foreground) |counter| counter.queued();
         self.submit(gcd.get_main_queue(), r);
     }
@@ -238,6 +277,7 @@ pub const AppleDispatcher = struct {
         const when = gcd.time(.NOW, delayNanoseconds(duration));
         // dispatch_after_f forbids FOREVER. Reject before taking ownership.
         if (when == .FOREVER) return error.DeadlineOverflow;
+        if (self.host) |*host| return host.after(when, r);
         const job = try self.allocator.create(Job);
         self.callbacks.enter();
         job.* = .{ .allocator = self.allocator, .runnable = r, .hooks = self.hooks, .delayed = self.callbacks };
@@ -246,10 +286,20 @@ pub const AppleDispatcher = struct {
 
     fn sendBlocking(ctx: *anyopaque, r: Runnable) void {
         const self = from(ctx);
+        if (self.host) |*host| {
+            if (!host.live.track(r, .backend)) return r.deinit();
+            host.launch_gate.lockUncancelable(self.io);
+            if (host.stop_launches) {
+                host.launch_gate.unlock(self.io);
+                return r.deinit();
+            }
+        }
         const group = self.callbacks;
         group.enter();
         retain(self);
-        self.blocking.concurrent(self.io, runBlocking, .{ self, r }) catch |err| {
+        const submitted = self.blocking.concurrent(self.io, runBlocking, .{ self, r });
+        if (self.host) |*host| host.launch_gate.unlock(self.io);
+        submitted catch |err| {
             defer group.leave();
             defer release(self);
             r.fail(err);
@@ -924,4 +974,401 @@ test "Apple default blocking profiler samples a live task on a private Io pool" 
     const id = try ((try bg.scheduler().blockWithTimeout(null, test_timeout, &job)) orelse return error.Timeout);
     try testing.expect(id != Thread.getCurrentId());
     try testing.expect(d.waitForCallbacks(test_timeout));
+}
+
+/// A native callback can outlive both the event loop and the application's
+/// allocator. GCD therefore gets only a serial number, never a pointer to a
+/// hosted job. Claim and revoke use the same lock. A stale delivery simply
+/// misses the registry, even if a later application reused the same address.
+///
+/// Each queue preserves order within its QoS class. The runnable already has
+/// an intrusive queue node, so a foreground wake needs no allocation even
+/// under memory pressure. Delays need individual tickets because they expire
+/// out of order.
+const Host = struct {
+    const List = std.DoublyLinkedList;
+    const Queue = enum { main, high, medium, low };
+    const Delay = struct {
+        node: List.Node = .{},
+        lookup: List.Node = .{},
+        token: usize,
+        host: *Host,
+        job: Runnable,
+    };
+    const Delivery = struct {
+        job: Runnable,
+        callbacks: *Callbacks,
+        workers: ?*Callbacks,
+
+        fn run(self: Delivery) void {
+            defer if (self.workers) |workers| workers.leave();
+            defer self.callbacks.leave();
+            runCooperative(self.job, null);
+        }
+    };
+
+    var mutex: std.c.pthread_mutex_t = .{};
+    var next_token: usize = 1;
+    var hosts: List = .{};
+    var timers: [256]List = @splat(.{});
+
+    dispatcher: *AppleDispatcher,
+    live: *@import("scheduler/core.zig").LiveTasks,
+    workers: *Callbacks,
+    // Serialize only this dispatcher's blocking submissions with Group.cancel.
+    // No Io operations or user code run inside the global registry lock.
+    launch_gate: Io.Mutex = .init,
+    stop_launches: bool = false,
+    node: List.Node = .{},
+    token: usize = 0,
+    phase: enum { open, closing, closed } = .open,
+    queues: [4]List = @splat(.{}),
+    delays: List = .{},
+    late: List = .{},
+
+    fn lock() void {
+        if (std.c.pthread_mutex_lock(&mutex) != .SUCCESS) unreachable;
+    }
+    fn unlock() void {
+        if (std.c.pthread_mutex_unlock(&mutex) != .SUCCESS) unreachable;
+    }
+    fn ticket() usize {
+        const id = next_token;
+        next_token += 1;
+        return id;
+    }
+    fn register(self: *Host) void {
+        lock();
+        defer unlock();
+        self.token = ticket();
+        hosts.append(&self.node);
+    }
+    fn bucket(token: usize) *List {
+        return &timers[token % timers.len];
+    }
+
+    fn enqueue(self: *Host, q: Queue, r: Runnable) void {
+        const tracked = self.live.track(r, .backend);
+        lock();
+        if (!tracked or self.phase != .open) {
+            // A worker can be in the middle of waking a parked local task.
+            // Its destructor must run on the owner even during cancellation.
+            if (r.header.bound_thread != null and !loop.isMainThread()) {
+                if (self.phase == .closing) {
+                    self.late.append(&r.header.queue_node);
+                    unlock();
+                    return;
+                }
+                unlock();
+                // An independently retained producer outlived the session.
+                // Preserve thread affinity for its final cancellation.
+                gcd.async_f(gcd.get_main_queue(), r.header, discardLocal);
+                return;
+            }
+            unlock();
+            return r.deinit();
+        }
+        const d = self.dispatcher;
+        if (q == .main) if (d.foreground) |counter| counter.queued();
+        d.callbacks.enter();
+        self.queues[@backingInt(q)].append(&r.header.queue_node);
+        const id = self.token;
+        unlock();
+        switch (q) {
+            inline else => |kind| {
+                const queue = if (kind == .main) gcd.get_main_queue() else globalQueue(@field(s.Priority, @tagName(kind)));
+                gcd.async_f(queue, @ptrFromInt(id), delivery(kind).call);
+            },
+        }
+    }
+    fn discardLocal(raw: ?*anyopaque) callconv(.c) void {
+        const job: Runnable = .{ .header = @ptrCast(@alignCast(raw.?)) };
+        job.deinit();
+    }
+    fn delivery(comptime q: Queue) type {
+        return struct {
+            fn call(ctx: ?*anyopaque) callconv(.c) void {
+                const job = claim(@intFromPtr(ctx), q) orelse return;
+                job.run();
+            }
+        };
+    }
+    fn claim(token: usize, q: Queue) ?Delivery {
+        lock();
+        defer unlock();
+        var next = hosts.first;
+        while (next) |node| : (next = node.next) {
+            const self: *Host = @alignCast(@fieldParentPtr("node", node));
+            if (self.token != token) continue;
+            const entry = self.queues[@backingInt(q)].popFirst().?;
+            if (q != .main) self.workers.enter();
+            return .{ .job = Runnable.fromNode(entry), .callbacks = self.dispatcher.callbacks, .workers = if (q == .main) null else self.workers };
+        }
+        return null;
+    }
+
+    fn after(self: *Host, when: gcd.time_t, r: Runnable) !void {
+        const d = self.dispatcher;
+        const delay = try d.allocator.create(Delay);
+        errdefer d.allocator.destroy(delay);
+        if (!self.live.track(r, .backend)) return error.DispatcherClosed;
+        lock();
+        if (self.phase != .open) {
+            unlock();
+            return error.DispatcherClosed;
+        }
+        const id = ticket();
+        delay.* = .{ .token = id, .host = self, .job = r };
+        self.delays.append(&delay.node);
+        bucket(id).append(&delay.lookup);
+        d.callbacks.enter();
+        unlock();
+        gcd.after_f(when, globalQueue(.high), @ptrFromInt(id), fire);
+    }
+    fn fire(ctx: ?*anyopaque) callconv(.c) void {
+        const id = @intFromPtr(ctx);
+        lock();
+        const list = bucket(id);
+        var next = list.first;
+        while (next) |node| : (next = node.next) {
+            const entry: *Delay = @alignCast(@fieldParentPtr("lookup", node));
+            if (entry.token != id) continue;
+            list.remove(node);
+            const self = entry.host;
+            self.delays.remove(&entry.node);
+            self.workers.enter();
+            const d = self.dispatcher;
+            const job = Delivery{ .job = entry.job, .callbacks = d.callbacks, .workers = self.workers };
+            unlock();
+            d.allocator.destroy(entry);
+            return job.run();
+        }
+        unlock();
+    }
+
+    fn close(self: *Host) void {
+        lock();
+        if (self.phase != .open) {
+            unlock();
+            return;
+        }
+        self.phase = .closing;
+        hosts.remove(&self.node);
+        var pending = self.queues;
+        self.queues = @splat(.{});
+        var canceled_timers = self.delays;
+        self.delays = .{};
+        var next = canceled_timers.first;
+        while (next) |node| : (next = node.next) {
+            const entry: *Delay = @alignCast(@fieldParentPtr("node", node));
+            bucket(entry.token).remove(&entry.lookup);
+        }
+        unlock();
+
+        // Never hold a registry lock across drops or wakes. LiveTasks also
+        // owns the cancellation of sleeping futures which have no queue node.
+        self.live.close();
+        const d = self.dispatcher;
+        for (&pending, 0..) |*queue, index| {
+            while (queue.popFirst()) |node| {
+                if (index == @backingInt(Queue.main)) if (d.foreground) |counter| counter.finished();
+                Runnable.fromNode(node).deinit();
+                d.callbacks.leave();
+            }
+        }
+        while (canceled_timers.popFirst()) |node| {
+            const entry: *Delay = @alignCast(@fieldParentPtr("node", node));
+            entry.job.deinit();
+            d.allocator.destroy(entry);
+            d.callbacks.leave();
+        }
+
+        // Synchronize only with workers that already claimed work, never
+        // with queued main callbacks or unexpired GCD deadlines.
+        self.launch_gate.lockUncancelable(d.io);
+        self.stop_launches = true;
+        self.launch_gate.unlock(d.io);
+        d.blocking.cancel(d.io);
+        _ = Callbacks.dispatch_group_wait(self.workers, .FOREVER);
+        lock();
+        self.phase = .closed;
+        var late = self.late;
+        self.late = .{};
+        unlock();
+        while (late.popFirst()) |node| Runnable.fromNode(node).deinit();
+    }
+};
+
+fn hostedAllocationCase(a: Allocator) !void {
+    const d = try AppleDispatcher.initHosted(a, testing.io);
+    defer {
+        d.shutdown();
+        d.deinit();
+    }
+    const fg = try exec.ForegroundExecutor.init(d.dispatcher());
+    defer fg.deinit();
+    var local = try fg.spawn(s.Yield{});
+    defer local.deinit();
+    const bg = fg.backgroundExecutor();
+    defer bg.deinit();
+    var timer = try bg.timer(.fromSeconds(3600));
+    defer timer.deinit();
+    var abandoned = try bg.timer(.fromSeconds(3600));
+    abandoned.deinit();
+    try testing.expect(timer.poll(.noop) == .pending);
+    d.shutdown();
+    try testing.expect(timer.poll(.noop) == .ready);
+    try testing.expect(local.poll(.noop) == .cancelled);
+    try testing.expect(d.waitForCallbacks(.zero));
+    if (bg.timer(.fromSeconds(1))) |accepted| {
+        var value = accepted;
+        value.deinit();
+        return error.ExpectedDispatcherClosed;
+    } else |err| if (err != error.DispatcherClosed) return err;
+    var rejected = try fg.spawn(s.Yield{});
+    defer rejected.deinit();
+    try testing.expect(rejected.poll(.noop) == .cancelled);
+}
+
+test "Apple hosted shutdown revokes deadlines and queued main work even on allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, hostedAllocationCase, .{});
+}
+
+test "Apple hosted shutdown cancels parked futures and ignores stale callbacks across sessions" {
+    const Parked = struct {
+        saved: *?s.Waker,
+        dropped: *?Thread.Id,
+        pub const Output = void;
+        pub fn poll(self: *@This(), w: s.Waker) s.Poll(void) {
+            std.debug.assert(self.saved.* == null);
+            self.saved.* = w.clone();
+            return .pending;
+        }
+        pub fn deinit(self: *@This()) void {
+            std.debug.assert(self.dropped.* == null);
+            self.dropped.* = Thread.getCurrentId();
+        }
+    };
+    try profiler.initThread(testing.allocator, "hosted-dispatcher", profiler.systemClock(testing.io));
+    defer profiler.deinitThread();
+    var previous: usize = 0;
+    var old_timer: usize = 0;
+    for (0..16) |_| {
+        var saved: ?s.Waker = null;
+        defer if (saved) |w| w.deinit();
+        var dropped: ?Thread.Id = null;
+        const d = try AppleDispatcher.initHosted(testing.allocator, testing.io);
+        defer {
+            d.shutdown();
+            d.deinit();
+        }
+        const fg = try exec.ForegroundExecutor.init(d.dispatcher());
+        defer fg.deinit();
+        var local = try fg.spawn(Parked{ .saved = &saved, .dropped = &dropped });
+        defer local.deinit();
+        var timer = try fg.inner.timer(.fromSeconds(60));
+        defer timer.deinit();
+        if (previous != 0) {
+            // Simulate late delivery after the old dispatcher was freed.
+            Host.delivery(.main).call(@ptrFromInt(previous));
+            Host.fire(@ptrFromInt(old_timer));
+            try testing.expect(saved == null and timer.poll(.noop) == .pending);
+        }
+        previous = d.host.?.token;
+        const delay: *Host.Delay = @alignCast(@fieldParentPtr("node", d.host.?.delays.first.?));
+        old_timer = delay.token;
+        var sentinel = try fg.spawn(Where{});
+        defer sentinel.deinit();
+        try pump(&sentinel);
+        try testing.expect((try fg.blockOn(&sentinel)).main);
+        try testing.expect(saved != null and dropped == null);
+        d.shutdown();
+        try testing.expectEqual(Thread.getCurrentId(), dropped.?);
+        try testing.expect(local.poll(.noop) == .cancelled);
+        saved.?.wakeByRef();
+        try testing.expect(d.waitForCallbacks(.zero));
+        try testing.expect(!profiler.journal.foregroundRunnableCounter().hasRunnables());
+    }
+}
+
+test "Apple hosted shutdown joins claimed workers and cancels blocking work" {
+    const d = try AppleDispatcher.initHosted(testing.allocator, testing.io);
+    defer {
+        d.shutdown();
+        d.deinit();
+    }
+    const bg = try exec.BackgroundExecutor.init(d.dispatcher());
+    defer bg.deinit();
+    var gate: BlockingGate = .{};
+    var task = try bg.spawnBlocking(BlockingGate.Work{ .state = &gate });
+    defer task.deinit();
+    try gate.started.waitTimeout(testing.io, event_timeout);
+    var timer = try bg.timer(.fromMilliseconds(1));
+    defer timer.deinit();
+    try testing.expect((try bg.scheduler().blockWithTimeout(null, test_timeout, &timer)) != null);
+    for ([_]s.Priority{ .high, .medium, .low }) |priority_level| {
+        var job = try bg.spawnWithPriority(priority_level, Where{});
+        defer job.deinit();
+        const location_info = try bg.scheduler().blockOn(&job);
+        try testing.expect(!location_info.main);
+    }
+    d.shutdown();
+    try testing.expect(task.poll(.noop) == .cancelled);
+    try testing.expect(!gate.finished.load(.acquire));
+    try testing.expectEqual(1, gate.drops.load(.acquire));
+    try testing.expect(d.waitForCallbacks(.zero));
+}
+
+test "Apple hosted timer completions race with repeated application cancellation" {
+    const Wait = struct {
+        timer: s.Timer,
+        drops: *usize,
+        pub const Output = void;
+        pub fn poll(self: *@This(), w: s.Waker) s.Poll(void) {
+            return self.timer.poll(w);
+        }
+        pub fn deinit(self: *@This()) void {
+            std.debug.assert(loop.isMainThread());
+            self.timer.deinit();
+            self.drops.* += 1;
+        }
+    };
+    try profiler.initThread(testing.allocator, "timer-churn", profiler.systemClock(testing.io));
+    defer profiler.deinitThread();
+    for (0..12) |_| {
+        var drops: usize = 0;
+        const d = try AppleDispatcher.initHosted(testing.allocator, testing.io);
+        defer {
+            d.shutdown();
+            d.deinit();
+        }
+        const fg = try exec.ForegroundExecutor.init(d.dispatcher());
+        defer fg.deinit();
+        const bg = fg.backgroundExecutor();
+        defer bg.deinit();
+        for (0..48) |i| {
+            var timer = try bg.timer(switch (i % 3) {
+                0 => .zero,
+                1 => .fromMilliseconds(1),
+                else => .fromSeconds(60),
+            });
+            var local = fg.spawn(Wait{ .timer = timer, .drops = &drops }) catch |err| {
+                timer.deinit();
+                return err;
+            };
+            local.detach();
+        }
+        var sentinel = try fg.spawn(Where{});
+        defer sentinel.deinit();
+        try pump(&sentinel);
+        // Also race the queue handoff of running cooperative tasks with
+        // cancellation. No main-loop turns are required after this point.
+        for (0..16) |_| {
+            var job = try bg.spawn(s.Yield{ .remaining = 256 });
+            job.detach();
+        }
+        d.shutdown();
+        try testing.expectEqual(48, drops);
+        try testing.expect(d.waitForCallbacks(.zero));
+    }
 }

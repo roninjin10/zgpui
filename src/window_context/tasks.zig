@@ -12,17 +12,19 @@ const common = @import("../element/common.zig");
 pub const PromptReceiver = struct {
     pub const Output = usize;
     task: ?s.Task(usize) = null,
+    reply: ?*@import("../window/prompt/receiver.zig").Reply = null,
     consumed: bool = false,
 
     pub fn poll(self: *PromptReceiver, waker: s.Waker) s.Poll(usize) {
         if (self.consumed) return .{ .failed = error.AlreadyConsumed };
-        const result: s.Poll(usize) = if (self.task) |*task| task.poll(waker) else .cancelled;
+        const result: s.Poll(usize) = if (self.task) |*task| task.poll(waker) else if (self.reply) |reply| reply.poll(waker) else .cancelled;
         if (result != .pending) self.consumed = true;
         return result;
     }
 
     pub fn deinit(self: *PromptReceiver) void {
         if (self.task) |*task| task.deinit();
+        if (self.reply) |reply| reply.dropReceiver();
         self.* = .{ .consumed = true };
     }
 };

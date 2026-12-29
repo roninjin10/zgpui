@@ -2,7 +2,7 @@
 //! crates/gpui_platform_linux/src/linux/x11.rs and x11/*.rs at
 //! 8033604e6b36262fd4548998ff5d0091d824ff37.
 //!
-//! Link Linux applications with -lc -lX11 -lX11-xcb -lxcb -lxcb-dri3
+//! Link Linux and FreeBSD applications with -lc -lX11 -lX11-xcb -lxcb -lxcb-dri3
 //! -lXi -lXcursor -lXext -lXrandr -lxkbcommon -lxkbcommon-x11.
 //! Pass factory(linux_platform, &options) as LinuxPlatform's X11 factory,
 //! or drive X11Client directly on the platform thread. prepare returns
@@ -43,7 +43,7 @@ test {
     _ = @import("x11/keyboard.zig");
     _ = @import("x11/xim_handler.zig");
     _ = @import("x11/display.zig");
-    if (@import("builtin").os.tag == .linux) {
+    if (@import("linux_platform/unix.zig").desktop) {
         std.testing.refAllDecls(X11Client);
         std.testing.refAllDecls(X11Window);
         std.testing.refAllDecls(Clipboard);

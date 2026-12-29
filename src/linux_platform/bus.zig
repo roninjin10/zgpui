@@ -218,7 +218,7 @@ pub const Reader = struct {
 };
 
 test "linux libdbus in-memory nested variants, arrays and UTF-8" {
-    if (@import("builtin").os.tag != .linux or !@import("builtin").link_libc) return error.SkipZigTest;
+    if (!@import("unix.zig").desktop or !@import("builtin").link_libc) return error.SkipZigTest;
     var lib = try Library.init();
     defer lib.deinit();
     const msg = try Message.init(&lib.api, .{ .name = "org.example.Test", .path = "/test", .interface = "org.example.Test" }, "OpenFile");

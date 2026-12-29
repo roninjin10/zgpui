@@ -27,19 +27,30 @@ const Inspector = ?*const Window.E.InspectorElementId;
 pub fn attachNativeView(w: *Window, view: *anyopaque) !NativeView {
     const host = w.host orelse return error.UnsupportedPlatform;
     if (host.closing) return error.WindowClosed;
-    if (w.native_views == null) {
-        w.native_views = try api.NativeViews.init(w.allocator, &w.focus_state, .{
-            .context = w,
-            .attach_native_view = attach,
-            .set_focused_native_view = setFocus,
-        }, .{
-            .context = w,
-            .defer_action = enqueue,
-            .key_input = keyInput,
-            .hit_test = hit,
-        });
-    }
+    if (w.native_views == null) try installNativeViewAdapter(w, .{
+        .context = w,
+        .attach_native_view = attach,
+        .set_focused_native_view = setFocus,
+    });
     return NativeView.init(w.native_views.?, view);
+}
+
+/// Use a custom attachment and focus adapter on a hosted window, for
+/// example to exercise embedded controls without a desktop compositor.
+/// Install once before attaching views. The context must outlive the window.
+/// The host owns event dispatch and presentation through PlatformWindow.draw.
+pub fn installNativeViewAdapter(w: *Window, adapter: api.Backend) !void {
+    const host = w.host orelse return error.UnsupportedPlatform;
+    if (host.closing) return error.WindowClosed;
+    if (w.native_views != null) return error.NativeViewAdapterInUse;
+    if (adapter.present != null or adapter.set_callbacks != null or adapter.attach_native_view == null)
+        return error.InvalidNativeViewAdapter;
+    w.native_views = try api.NativeViews.init(w.allocator, &w.focus_state, adapter, .{
+        .context = w,
+        .defer_action = enqueue,
+        .key_input = keyInput,
+        .hit_test = hit,
+    });
 }
 
 fn window(ptr: ?*anyopaque) *Window {

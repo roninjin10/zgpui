@@ -109,6 +109,11 @@ pub fn LayoutTree(comptime Self: type) type {
         /// diagnostics without a second type parameter.
         pub const Tree = Self;
 
+        /// zgpui: Opt in only for trees requesting Taffy 0.16.1 behavior.
+        pub inline fn uses_taffy_0_16_1(tree: *const Self) bool {
+            return @hasField(Self, "taffy_0_16_1") and tree.taffy_0_16_1;
+        }
+
         /// The error set the algorithms raise when the tree itself does not
         /// narrow it. A tree whose operations are infallible returns
         /// `LayoutError`; a tree with its own failures returns an explicit set

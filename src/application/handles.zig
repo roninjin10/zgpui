@@ -124,6 +124,9 @@ pub fn WindowHandle(comptime V: type) type {
 /// Weak context suitable for main-thread tasks. A close, a type mismatch,
 /// and application shutdown remain distinguishable to the caller.
 pub const AsyncWindowContext = struct {
+    pub const prompt = @import("../window/prompt.zig").asyncPrompt;
+    pub const promptLabels = @import("../window/prompt.zig").asyncPromptLabels;
+
     app_handle: app.AsyncApp,
     window: AnyWindowHandle,
 

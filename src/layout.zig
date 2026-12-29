@@ -152,7 +152,7 @@ pub fn LayoutEngine(comptime Context: type) type {
         /// Zafi's own rounding stays off. GPUI snaps absolute edges after
         /// the entire subtree has been positioned in device pixels.
         pub fn init(allocator: Allocator) Self {
-            return .{ .allocator = allocator, .tree = z.Tree.init_with_config(allocator, .{ .use_rounding = false }) };
+            return .{ .allocator = allocator, .tree = z.Tree.init_with_config(allocator, .{ .use_rounding = false, .taffy_0_16_1 = true }) };
         }
 
         pub fn deinit(self: *Self) void {

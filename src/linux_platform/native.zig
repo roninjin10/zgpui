@@ -10,7 +10,7 @@ pub fn Library(comptime Api: type, comptime soname: [:0]const u8, comptime prefi
         const Self = @This();
 
         pub fn init() !Self {
-            if (builtin.os.tag == .linux and (!builtin.link_libc or builtin.link_mode == .static)) return error.DynamicLibcRequired;
+            if (@import("unix.zig").desktop and (!builtin.link_libc or builtin.link_mode == .static)) return error.DynamicLibcRequired;
             var handle = try std.DynLib.openZ(soname);
             errdefer handle.close();
             var api: Api = undefined;

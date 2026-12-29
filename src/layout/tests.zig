@@ -826,3 +826,152 @@ test "fluent styles drive real grid tracks while paint-only edits preserve layou
     try t.expectEqual(bounds(0, 0, 116, 80), try engine.layoutBounds(left, 1));
     try t.expectEqual(bounds(124, 0, 116, 80), try engine.layoutBounds(right, 1));
 }
+
+// Reduced from tools/layout's comparison with GPUI at 8033604 (Taffy 0.16.1).
+test "an auto flex root leaves percentages unresolved during intrinsic sizing" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const item = try engine.requestLayout(1, .{
+        .size = .init(.from(px(80)), .auto),
+        .flex_basis = .from(g.relative(0.75)),
+    }, rem, 1, &.{});
+    const root = try engine.requestLayout(0, .{ .display = .flex }, rem, 1, &.{item});
+    try engine.computeLayout(root, available(173.5, 131.25), 1, {});
+    try t.expectEqual(px(0), (try engine.layoutBounds(root, 1)).size.width);
+
+    engine.clear();
+    const padded = try engine.requestLayout(1, .{
+        .flex_basis = .from(px(60)),
+        .padding = .{ .left = g.relative(0.1) },
+    }, rem, 1, &.{});
+    const row = try engine.requestLayout(0, .{ .display = .flex }, rem, 1, &.{padded});
+    try engine.computeLayout(row, available(173.5, 131.25), 1, {});
+    try t.expectEqual(px(60), (try engine.layoutBounds(row, 1)).size.width);
+    try t.expectEqual(px(0), (try engine.snappedPadding(padded, 1)).left);
+}
+
+test "auto grid tracks use intrinsic sizes before clamping the container" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const item = try engine.requestLayout(1, fixed(75, 0), rem, 1, &.{});
+    const grid = try engine.requestLayout(0, .{ .display = .grid, .grid_cols = .{ .repeat = 4 } }, rem, 1, &.{item});
+    try engine.computeLayout(grid, available(100, 100), 1, {});
+    try t.expectEqual(px(300), (try engine.layoutBounds(grid, 1)).size.width);
+
+    engine.clear();
+    const empty = try engine.requestLayout(1, .{}, rem, 1, &.{});
+    const clamped = try engine.requestLayout(0, .{
+        .display = .grid,
+        .min_size = .init(.from(px(20)), .auto),
+        .grid_cols = .{ .repeat = 2 },
+    }, rem, 1, &.{empty});
+    try engine.computeLayout(clamped, l.AvailableSpace.minSize(), 1, {});
+    try t.expectEqual(px(20), (try engine.layoutBounds(clamped, 1)).size.width);
+    try t.expectEqual(px(0), (try engine.layoutBounds(empty, 1)).size.width);
+}
+
+test "baseline grid items include absolute margins with indefinite width" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const first = try engine.requestLayout(1, .{ .margin = .{ .top = .from(px(5)) } }, rem, 1, &.{});
+    const second = try engine.requestLayout(2, .{}, rem, 1, &.{});
+    const grid = try engine.requestLayout(0, .{
+        .display = .grid,
+        .grid_cols = .{ .repeat = 2, .min_size = .min_content },
+        .align_items = .baseline,
+    }, rem, 1, &.{ first, second });
+    try engine.computeLayout(grid, l.AvailableSpace.minSize(), 1, {});
+    try t.expectEqual(px(5), (try engine.layoutBounds(first, 1)).origin.y);
+    try t.expectEqual(px(5), (try engine.layoutBounds(second, 1)).origin.y);
+}
+
+test "column automatic minimums use min-content height and accept negative auto margins" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const first = try engine.requestLayout(2, fixed(0, 16), rem, 1, &.{});
+    const second = try engine.requestLayout(3, fixed(0, 10), rem, 1, &.{});
+    const wrapped = try engine.requestLayout(1, .{
+        .display = .flex,
+        .flex_direction = .column_reverse,
+        .flex_wrap = .wrap,
+    }, rem, 1, &.{ first, second });
+    const column = try engine.requestLayout(0, .{
+        .display = .flex,
+        .flex_direction = .column,
+        .size = .init(.auto, .ZERO),
+    }, rem, 1, &.{wrapped});
+    try engine.computeLayout(column, available(173.5, 131.25), 1, {});
+    try t.expectEqual(px(16), (try engine.layoutBounds(wrapped, 1)).size.height);
+    try t.expectEqual(px(6), (try engine.layoutBounds(second, 1)).origin.y);
+
+    engine.clear();
+    const child = try engine.requestLayout(1, .{
+        .min_size = .init(.from(px(19)), .auto),
+        .margin = .{ .left = .auto },
+    }, rem, 1, &.{});
+    const narrow = try engine.requestLayout(0, .{
+        .display = .flex,
+        .flex_direction = .column,
+        .size = .init(.from(px(16)), .auto),
+    }, rem, 1, &.{child});
+    try engine.computeLayout(narrow, max_space, 1, {});
+    try t.expectEqual(px(-3), (try engine.layoutBounds(child, 1)).origin.x);
+}
+
+test "a height change invalidates absolute percentage constraints even with unchanged parent width" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    // The retained Taffy 0.16.1 tree stays at 15 on frame two. Fresh Rust
+    // layout and both retained and fresh Zig layouts produce 16.
+    for ([_]f32{ 20, 21.25 }, [_]f32{ 15, 16 }) |em, expected| {
+        const unit = px(em);
+        const inner = try engine.requestLayout(4, .{ .size = .init(.auto, .from(px(47.25))) }, unit, 1, &.{});
+        const sibling = try engine.requestLayout(3, .{ .size = .init(.auto, .from(g.rems(1))) }, unit, 1, &.{});
+        const absolute = try engine.requestLayout(2, .{
+            .display = .flex,
+            .position = .absolute,
+            .inset = .{ .top = .from(g.relative(1)), .left = .auto, .bottom = .auto, .right = .auto },
+            .max_size = .init(.auto, .from(g.relative(0.75))),
+        }, unit, 1, &.{inner});
+        const parent = try engine.requestLayout(1, .{}, unit, 1, &.{ absolute, sibling });
+        const root = try engine.requestLayout(0, .{}, unit, 1, &.{parent});
+        try engine.computeLayout(root, available(173.5, 131.25), 1, {});
+        try t.expectEqual(px(expected), (try engine.layoutBounds(absolute, 1)).size.height);
+        engine.clear();
+    }
+}
+
+test "fractional flex gaps are summed after item widths at a snapping tie" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const grow = try engine.requestLayout(2, .{ .flex_grow = 0.5 }, rem, 1, &.{});
+    const item = try engine.requestLayout(3, .{ .size = .init(.from(px(74)), .auto) }, rem, 1, &.{});
+    var last_style = Style{ .padding = .all(.from(px(11))) };
+    last_style.padding.left = .from(px(4));
+    const last = try engine.requestLayout(4, last_style, rem, 1, &.{});
+    const row = try engine.requestLayout(1, .{
+        .display = .flex,
+        .justify_content = .end,
+        .gap = .init(g.relative(0.025), .ZERO),
+    }, rem, 1, &.{ grow, item, last });
+    const root = try engine.requestLayout(0, .{}, rem, 1, &.{row});
+    try engine.computeLayout(root, available(219.5, 194.25), 1, {});
+    try t.expectEqual(bounds(204, 0, 15, 22), try engine.layoutBounds(last, 1));
+}
+
+test "an auto absolute box measures both dimensions before applying its aspect ratio" {
+    const ContentMeasure = struct {
+        fn content(_: l.KnownDimensions, _: l.Constraints, _: void) Size {
+            return size(0, 118);
+        }
+    };
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const child = try engine.requestMeasuredLayout(1, .{
+        .position = .absolute,
+        .aspect_ratio = 2,
+    }, rem, 1, ContentMeasure.content);
+    const root = try engine.requestLayout(0, .{ .size = .init(.ZERO, .auto) }, rem, 1, &.{child});
+    try engine.computeLayout(root, available(173.5, 131.25), 1, {});
+    try t.expectEqual(size(0, 118), (try engine.layoutBounds(child, 1)).size);
+}

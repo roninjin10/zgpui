@@ -258,12 +258,12 @@ fn expectKey(mapping: Mapping, name: [*:0]const u8, mask: u32, expected: []const
     try std.testing.expectEqualStrings(expected, stroke.key_char orelse return error.MissingCharacter);
 }
 test "Linux XKB isolated system keymaps preserve groups, caps and level-three latches" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     // Disable both default paths and environment defaults. Only system
     // xkeyboard-config fixtures are consulted, even with a user XKB tree.
     const ctx = xkb_context_new(3) orelse return error.ContextFailed;
     defer xkb_context_unref(ctx);
-    if (xkb_context_include_path_append(ctx, "/usr/share/X11/xkb") == 0) return error.SystemKeymapsRequired;
+    if (xkb_context_include_path_append(ctx, if (@import("builtin").os.tag == .freebsd) "/usr/local/share/X11/xkb" else "/usr/share/X11/xkb") == 0) return error.SystemKeymapsRequired;
     const us = try testMapping(ctx, .{ .layout = "us" });
     defer us.deinit();
     try expectKey(us, "AE09", 1, "(");

@@ -2,7 +2,8 @@
 //! crates/gpui_platform_linux/src/linux/{x11,wayland}/window.rs.
 const std = @import("std");
 const builtin = @import("builtin");
-const linux = std.os.linux;
+const unix = @import("../linux_platform/unix.zig");
+const sys = unix.system;
 const ax = @import("../a11y.zig");
 const service = @import("service.zig");
 const transport = @import("transport.zig");
@@ -95,14 +96,12 @@ pub const Factory = struct {
     /// Create the application adapter. Missing dynamic library symbols
     /// fail immediately. An offline session bus is retried on the worker.
     pub fn init(allocator: Allocator, io: std.Io, options: service.Options) !*Factory {
-        if (builtin.os.tag != .linux) return error.UnsupportedPlatform;
+        if (!unix.desktop) return error.UnsupportedPlatform;
         if (!builtin.link_libc or builtin.link_mode == .static) return error.DynamicLibcRequired;
         try transport.checkLibrary();
         const self = try initSynthetic(allocator, io, options, null);
         errdefer self.deinit();
-        const fd = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-        if (linux.errno(fd) != .SUCCESS) return error.EventFdUnavailable;
-        self.wake_fd = @intCast(fd);
+        self.wake_fd = try unix.wakeCounter();
         self.thread = try std.Thread.spawn(.{}, transport.run, .{self});
         return self;
     }
@@ -119,7 +118,7 @@ pub const Factory = struct {
         self.stop.store(true, .release);
         self.notify();
         if (self.thread) |thread| thread.join();
-        if (builtin.os.tag == .linux and self.wake_fd >= 0) _ = linux.close(self.wake_fd);
+        if (unix.desktop and self.wake_fd >= 0) _ = sys.close(self.wake_fd);
         self.drain();
         std.debug.assert(self.service.first == null);
         self.allocator.destroy(self);
@@ -131,9 +130,9 @@ pub const Factory = struct {
         return &self.service;
     }
     fn notify(self: *Factory) void {
-        if (builtin.os.tag != .linux or self.wake_fd < 0) return;
+        if (!unix.desktop or self.wake_fd < 0) return;
         const value: u64 = 1;
-        while (linux.errno(linux.write(self.wake_fd, std.mem.asBytes(&value), 8)) == .INTR) {}
+        while (sys.errno(sys.write(self.wake_fd, std.mem.asBytes(&value), 8)) == .INTR) {}
     }
     fn enqueue(self: *Factory, cmd: *Command) void {
         self.mutex.lockUncancelable(self.io);

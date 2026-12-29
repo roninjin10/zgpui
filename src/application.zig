@@ -253,7 +253,7 @@ pub const Runtime = struct {
         if (options.image_decoder) |decoder| {
             services.decoder = decoder.clone();
         } else if (comptime @import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios) {
-            services.decoder = try @import("apple_image.zig").initImageDecoder(a);
+            services.decoder = try @import("apple_image.zig").deferredImageDecoder(a, cx.io);
         } else {
             services.decoder = try @import("image_codec.zig").initImageDecoder(a);
         }

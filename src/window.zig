@@ -47,6 +47,7 @@ const profiler = @import("profiler.zig");
 const profile = @import("window/profiler.zig");
 pub const DebugFrameOverlayMode = overlay.DebugFrameOverlayMode;
 
+pub const prompts = @import("window/prompt.zig");
 pub const paint = @import("window/paint.zig");
 pub const PaintQuad = paint.PaintQuad;
 pub const Painter = paint.Painter;
@@ -75,6 +76,10 @@ pub const MeasureContext = struct { window: *Window, app: *App };
 /// An in-process surface uses the same frame, layout, dispatch and painting
 /// paths as a platform window. Reading the returned scene borrows the window.
 pub const Window = struct {
+    pub const prompt = prompts.prompt;
+    pub const promptLabels = prompts.promptLabels;
+    pub const hasActivePrompt = prompts.hasActivePrompt;
+    pub const cancelPrompt = prompts.cancelPrompt;
     const observers = @import("window/observers.zig");
     pub const observeWindowVisibility = observers.observeWindowVisibility;
     pub const observeWindowAppearance = observers.observeWindowAppearance;
@@ -203,6 +208,7 @@ pub const Window = struct {
     pub const DrawPhase = enum { idle, layout, prepaint, paint, publishing };
     pub const Hitbox = input.Hitbox;
     pub const HitboxBehavior = input.HitboxBehavior;
+    pub const installNativeViewAdapter = hosted_views.installNativeViewAdapter;
     pub const attachNativeView = hosted_views.attachNativeView;
     pub const hitTestNativeView = hosted_views.hitTestNativeView;
     pub const focusNativeView = hosted_views.focusNativeView;
@@ -212,6 +218,7 @@ pub const Window = struct {
     app: *App,
     host: ?*@import("application/host.zig").Host = null,
     host_delivered_callbacks: bool = false,
+    active_prompt: ?prompts.RenderablePromptHandle = null,
     client_inset: ?P = null,
     state: ui.State,
     root_view: EntityId,
@@ -334,6 +341,11 @@ pub const Window = struct {
     pub fn destroy(self: *Window) void {
         std.debug.assert(self.phase == .idle);
         const a = self.allocator;
+        if (self.active_prompt) |active| {
+            self.active_prompt = null;
+            var owned = active;
+            owned.deinit();
+        }
         self.app.window_dependencies.detach(a, &self.invalidator);
         image_caches.unregisterWindow(self);
         for (self.next_frame.items) |job| job.deinit(a);
@@ -1046,7 +1058,11 @@ pub const Window = struct {
         var panel: ?AnyElement = if (inspection.enabled) try self.inspector.prepaintInspector(self, cx) else null;
         defer if (panel) |*item| item.deinit();
         try frame.prepaintDeferredDraws(0, self, cx);
-        self.pointer.prepaintOverlay();
+        const overlay_start = frame.active_deferred_draws.items.len;
+        var prompt_overlay = try prompts.prepaint(self, cx);
+        defer if (prompt_overlay) |*element| element.deinit();
+        if (prompt_overlay == null) self.pointer.prepaintOverlay();
+        try frame.prepaintDeferredDraws(overlay_start, self, cx);
         try self.pointer.finishPrepaint();
         try frame.preparePaint();
         self.sprite_options.scale_factor = self.scaleFactor();
@@ -1056,8 +1072,9 @@ pub const Window = struct {
         self.phase = .paint;
         try root.paint(self, cx);
         if (inspection.enabled) try self.inspector.paintInspector(&panel, self, cx);
-        try frame.paintDeferredDraws(0, frame.active_deferred_draws.items.len, self, cx);
-        self.pointer.paintOverlay();
+        try frame.paintDeferredDraws(0, overlay_start, self, cx);
+        if (prompt_overlay) |*element| try element.paint(self, cx) else self.pointer.paintOverlay();
+        try frame.paintDeferredDraws(overlay_start, frame.active_deferred_draws.items.len, self, cx);
         if (inspection.enabled) try self.inspector.paintInspectorHitbox(self, cx);
         if (profiler.enabled) timing.finishPhases(self);
         try self.interactions.checkCallbacks();
@@ -1097,6 +1114,7 @@ pub const Window = struct {
 
 test {
     _ = paint;
+    _ = prompts;
     _ = inspection;
     _ = overlay;
     _ = @import("window/tests.zig");

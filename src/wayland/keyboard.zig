@@ -1,7 +1,7 @@
 //! Zig rewrite under Apache-2.0 of crates/gpui_platform_linux/src/linux/wayland/client.rs
 //! and the XKB key translation shared with linux/platform.rs.
 const std = @import("std");
-const sys = std.os.linux;
+const sys = @import("../linux_platform/unix.zig").system;
 const k = @import("../keystroke.zig");
 const w = @import("protocol.zig");
 const n = @import("native.zig");
@@ -116,7 +116,7 @@ const Key = struct {
 fn readKeymap(a: Allocator, fd: i32, size: usize) ![]u8 {
     if (size == 0 or size > std.math.maxInt(i32)) return error.InvalidKeymapSize;
     const length = sys.lseek(fd, 0, 2);
-    if (length > std.math.maxInt(i64) or size > length) return error.InvalidKeymapSize;
+    if (sys.errno(length) != .SUCCESS or length < 0 or size > length) return error.InvalidKeymapSize;
     const result = try a.alloc(u8, size);
     errdefer a.free(result);
     var i: usize = 0;
@@ -127,7 +127,7 @@ fn readKeymap(a: Allocator, fd: i32, size: usize) ![]u8 {
             .SUCCESS => if (count == 0) return error.ShortKeymap,
             else => return error.ReadFailed,
         }
-        i += count;
+        i += @intCast(count);
     }
     return result;
 }
@@ -354,13 +354,13 @@ test "Wayland keyboard separates Latin shortcuts, compose text and control codes
 }
 
 test "Wayland Linux keymap descriptor validation and first NUL terminator" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const raw = sys.memfd_create("test-keymap", sys.MFD.CLOEXEC);
     if (sys.errno(raw) != .SUCCESS) return error.MemfdFailed;
     const fd: i32 = @intCast(raw);
     defer n.close(fd);
     const sample = "xkb_keymap {}\x00padding";
-    try std.testing.expectEqual(sample.len, sys.write(fd, sample, sample.len));
+    try std.testing.expect(sys.write(fd, sample, sample.len) == sample.len);
     const a = std.testing.allocator;
     try std.testing.expectError(error.InvalidKeymapSize, readKeymap(a, fd, 0));
     try std.testing.expectError(error.InvalidKeymapSize, readKeymap(a, fd, sample.len + 1));
@@ -400,7 +400,7 @@ test "Wayland repeat deadlines, focus loss and reentrant key release" {
 }
 
 test "Wayland Linux XKB applies modifiers before first key and recovers after unusable keymaps" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const Keymap = struct {
         const sample =
             \\xkb_keymap {

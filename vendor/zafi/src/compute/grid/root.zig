@@ -330,6 +330,7 @@ fn row_has_items(context: ?*const anyopaque, index: usize) bool {
 /// Grid layout algorithm entry point.
 pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId, inputs: layout.LayoutInput) !layout.LayoutOutput {
     const TreeApi = LayoutTree(Tree);
+    const pinned = TreeApi.uses_taffy_0_16_1(tree_ref);
     const previous_calc = calc_scope.bind(Tree, tree_ref);
     defer calc_scope.restore(previous_calc);
     const node_style = TreeApi.get_style(tree_ref, node_id);
@@ -411,8 +412,12 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
     const inner_min_size = maybe_sub_size(min_size, content_box_inset.sum_axes());
     const inner_max_size = maybe_sub_size(max_size, content_box_inset.sum_axes());
     var inner_node_size = geometry.Size(?f32){
-        .width = if (outer_node_size.width) |width| width - content_box_inset.left - content_box_inset.right else null,
-        .height = if (outer_node_size.height) |height| height - content_box_inset.top - content_box_inset.bottom else null,
+        .width = if (outer_node_size.width) |width|
+            (if (pinned) width - content_box_inset.horizontal_axis_sum() else width - content_box_inset.left - content_box_inset.right)
+        else null,
+        .height = if (outer_node_size.height) |height|
+            (if (pinned) height - content_box_inset.vertical_axis_sum() else height - content_box_inset.top - content_box_inset.bottom)
+        else null,
     };
 
     // Short-circuit layout if the container's size is fully determined and the run
@@ -731,7 +736,7 @@ pub fn compute_grid_layout(comptime Tree: type, tree_ref: *Tree, node_id: NodeId
     // An indefinite-width container whose min/max width clamped it away from
     // the width of its tracks is laid out at that clamped width: re-size the
     // columns against it as definite available space (Taffy #884).
-    const width_clamped = parent_width_indefinite and
+    const width_clamped = !pinned and parent_width_indefinite and
         container_content_box.width != initial_column_sum;
     rerun_column_sizing = parent_width_indefinite and (has_percentage_column or width_clamped);
 

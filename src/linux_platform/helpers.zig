@@ -73,6 +73,7 @@ fn readId(io: std.Io, dev: u64, key: []const u8) ?u32 {
     return parseId(std.Io.Dir.cwd().readFile(io, file, &buffer) catch return null);
 }
 pub fn compositorGpuHintFromDevT(io: std.Io, dev: u64) ?CompositorGpuHint {
+    if (@import("builtin").os.tag == .freebsd) return @import("drm.zig").hint(.{ .id = dev });
     return .{ .vendor_id = readId(io, dev, "vendor") orelse return null, .device_id = readId(io, dev, "device") orelse return null };
 }
 

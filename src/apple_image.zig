@@ -44,6 +44,52 @@ pub fn initImageDecoder(allocator: Allocator) !assets.ImageDecoder {
     return assets.ImageDecoder.initOwned(allocator, decoder);
 }
 
+/// Application startup should not have to contact Launch Services for the
+/// UTI database. Defer the ImageIO snapshot until a caller actually asks
+/// for a format or decodes an image. The first failed attempt is retryable.
+pub fn deferredImageDecoder(allocator: Allocator, io: std.Io) !assets.ImageDecoder {
+    const state = try allocator.create(DeferredDecoder.State);
+    errdefer allocator.destroy(state);
+    state.* = .{ .allocator = allocator, .io = io };
+    return assets.ImageDecoder.initOwned(allocator, DeferredDecoder{ .state = state });
+}
+
+const DeferredDecoder = struct {
+    state: *State,
+
+    const State = struct {
+        allocator: Allocator,
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        reader: ?AppleImageDecoder = null,
+    };
+
+    fn get(self: *const DeferredDecoder) !*const AppleImageDecoder {
+        const state = self.state;
+        state.mutex.lockUncancelable(state.io);
+        defer state.mutex.unlock(state.io);
+        if (state.reader == null) state.reader = try AppleImageDecoder.init(state.allocator);
+        return &state.reader.?;
+    }
+
+    pub fn formats(self: *const DeferredDecoder) []const ImageFormat {
+        return (self.get() catch return &.{}).formats();
+    }
+
+    pub fn extensions(self: *const DeferredDecoder) []const []const u8 {
+        return (self.get() catch return &.{}).extensions();
+    }
+
+    pub fn decode(self: *const DeferredDecoder, bytes: []const u8, declared: ?*const ImageFormat, limits: Limits) !?assets.RenderImage {
+        return (try self.get()).decode(bytes, declared, limits);
+    }
+
+    pub fn deinit(self: *DeferredDecoder) void {
+        if (self.state.reader) |*reader| reader.deinit();
+        self.state.allocator.destroy(self.state);
+    }
+};
+
 /// Immutable, concurrently readable snapshot of the system's raster readers.
 pub const AppleImageDecoder = struct {
     catalog: types.Catalog,
@@ -1023,7 +1069,26 @@ test "Apple animation metadata rejects truncation and does not modify the source
     }
 }
 
+test "Apple deferred decoder leaves Launch Services untouched until first use" {
+    const Probe = struct {
+        fn startup(a: Allocator) !void {
+            var owner = try deferredImageDecoder(a, testing.io);
+            var another = owner.clone();
+            defer another.deinit();
+            owner.deinit();
+            const shared: *const DeferredDecoder = @ptrCast(@alignCast(another.context.ptr));
+            try testing.expect(shared.state.reader == null);
+        }
+    };
+    try testing.checkAllAllocationFailures(test_allocator, Probe.startup, .{});
+}
+
 test "Apple concurrent decoder clones and process-lifetime suffixes" {
+    try exerciseConcurrentClones(false);
+    try exerciseConcurrentClones(true);
+}
+
+fn exerciseConcurrentClones(deferred: bool) !void {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const Worker = struct {
         fn run(handle: assets.ImageDecoder, passed: *bool) void {
@@ -1039,7 +1104,7 @@ test "Apple concurrent decoder clones and process-lifetime suffixes" {
     };
     var passed: [4]bool = @splat(false);
     const extensions = blk: {
-        var decoder = try initImageDecoder(test_allocator);
+        var decoder = if (deferred) try deferredImageDecoder(test_allocator, testing.io) else try initImageDecoder(test_allocator);
         defer decoder.deinit();
         var workers: [passed.len]std.Thread = undefined;
         var started: usize = 0;

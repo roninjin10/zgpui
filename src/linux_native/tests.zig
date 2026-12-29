@@ -25,7 +25,7 @@ const Session = struct {
     library: []const u8,
 
     fn isolated() !Session {
-        if (builtin.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+        if (!@import("../linux_platform/unix.zig").desktop or !builtin.link_libc) return error.SkipZigTest;
         const root = env("ZGPUI_NATIVE_SANDBOX") catch return error.SkipZigTest;
         const runtime = try env("XDG_RUNTIME_DIR");
         const display = try env("DISPLAY");
@@ -249,7 +249,7 @@ fn exercise(desktop: *native.Desktop, platform: p.Platform, backend: linux.Backe
     var denied = platform.requestWindowing(.headless);
     defer denied.deinit();
     try t.expectError(error.WindowsOpen, denied.poll(.noop).ready);
-    std.debug.print("Linux {s} {s} on {s}, {d} frames, two windows, text and BGRA readback verified.\n", .{ platform.compositorName(), specs.driver_name, specs.device_name, capture.ticks });
+    std.debug.print("{s} {s} {s} on {s}, {d} frames, two windows, text and BGRA readback verified.\n", .{ if (builtin.os.tag == .freebsd) "FreeBSD" else "Linux", platform.compositorName(), specs.driver_name, specs.device_name, capture.ticks });
 }
 
 // Capture a native handle, release its platform and then render offscreen.
@@ -277,7 +277,7 @@ fn windowOutlivesPlatform(session: Session, backend: linux.Backend) !void {
 }
 
 test "linux native isolated Xvfb and Weston share renderer per display and switch through headless" {
-    if (builtin.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (!@import("../linux_platform/unix.zig").desktop or !builtin.link_libc) return error.SkipZigTest;
     const session = try Session.isolated();
     const desktop = try native.Desktop.create(a, t.io, .all(), session.options());
     var owner = desktop.intoPlatform() catch |err| {

@@ -580,7 +580,8 @@ pub fn layout_oof_box(comptime Tree: type, tree_ref: *Tree,
     }
 
     var measured_size: Size(f32) = .{ .width = 0, .height = 0 };
-    if (known_dimensions.width == null and known_dimensions.height == null) {
+    // zgpui: Taffy 0.16.1 measures both axes in a single content-size pass.
+    if (!TreeApi.uses_taffy_0_16_1(tree_ref) and known_dimensions.width == null and known_dimensions.height == null) {
         // Resolve the fit-content width first, then measure the height at that
         // width: content that wraps (e.g. a column flex container's items) must
         // not keep the height it had at a provisional width (Taffy #1299 case 4).

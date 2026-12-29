@@ -24,6 +24,27 @@ The [keymap example](examples/keymap.zig) checks that a two-stroke shortcut stay
 
 The [entities example](examples/entities.zig) updates a counter twice inside one transaction. Its observer runs after both writes and prints `count=2 notifications=1`.
 
+## Example gallery
+
+List all 47 examples from the pinned GPUI release, then launch one in a native window.
+Each example also has a build step named after its Cargo target.
+
+```sh
+zig build gallery -- --list
+zig build gallery -- view_example
+zig build drag_drop -- --headless
+zig build examples-test install-gallery -j2
+python3 tools/examples.py
+```
+
+The [example check](tools/examples.py) matches the installed gallery to the pinned
+inventory and runs each entry in its own process with virtual windows. The headless
+path uses local fixtures for native controls and external services. For example,
+`native_view` uses a virtual attachment for keyboard and occlusion tests. Its
+interactive version embeds WebKit on macOS. The `layer_shell` desktop path needs a
+Wayland compositor that implements the layer shell protocol. See the
+[media credits](examples/media/README.md) for the embedded assets.
+
 ## Render a view
 
 The [Hello World example](examples/hello_world.zig) uses an entity that returns a styled column containing text and six blocks. Run `zig build hello_world` to draw it offscreen and check the scene. On a Mac with a Metal device, run `zig build hello_world -- hello.png` to write a 1000 × 1000 PNG using Core Text, Metal and ImageIO. The portable test path uses the no-op text backend on non-Apple hosts, so it checks layout and geometry only.
@@ -40,7 +61,7 @@ Nested entity updates share one queue. Notifications coalesce until dispatch, wh
 
 ## Hosted windows and assets
 
-On macOS, Windows or Linux, run `zig build hello_world -- --window` to open a centered native window using Metal, Direct3D 11 or WebGPU. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
+On macOS, Windows, Linux or FreeBSD, run `zig build hello_world -- --window` to open a centered native window using Metal, Direct3D 11 or WebGPU. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
 
 ```zig
 var app = try gpui.gpui_platform.application(allocator, io);
@@ -58,13 +79,13 @@ Use `Application.initWithOptions` to provide an asset source, file system, image
 
 A stable ID lets `img(Window, allocator, source)` retain animation timing and show a delayed placeholder. For an embedded icon use `(try svg(Window, allocator)).path("icon.svg")`. Direct SVG byte input never opens external files. Path-backed SVG may ask the supplied file system for referenced paths, including absolute paths and parent directories. Use a restricted file provider for untrusted documents. See [the pinned SVG dependencies](vendor/svg/README.md) for licenses and rendering constraints.
 
-Linux text uses Fontconfig, FreeType, HarfBuzz and FriBidi. The Linux test suite also uses DejaVu fonts. Windows text uses DirectWrite. The Windows renderer uses Direct3D 11 and compiles HLSL through D3DCompiler 47 unless the caller supplies a shader archive.
+Linux and FreeBSD text use Fontconfig, FreeType, HarfBuzz and FriBidi. The Linux test suite also uses DejaVu fonts. Windows text uses DirectWrite. The Windows renderer uses Direct3D 11 and compiles HLSL through D3DCompiler 47 unless the caller supplies a shader archive.
 
 On iOS, the [platform module](src/ios.zig) expects a single UIKit scene with `GPUIIosSceneDelegate`. The factory always uses UIKit on iOS, including when called through the headless entry point. Device execution still needs verification.
 
 The [WebGPU backend](src/wgpu/README.md) supports offscreen readback, native surfaces and browser canvases. Native use needs the matching wgpu-native shared library. The linked guide includes checksums, ownership rules and optional GPU tests.
 
-On Linux, install the [X11 and Wayland development packages](src/linux_native/README.md#build-requirements) before building. For a visible window install the matching WebGPU runtime. The native factory selects a display using the process environment. To run without a compositor pass `--headless`. The [isolated desktop test](src/linux_native/README.md#isolated-linux-ci) uses Xvfb and Weston.
+On [FreeBSD](src/linux_native/README.md#freebsd) or Linux, install the [X11 and Wayland development packages](src/linux_native/README.md#build-requirements) before building. For a visible window install the matching WebGPU runtime. The native factory selects a display using the process environment. To run without a compositor pass `--headless`. The [isolated desktop test](src/linux_native/README.md#isolated-linux-ci) uses Xvfb and Weston.
 
 Run `zig build web` to create the [browser example](web/README.md). Run `zig build web-test` with Chrome available to exercise both browser renderers. The web build uses single-threaded WebAssembly. Contextual text shaping requires a supplied text backend. The WebGL2 backend approximates some shadows, borders and glyph coverage.
 
@@ -83,6 +104,15 @@ Run `zig version` if a compiler or build API error occurs. Use the pinned versio
 ## Styling
 
 To check or regenerate the fluent API, run `zig run tools/style/generate.zig -- check` or `zig run tools/style/generate.zig -- update`. The generated methods are ordinary Zig declarations. An element implementing `style(self: *@This()) *StyleRefinement` can use `gpui.styled(element).flex().px4().textSm().finish()`. Keep borrowed font names and shadow slices alive while the style is in use.
+
+## Visual comparisons
+
+The [visual catalog](src/visual_tests/README.md) draws 27 scenes at several scale
+factors and across different input states. It produces 148 PNGs with a manifest.
+Run `zig build visual-test` for invariants and use `compare_scenes` to compare
+independent Rust and Zig captures. A passing invariant run checks repeatability,
+translation, cached frames and atlas pressure. Assess pixel parity with a reference
+render on the same platform.
 
 ## Parity target
 

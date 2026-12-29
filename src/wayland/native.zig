@@ -1,7 +1,7 @@
 //! Zig rewrite under Apache-2.0 of the socket and shared-memory paths in
 //! crates/gpui_platform_linux/src/linux/wayland/{client,toplevel_icon}.rs.
 const std = @import("std");
-const posix = std.os.linux;
+const posix = @import("../linux_platform/unix.zig").system;
 const p = @import("../platform.zig");
 const Allocator = std.mem.Allocator;
 const w = @import("protocol.zig");
@@ -34,13 +34,15 @@ pub fn connect(a: Allocator, env: Environment) !i32 {
     if (posix.errno(result) != .SUCCESS) return error.SocketFailed;
     const fd: i32 = @intCast(result);
     errdefer close(fd);
-    if (posix.errno(posix.connect(fd, &address, @intCast(@offsetOf(posix.sockaddr.un, "path") + path.len + 1))) != .SUCCESS) return error.ConnectFailed;
+    const length = @offsetOf(posix.sockaddr.un, "path") + path.len + 1;
+    if (@hasField(posix.sockaddr.un, "len")) address.len = @intCast(length);
+    if (posix.errno(posix.connect(fd, @ptrCast(&address), @intCast(length))) != .SUCCESS) return error.ConnectFailed;
     return fd;
 }
 pub fn nonblocking(fd: i32) !void {
-    const flags = posix.fcntl(fd, posix.F.GETFL, 0);
+    const flags = posix.fcntl(fd, posix.F.GETFL, @as(c_int, 0));
     const extra: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-    if (posix.errno(flags) != .SUCCESS or posix.errno(posix.fcntl(fd, posix.F.SETFL, flags | extra)) != .SUCCESS) return error.FcntlFailed;
+    if (posix.errno(flags) != .SUCCESS or posix.errno(posix.fcntl(fd, posix.F.SETFL, flags | @as(@TypeOf(flags), @intCast(extra)))) != .SUCCESS) return error.FcntlFailed;
 }
 pub fn createBuffer(shm: w.Obj, width: i32, height: i32, pixels: []const u8) !w.Obj {
     if (width <= 0 or height <= 0 or pixels.len > std.math.maxInt(i32) or @as(i64, width) * height != pixels.len / 4 or pixels.len % 4 != 0) return error.InvalidBuffer;
@@ -56,7 +58,7 @@ pub fn createBuffer(shm: w.Obj, width: i32, height: i32, pixels: []const u8) !w.
             .SUCCESS => if (n == 0) return error.ShortWrite,
             else => return error.WriteFailed,
         }
-        bytes = bytes[n..];
+        bytes = bytes[@intCast(n)..];
     }
     const pool = try w.create(shm, 0, &w.wl_shm_pool_interface, &.{ .{ .h = fd }, .{ .i = @intCast(pixels.len) } });
     defer w.release(pool, 1);

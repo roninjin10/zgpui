@@ -20,7 +20,7 @@ pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platf
             errdefer backend.deinit();
             return try p.Platform.initPinned(a, backend);
         },
-        .linux => return @import("linux_native.zig").currentPlatform(a, io, without_display),
+        .linux, .freebsd => return @import("linux_native.zig").currentPlatform(a, io, without_display),
         .windows => {
             const W = @import("windows_window.zig");
             const Backend = @import("windows_platform.zig").Native(W, @import("windows_services.zig"), @import("windows_text.zig"), @import("d3d11.zig"));
@@ -51,7 +51,7 @@ pub fn init(a: Allocator, io: std.Io, without_display: bool, options: gp.Applica
 
 test "ApplicationSession native platform survives factory scope, window creation and shutdown" {
     const target = @import("builtin").os.tag;
-    if (target != .macos and target != .windows and target != .linux) return error.SkipZigTest;
+    if (target != .macos and target != .windows and target != .linux and target != .freebsd) return error.SkipZigTest;
     const t = std.testing;
     // Dispatching a real foreground frame records timing on the test
     // runner's thread. Scope its registry entry to this run loop.
@@ -90,6 +90,7 @@ test "ApplicationSession native platform survives factory scope, window creation
                 .macos => .mac,
                 .windows => .windows,
                 .linux => .linux,
+                .freebsd => .freebsd,
                 else => unreachable,
             }), cx.platform().platformInfo().os);
             const handle = try cx.openWindow(.{ .focus = false, .show = false }, Root.make);
@@ -102,4 +103,58 @@ test "ApplicationSession native platform survives factory scope, window creation
     try t.expect(launch.completed);
     try t.expectEqual(0, app.runtime.windows.count());
     try app.check();
+}
+
+test "ApplicationSession native immediate teardown cancels image loads, retries and real timers" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const assets = @import("assets.zig");
+    const cache = @import("asset_cache.zig");
+    const App = @import("app.zig").App;
+    const Window = @import("window.zig").Window;
+    const images = @import("img.zig");
+    const Fixture = struct {
+        pub fn load(_: *const @This(), _: []const u8) !?assets.AssetBytes {
+            return .fromBorrowed("pixels");
+        }
+        pub fn list(_: *const @This(), _: []const u8) !assets.AssetList {
+            return .fromBorrowed(&.{});
+        }
+        pub fn decode(_: *const @This(), _: []const u8, _: ?*const assets.ImageFormat, _: assets.ImageDecodeLimits) !?assets.RenderImage {
+            return try assets.RenderImage.forTest(t.allocator, 1, 4, 4);
+        }
+    };
+    const Delay = struct {
+        pub const Source = u32;
+        pub const Output = void;
+        pub const Future = @import("scheduler.zig").Timer;
+        pub fn load(_: *const Source, cx: *App) !Future {
+            const bg = cx.backgroundExecutor();
+            defer bg.deinit();
+            return bg.timer(.fromSeconds(300));
+        }
+    };
+    const Root = struct {
+        pub fn render(_: *@This(), _: *Window, cx: *@import("app.zig").Context(@This())) !images.Img(Window) {
+            return (try images.img(Window, cx.app.allocator, "sample.png")).id("image").size8();
+        }
+        fn make(_: *Window, cx: *App) !@import("entity.zig").Entity(@This()) {
+            return cx.create(@This(){});
+        }
+    };
+    const fixture = Fixture{};
+    for (0..8) |_| {
+        var app = try init(t.allocator, t.io, true, .{ .asset_source = .init(&fixture), .image_decoder = .init(&fixture) });
+        defer app.deinit();
+        const cx = app.runtime.appContext();
+        _ = try cx.openWindow(.{ .focus = false, .show = false }, Root.make);
+        for (0..8) |i| {
+            const key: u32 = @intCast(i);
+            try t.expect(try cache.fetchAsset(Delay, &key, cx) == null);
+            try cache.removeAsset(Delay, &key, cx);
+            try t.expect(try cache.fetchAsset(Delay, &key, cx) == null);
+        }
+        // Intentionally exit without a second native frame or loop turn.
+        try app.check();
+    }
 }

@@ -3,7 +3,8 @@
 //! Reuse the platform's dynamically loaded libdbus ABI for private
 //! connections and message iterators. There is no external GPUI adapter.
 const std = @import("std");
-const linux = std.os.linux;
+const unix = @import("../linux_platform/unix.zig");
+const sys = unix.system;
 const db = @import("../linux_platform/bus.zig");
 const w = @import("wire.zig");
 const service = @import("service.zig");
@@ -81,10 +82,10 @@ const Connection = struct {
     fn owned(self: *Connection, ptr: ?Ptr) !db.Message {
         return .{ .api = &self.bus.lib.api, .ptr = ptr orelse return error.OutOfMemory };
     }
-    fn pollFd(self: *Connection) linux.pollfd {
-        var events: i16 = linux.POLL.IN;
-        if (self.api.connection_has_messages_to_send(self.bus.connection) != 0) events |= linux.POLL.OUT;
-        return .{ .fd = self.fd, .events = events };
+    fn pollFd(self: *Connection) sys.pollfd {
+        var events: i16 = sys.POLL.IN;
+        if (self.api.connection_has_messages_to_send(self.bus.connection) != 0) events |= sys.POLL.OUT;
+        return .{ .fd = self.fd, .events = events, .revents = 0 };
     }
     fn send(self: *Connection, msg: db.Message, serial: ?*u32) !void {
         if (self.api.connection_get_outgoing_size(self.bus.connection) > 16 * 1024 * 1024) return error.SlowBus;
@@ -395,19 +396,19 @@ fn ownerLost(msg: db.Message, name: w.Str) bool {
     return w.eq(r.string() catch return false, name) and (r.string() catch return false).len > 0;
 }
 fn poll(f: *Factory, session: ?*Connection, at: ?*Connection, timeout: i32) !void {
-    const none = linux.pollfd{ .fd = -1, .events = 0 };
-    var fds = [_]linux.pollfd{ .{ .fd = f.wake_fd, .events = linux.POLL.IN }, if (session) |c| c.pollFd() else none, if (at) |c| c.pollFd() else none };
-    const rc = linux.poll(&fds, fds.len, timeout);
-    switch (linux.errno(rc)) {
+    const none = sys.pollfd{ .fd = -1, .events = 0, .revents = 0 };
+    var fds = [_]sys.pollfd{ .{ .fd = f.wake_fd, .events = sys.POLL.IN, .revents = 0 }, if (session) |c| c.pollFd() else none, if (at) |c| c.pollFd() else none };
+    const rc = sys.poll(&fds, fds.len, timeout);
+    switch (sys.errno(rc)) {
         .SUCCESS => {},
         .INTR => return,
         else => return error.PollFailed,
     }
-    if (fds[0].revents & linux.POLL.IN != 0) {
+    if (fds[0].revents & sys.POLL.IN != 0) {
         var value: u64 = 0;
-        _ = linux.read(f.wake_fd, std.mem.asBytes(&value), 8);
+        _ = sys.read(f.wake_fd, std.mem.asBytes(&value), 8);
     }
-    for (fds) |fd| if (fd.revents & (linux.POLL.HUP | linux.POLL.ERR | linux.POLL.NVAL) != 0) return error.BusDisconnected;
+    for (fds) |fd| if (fd.revents & (sys.POLL.HUP | sys.POLL.ERR | sys.POLL.NVAL) != 0) return error.BusDisconnected;
 }
 fn connect(f: *Factory) !void {
     var s = try Session.init(f);
@@ -451,7 +452,7 @@ test "AT-SPI transport accepts only local private addresses and bounded timeouts
 }
 
 test "AT-SPI Linux libdbus status, signals, cache and typed request encoding in memory" {
-    if (@import("builtin").os.tag != .linux or !@import("builtin").link_libc) return error.SkipZigTest;
+    if (!unix.desktop or !@import("builtin").link_libc) return error.SkipZigTest;
     const t = std.testing;
     var lib = try db.Library.init();
     defer lib.deinit();
@@ -559,7 +560,7 @@ const TestPeer = struct {
 
 test "AT-SPI isolated Linux private bus status activation Embed action and Unembed" {
     const builtin = @import("builtin");
-    if (builtin.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
+    if (!unix.desktop or !builtin.link_libc) return error.SkipZigTest;
     const t = std.testing;
     const addr = t.environ.getPosix("ZGPUI_TEST_ATSPI_ADDRESS") orelse return error.SkipZigTest;
     if (!std.mem.startsWith(u8, addr, "unix:path=/tmp/zgpui-atspi-") or std.mem.findScalar(u8, addr, ';') != null or

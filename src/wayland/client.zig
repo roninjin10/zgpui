@@ -3,7 +3,7 @@
 //! the connection. Window dispatch holds a temporary native handle across callbacks.
 const std = @import("std");
 const scheduler = @import("../scheduler.zig");
-const sys = std.os.linux;
+const sys = @import("../linux_platform/unix.zig").system;
 const Allocator = std.mem.Allocator;
 const p = @import("../platform.zig");
 const t = p.types;
@@ -22,7 +22,7 @@ const Time = std.Io.Timestamp;
 const Clipboard = @import("clipboard.zig").Clipboard;
 const Keyboard = @import("keyboard.zig").Keyboard;
 const Cursor = @import("cursor.zig").Cursor;
-extern fn __errno_location() *c_int;
+
 extern fn getenv([*:0]const u8) ?[*:0]const u8;
 
 pub const Poll = struct { fd: i32, events: i16, timeout: ?Duration };
@@ -128,7 +128,7 @@ pub const State = struct {
     clipboard: Clipboard,
     fn init(a: Allocator, options: Options) !*State {
         const fd = options.socket orelse try n.connect(a, options.environment);
-        const flags = sys.fcntl(fd, sys.F.GETFD, 0);
+        const flags = sys.fcntl(fd, sys.F.GETFD, @as(c_int, 0));
         if (sys.errno(flags) != .SUCCESS or sys.errno(sys.fcntl(fd, sys.F.SETFD, flags | 1)) != .SUCCESS) {
             n.close(fd);
             return error.InvalidWaylandSocket;
@@ -541,7 +541,7 @@ pub const State = struct {
         self.prepared = true;
         var events: i16 = sys.POLL.IN;
         if (w.wl_display_flush(self.display) < 0) {
-            if (__errno_location().* != @backingInt(sys.E.AGAIN)) {
+            if (std.c.errno(@as(c_int, -1)) != .AGAIN) {
                 self.prepared = false;
                 w.wl_display_cancel_read(self.display);
                 return error.FlushFailed;

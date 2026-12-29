@@ -302,7 +302,8 @@ pub fn track_sizing_algorithm(comptime Tree: type, tree_ref: *Tree,
     // min(max-content, available). Flexible tracks sized from their max-content
     // contributions are therefore capped like a max-size would cap them, so the
     // container does not overflow its available space (Taffy #1295).
-    const flex_max_size: ?f32 = if (axis == .inline_axis and inner_node_size.get(axis) == null)
+    // zgpui: Taffy 0.16.1 uses only the authored maximum here.
+    const flex_max_size: ?f32 = if (!LayoutTree(Tree).uses_taffy_0_16_1(tree_ref) and axis == .inline_axis and inner_node_size.get(axis) == null)
         switch (available_grid_space.get(axis)) {
             .definite => |space| math.option_maybe_min(axis_max_size, space) orelse space,
             else => axis_max_size,
@@ -562,23 +563,25 @@ fn resolve_item_baselines(comptime Tree: type, tree_ref: *Tree, axis: AbstractAx
 
         // Items are aligned by the distance from the top of their margin box to their baseline
         const margin_box_baseline = struct {
-            fn call(baseline_item: GridItem, width_basis: ?f32) f32 {
-                const top_margin = if (width_basis) |basis| (baseline_item.margin.top.resolve(basis) orelse 0) else 0;
+            fn call(baseline_item: GridItem, width_basis: ?f32, pinned: bool) f32 {
+                // zgpui: The pinned engine resolves absolute margins even with indefinite width.
+                const top_margin = if (pinned) (baseline_item.margin.top.resolve_to_option(width_basis) orelse 0) else if (width_basis) |basis| (baseline_item.margin.top.resolve(basis) orelse 0) else 0;
                 return (baseline_item.baseline orelse 0) + top_margin;
             }
         }.call;
 
         // Compute the max baseline of all items in the row participating in baseline alignment
-        var row_max_baseline: f32 = 0;
+        const pinned = TreeApi.uses_taffy_0_16_1(tree_ref);
+        var row_max_baseline: f32 = if (pinned) -std.math.inf(f32) else 0;
         for (row_items) |*item| {
             if (!item.participates_in_baseline_alignment()) continue;
-            row_max_baseline = @max(row_max_baseline, margin_box_baseline(item.*, inner_node_size.width));
+            row_max_baseline = @max(row_max_baseline, margin_box_baseline(item.*, inner_node_size.width, pinned));
         }
 
         // Compute the baseline shim for each item in the row participating in baseline alignment
         for (row_items) |*item| {
             if (item.participates_in_baseline_alignment()) {
-                item.baseline_shim = row_max_baseline - margin_box_baseline(item.*, inner_node_size.width);
+                item.baseline_shim = row_max_baseline - margin_box_baseline(item.*, inner_node_size.width, pinned);
                 item.known_dimensions_cache = null;
             }
         }
