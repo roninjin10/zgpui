@@ -258,8 +258,12 @@ fn blank(value: []const u8) bool {
 
 /// Return an owned, untrimmed copy of the first nonblank exclusion list.
 pub fn readNoProxyFromEnv(allocator: Allocator, env: *const Environment) Allocator.Error!?[]u8 {
-    for ([_][]const u8{ "NO_PROXY", "no_proxy" }) |name| {
-        const raw = env.get(name) orelse continue;
+    return noProxyFromValues(allocator, env.get("NO_PROXY"), env.get("no_proxy"));
+}
+
+fn noProxyFromValues(allocator: Allocator, upper: ?[]const u8, lower: ?[]const u8) Allocator.Error!?[]u8 {
+    for ([_]?[]const u8{ upper, lower }) |entry| {
+        const raw = entry orelse continue;
         if (!blank(raw)) return try allocator.dupe(u8, raw);
     }
     return null;
@@ -290,14 +294,29 @@ test "environment uses first parseable proxy, retaining a normalized, independen
 }
 
 test "no_proxy skips blank and non-UTF8 values and preserves original list" {
+    const lower = " localhost, example.org ";
+    for ([_][]const u8{ "", "  ", "\t\n", "\u{2003}\u{a0}", "\xff", "::1" }) |upper| {
+        const value = (try noProxyFromValues(testing.allocator, upper, lower)).?;
+        defer testing.allocator.free(value);
+        try testing.expectEqualStrings(if (mem.eql(u8, upper, "::1")) "::1" else lower, value);
+    }
+}
+
+test "no_proxy follows the host's environment key semantics" {
     var env: Environment = .init(testing.allocator);
     defer env.deinit();
-    try env.put("no_proxy", " localhost, example.org ");
-    for ([_][]const u8{ "", "  ", "\t\n", "\u{2003}\u{a0}", "\xff", "::1" }) |upper| {
-        try env.put("NO_PROXY", upper);
-        const value = (try readNoProxyFromEnv(testing.allocator, &env)).?;
-        defer testing.allocator.free(value);
-        try testing.expectEqualStrings(if (mem.eql(u8, upper, "::1")) "::1" else " localhost, example.org ", value);
+    try env.put("no_proxy", "localhost");
+    const original = (try readNoProxyFromEnv(testing.allocator, &env)).?;
+    defer testing.allocator.free(original);
+    try env.put("NO_PROXY", " ");
+    try testing.expectEqualStrings("localhost", original);
+    const value = try readNoProxyFromEnv(testing.allocator, &env);
+    defer if (value) |v| testing.allocator.free(v);
+    // Windows has one case-insensitive slot, so the blank write replaced localhost.
+    if (@import("builtin").os.tag == .windows) {
+        try testing.expect(value == null);
+    } else {
+        try testing.expectEqualStrings("localhost", value.?);
     }
     try env.put("NO_PROXY", "");
     try env.put("no_proxy", "");
