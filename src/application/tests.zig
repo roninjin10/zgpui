@@ -320,3 +320,104 @@ test "ApplicationSession shares providers and denies SVG work after text shutdow
     defer saved.deinit();
     try t.expectError(error.Cancelled, saved.renderSingleFrame(Icons.icon, 1));
 }
+
+test "ApplicationSession application menu and keyboard share active window, shortcuts, actions and chord timer" {
+    const actions = @import("../action.zig");
+    const keys = @import("../keystroke.zig");
+    const menu = @import("../menu.zig");
+    const Binding = @import("../keymap.zig").KeyBinding;
+    const Command = actions.UnitAction("test::Command");
+    const command = actions.Action.unit("test::Command");
+    const other = actions.Action.unit("test::Chord");
+    const Log = struct {
+        count: usize = 0,
+        pub fn call(self: *@This(), _: *const Command, _: *App) void {
+            self.count += 1;
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var log = Log{};
+    {
+        var application = try gp.Application.init(a, t.io, host.platform());
+        defer application.deinit();
+        const cx = application.runtime.appContext();
+        try cx.onAction(Command, &log);
+        var once = try Binding.init(a, "ctrl-k", command, null);
+        defer once.deinit(a);
+        var twice = try Binding.init(a, "ctrl-k ctrl-s", other, null);
+        defer twice.deinit(a);
+        try cx.bindKeys(&.{ once, twice });
+        try t.expect(cx.getMenus() == null);
+        {
+            var top = try menu.Menu.init(a, "Test");
+            defer top.deinit(a);
+            var item = try menu.MenuItem.initAction(a, "Execute", command);
+            defer item.deinit(a);
+            try top.setItems(a, &.{item});
+            try cx.setMenus(&.{top});
+            try cx.setMenus(cx.getMenus().?);
+        }
+        try t.expectEqualStrings("Test", cx.getMenus().?[0].name.asStr());
+        host.simulateMenuAction(&command);
+        try t.expectEqual(1, log.count);
+        const handle = try cx.openWindow(.{}, Counter.make);
+        var native = host.expectWindow(handle.id);
+        defer native.deinit();
+        try host.setActiveWindow(handle.id);
+        try timer.scheduler().run();
+        var state = (try host.menuCommandState(a, &command)).?;
+        defer state.deinit(a);
+        try t.expect(state.enabled and state.binding != null);
+        host.simulateMenuAction(&command);
+        try t.expectEqual(2, log.count);
+        var stroke = try keys.Keystroke.parse(a, "ctrl-k");
+        defer stroke.deinit(a);
+        const event = @import("../interactive.zig").PlatformInput{ .key_down = .{ .keystroke = stroke } };
+        const w = (try handle.erase().resolve(cx)).window;
+        try t.expect(native.simulateInput(event));
+        try t.expect(w.hasPendingKeystrokes());
+        try timer.scheduler().advanceClock(.fromMilliseconds(999));
+        try t.expectEqual(2, log.count);
+        try timer.scheduler().advanceClock(.fromMilliseconds(1));
+        try t.expectEqual(3, log.count);
+        try t.expect(!w.hasPendingKeystrokes());
+        try t.expect(native.simulateInput(event));
+        host.simulateMenuOpen();
+        try t.expect(!w.hasPendingKeystrokes());
+        try timer.scheduler().advanceClock(.fromMilliseconds(1001));
+        try t.expectEqual(3, log.count);
+        try t.expect(native.simulateInput(event));
+        try handle.close(cx);
+        try timer.scheduler().advanceClock(.fromMilliseconds(1001));
+        try t.expectEqual(3, log.count);
+        try application.check();
+    }
+    try t.expect(try host.menuCommandState(a, &command) == null);
+    host.simulateMenuAction(&command);
+    try t.expectEqual(3, log.count);
+}
+
+test "ApplicationSession replacement menu hooks survive older application shutdown" {
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var old = try gp.Application.init(a, t.io, host.platform());
+    var current = gp.Application.init(a, t.io, host.platform()) catch |err| {
+        old.deinit();
+        return err;
+    };
+    defer current.deinit();
+    old.deinit();
+    const action = @import("../action.zig").Action.unit("test::Ignored");
+    var state = (try host.menuCommandState(a, &action)).?;
+    defer state.deinit(a);
+    try t.expect(!state.enabled);
+}

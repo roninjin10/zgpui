@@ -105,6 +105,12 @@ pub fn PlatformFor(comptime Handler: type) type {
             return .{ .impl = .init(ptr) };
         }
 
+        /// Take ownership of an already pinned backend on success. Its
+        /// deinit method must free the backend on the final UI-thread release.
+        pub fn initPinned(a: Allocator, ptr: anytype) !Self {
+            return .{ .impl = try .initPinned(a, ptr) };
+        }
+
         /// Move the backend on success. Its deinit runs after the final release.
         pub fn initOwned(a: Allocator, backend: anytype) !Self {
             return .{ .impl = try .initOwned(a, backend) };

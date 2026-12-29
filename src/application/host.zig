@@ -8,6 +8,7 @@ const gp = @import("../application.zig");
 const Window = @import("../window.zig").Window;
 const sprites = @import("../window_sprites.zig");
 const Input = @import("../interactive.zig").PlatformInput;
+const commands = @import("commands.zig");
 const ime = @import("text_input.zig");
 const ax = @import("../a11y.zig");
 
@@ -104,6 +105,8 @@ pub const Host = struct {
     native: p.PlatformWindow,
     input_backend: ime.Backend,
     editor: ime.Bridge,
+    key_timer: ?commands.TimeoutTask = null,
+    keyboard_scheduled: bool = false,
     link: *Link,
     waker: ?p.FrameWaker,
     pacer: sprites.FramePacer = .{},
@@ -147,6 +150,7 @@ pub const Host = struct {
             .link = link,
         };
         w.host = self;
+        commands.connect(w);
         self.editor.connect(&w.keyboard);
         w.pointer.boundsChanged(w.viewportSize(), native.mousePosition());
         w.pointer.setHovered(native.isHovered());
@@ -178,6 +182,7 @@ pub const Host = struct {
         self.link.owner = null;
         Link.release(self.link);
         if (self.waker) |*waker| waker.deinit();
+        if (self.key_timer) |*task| task.deinit();
         self.window.host = null;
         self.window.destroy();
         if (self.root) |*root| root.deinit();
@@ -291,6 +296,9 @@ pub const Host = struct {
         };
     }
     pub fn wakePlatform(self: *Host) void {
+        // A next-frame callback can close the window. The pacer may still
+        // ask for a wake while unwinding that last frame.
+        if (self.closing) return;
         if (self.waker) |wake| {
             wake.invoke(.{}) catch |err| self.window.app.recordEffectError(err);
         } else self.scheduleFrame();

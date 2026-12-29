@@ -1,0 +1,85 @@
+//! Native platform selection, ported from gpui_platform.rs under Apache-2.0.
+//! Construct and destroy the application on the main thread. A platform
+//! returned directly from currentPlatform owns a reference. Release it
+//! with deinit after creating the application.
+const std = @import("std");
+const p = @import("platform.zig");
+const gp = @import("application.zig");
+const Allocator = std.mem.Allocator;
+
+pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platform {
+    switch (@import("builtin").os.tag) {
+        .macos => {
+            const Backend = @import("macos_platform.zig").MacPlatform(p, @import("macos_window.zig"), @import("apple_dispatcher.zig"));
+            const backend = try Backend.init(a, io, without_display, @import("apple_keychain.zig").internet_store);
+            errdefer backend.deinit();
+            return try p.Platform.initPinned(a, backend);
+        },
+        else => return error.UnsupportedPlatform,
+    }
+}
+
+/// Launch an application with the native window system.
+pub fn application(a: Allocator, io: std.Io) !gp.Application {
+    return init(a, io, false, .{});
+}
+
+/// Use a platform event loop with virtual windows and no display server.
+pub fn headless(a: Allocator, io: std.Io) !gp.Application {
+    return init(a, io, true, .{});
+}
+
+pub fn init(a: Allocator, io: std.Io, without_display: bool, options: gp.ApplicationOptions) !gp.Application {
+    var platform = try currentPlatform(a, io, without_display);
+    defer platform.deinit();
+    return gp.Application.initWithOptions(a, io, platform, options);
+}
+
+test "ApplicationSession native platform survives factory scope, window creation and shutdown" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    // Dispatching a real foreground frame records timing on the test
+    // runner's thread. Scope its registry entry to this run loop.
+    const profiler = @import("profiler.zig");
+    try profiler.initThread(t.allocator, "headless-main", profiler.systemClock(t.io));
+    defer profiler.deinitThread();
+    const App = @import("app.zig").App;
+    const Window = @import("window.zig").Window;
+    const Root = struct {
+        pub fn render(_: *@This(), _: *Window, cx: *@import("app.zig").Context(@This())) !@import("div.zig").Div(Window) {
+            return (try @import("div.zig").div(Window, cx.app.allocator)).size8().bg(@import("color.zig").red());
+        }
+        fn make(_: *Window, cx: *App) !@import("entity.zig").Entity(@This()) {
+            return cx.create(@This(){});
+        }
+    };
+    var native = try currentPlatform(t.allocator, t.io, true);
+    var retained = native.clone();
+    defer retained.deinit();
+    native.deinit();
+    var app = try gp.Application.init(t.allocator, t.io, retained);
+    defer app.deinit();
+    const Launch = struct {
+        completed: bool = false,
+        const Finish = struct {
+            launch: *bool,
+            pub fn call(self: *@This(), w: *Window, cx: *App) void {
+                self.launch.* = w.scene().quads.items.len == 1;
+                w.removeWindow();
+                cx.quit();
+            }
+        };
+        pub fn call(self: *@This(), cx: *App) !void {
+            errdefer cx.quit();
+            try t.expect(cx.platform().platformInfo().isMac());
+            const handle = try cx.openWindow(.{ .focus = false, .show = false }, Root.make);
+            const w = (try handle.erase().resolve(cx)).window;
+            try w.onNextFrame(Finish{ .launch = &self.completed });
+        }
+    };
+    var launch = Launch{};
+    try app.run(&launch);
+    try t.expect(launch.completed);
+    try t.expectEqual(0, app.runtime.windows.count());
+    try app.check();
+}

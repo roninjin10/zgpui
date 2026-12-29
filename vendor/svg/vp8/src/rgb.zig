@@ -130,8 +130,8 @@ fn smoothSample(
     const dx: isize = if (col % 2 == 0) -1 else 1;
     const dy: isize = if (row % 2 == 0) -1 else 1;
 
-    const nx: usize = @intCast(std.math.clamp(@as(isize, @intCast(cx)) + dx, 0, @as(isize, cw) - 1));
-    const ny: usize = @intCast(std.math.clamp(@as(isize, @intCast(cy)) + dy, 0, @as(isize, ch) - 1));
+    const nx: usize = @intCast(std.math.clamp(@as(isize, @intCast(cx)) + dx, 0, @as(isize, @intCast(cw)) - 1));
+    const ny: usize = @intCast(std.math.clamp(@as(isize, @intCast(cy)) + dy, 0, @as(isize, @intCast(ch)) - 1));
 
     var out: [2]u8 = undefined;
     inline for (0..2) |plane| {

@@ -26,7 +26,8 @@ Trailing whitespace in license files has been normalized.
 
 * The `uri` module root exports just the data URL parser. The `vp8`
   root, frame and header sources omit trailing test blocks and their
-  generated picture fixtures.
+  generated picture fixtures. The VP8 chroma clamps in `rgb.zig` use
+  explicit checked conversions to signed dimensions on 32-bit targets.
 * `svg/src/raster.zig` adds optional callbacks for preselected platform
   faces and per-character fallbacks. It also adds a mode for omitting
   unavailable fonts and unresolved or malformed image resources. Other

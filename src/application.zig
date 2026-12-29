@@ -22,6 +22,7 @@ const SvgServices = @import("svg.zig").SvgServices;
 const images = @import("image_loader.zig");
 const http = @import("http_client.zig");
 const fs = @import("file_system.zig");
+const commands = @import("application/commands.zig");
 const Host = @import("application/host.zig").Host;
 pub const AnyWindowHandle = @import("application/handles.zig").AnyWindowHandle;
 pub const WindowHandle = @import("application/handles.zig").WindowHandle;
@@ -72,13 +73,13 @@ pub const Application = struct {
         errdefer runtime.platform.deinit();
         errdefer runtime.text_system.deinit();
         try runtime.installServices(options);
-        if (options.clipboard_image_preferences) |formats| {
-            var prefs = try @import("clipboard.zig").ClipboardImagePreferences.init(a, formats);
-            defer prefs.deinit();
-            platform.setClipboardImagePreferences(prefs);
-        }
-        if (options.windowing) |windowing| platform.setInitialWindowing(windowing);
+        var prefs = if (options.clipboard_image_preferences) |formats| try @import("clipboard.zig").ClipboardImagePreferences.init(a, formats) else null;
+        defer if (prefs) |*value| value.deinit();
         cx.runtime = runtime;
+        errdefer cx.runtime = null;
+        try commands.install(cx, platform);
+        if (prefs) |value| platform.setClipboardImagePreferences(value);
+        if (options.windowing) |windowing| platform.setInitialWindowing(windowing);
         return .{ .runtime = runtime };
     }
 
@@ -94,6 +95,8 @@ pub const Application = struct {
             host.close();
         }
         rt.windows.deinit(a);
+        commands.uninstall(rt);
+        rt.menus.deinit(a);
         cx.runtime = null;
         rt.owner.beginShutdown() catch |err| switch (err) {
             error.Quitting => {},
@@ -159,10 +162,12 @@ pub const Application = struct {
     }
 };
 
-var next_window_id = std.atomic.Value(u64).init(1);
+// Some 32-bit targets, including wasm32, cannot issue 64-bit atomics.
+// Keep the ABI width and reject exhaustion rather than recycling a live ID.
+var next_window_id = std.atomic.Value(usize).init(1);
 fn allocateId() !t.WindowId {
     var id = next_window_id.load(.monotonic);
-    while (id != std.math.maxInt(u64)) {
+    while (id != std.math.maxInt(usize)) {
         id = next_window_id.cmpxchgWeak(id, id + 1, .monotonic, .monotonic) orelse return @fromBackingInt(id);
     }
     return error.TooManyWindows;
@@ -186,6 +191,7 @@ pub const Runtime = struct {
     accessibility_force_disabled: bool = false,
     started: bool = false,
     shutting_down: bool = false,
+    menus: commands.Menus = .{},
     windows: std.AutoArrayHashMapUnmanaged(t.WindowId, *Host) = .empty,
 
     fn installServices(self: *Runtime, options: ApplicationOptions) !void {

@@ -193,6 +193,7 @@ pub const Window = struct {
         };
         self.sprite_painter = .init(a, &self.rendered_frame.scene, &self.layouts, config.sprite_atlas orelse self.owned_atlas.?.platform(), config.scale_factor, self.contentMask());
         self.sprite_painter.records = .init(&self.rendered_frame.records);
+        self.rendered_frame.dispatch_tree.global_action = cx.globalActionListener();
         self.keyboard.connectFocus();
         self.pointer.keyboard = &self.keyboard;
         self.rendered_frame.bindPointer(&self.pointer.frame);

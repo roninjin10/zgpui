@@ -40,6 +40,18 @@ Nested entity updates share one queue. Notifications coalesce until dispatch, wh
 
 ## Hosted windows and assets
 
+On macOS, run `zig build hello_world -- --window` to open a centered AppKit window with Metal rendering. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
+
+```zig
+var app = try gpui.gpui_platform.application(allocator, io);
+defer app.deinit();
+try app.run(launch);
+```
+
+For a headless process use `gpui.headless(allocator, io)`. The native factory owns the platform and keeps its address stable through the last release. The macOS factory uses GPUI’s internet-password Keychain schema for explicit credential operations. To use an app-specific generic-password service, pass `gpui.apple_keychain.store` to `MacPlatform.init` and supply the resulting platform to `Application.init`. Tests use synthetic credentials only.
+
+Call `cx.setMenus(menus)` with borrowed menus. The application copies them, validates commands against the current key context and sends actions to the active window. Opening a menu clears pending shortcuts. Window actions run at the end of the current update. Without an active window, dispatch goes directly to global listeners.
+
 Create an `Application` with `try Application.init(allocator, io, platform)`. The platform supplies the foreground executor and the text system. Keep any borrowed backend at a stable address until after `application.deinit()`. Pass a launch function accepting `*App` to `application.run`. Call `cx.openWindow(options, builder)` in that function. The builder receives `*Window` and `*App` and returns an entity whose `render` method builds the view. A typed `WindowHandle(T)` identifies the window without keeping it open. Closing it invalidates later updates. Use `application.check()` to retrieve failures from deferred callbacks.
 
 Use `Application.initWithOptions` to provide an asset source, file system, image decoder, HTTP client, clipboard format preferences, initial windowing mode or quit policy. Providers must support background use. The app retains shared providers and borrows the resources behind borrowed ones. Use a thread-safe allocator. The default file system reads local paths. URI loading requires an HTTP client. Apple hosts use ImageIO by default. On other hosts supply an image decoder for raster sources.

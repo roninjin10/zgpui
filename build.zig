@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
         // These classes are resolved through the Objective-C runtime.
         gpui.linkFramework("Foundation", .{ .needed = true });
         gpui.linkFramework("QuartzCore", .{ .needed = true });
-        for ([_][]const u8{ "CoreFoundation", "CoreText", "CoreGraphics", "CoreVideo", "Metal", "ImageIO", "UniformTypeIdentifiers" }) |framework| {
+        for ([_][]const u8{ "CoreFoundation", "CoreText", "CoreGraphics", "CoreVideo", "Metal", "Security", "ImageIO", "UniformTypeIdentifiers" }) |framework| {
             gpui.linkFramework(framework, .{});
         }
         if (target.result.os.tag == .macos) {
@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
         gpui.linkSystemLibrary("dl", .{});
     }
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32" }) |lib| {
+        for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32", "shell32", "shlwapi", "windowscodecs", "propsys", "advapi32", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0" }) |lib| {
             gpui.linkSystemLibrary(lib, .{});
         }
     }
@@ -68,7 +68,12 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, name, "hello_world")) {
             const capture = b.addRunArtifact(example);
             capture.addPassthruArgs();
-            b.step(name, "Render the hello_world view, optionally saving a PNG on macOS").dependOn(&capture.step);
+            b.step(name, "Render hello_world, with optional --window, --headless or a PNG path on macOS").dependOn(&capture.step);
+            if (target.result.os.tag == .macos) {
+                const hosted = b.addRunArtifact(example);
+                hosted.addArg("--headless");
+                tests.dependOn(&hosted.step);
+            }
             tests.dependOn(&run.step);
             continue;
         }

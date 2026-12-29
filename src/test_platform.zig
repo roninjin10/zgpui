@@ -103,6 +103,8 @@ pub fn TestPlatformFor(comptime Handler: type) type {
             store: services.MemoryStore = .{},
             quit: p.Slot(p.PredicateCallback) = .{},
             validate: p.Slot(p.ValidateMenuCallback) = .{},
+            show_menu: p.Slot(p.VoidCallback) = .{},
+            menu_action: p.Slot(p.MenuActionCallback) = .{},
             open_urls: p.Slot(p.OpenUrlsCallback) = .{},
             reopen: p.Slot(p.VoidCallback) = .{},
             lifecycle: p.Slot(p.LifecycleCallback) = .{},
@@ -140,6 +142,8 @@ pub fn TestPlatformFor(comptime Handler: type) type {
                 self.store.deinit(a);
                 self.quit.deinit();
                 self.validate.deinit();
+                self.show_menu.deinit();
+                self.menu_action.deinit();
                 self.open_urls.deinit();
                 self.reopen.deinit();
                 self.lifecycle.deinit();
@@ -426,6 +430,18 @@ pub fn TestPlatformFor(comptime Handler: type) type {
         }
         pub fn setIdleSleepPreventionFails(self: Self, value: bool) void {
             self.state.activity.fail = value;
+        }
+        pub fn onWillOpenAppMenu(self: Self, cb: p.VoidCallback) void {
+            self.state.show_menu.replace(cb);
+        }
+        pub fn onAppMenuAction(self: Self, cb: p.MenuActionCallback) void {
+            self.state.menu_action.replace(cb);
+        }
+        pub fn simulateMenuOpen(self: Self) void {
+            _ = self.state.show_menu.invoke(.{});
+        }
+        pub fn simulateMenuAction(self: Self, action: *const Action) void {
+            _ = self.state.menu_action.invoke(.{action});
         }
         pub fn onValidateAppMenuCommand(self: Self, cb: p.ValidateMenuCallback) void {
             self.state.validate.replace(cb);

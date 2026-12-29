@@ -361,6 +361,11 @@ pub const App = struct {
         services.decoder = replacement;
     }
 
+    /// A borrowed native backend for platform-specific capabilities.
+    pub fn platform(self: *const App) @import("platform.zig").Platform {
+        return (self.runtime orelse @panic("a hosted application is required")).platform;
+    }
+
     pub fn openWindow(self: *App, options: @import("platform_types.zig").WindowOptions, builder: anytype) anyerror!application.WindowHandle(application.RootType(@TypeOf(builder))) {
         const runtime = self.runtime orelse return error.NoApplication;
         return runtime.open(options, builder);
@@ -385,6 +390,29 @@ pub const App = struct {
     pub fn activeWindow(self: *const App) ?application.AnyWindowHandle {
         const runtime = self.runtime orelse return null;
         return (runtime.active() orelse return null).handle();
+    }
+
+    pub fn clearPendingKeystrokes(self: *App) void {
+        const rt = self.runtime orelse return;
+        self.startUpdate();
+        defer self.finishUpdate();
+        for (rt.windows.values()) |host| if (!host.closing) host.window.keyboard.clearPendingKeystrokes();
+    }
+
+    /// Copies the menu tree. The supplied menus remain owned by the caller.
+    pub fn setMenus(self: *App, menus: []const @import("menu.zig").Menu) !void {
+        const rt = self.runtime orelse return error.NoApplication;
+        try rt.menus.set(self, menus);
+    }
+
+    /// Borrowed until setMenus or application shutdown.
+    pub fn getMenus(self: *const App) ?[]const @import("menu.zig").Menu {
+        const rt = self.runtime orelse return null;
+        return rt.menus.items;
+    }
+
+    pub fn setDockMenu(self: *App, items: []const @import("menu.zig").MenuItem) void {
+        if (self.runtime) |rt| rt.platform.setDockMenu(items, &self.keymap);
     }
 
     pub fn refreshWindows(self: *App) void {
@@ -496,6 +524,7 @@ pub const App = struct {
     }
 
     pub fn isActionAvailable(self: *const App, command: Action) bool {
+        if (self.runtime) |rt| if (rt.active()) |host| return host.window.keyboard.isActionAvailable(command);
         return self.hasGlobalActionListener(command);
     }
 
@@ -513,6 +542,10 @@ pub const App = struct {
     pub fn dispatchAction(self: *App, command: Action) void {
         self.startUpdate();
         defer self.finishUpdate();
+        if (self.runtime) |rt| if (rt.active()) |host| {
+            host.window.keyboard.dispatchAction(command) catch |err| self.recordEffectError(err);
+            return;
+        };
         self.propagate();
         self.global_actions.run(self, command, false);
     }
