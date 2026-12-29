@@ -1,0 +1,39 @@
+version = 1
+SPDX-PackageName = "zig-charset"
+SPDX-PackageSupplier = "Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-PackageDownloadLocation = "https://git.jcollie.dev/jeff/zig-charset"
+
+[[annotations]]
+path = ["flake.lock", "build.zig.zon"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"
+
+# The index files and the label table the Encoding Standard publishes, copied
+# here byte for byte so that `zig build gen-tables` needs no network and so
+# that a change upstream shows up in review as a diff to its input rather than
+# as an unexplained change to a generated table. Kept verbatim is the point,
+# which is why the header each one already carries is not extended with an
+# SPDX one: an edited copy no longer matches the Identifier line inside it.
+#
+# The Encoding Standard is licensed CC-BY 4.0, except that portions
+# incorporated into source code are BSD-3-Clause instead. These files are the
+# work itself rather than source code, so the former applies; the tables
+# generated from them say the latter in their own headers.
+[[annotations]]
+path = ["data/index-*.txt", "data/encodings.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© WHATWG (Apple, Google, Mozilla, Microsoft)"
+SPDX-License-Identifier = "CC-BY-4.0"
+
+# Microsoft's EBCDIC mapping tables as the Unicode Consortium publishes them,
+# and the Unicode Character Database's UnicodeData.txt, kept byte for byte for
+# the same reason as the index files above. EBCDIC is
+# not in the Encoding Standard, so these are under the Unicode licence rather
+# than the WHATWG's terms, and the table generated from them says so in its
+# own header.
+[[annotations]]
+path = ["data/ebcdic-*.txt", "data/UnicodeData.txt"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 1991-2026 Unicode, Inc."
+SPDX-License-Identifier = "Unicode-3.0"

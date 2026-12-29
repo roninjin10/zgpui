@@ -332,6 +332,35 @@ pub const App = struct {
         return (self.cell orelse @panic("use ApplicationHandle for asynchronous access")).toAsync();
     }
 
+    /// Borrow the currently installed providers. Clone before retaining.
+    pub fn assetSource(self: *const App) @import("assets.zig").AssetSource {
+        return self.global(@import("image_loader.zig").Services).asset_source;
+    }
+    pub fn imageDecoder(self: *const App) @import("assets.zig").ImageDecoder {
+        return self.global(@import("image_loader.zig").Services).decoder;
+    }
+    pub fn fileSystem(self: *const App) ?@import("file_system.zig").FileSystem {
+        return self.global(@import("image_loader.zig").Services).file_system;
+    }
+    pub fn httpClient(self: *const App) ?@import("http_client.zig").HttpClient {
+        return self.global(@import("image_loader.zig").Services).http_client;
+    }
+    pub fn svgRenderer(self: *const App) *const @import("svg_renderer.zig").SvgRenderer {
+        return &self.global(@import("svg.zig").SvgServices).renderer;
+    }
+    pub fn setHttpClient(self: *App, client: ?@import("http_client.zig").HttpClient) !void {
+        const services = try self.globalMut(@import("image_loader.zig").Services);
+        const replacement = if (client) |provider| provider.clone() else null;
+        if (services.http_client) |*previous| previous.deinit();
+        services.http_client = replacement;
+    }
+    pub fn setImageDecoder(self: *App, decoder: @import("assets.zig").ImageDecoder) !void {
+        const services = try self.globalMut(@import("image_loader.zig").Services);
+        const replacement = decoder.clone();
+        services.decoder.deinit();
+        services.decoder = replacement;
+    }
+
     pub fn openWindow(self: *App, options: @import("platform_types.zig").WindowOptions, builder: anytype) anyerror!application.WindowHandle(application.RootType(@TypeOf(builder))) {
         const runtime = self.runtime orelse return error.NoApplication;
         return runtime.open(options, builder);

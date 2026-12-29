@@ -16,3 +16,11 @@ Copyright Unicode, Inc. See src/line_wrapper/UNICODE-LICENSE.txt.
 The layout engine uses Zafi at revision fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be.
 Copyright 2026 Zafi contributors. Copyright 2018 Visly Inc. and 2026 Taffy Authors.
 Distributed under the MIT License. See vendor/zafi/LICENSE.
+
+The Linux text fixtures include Noto Sans Arabic, Noto Sans Hebrew and IBM Plex
+Sans under the SIL Open Font License. See src/linux_text/fixtures/noto/OFL.txt
+and src/linux_text/fixtures/plex/license.txt.
+
+The offline SVG renderer includes Zig SVG and z2d. Source, revisions, notices
+and licenses for these and their dependencies are in vendor/svg. See
+vendor/svg/README.md for the module list, including MPL-2.0 source files.

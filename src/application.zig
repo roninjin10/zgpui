@@ -17,16 +17,38 @@ const text = @import("text_system.zig");
 const executor = @import("executor.zig");
 const common = @import("element/common.zig");
 const Window = @import("window.zig").Window;
+const assets = @import("assets.zig");
+const SvgServices = @import("svg.zig").SvgServices;
+const images = @import("image_loader.zig");
+const http = @import("http_client.zig");
+const fs = @import("file_system.zig");
 const Host = @import("application/host.zig").Host;
 pub const AnyWindowHandle = @import("application/handles.zig").AnyWindowHandle;
 pub const WindowHandle = @import("application/handles.zig").WindowHandle;
 pub const AsyncWindowContext = @import("application/handles.zig").AsyncWindowContext;
 pub const QuitMode = enum { platform_default, last_window_closed, explicit };
 
+/// All providers are retained. With a borrowed provider its underlying
+/// resource must remain alive until the last background task finishes.
+pub const ApplicationOptions = struct {
+    asset_source: assets.AssetSource = .empty,
+    file_system: ?fs.FileSystem = null,
+    image_decoder: ?assets.ImageDecoder = null,
+    http_client: ?http.HttpClient = null,
+    clipboard_image_preferences: ?[]const assets.ImageFormat = null,
+    quit_mode: QuitMode = .platform_default,
+    windowing: ?t.WindowingRequest = null,
+    accessibility_force_disabled: bool = false,
+};
+
 pub const Application = struct {
     runtime: *Runtime,
 
     pub fn init(a: Allocator, io: std.Io, platform: p.Platform) !Application {
+        return initWithOptions(a, io, platform, .{});
+    }
+
+    pub fn initWithOptions(a: Allocator, io: std.Io, platform: p.Platform, options: ApplicationOptions) !Application {
         const runtime = try a.create(Runtime);
         errdefer a.destroy(runtime);
         var owner = try app.ApplicationHandle.init(a, io);
@@ -36,7 +58,6 @@ pub const Application = struct {
         const cx = &owner.cell.?.app;
         try animation.install(cx, fg.inner);
         try @import("asset_cache.zig").install(cx, fg);
-        try cx.setGlobal(@import("image_loader.zig").Services{});
         const epoch = try animation.syncedAnimationEpoch(cx);
         const system = try text.TextSystem.init(a, io, platform.textSystem());
         runtime.* = .{
@@ -45,7 +66,18 @@ pub const Application = struct {
             .foreground = fg,
             .text_system = system,
             .epoch = epoch,
+            .quit_mode = options.quit_mode,
+            .accessibility_force_disabled = options.accessibility_force_disabled,
         };
+        errdefer runtime.platform.deinit();
+        errdefer runtime.text_system.deinit();
+        try runtime.installServices(options);
+        if (options.clipboard_image_preferences) |formats| {
+            var prefs = try @import("clipboard.zig").ClipboardImagePreferences.init(a, formats);
+            defer prefs.deinit();
+            platform.setClipboardImagePreferences(prefs);
+        }
+        if (options.windowing) |windowing| platform.setInitialWindowing(windowing);
         cx.runtime = runtime;
         return .{ .runtime = runtime };
     }
@@ -67,6 +99,7 @@ pub const Application = struct {
             error.Quitting => {},
             else => unreachable,
         };
+        if (cx.tryGlobal(SvgServices)) |services| services.shutdown();
         rt.owner.deinit();
         rt.text_system.deinit();
         rt.foreground.deinit();
@@ -150,9 +183,28 @@ pub const Runtime = struct {
     text_system: text.TextSystem,
     epoch: std.Io.Timestamp,
     quit_mode: QuitMode = .platform_default,
+    accessibility_force_disabled: bool = false,
     started: bool = false,
     shutting_down: bool = false,
     windows: std.AutoArrayHashMapUnmanaged(t.WindowId, *Host) = .empty,
+
+    fn installServices(self: *Runtime, options: ApplicationOptions) !void {
+        const cx = self.appContext();
+        const a = cx.allocator;
+        var services = images.Services{};
+        errdefer services.deinit();
+        services.asset_source = options.asset_source.clone();
+        if (options.http_client) |client| services.http_client = client.clone();
+        services.file_system = if (options.file_system) |provider| provider.clone() else try fs.FileSystem.initOwned(a, fs.LocalFileSystem.init(cx.io));
+        if (options.image_decoder) |decoder| {
+            services.decoder = decoder.clone();
+        } else if (comptime @import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios) {
+            services.decoder = try @import("apple_image.zig").initImageDecoder(a);
+        }
+        try SvgServices.register(cx, services.asset_source, services.file_system, &self.text_system);
+        services.svg_renderer = try cx.global(SvgServices).imageRenderer();
+        try cx.setGlobal(services);
+    }
 
     pub fn appContext(self: *const Runtime) *App {
         return &self.owner.cell.?.app;

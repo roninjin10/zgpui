@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    @import("build/svg.zig").add(b, gpui);
     if (target.result.os.tag == .macos or target.result.os.tag == .ios) {
         gpui.link_libc = true;
         gpui.linkSystemLibrary("objc", .{});
@@ -47,7 +48,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&run_tests.step);
 
     const check = b.step("check", "Check library, examples, and formatting");
-    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("examples"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("examples"), b.path("build/svg.zig"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     check.dependOn(&fmt.step);
     check.dependOn(&unit_tests.step);
     b.default_step.dependOn(check);

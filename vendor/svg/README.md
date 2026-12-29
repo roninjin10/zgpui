@@ -1,0 +1,42 @@
+# SVG dependencies
+
+These are the source modules used by `build/svg.zig`, pinned to the
+zig-svg revision below and its transitive input revisions. All builds
+are offline. Source files follow the local `@import` graph starting at
+each library's module root. The optional Unicode URI module, test fonts,
+examples, non-library programs and build scripts are excluded. The
+original licenses and REUSE declarations accompany each dependency.
+Trailing whitespace in license files has been normalized.
+
+| Module directory | Upstream repository | Revision | Source licenses |
+|---|---|---|---|
+| `css` | https://git.jcollie.dev/jeff/zig-css.git | `90b69c6e816165f60073b96d5337abdb27b7f926` | MIT |
+| `riff` | https://git.jcollie.dev/jeff/zig-riff.git | `65314921fc91f1c4e8c52f9bb1ff370eb84332b5` | MIT |
+| `svg` | https://git.jcollie.dev/jeff/zig-svg.git | `f0d85d91f2a9469d20657b7b7d18f60ebcab5607` | MIT |
+| `uri` | https://git.jcollie.dev/jeff/zig-uri.git | `b0908d4e1ab3a0e953c0ba40933bba65e84df0c2` | MIT |
+| `vp8` | https://git.jcollie.dev/jeff/zig-vp8.git | `940c92375d7b841a03aa76f5223480834ac03a8f` | MIT |
+| `z2d` | https://git.jcollie.dev/jeff/z2d.git | `e5644a116a307b4b648fda2c47405870274de91d` | MPL-2.0, see LICENSE for Cairo and Pixman notices |
+| `z2dimg` | https://git.jcollie.dev/jeff/z2dimg.git | `2c861ac1a9e1ae6ce0497bcb50649b721d12ac08` | MIT |
+| `z46` | https://git.jcollie.dev/jeff/z46.git | `e6e78894cb553d1f7c78a577dbb72c66d8b60bbc` | MIT |
+| `zig_charset` | https://git.jcollie.dev/jeff/zig-charset.git | `4d63f8c30eeeb37f0aad9736f04568ec220a8c1a` | MIT, BSD-3-Clause and Unicode-3.0 on marked tables |
+| `ztree` | https://git.jcollie.dev/jeff/ztree.git | `ab6223ca6b1759d843ee41f9a00605deeb9d38f3` | MIT |
+| `zxml` | https://git.jcollie.dev/jeff/zxml.git | `e092a3ede2c0fa3d4ccd5c1157f11f7586f76d1b` | MIT |
+
+## Local changes
+
+* The `uri` module root exports just the data URL parser. The `vp8`
+  root, frame and header sources omit trailing test blocks and their
+  generated picture fixtures.
+* `svg/src/raster.zig` adds optional callbacks for preselected platform
+  faces and per-character fallbacks. It also adds a mode for omitting
+  unavailable fonts and unresolved or malformed image resources. Other
+  errors, including resource limit and allocation errors, still propagate.
+* `z2d/src/font.zig` and `z2d/src/internal/Glyph.zig` add the Unicode
+  many-to-one encoding and format 13 character map lookup. Both modified
+  files remain under MPL-2.0. Distributors should make these files and
+  the rest of the covered z2d source available under the accompanying MPL.
+
+The GPUI entry point accepts SVG and bounded SVGZ. Rendering is static.
+GPUI performs timed transforms in the scene compositor. The renderer uses
+platform-provided font files and z2d's TrueType outline shaper. It does not
+run scripts, load web fonts, follow URLs or fetch resources from nested SVGs.

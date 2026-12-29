@@ -965,6 +965,7 @@ pub const WindowHandle = application.WindowHandle;
 pub const AsyncWindowContext = application.AsyncWindowContext;
 pub const QuitMode = application.QuitMode;
 pub const Application = application.Application;
+pub const ApplicationOptions = application.ApplicationOptions;
 
 pub const animations = @import("animation.zig");
 pub const Animation = animations.Animation;
@@ -1071,6 +1072,30 @@ pub const isAssetCached = image_source.isAssetCached;
 pub const claimAsset = image_source.claimAsset;
 pub const releaseAsset = image_source.releaseAsset;
 
+pub const svg_renderer = @import("svg_renderer.zig");
+pub const SMOOTH_SVG_SCALE_FACTOR = svg_renderer.SMOOTH_SVG_SCALE_FACTOR;
+pub const SvgAlphaMask = svg_renderer.SvgAlphaMask;
+pub const SvgTextFont = svg_renderer.SvgTextFont;
+pub const SvgSize = svg_renderer.SvgSize;
+pub const SvgContent = svg_renderer.SvgContent;
+pub const SvgRenderer = svg_renderer.SvgRenderer;
+pub const ParsedSvg = svg_renderer.ParsedSvg;
+
+pub const vectors = @import("svg.zig");
+pub const SvgServices = vectors.SvgServices;
+pub const SvgAsset = vectors.SvgAsset;
+pub const Svg = vectors.Svg;
+pub const svg = vectors.svg;
+
+pub const images = @import("img.zig");
+pub const LOADING_DELAY = images.LOADING_DELAY;
+pub const ImageStyle = images.ImageStyle;
+pub const StyledImage = images.StyledImage;
+pub const ImgLayoutState = images.ImgLayoutState;
+pub const Extensions = images.Extensions;
+pub const img = images.img;
+pub const Img = images.Img;
+
 test {
     _ = linux_text;
     _ = windows_text;
@@ -1159,4 +1184,7 @@ test {
     _ = image_cache;
     _ = image_loader;
     _ = image_source;
+    _ = svg_renderer;
+    _ = vectors;
+    _ = images;
 }

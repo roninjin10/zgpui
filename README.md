@@ -2,7 +2,7 @@
 
 A Zig rewrite of [GPUI](https://gpui.rs/), the GPU-accelerated UI framework from Zed Industries.
 
-**Under development.** The target is the whole framework. Offscreen windows render real element trees. Native application hosting and cross-platform backends are still in progress. There is no stable release. Each change includes checks for the behavior it implements. See [the changelog](CHANGELOG.md) for available modules.
+**Under development.** The target is the whole framework. Offscreen windows render real element trees. Application hosting is available through the platform interface. Cross-platform integration and parity testing are in progress. There is no stable release. Each change includes checks for the behavior it implements. See [the changelog](CHANGELOG.md) for available modules.
 
 ## Run the checks
 
@@ -37,6 +37,16 @@ Fluent builders consume their receiver. Passing an element or an entity to a par
 Use `App.init(allocator, io)` for synchronous work and `ApplicationHandle.init(allocator, io)` for stable storage shared with callbacks. A strong handle owns the application. `toAsync()` creates a weak, main-thread reference. Its `tryRead` and `tryUpdate` methods report conflicting borrows, shutdown, and release. Call `deinit` on every owned handle and subscription. Call `detach` on a subscription when the app should keep it for the lifetime of the observed object.
 
 Nested entity updates share one queue. Notifications coalesce until dispatch, while typed events keep their order. The outer update delivers callbacks after mutable entity access ends. Use `checkEffects()` to retrieve the first deferred failure. Call `flush()` to process effects and released entities queued outside an update.
+
+## Hosted windows and assets
+
+Create an `Application` with `try Application.init(allocator, io, platform)`. The platform supplies the foreground executor and the text system. Keep any borrowed backend at a stable address until after `application.deinit()`. Pass a launch function accepting `*App` to `application.run`. Call `cx.openWindow(options, builder)` in that function. The builder receives `*Window` and `*App` and returns an entity whose `render` method builds the view. A typed `WindowHandle(T)` identifies the window without keeping it open. Closing it invalidates later updates. Use `application.check()` to retrieve failures from deferred callbacks.
+
+Use `Application.initWithOptions` to provide an asset source, file system, image decoder, HTTP client, clipboard format preferences, initial windowing mode or quit policy. Providers must support background use. The app retains shared providers and borrows the resources behind borrowed ones. Use a thread-safe allocator. The default file system reads local paths. URI loading requires an HTTP client. Apple hosts use ImageIO by default. On other hosts supply an image decoder for raster sources.
+
+A stable ID lets `img(Window, allocator, source)` retain animation timing and show a delayed placeholder. For an embedded icon use `(try svg(Window, allocator)).path("icon.svg")`. Direct SVG byte input never opens external files. Path-backed SVG may ask the supplied file system for referenced paths, including absolute paths and parent directories. Use a restricted file provider for untrusted documents. See [the pinned SVG dependencies](vendor/svg/README.md) for licenses and rendering constraints.
+
+Linux text uses Fontconfig, FreeType, HarfBuzz and FriBidi. The Linux test suite also uses DejaVu fonts. Windows text uses DirectWrite. The Windows renderer uses Direct3D 11 and compiles HLSL through D3DCompiler 47 unless the caller supplies a shader archive.
 
 ## Upgrading
 

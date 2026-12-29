@@ -1,0 +1,22 @@
+version = 1
+SPDX-PackageName = "z2dimg"
+SPDX-PackageSupplier = "Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-PackageDownloadLocation = "https://git.jcollie.dev/jeff/z2dimg"
+
+# Files that cannot carry a header of their own: two are generated, and the
+# Zig manifest has no comment syntax that survives `zig fetch --save`
+# rewriting it.
+[[annotations]]
+path = ["flake.lock", "build.zig.zon", "build.zig.zon.nix"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"
+
+# The picture the JPEG sampling-factor fixtures are encoded from, by cjpeg,
+# which takes sampling factors Pillow cannot write. A PPM has no comment
+# syntax to carry a header in.
+[[annotations]]
+path = "tools/src.ppm"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"

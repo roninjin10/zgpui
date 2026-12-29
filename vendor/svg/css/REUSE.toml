@@ -1,0 +1,20 @@
+version = 1
+SPDX-PackageName = "zig-css"
+SPDX-PackageSupplier = "Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-PackageDownloadLocation = "https://git.jcollie.dev/jeff/zig-css"
+
+[[annotations]]
+path = ["flake.lock", "build.zig.zon"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2026 Jeffrey C. Ollie <jeff@ocjtech.us>"
+SPDX-License-Identifier = "MIT"
+
+# Servo's `css-parsing-tests`, vendored under `tests/vendor`. A test corpus
+# rather than part of the library, and dedicated to the public domain by its
+# author -- so the files carry no headers of their own and could not be given
+# any without changing what is being tested against.
+[[annotations]]
+path = ["tests/vendor/css-parsing-tests/**"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "© 2013 Simon Sapin"
+SPDX-License-Identifier = "CC0-1.0"

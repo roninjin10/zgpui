@@ -271,3 +271,52 @@ test "ApplicationSession transfers focused text input through frame checkout, co
     try t.expectEqual(2, editor.releases);
     try application.check();
 }
+
+test "ApplicationSession shares providers and denies SVG work after text shutdown" {
+    const asset = @import("../assets.zig");
+    const loader = @import("../image_loader.zig");
+    const Icons = struct {
+        const icon = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"3\"><rect width=\"2\" height=\"3\" fill=\"red\"/></svg>";
+        pub fn load(_: *const @This(), name: []const u8) !?asset.AssetBytes {
+            if (std.mem.eql(u8, name, "red.svg")) return .fromBorrowed(icon);
+            return null;
+        }
+        pub fn list(_: *const @This(), _: []const u8) !asset.AssetList {
+            return .fromBorrowed(&.{});
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var saved: loader.Services = undefined;
+    {
+        var application = try gp.Application.initWithOptions(a, t.io, host.platform(), .{
+            .asset_source = .init(&Icons{}),
+            .accessibility_force_disabled = true,
+            .clipboard_image_preferences = &.{asset.ImageFormat.PNG},
+        });
+        defer application.deinit();
+        const cx = application.runtime.appContext();
+        const handle = try cx.openWindow(.{}, Counter.make);
+        try t.expect((try handle.erase().resolve(cx)).window.a11y.adapter == null);
+        try t.expect(cx.fileSystem() != null);
+        try t.expect(cx.httpClient() == null);
+        try cx.setHttpClient(null);
+        try cx.setImageDecoder(cx.imageDecoder());
+        try t.expect(try cx.assetSource().load("missing") == null);
+        var doc = (try cx.svgRenderer().resolve("red.svg", .embedded)).?;
+        defer doc.deinit();
+        var rendered = try cx.svgRenderer().renderParsed(&doc, 1.0);
+        defer rendered.deinit();
+        // GPUI rasterizes at twice the requested scale on both axes.
+        try t.expectEqual(@as(f32, 2), rendered.scale_factor);
+        try t.expectEqual(4 * 6 * 4, rendered.asBytes(0).?.len);
+        try t.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, rendered.asBytes(0).?[0..4]);
+        saved = cx.global(loader.Services).clone();
+    }
+    defer saved.deinit();
+    try t.expectError(error.Cancelled, saved.renderSingleFrame(Icons.icon, 1));
+}

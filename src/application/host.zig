@@ -124,6 +124,7 @@ pub const Host = struct {
         if (options.window_decorations) |decorations| native.requestDecorations(decorations);
         const w = try Window.create(cx, &rt.text_system, .{
             .viewport = native.contentSize(),
+            .accessibility = .{ .force_disabled = rt.accessibility_force_disabled },
             .scale_factor = native.scaleFactor(),
             .sprite_atlas = native.spriteAtlas(),
             .subpixel_supported = native.isSubpixelRenderingSupported(),
