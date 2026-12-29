@@ -577,11 +577,29 @@ test "bench context captures first draw and input for direct App windows and sup
     var b = bench.Bencher.init(&measure, 2);
     var cx = try Cx.init(&shared, null, &b);
     defer cx.deinit();
+    var journal = cx.journal.collector();
+    defer journal.deinit();
     try cx.benchIter(Direct.step);
     try t.expectEqual(2, cx.report().frame_snapshot.draw.len());
-    try t.expectEqual(2, cx.report().foregroundWork().?.count);
+    // The profiler also publishes views that cross VIEW_TIMING_FLOOR.
+    // Count those independently so a slow render cannot mask a lost input.
+    var batch = try journal.collectUnseen(a);
+    defer batch.deinit(a);
+    try t.expectEqual(0, batch.lost);
+    var inputs: u64 = 0;
+    var views: u64 = 0;
+    for (batch.entries) |entry| {
+        if (entry != .event) continue;
+        switch (entry.event) {
+            .input => inputs += 1,
+            .view => views += 1,
+            else => {},
+        }
+    }
+    try t.expectEqual(2, inputs);
+    try t.expectEqual(inputs + views, cx.report().foregroundWork().?.count);
     try cx.benchIter(Direct.action);
-    try t.expectEqual(4, cx.report().foregroundWork().?.count);
+    try t.expectEqual(inputs + views + 2, cx.report().foregroundWork().?.count);
     try t.expectEqual(42, try cx.runUntil(Direct.ready));
     var win = try cx.addEmptyWindow();
     var handle = try win.updateForEntityCreation(Direct.create);
