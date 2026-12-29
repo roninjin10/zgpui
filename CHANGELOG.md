@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added font descriptors, OpenType feature and color table parsing, Unicode grapheme segmentation, style resolution, and 3,215 fluent helpers.
+- Added vector path construction and binning, texture atlas allocation and reclamation, and per-window image caching.
 - Added focus lifetimes and navigation, dispatch trees, capture and bubble listeners, and replay of pending shortcuts.
 - Added typed keyboard, pointer, file-drop and touch events, gesture recognition, scroll physics, and persistent sum trees.
 - Added shared strings and URIs, reference-counted immutable data, and generated partial updates with cascades.

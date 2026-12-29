@@ -1,0 +1,734 @@
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/platform.rs (atlas types,
+//! cache, backend, invalidation and tests) and platform/headless.rs (shared
+//! per-window atlas) in zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
+
+const std = @import("std");
+const a = @import("../atlas.zig");
+const g = @import("../geometry.zig");
+const Allocator = std.mem.Allocator;
+const Key = a.AtlasKey;
+const Tile = a.AtlasTile;
+const Entry = a.AtlasEntry;
+const TextureId = a.AtlasTextureId;
+const Kind = a.AtlasTextureKind;
+const Size = a.DeviceSize;
+const DP = a.DevicePixels;
+
+/// A builder transfers owned bytes by setting owner. Borrowed bytes must
+/// remain valid through backend.insert, including after the builder returns.
+pub const AtlasData = struct {
+    size: Size,
+    bytes: []const u8,
+    owner: ?Allocator = null,
+
+    pub fn deinit(self: AtlasData) void {
+        if (self.owner) |allocator| allocator.free(self.bytes);
+    }
+};
+
+pub const SvgAlphaMask = struct {
+    intrinsic_size: g.Size(f32),
+    size: Size,
+    bytes: []const u8,
+    owner: ?Allocator = null,
+
+    /// Transfer the mask's ownership into an ordinary pixel buffer.
+    pub fn data(self: SvgAlphaMask) AtlasData {
+        return .{ .size = self.size, .bytes = self.bytes, .owner = self.owner };
+    }
+
+    pub fn deinit(self: SvgAlphaMask) void {
+        self.data().deinit();
+    }
+};
+
+/// Synchronous, borrowed closure. Only a cache miss invokes the function.
+/// A null result leaves the key vacant and errors are returned to the caller.
+fn Builder(comptime Output: type) type {
+    return struct {
+        const Self = @This();
+        context: ?*anyopaque = null,
+        callback: ?*const fn (*anyopaque) anyerror!?Output = null,
+
+        pub const none: Self = .{};
+
+        pub fn init(context: anytype, comptime callback: anytype) Self {
+            const Adapter = struct {
+                fn run(ptr: *anyopaque) anyerror!?Output {
+                    const typed: @TypeOf(context) = @ptrCast(@alignCast(ptr));
+                    return callback(typed);
+                }
+            };
+            return .{ .context = @ptrCast(@constCast(context)), .callback = Adapter.run };
+        }
+
+        /// For an already available raster. Its storage stays with the caller,
+        /// on both hits and misses.
+        pub fn borrowed(raster: *const Output) Self {
+            return init(raster, struct {
+                fn run(src: *const Output) !?Output {
+                    var result = src.*;
+                    result.owner = null;
+                    return result;
+                }
+            }.run);
+        }
+
+        pub fn build(self: Self) anyerror!?Output {
+            return (self.callback orelse return null)(self.context.?);
+        }
+    };
+}
+
+pub const AtlasBuilder = Builder(AtlasData);
+pub const SvgBuilder = Builder(SvgAlphaMask);
+
+pub const AtlasPredicate = struct {
+    context: *anyopaque,
+    callback: *const fn (*anyopaque, Key) bool,
+
+    pub fn init(context: anytype, comptime callback: anytype) AtlasPredicate {
+        const Adapter = struct {
+            fn run(ptr: *anyopaque, key: Key) bool {
+                const typed: @TypeOf(context) = @ptrCast(@alignCast(ptr));
+                return callback(typed, key);
+            }
+        };
+        return .{ .context = @ptrCast(@constCast(context)), .callback = Adapter.run };
+    }
+
+    pub fn matches(self: AtlasPredicate, key: Key) bool {
+        return self.callback(self.context, key);
+    }
+};
+
+/// A borrowed type-erased platform atlas, usable by a window or renderer.
+/// Keep the concrete object at a stable address while this interface is live.
+/// Builders and removal predicates may not re-enter that object.
+pub const PlatformAtlas = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        get: *const fn (*anyopaque, Key, AtlasBuilder) anyerror!?Tile,
+        svg: ?*const fn (*anyopaque, a.RenderSvgParams, SvgBuilder) anyerror!?Entry = null,
+        remove: *const fn (*anyopaque, Key) void,
+        remove_where: *const fn (*anyopaque, AtlasPredicate) void,
+        texture_bytes: *const fn (*anyopaque, TextureId) usize,
+        take_invalidated: *const fn (*anyopaque) bool,
+        max_dimension: ?*const fn (*anyopaque) DP = null,
+        contains: ?*const fn (*anyopaque, Key) bool = null,
+    };
+
+    pub fn init(object: anytype) PlatformAtlas {
+        const T = @TypeOf(object.*);
+        const Adapter = struct {
+            fn cast(ptr: *anyopaque) *T {
+                return @ptrCast(@alignCast(ptr));
+            }
+            fn get(ptr: *anyopaque, key: Key, builder: AtlasBuilder) anyerror!?Tile {
+                return cast(ptr).getOrInsertWith(key, builder);
+            }
+            fn svg(ptr: *anyopaque, key: a.RenderSvgParams, builder: SvgBuilder) anyerror!?Entry {
+                return cast(ptr).getOrInsertSvgWith(key, builder);
+            }
+            fn remove(ptr: *anyopaque, key: Key) void {
+                cast(ptr).remove(key);
+            }
+            fn removeWhere(ptr: *anyopaque, predicate: AtlasPredicate) void {
+                cast(ptr).removeWhere(predicate);
+            }
+            fn textureBytes(ptr: *anyopaque, id: TextureId) usize {
+                return cast(ptr).textureBytes(id);
+            }
+            fn takeInvalidated(ptr: *anyopaque) bool {
+                return cast(ptr).takeGlyphsInvalidated();
+            }
+            fn maxDimension(ptr: *anyopaque) DP {
+                return cast(ptr).maxTextureDimension();
+            }
+            fn contains(ptr: *anyopaque, key: Key) bool {
+                return cast(ptr).contains(key);
+            }
+
+            const table: VTable = .{
+                .get = get,
+                .svg = if (@hasDecl(T, "getOrInsertSvgWith")) svg else null,
+                .remove = @This().remove,
+                .remove_where = @This().removeWhere,
+                .texture_bytes = @This().textureBytes,
+                .take_invalidated = takeInvalidated,
+                .max_dimension = if (@hasDecl(T, "maxTextureDimension")) maxDimension else null,
+                .contains = if (@hasDecl(T, "contains")) @This().contains else null,
+            };
+        };
+        return .{ .ptr = object, .vtable = &Adapter.table };
+    }
+
+    pub fn maxTextureDimension(self: PlatformAtlas) DP {
+        return if (self.vtable.max_dimension) |get| get(self.ptr) else DP.MAX;
+    }
+
+    pub fn getOrInsertWith(self: PlatformAtlas, key: Key, builder: AtlasBuilder) !?Tile {
+        return self.vtable.get(self.ptr, key, builder);
+    }
+
+    /// An implementation without an SVG-specific cache supplies dimensions
+    /// only on a miss. A caller can read the document dimensions on a hit.
+    pub fn getOrInsertSvgWith(self: PlatformAtlas, key: a.RenderSvgParams, builder: SvgBuilder) !?Entry {
+        if (self.vtable.svg) |get| return get(self.ptr, key, builder);
+        const Fallback = struct {
+            builder: SvgBuilder,
+            intrinsic: ?g.Size(f32) = null,
+
+            fn build(ctx: *@This()) !?AtlasData {
+                const mask = try ctx.builder.build() orelse return null;
+                ctx.intrinsic = mask.intrinsic_size;
+                return mask.data();
+            }
+        };
+        var ctx = Fallback{ .builder = builder };
+        const tile = try self.getOrInsertWith(.{ .svg = key }, .init(&ctx, Fallback.build)) orelse return null;
+        return .{ .tile = tile, .svg_size = ctx.intrinsic };
+    }
+
+    pub fn remove(self: PlatformAtlas, key: Key) void {
+        self.vtable.remove(self.ptr, key);
+    }
+
+    pub fn removeWhere(self: PlatformAtlas, predicate: AtlasPredicate) void {
+        self.vtable.remove_where(self.ptr, predicate);
+    }
+
+    pub fn textureBytes(self: PlatformAtlas, id: TextureId) usize {
+        return self.vtable.texture_bytes(self.ptr, id);
+    }
+
+    pub fn takeGlyphsInvalidated(self: PlatformAtlas) bool {
+        return self.vtable.take_invalidated(self.ptr);
+    }
+
+    pub fn contains(self: PlatformAtlas, key: Key) bool {
+        return if (self.vtable.contains) |has| has(self.ptr, key) else false;
+    }
+
+    /// Call on a scale-factor change. Raster images remain valid.
+    pub fn removeStaleForScale(self: PlatformAtlas, scale_factor: f32) void {
+        self.removeWhere(.init(&scale_factor, struct {
+            fn stale(scale: *const f32, key: Key) bool {
+                return switch (key) {
+                    .glyph => |p| p.scale_factor != scale.*,
+                    .svg => true,
+                    .image => false,
+                };
+            }
+        }.stale));
+    }
+};
+
+/// The renderer-thread flag can outlive its atlas. Each clone owns one
+/// reference, while take consumes the pending event for all observers.
+pub const AtlasInvalidationFlag = struct {
+    const Shared = struct {
+        allocator: Allocator,
+        refs: usize = 1,
+        marked: bool = false,
+    };
+    shared: *Shared,
+
+    pub fn init(allocator: Allocator) !AtlasInvalidationFlag {
+        const shared = try allocator.create(Shared);
+        shared.* = .{ .allocator = allocator };
+        return .{ .shared = shared };
+    }
+
+    pub fn clone(self: AtlasInvalidationFlag) AtlasInvalidationFlag {
+        self.shared.refs += 1;
+        return self;
+    }
+
+    pub fn deinit(self: *AtlasInvalidationFlag) void {
+        self.shared.refs -= 1;
+        if (self.shared.refs == 0) self.shared.allocator.destroy(self.shared);
+        self.* = undefined;
+    }
+
+    pub fn mark(self: AtlasInvalidationFlag) void {
+        self.shared.marked = true;
+    }
+
+    pub fn take(self: AtlasInvalidationFlag) bool {
+        const marked = self.shared.marked;
+        self.shared.marked = false;
+        return marked;
+    }
+};
+
+const KeyContext = struct {
+    pub fn hash(_: KeyContext, key: Key) u32 {
+        return @truncate(key.hash());
+    }
+    pub fn eql(_: KeyContext, lhs: Key, rhs: Key, _: usize) bool {
+        return lhs.eql(rhs);
+    }
+};
+
+/// Compile-time backend protocol. insert consumes pixels synchronously and
+/// must roll back on failure. remove must be infallible and release one tile.
+/// Optional methods are init(allocator), deinit(), reset() and maxTextureDimension().
+/// Implement isTileLive(tile) if storage can be evicted independently.
+pub fn AtlasBackend(comptime T: type) type {
+    inline for (.{ "insert", "remove", "textureBytes" }) |name| {
+        if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " must implement " ++ name);
+    }
+    return T;
+}
+
+/// Generic owning cache. Atlas keys and the backing store are committed
+/// together, with no fallible work after a successful backend insertion.
+pub fn AtlasState(comptime Backend: type) type {
+    return struct {
+        const Self = @This();
+        allocator: Allocator,
+        tiles_by_key: std.array_hash_map.Custom(Key, Entry, KeyContext, true) = .empty,
+        glyphs_invalidated: AtlasInvalidationFlag,
+        backend: AtlasBackend(Backend),
+        busy: bool = false,
+
+        pub fn init(allocator: Allocator) !Self {
+            const flag = try AtlasInvalidationFlag.init(allocator);
+            return .{ .allocator = allocator, .glyphs_invalidated = flag, .backend = Backend.init(allocator) };
+        }
+
+        /// Takes ownership of backend only on success.
+        pub fn initWithBackend(allocator: Allocator, backend: Backend) !Self {
+            return .{ .allocator = allocator, .glyphs_invalidated = try .init(allocator), .backend = backend };
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.enter();
+            for (self.tiles_by_key.keys()) |key| self.releaseKey(key);
+            if (@hasDecl(Backend, "deinit")) {
+                self.backend.deinit();
+            } else {
+                for (self.tiles_by_key.values()) |entry| self.backend.remove(entry.tile);
+            }
+            self.tiles_by_key.deinit(self.allocator);
+            self.glyphs_invalidated.deinit();
+            self.* = undefined;
+        }
+
+        pub fn platform(self: *Self) PlatformAtlas {
+            return .init(self);
+        }
+
+        pub fn glyphsInvalidatedFlag(self: *const Self) AtlasInvalidationFlag {
+            return self.glyphs_invalidated.clone();
+        }
+
+        pub fn takeGlyphsInvalidated(self: *Self) bool {
+            return self.glyphs_invalidated.take();
+        }
+
+        fn enter(self: *Self) void {
+            if (self.busy) @panic("cannot re-enter a borrowed atlas");
+            self.busy = true;
+        }
+
+        fn releaseKey(self: *Self, key: Key) void {
+            if (key == .svg) self.allocator.free(key.svg.path);
+        }
+
+        pub fn contains(self: *const Self, key: Key) bool {
+            if (self.busy) @panic("cannot re-enter a borrowed atlas");
+            const entry = self.tiles_by_key.get(key) orelse return false;
+            return self.live(entry.tile);
+        }
+
+        fn live(self: *const Self, tile: Tile) bool {
+            return !@hasDecl(Backend, "isTileLive") or self.backend.isTileLive(tile);
+        }
+
+        pub fn maxTextureDimension(self: *const Self) DP {
+            return if (@hasDecl(Backend, "maxTextureDimension")) self.backend.maxTextureDimension() else DP.MAX;
+        }
+
+        pub fn textureBytes(self: *const Self, id: TextureId) usize {
+            if (self.busy) @panic("cannot re-enter a borrowed atlas");
+            return self.backend.textureBytes(id);
+        }
+
+        /// Release the entire backend in one operation, without per-tile removes.
+        pub fn clear(self: *Self, reset_backend: anytype) void {
+            self.enter();
+            defer self.busy = false;
+            for (self.tiles_by_key.keys()) |key| self.releaseKey(key);
+            self.tiles_by_key.clearRetainingCapacity();
+            reset_backend(&self.backend);
+            self.glyphs_invalidated.mark();
+        }
+
+        /// A reset must preserve identity counters across device replacement.
+        pub fn handleDeviceLost(self: *Self) void {
+            self.clear(Backend.reset);
+        }
+
+        pub fn getOrInsertWith(self: *Self, key: Key, builder: AtlasBuilder) !?Tile {
+            const entry = try self.getOrInsertEntry(key, builder) orelse return null;
+            return entry.tile;
+        }
+
+        pub fn getOrInsertSvgWith(self: *Self, key: a.RenderSvgParams, builder: SvgBuilder) !?Entry {
+            return self.getOrInsertEntry(.{ .svg = key }, builder);
+        }
+
+        fn getOrInsertEntry(self: *Self, key: Key, builder: anytype) !?Entry {
+            self.enter();
+            defer self.busy = false;
+            if (self.tiles_by_key.getIndex(key)) |index| {
+                const cached = self.tiles_by_key.values()[index];
+                if (self.live(cached.tile)) return cached;
+                // A backend may have reclaimed the underlying page without
+                // notifying us. Discard only its obsolete CPU entry.
+                self.forget(index);
+            }
+            const result = try builder.build() orelse return null;
+            const is_mask = @TypeOf(builder) == SvgBuilder;
+            const data = if (is_mask) result.data() else result;
+            defer data.deinit();
+            try self.tiles_by_key.ensureUnusedCapacity(self.allocator, 1);
+            var owned_key = key;
+            if (key == .svg) owned_key.svg.path = try self.allocator.dupe(u8, key.svg.path);
+            errdefer self.releaseKey(owned_key);
+
+            const entry: Entry = .{
+                .tile = try self.backend.insert(key.textureKind(), key == .image, data.size, data.bytes),
+                .svg_size = if (is_mask) result.intrinsic_size else null,
+            };
+            self.tiles_by_key.putAssumeCapacityNoClobber(owned_key, entry);
+            return entry;
+        }
+
+        fn forget(self: *Self, index: usize) void {
+            const key = self.tiles_by_key.keys()[index];
+            self.tiles_by_key.swapRemoveAt(index);
+            self.releaseKey(key);
+            if (key == .glyph) self.glyphs_invalidated.mark();
+        }
+
+        fn evict(self: *Self, index: usize) void {
+            const tile = self.tiles_by_key.values()[index].tile;
+            self.forget(index);
+            if (self.live(tile)) self.backend.remove(tile);
+        }
+
+        pub fn remove(self: *Self, key: Key) void {
+            self.enter();
+            defer self.busy = false;
+            if (self.tiles_by_key.getIndex(key)) |index| self.evict(index);
+        }
+
+        pub fn removeWhere(self: *Self, predicate: AtlasPredicate) void {
+            self.enter();
+            defer self.busy = false;
+            var index: usize = 0;
+            while (index < self.tiles_by_key.count()) {
+                if (predicate.matches(self.tiles_by_key.keys()[index])) {
+                    self.evict(index);
+                } else index += 1;
+            }
+        }
+    };
+}
+
+/// Each headless window owns one atlas. Copying its borrowed platform()
+/// handle shares the same cache for the lifetime of that window.
+pub const HeadlessAtlas = AtlasState(HeadlessAtlasBackend);
+
+/// Owning equivalent of a headless window's Rc<HeadlessAtlas>. Each window
+/// creates one instance. Return clone() when a caller needs to keep the
+/// atlas beyond the window's lifetime. References stay on the UI thread.
+pub const SharedHeadlessAtlas = struct {
+    const Shared = struct {
+        state: HeadlessAtlas,
+        refs: usize = 1,
+    };
+    shared: *Shared,
+
+    pub fn init(allocator: Allocator) !SharedHeadlessAtlas {
+        const shared = try allocator.create(Shared);
+        errdefer allocator.destroy(shared);
+        shared.* = .{ .state = try .init(allocator) };
+        return .{ .shared = shared };
+    }
+
+    pub fn clone(self: SharedHeadlessAtlas) SharedHeadlessAtlas {
+        self.shared.refs += 1;
+        return self;
+    }
+
+    pub fn deinit(self: *SharedHeadlessAtlas) void {
+        self.shared.refs -= 1;
+        if (self.shared.refs == 0) {
+            const allocator = self.shared.state.allocator;
+            self.shared.state.deinit();
+            allocator.destroy(self.shared);
+        }
+        self.* = undefined;
+    }
+
+    /// The view borrows the shared allocation while any owner is alive.
+    pub fn platform(self: SharedHeadlessAtlas) PlatformAtlas {
+        return self.shared.state.platform();
+    }
+};
+
+pub const HeadlessAtlasBackend = struct {
+    allocator: Allocator,
+    next_id: u32 = 0,
+    texture_bytes: std.AutoHashMapUnmanaged(TextureId, usize) = .empty,
+
+    pub fn init(allocator: Allocator) HeadlessAtlasBackend {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *HeadlessAtlasBackend) void {
+        self.texture_bytes.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *HeadlessAtlasBackend) void {
+        self.texture_bytes.clearRetainingCapacity();
+    }
+
+    /// No pixels are retained. Empty tiles and negative dimensions are
+    /// representable so headless painting can exercise its empty-tile path.
+    pub fn insert(self: *HeadlessAtlasBackend, kind: Kind, _: bool, size: Size, _: []const u8) !Tile {
+        if (self.next_id > std.math.maxInt(u32) - 2) return error.AtlasIdExhausted;
+        const id = TextureId{ .index = self.next_id + 1, .kind = kind };
+        try self.texture_bytes.putNoClobber(self.allocator, id, kind.byteCount(size));
+        self.next_id += 2;
+        return .{ .texture_id = id, .tile_id = .deserialize(self.next_id), .bounds = .init(.{}, size) };
+    }
+
+    pub fn remove(self: *HeadlessAtlasBackend, tile: Tile) void {
+        _ = self.texture_bytes.remove(tile.texture_id);
+    }
+
+    pub fn textureBytes(self: *const HeadlessAtlasBackend, id: TextureId) usize {
+        return self.texture_bytes.get(id) orelse 0;
+    }
+
+    pub fn isTileLive(self: *const HeadlessAtlasBackend, tile: Tile) bool {
+        return tile.tile_id.value == tile.texture_id.index +% 1 and self.texture_bytes.contains(tile.texture_id);
+    }
+};
+
+const testing = std.testing;
+const pixel = AtlasData{ .size = a.deviceSize(1, 1), .bytes = &.{ 0, 0, 0, 255 } };
+
+fn imageKey(id: usize) Key {
+    return .{ .image = .{ .image_id = @fromBackingInt(@intCast(id)) } };
+}
+
+const RecordingBackend = struct {
+    insert_calls: u32 = 0,
+    resets: usize = 0,
+    fail_next: bool = false,
+    removed: [4]Tile = undefined,
+    remove_calls: usize = 0,
+
+    pub fn insert(self: *@This(), kind: Kind, is_image: bool, size: Size, _: []const u8) !Tile {
+        self.insert_calls += 1;
+        try testing.expectEqual(kind == .polychrome, is_image);
+        if (self.fail_next) {
+            self.fail_next = false;
+            return error.BackendFailed;
+        }
+        return .{ .texture_id = .{ .index = 0, .kind = kind }, .tile_id = .deserialize(self.insert_calls), .bounds = .init(.{}, size) };
+    }
+
+    pub fn remove(self: *@This(), tile: Tile) void {
+        self.removed[self.remove_calls] = tile;
+        self.remove_calls += 1;
+    }
+
+    pub fn reset(self: *@This()) void {
+        self.resets += 1;
+    }
+
+    pub fn textureBytes(_: *const @This(), _: TextureId) usize {
+        return 0;
+    }
+};
+
+test "only successful inserts are cached" {
+    var state = try AtlasState(RecordingBackend).initWithBackend(testing.allocator, .{});
+    defer state.deinit();
+    const key = imageKey(1);
+    const fail = AtlasBuilder.init(&pixel, struct {
+        fn build(_: *const AtlasData) !?AtlasData {
+            return error.BuilderFailed;
+        }
+    }.build);
+    try testing.expect(try state.getOrInsertWith(key, .none) == null);
+    try testing.expectError(error.BuilderFailed, state.getOrInsertWith(key, fail));
+    try testing.expect(!state.contains(key));
+    try testing.expectEqual(0, state.backend.insert_calls);
+    state.backend.fail_next = true;
+    try testing.expectError(error.BackendFailed, state.getOrInsertWith(key, .borrowed(&pixel)));
+    try testing.expect(!state.contains(key));
+    try testing.expectEqual(1, state.backend.insert_calls);
+    const tile = (try state.getOrInsertWith(key, .borrowed(&pixel))).?;
+    try testing.expectEqual(key.textureKind(), tile.texture_id.kind);
+    try testing.expectEqual(tile, (try state.getOrInsertWith(key, fail)).?);
+    try testing.expect(state.contains(key));
+    try testing.expectEqual(2, state.backend.insert_calls);
+}
+
+test "remove and clear invalidate keys exactly once" {
+    var state = try AtlasState(RecordingBackend).initWithBackend(testing.allocator, .{});
+    defer state.deinit();
+    const tile = (try state.getOrInsertWith(imageKey(1), .borrowed(&pixel))).?;
+    _ = try state.getOrInsertWith(imageKey(2), .borrowed(&pixel));
+    state.remove(imageKey(1));
+    state.remove(imageKey(1));
+    try testing.expect(!state.contains(imageKey(1)) and state.contains(imageKey(2)));
+    state.clear(RecordingBackend.reset);
+    try testing.expect(!state.contains(imageKey(2)));
+    try testing.expectEqual(1, state.backend.resets);
+    try testing.expectEqual(1, state.backend.remove_calls);
+    try testing.expectEqual(tile, state.backend.removed[0]);
+}
+
+test "removeWhere visits matching entries on shared textures" {
+    var state = try AtlasState(RecordingBackend).initWithBackend(testing.allocator, .{});
+    defer state.deinit();
+    const atlas = state.platform();
+    for (1..4) |id| _ = try atlas.getOrInsertWith(imageKey(id), .borrowed(&pixel));
+    var visited: usize = 0;
+    atlas.removeWhere(.init(&visited, struct {
+        fn odd(count: *usize, key: Key) bool {
+            count.* += 1;
+            return @backingInt(key.image.image_id) % 2 == 1;
+        }
+    }.odd));
+    try testing.expectEqual(3, visited);
+    try testing.expect(!atlas.contains(imageKey(1)) and atlas.contains(imageKey(2)) and !atlas.contains(imageKey(3)));
+    try testing.expectEqual(2, state.backend.remove_calls);
+    try testing.expectEqual(1, state.backend.removed[0].tile_id.value);
+    try testing.expectEqual(3, state.backend.removed[1].tile_id.value);
+}
+
+test "shared flag tracks clears and glyph removals only, including scale changes" {
+    var state = try HeadlessAtlas.init(testing.allocator);
+    var flag = state.glyphsInvalidatedFlag();
+    defer flag.deinit();
+    {
+        defer state.deinit();
+        const atlas = state.platform();
+        const glyph: Key = .{ .glyph = .{ .font_id = .{ .value = 1 }, .glyph_id = .{ .value = 42 }, .font_size = g.px(14), .scale_factor = 2 } };
+        const svg: Key = .{ .svg = .{ .path = "test.svg", .size = a.deviceSize(32, 32) } };
+        const image = imageKey(1);
+        _ = try atlas.getOrInsertWith(image, .borrowed(&pixel));
+        _ = try atlas.getOrInsertWith(glyph, .borrowed(&pixel));
+        atlas.remove(image);
+        try testing.expect(!flag.take());
+        atlas.remove(glyph);
+        try testing.expect(flag.take() and !atlas.takeGlyphsInvalidated());
+        atlas.remove(glyph);
+        try testing.expect(!flag.take());
+        for ([_]Key{ image, glyph, svg }) |key| _ = try atlas.getOrInsertWith(key, .borrowed(&pixel));
+        atlas.removeStaleForScale(2);
+        try testing.expect(!flag.take() and !atlas.contains(svg) and atlas.contains(glyph));
+        atlas.removeStaleForScale(3);
+        try testing.expect(flag.take() and !flag.take());
+        try testing.expect(!atlas.contains(glyph) and atlas.contains(image));
+        state.handleDeviceLost();
+    }
+    try testing.expect(flag.take() and !flag.take());
+}
+
+test "SVG dimensions survive hits and path ownership, generic platform fallback re-reads on hit" {
+    var state = try HeadlessAtlas.init(testing.allocator);
+    defer state.deinit();
+    const atlas = state.platform();
+    var path = "icon.svg".*;
+    const raster = SvgAlphaMask{ .size = a.deviceSize(2, 3), .intrinsic_size = .init(5, 6), .bytes = &.{ 1, 2, 3, 4, 5, 6 } };
+    var key = a.RenderSvgParams{ .path = &path, .size = raster.size };
+    const first = (try atlas.getOrInsertSvgWith(key, .borrowed(&raster))).?;
+    path[0] = 'x';
+    try testing.expect(!atlas.contains(.{ .svg = key }));
+    key.path = "icon.svg";
+    try testing.expectEqual(first, (try atlas.getOrInsertSvgWith(key, .none)).?);
+    try testing.expectEqual(raster.intrinsic_size, first.svg_size.?);
+    try testing.expectEqual(6, atlas.textureBytes(first.tile.texture_id));
+    var table = atlas.vtable.*;
+    table.svg = null;
+    table.max_dimension = null;
+    table.contains = null;
+    const fallback: PlatformAtlas = .{ .ptr = atlas.ptr, .vtable = &table };
+    try testing.expectEqual(DP.MAX, fallback.maxTextureDimension());
+    try testing.expect(!fallback.contains(.{ .svg = key }));
+    fallback.remove(.{ .svg = key });
+    try testing.expectEqual(raster.intrinsic_size, (try fallback.getOrInsertSvgWith(key, .borrowed(&raster))).?.svg_size.?);
+    try testing.expect((try fallback.getOrInsertSvgWith(key, .none)).?.svg_size == null);
+}
+
+test "headless IDs, byte counts, empty bounds, eviction and exhaustion" {
+    var backend = HeadlessAtlasBackend.init(testing.allocator);
+    defer backend.deinit();
+    for ([_]Kind{ .monochrome, .polychrome, .subpixel }, 0..) |kind, index| {
+        const tile = try backend.insert(kind, false, a.deviceSize(3, 5), &.{});
+        try testing.expectEqual(index * 2 + 1, tile.texture_id.index);
+        try testing.expectEqual(index * 2 + 2, tile.tile_id.value);
+        try testing.expectEqual(15 * kind.bytesPerPixel(), backend.textureBytes(tile.texture_id));
+        try testing.expect(backend.isTileLive(tile));
+        backend.remove(tile);
+        try testing.expectEqual(0, backend.textureBytes(tile.texture_id));
+        try testing.expect(!backend.isTileLive(tile));
+    }
+    const empty = try backend.insert(.polychrome, true, a.deviceSize(-1, 4), &.{});
+    try testing.expect(empty.bounds.isEmpty() and backend.isTileLive(empty));
+    try testing.expectEqual(0, backend.textureBytes(empty.texture_id));
+    backend.reset();
+    try testing.expect(!backend.isTileLive(empty));
+    backend.next_id = std.math.maxInt(u32) - 1;
+    try testing.expectError(error.AtlasIdExhausted, backend.insert(.monochrome, false, pixel.size, pixel.bytes));
+}
+
+fn exerciseOwnedMask(allocator: Allocator) !void {
+    var atlas = try HeadlessAtlas.init(allocator);
+    defer atlas.deinit();
+    const build = struct {
+        fn run(gpa: *const Allocator) !?SvgAlphaMask {
+            return .{ .size = pixel.size, .intrinsic_size = .init(2, 2), .bytes = try gpa.dupe(u8, &.{255}), .owner = gpa.* };
+        }
+    }.run;
+    const key = a.RenderSvgParams{ .path = "test.svg", .size = pixel.size };
+    _ = try atlas.getOrInsertSvgWith(key, .init(&allocator, build));
+    atlas.remove(.{ .svg = key });
+}
+
+test "owned SVG bytes and keys are released at every allocation failure" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseOwnedMask, .{});
+}
+
+fn exerciseShared(allocator: Allocator) !void {
+    var owner = try SharedHeadlessAtlas.init(allocator);
+    var retained = owner.clone();
+    defer retained.deinit();
+    const view = owner.platform();
+    const key = imageKey(123);
+    const tile = blk: {
+        defer owner.deinit();
+        break :blk (try view.getOrInsertWith(key, .borrowed(&pixel))).?;
+    };
+    try testing.expectEqual(tile, (try retained.platform().getOrInsertWith(key, .none)).?);
+    retained.platform().remove(key);
+    try testing.expect(!view.contains(key));
+}
+
+test "headless window handles share the cache through final release" {
+    try testing.checkAllAllocationFailures(testing.allocator, exerciseShared, .{});
+}

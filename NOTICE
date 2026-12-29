@@ -4,3 +4,8 @@ https://github.com/zed-industries/gpui
 
 The GPUI implementation and tests have been adapted from Rust into Zig.
 The reference revision and differences are documented in this repository.
+
+Font tests include Lilex Regular, copyright 2019 The Lilex Project Authors.
+Distributed under the SIL Open Font License 1.1, see src/font/fixtures/lilex/OFL.txt.
+Grapheme data and test vectors derive from unicode-segmentation 1.14.0,
+copyright 2012-2018 The Rust Project Developers, under Apache-2.0.

@@ -1,0 +1,127 @@
+//! Extended grapheme boundaries for missing-glyph reports in
+//! crates/gpui/src/text_system.rs. Zig rewrite under Apache-2.0.
+//! Uses Unicode 18, matching GPUI's unicode-segmentation 1.14.0.
+const std = @import("std");
+const data = @import("grapheme_data.zig");
+const Category = data.Category;
+
+fn category(cp: u21) Category {
+    if (cp < 0x7f) return switch (cp) {
+        '\r' => .cr,
+        '\n' => .lf,
+        else => if (cp < 0x20) .control else .any,
+    };
+    if (cp >= 0xac00 and cp <= 0xd7a3) return if ((cp - 0xac00) % 28 == 0) .lv else .lvt;
+    var low: usize = 0;
+    var high: usize = data.ranges.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        const first, const last, const cat = data.ranges[mid];
+        if (cp < first) {
+            high = mid;
+        } else if (cp > last) {
+            low = mid + 1;
+        } else return cat;
+    }
+    return .any;
+}
+
+fn control(cat: Category) bool {
+    return cat == .cr or cat == .lf or cat == .control;
+}
+
+/// Context for UAX #29 GB9c, GB11 and GB12/13. Track suffixes incrementally
+/// so long runs of regional indicators and combining marks take linear time.
+const Boundary = struct {
+    prev: Category = .any,
+    linker: bool = false,
+    pictographic: bool = false,
+    emoji_zwj: bool = false,
+    odd_ri: bool = false,
+
+    fn consume(self: *Boundary, cp: u21, cat: Category) void {
+        if (data.isLinker(cp)) {
+            self.linker = true;
+        } else if ((cat != .extend and cat != .zwj) or cp == 0x200c) {
+            self.linker = false;
+        }
+        self.emoji_zwj = cat == .zwj and self.pictographic;
+        if (cat != .extend) self.pictographic = cat == .pictographic;
+        self.odd_ri = cat == .regional_indicator and !self.odd_ri;
+        self.prev = cat;
+    }
+
+    fn joins(self: Boundary, next: Category) bool {
+        const prev = self.prev;
+        if (prev == .cr and next == .lf) return true;
+        if (control(prev) or control(next)) return false;
+        if (prev == .l and (next == .l or next == .v or next == .lv or next == .lvt)) return true;
+        if ((prev == .lv or prev == .v) and (next == .v or next == .t)) return true;
+        if ((prev == .lvt or prev == .t) and next == .t) return true;
+        if (next == .extend or next == .zwj or next == .spacing_mark or prev == .prepend) return true;
+        return switch (next) {
+            .consonant => self.linker,
+            .pictographic => self.emoji_zwj,
+            .regional_indicator => self.odd_ri,
+            else => false,
+        };
+    }
+};
+
+/// Segments a borrowed UTF-8 slice. The cursor is a byte offset.
+pub const GraphemeIterator = struct {
+    utf8: std.unicode.Utf8Iterator,
+
+    pub fn init(text: []const u8) !GraphemeIterator {
+        return .{ .utf8 = (try std.unicode.Utf8View.init(text)).iterator() };
+    }
+
+    pub fn offset(self: GraphemeIterator) usize {
+        return self.utf8.i;
+    }
+
+    pub fn next(self: *GraphemeIterator) ?[]const u8 {
+        const start = self.offset();
+        const first = self.utf8.nextCodepoint() orelse return null;
+        var boundary: Boundary = .{};
+        boundary.consume(first, category(first));
+        while (self.utf8.i < self.utf8.bytes.len) {
+            var lookahead = self.utf8;
+            const cp = lookahead.nextCodepoint().?;
+            const cat = category(cp);
+            if (!boundary.joins(cat)) break;
+            self.utf8 = lookahead;
+            boundary.consume(cp, cat);
+        }
+        return self.utf8.bytes[start..self.offset()];
+    }
+};
+
+test "Unicode 18 extended GraphemeBreakTest" {
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("fixtures/grapheme_break.txt"), '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        if (line[0] == '#') continue;
+        var text: [256]u8 = undefined;
+        var ends: [64]usize = undefined;
+        var len: usize = 0;
+        var groups: usize = 0;
+        var clusters = std.mem.tokenizeScalar(u8, line, ' ');
+        while (clusters.next()) |cluster| {
+            var codes = std.mem.tokenizeScalar(u8, cluster, '+');
+            while (codes.next()) |hex| {
+                len += try std.unicode.utf8Encode(try std.fmt.parseInt(u21, hex, 16), text[len..]);
+            }
+            ends[groups] = len;
+            groups += 1;
+        }
+        var it = try GraphemeIterator.init(text[0..len]);
+        for (ends[0..groups]) |end| {
+            const start = it.offset();
+            try std.testing.expectEqualStrings(text[start..end], it.next() orelse return error.MissingCluster);
+        }
+        try std.testing.expect(it.next() == null);
+        count += 1;
+    }
+    try std.testing.expectEqual(853, count);
+}

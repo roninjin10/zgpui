@@ -45,6 +45,8 @@ jobs:
               print(dest / base, file=output)
           PY
       - run: zig version
+      - run: zig run tools/style/generate.zig -- check
+        if: runner.os == 'Linux'
       - run: zig build check test --summary all
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

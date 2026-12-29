@@ -13,6 +13,7 @@ zig build check test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 zig build actions
 zig build keymap
+zig run tools/style/generate.zig -- check
 ```
 
 The [actions example](examples/actions.zig) imports the library as a consumer, registers an action with a typed parameter, decodes JSON, and prints `editor::SelectNext replace_newest=true`. It exits with an error if the type or value is wrong. No window or system permissions are needed for this example.
@@ -20,6 +21,10 @@ The [actions example](examples/actions.zig) imports the library as a consumer, r
 The [keymap example](examples/keymap.zig) checks that a two-stroke shortcut stays pending until the second key arrives and prints `editor::Comment` when it matches the active editor context.
 
 Run `zig version` if a compiler or build API error occurs. Use the pinned version and a clean project cache. Build products in `.zig-cache` and `zig-out` are disposable. No release precedes this version. Pin a Git commit in clients, run both test modes when updating, and restore the previous pin if a change breaks a consumer.
+
+## Styling
+
+To check or regenerate the fluent API, run `zig run tools/style/generate.zig -- check` or `zig run tools/style/generate.zig -- update`. The generated methods are ordinary Zig declarations. An element implementing `style(self: *@This()) *StyleRefinement` can use `gpui.styled(element).flex().px4().textSm().finish()`. Keep borrowed font names and shadow slices alive while the style is in use.
 
 ## Parity target
 

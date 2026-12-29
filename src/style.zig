@@ -1,0 +1,360 @@
+//! GPUI layout and text styles. Style values borrow names, feature and
+//! fallback lists, text overflow markers and shadow slices for the frame.
+//! Keep their storage alive for every consumer, including derived runs.
+//! Use .refined(patch) to layer a patch over an existing style or
+//! Style.fromCascade(&.{...}) to layer patches over the UI defaults.
+const std = @import("std");
+const g = @import("geometry.zig");
+const c = @import("color.zig");
+const f = @import("font.zig");
+const types = @import("style/types.zig");
+const highlights = @import("style/highlights.zig");
+const json = @import("style/json.zig");
+const records = @import("geometry/json.zig");
+const Updates = @import("style/refine.zig").Updates;
+
+pub const GridTemplateMinSize = types.GridTemplateMinSize;
+pub const Visibility = types.Visibility;
+pub const Display = types.Display;
+pub const WhiteSpace = types.WhiteSpace;
+pub const FlexWrap = types.FlexWrap;
+pub const FlexDirection = types.FlexDirection;
+pub const Overflow = types.Overflow;
+pub const Position = types.Position;
+pub const AlignItems = types.AlignItems;
+pub const AlignContent = types.AlignContent;
+pub const CursorStyle = types.CursorStyle;
+pub const BorderStyle = types.BorderStyle;
+pub const AlignSelf = types.AlignSelf;
+pub const JustifyItems = types.JustifyItems;
+pub const JustifySelf = types.JustifySelf;
+pub const JustifyContent = types.JustifyContent;
+pub const TextOverflow = types.TextOverflow;
+pub const ContentMask = types.ContentMask;
+pub const BoxShadow = types.BoxShadow;
+pub const Fill = types.Fill;
+pub const ObjectFit = types.ObjectFit;
+pub const HighlightStyle = highlights.HighlightStyle;
+pub const HighlightSpan = highlights.HighlightSpan;
+pub const CombinedHighlights = highlights.CombinedHighlights;
+pub const combineHighlights = highlights.combineHighlights;
+
+pub const GridTemplate = struct {
+    repeat: u16 = 0,
+    min_size: GridTemplateMinSize = .zero,
+
+    pub const Refinement = GridTemplateRefinement;
+    const Ops = Updates(@This(), Refinement);
+    pub const refine = Ops.refine;
+    pub const refined = Ops.refined;
+    pub const fromCascade = Ops.fromCascade;
+    pub const eql = Ops.eql;
+    pub const isSupersetOf = Ops.isSupersetOf;
+    pub const subtract = Ops.subtract;
+    pub const json_schema = records.recordSchema(GridTemplate);
+    pub const jsonParse = records.Record(GridTemplate).parse;
+    pub const jsonParseFromValue = records.Record(GridTemplate).parseFromValue;
+
+    pub fn fromRefinement(patch: Refinement) GridTemplate {
+        return refined(.{}, patch);
+    }
+
+    pub fn order(self: GridTemplate, other: GridTemplate) std.math.Order {
+        if (self.repeat != other.repeat) return std.math.order(self.repeat, other.repeat);
+        return std.math.order(@backingInt(self.min_size), @backingInt(other.min_size));
+    }
+};
+
+pub const GridTemplateRefinement = struct {
+    repeat: ?u16 = null,
+    min_size: ?GridTemplateMinSize = null,
+
+    pub const Refinement = GridTemplateRefinement;
+    const Ops = Updates(@This(), Refinement);
+    pub const refine = Ops.refine;
+    pub const refined = Ops.refined;
+    pub const fromCascade = Ops.fromCascade;
+    pub const eql = Ops.eql;
+    pub const isSupersetOf = Ops.isSupersetOf;
+    pub const subtract = Ops.subtract;
+    pub const isEmpty = Ops.isEmpty;
+    pub const isSome = Ops.isSome;
+    pub const json_schema = json.patchSchema(@This());
+    pub const jsonStringify = Ops.jsonStringify;
+};
+
+pub const Style = struct {
+    display: Display = .block,
+    visibility: Visibility = .visible,
+    overflow: g.Point(Overflow) = .{},
+    scrollbar_width: g.AbsoluteLength = .ZERO,
+    allow_concurrent_scroll: bool = false,
+    restrict_scroll_to_axis: bool = false,
+    position: Position = .relative,
+    inset: g.Edges(g.Length) = .auto(),
+    size: g.Size(g.Length) = .auto(),
+    min_size: g.Size(g.Length) = .auto(),
+    max_size: g.Size(g.Length) = .auto(),
+    aspect_ratio: ?f32 = null,
+    margin: g.Edges(g.Length) = .{},
+    padding: g.Edges(g.DefiniteLength) = .{},
+    border_widths: g.Edges(g.AbsoluteLength) = .{},
+    align_items: ?AlignItems = null,
+    align_self: ?AlignSelf = null,
+    align_content: ?AlignContent = null,
+    justify_content: ?JustifyContent = null,
+    gap: g.Size(g.DefiniteLength) = .{},
+    flex_direction: FlexDirection = .row,
+    flex_wrap: FlexWrap = .no_wrap,
+    flex_basis: g.Length = .auto,
+    flex_grow: f32 = 0,
+    flex_shrink: f32 = 1,
+    background: ?Fill = null,
+    border_color: ?c.Hsla = null,
+    border_style: BorderStyle = .solid,
+    corner_radii: g.Corners(g.AbsoluteLength) = .{},
+    box_shadow: []const BoxShadow = &.{},
+    text: TextStyleRefinement = .{},
+    mouse_cursor: ?CursorStyle = null,
+    opacity: ?f32 = null,
+    grid_cols: ?GridTemplate = null,
+    grid_rows: ?GridTemplate = null,
+    grid_location: ?g.GridLocation = null,
+    debug: bool = false,
+    debug_below: bool = false,
+
+    pub const Refinement = StyleRefinement;
+    const Ops = Updates(@This(), Refinement);
+    pub const refine = Ops.refine;
+    pub const refined = Ops.refined;
+    pub const fromCascade = Ops.fromCascade;
+    pub const eql = Ops.eql;
+    pub const isSupersetOf = Ops.isSupersetOf;
+    pub const subtract = Ops.subtract;
+
+    /// From<StyleRefinement> uses per-field defaults, unlike a cascade.
+    /// In particular the Display default is flex and lengths default to 0px.
+    pub fn fromRefinement(patch: Refinement) Style {
+        return refined(.{
+            .display = .flex,
+            .inset = .{},
+            .size = .{},
+            .min_size = .{},
+            .max_size = .{},
+            .flex_basis = .ZERO,
+            .flex_shrink = 0,
+        }, patch);
+    }
+
+    /// The upstream name is historical. Any non-transparent fill counts.
+    pub fn hasOpaqueBackground(self: *const Style) bool {
+        const background = self.background orelse return false;
+        return !background.color.isTransparent();
+    }
+
+    pub fn textStyle(self: *const Style) ?*const TextStyleRefinement {
+        return if (self.text.isSome()) &self.text else null;
+    }
+
+    /// Match GPUI's single-axis clipping. Only one pair of border widths
+    /// affects the mask when exactly one overflow axis is visible.
+    pub fn overflowMask(self: *const Style, bounds: g.Bounds(g.Pixels), rem_size: g.Pixels) ?ContentMask(g.Pixels) {
+        const x_visible = self.overflow.x == .visible;
+        const y_visible = self.overflow.y == .visible;
+        if (x_visible and y_visible) return null;
+        var first = bounds.origin;
+        var last = bounds.bottomRight();
+        if (self.border_color) |color| {
+            if (!color.isTransparent()) {
+                const widths = self.border_widths.toPixels(rem_size);
+                if (!y_visible) {
+                    first.x = first.x.add(widths.left);
+                    last.x = last.x.sub(widths.right);
+                }
+                if (!x_visible) {
+                    first.y = first.y.add(widths.top);
+                    last.y = last.y.sub(widths.bottom);
+                }
+            }
+        }
+        return .{ .bounds = .fromCorners(first, last) };
+    }
+};
+
+pub const StyleRefinement = struct {
+    display: ?Display = null,
+    visibility: ?Visibility = null,
+    overflow: g.PointRefinement(Overflow) = .{},
+    scrollbar_width: ?g.AbsoluteLength = null,
+    allow_concurrent_scroll: ?bool = null,
+    restrict_scroll_to_axis: ?bool = null,
+    position: ?Position = null,
+    inset: g.EdgesRefinement(g.Length) = .{},
+    size: g.SizeRefinement(g.Length) = .{},
+    min_size: g.SizeRefinement(g.Length) = .{},
+    max_size: g.SizeRefinement(g.Length) = .{},
+    aspect_ratio: ?f32 = null,
+    margin: g.EdgesRefinement(g.Length) = .{},
+    padding: g.EdgesRefinement(g.DefiniteLength) = .{},
+    border_widths: g.EdgesRefinement(g.AbsoluteLength) = .{},
+    align_items: ?AlignItems = null,
+    align_self: ?AlignSelf = null,
+    align_content: ?AlignContent = null,
+    justify_content: ?JustifyContent = null,
+    gap: g.SizeRefinement(g.DefiniteLength) = .{},
+    flex_direction: ?FlexDirection = null,
+    flex_wrap: ?FlexWrap = null,
+    flex_basis: ?g.Length = null,
+    flex_grow: ?f32 = null,
+    flex_shrink: ?f32 = null,
+    background: ?Fill = null,
+    border_color: ?c.Hsla = null,
+    border_style: ?BorderStyle = null,
+    corner_radii: g.CornersRefinement(g.AbsoluteLength) = .{},
+    box_shadow: ?[]const BoxShadow = null,
+    text: TextStyleRefinement = .{},
+    mouse_cursor: ?CursorStyle = null,
+    opacity: ?f32 = null,
+    grid_cols: ?GridTemplate = null,
+    grid_rows: ?GridTemplate = null,
+    grid_location: ?g.GridLocation = null,
+    debug: ?bool = null,
+    debug_below: ?bool = null,
+
+    pub const Refinement = StyleRefinement;
+    const Ops = Updates(@This(), Refinement);
+    pub const refine = Ops.refine;
+    pub const refined = Ops.refined;
+    pub const fromCascade = Ops.fromCascade;
+    pub const eql = Ops.eql;
+    pub const isSupersetOf = Ops.isSupersetOf;
+    pub const subtract = Ops.subtract;
+    pub const isEmpty = Ops.isEmpty;
+    pub const isSome = Ops.isSome;
+    pub const json_schema = json.patchSchema(@This());
+    pub const jsonStringify = Ops.jsonStringify;
+
+    pub fn gridLocationMut(self: *StyleRefinement) *g.GridLocation {
+        if (self.grid_location == null) self.grid_location = .{};
+        return &self.grid_location.?;
+    }
+
+    pub fn style(self: *StyleRefinement) *StyleRefinement {
+        return self;
+    }
+
+    /// Resolve over UI defaults. Use Style.fromRefinement for the separate
+    /// field-default conversion defined by the upstream derive macro.
+    pub fn resolve(self: StyleRefinement) Style {
+        return (Style{}).refined(self);
+    }
+};
+
+pub const TextStyle = struct {
+    color: c.Hsla = c.black(),
+    font_family: []const u8 = f.SYSTEM_UI_FONT,
+    font_features: f.FontFeatures = .{},
+    font_fallbacks: ?f.FontFallbacks = null,
+    font_size: g.AbsoluteLength = .from(g.rems(1)),
+    line_height: g.DefiniteLength = g.phi(),
+    font_weight: f.FontWeight = .NORMAL,
+    font_style: f.FontStyle = .normal,
+    background_color: ?c.Hsla = null,
+    underline: ?f.UnderlineStyle = null,
+    strikethrough: ?f.StrikethroughStyle = null,
+    white_space: WhiteSpace = .normal,
+    text_overflow: ?TextOverflow = null,
+    text_align: f.TextAlign = .left,
+    line_clamp: ?usize = null,
+
+    pub const Refinement = TextStyleRefinement;
+    const Ops = Updates(@This(), Refinement);
+    pub const refine = Ops.refine;
+    pub const refined = Ops.refined;
+    pub const fromCascade = Ops.fromCascade;
+    pub const eql = Ops.eql;
+    pub const isSupersetOf = Ops.isSupersetOf;
+    pub const subtract = Ops.subtract;
+
+    pub fn fromRefinement(patch: Refinement) TextStyle {
+        return refined(.{ .font_family = "", .font_size = .ZERO, .line_height = .ZERO, .color = .{} }, patch);
+    }
+
+    pub fn highlight(self: TextStyle, value: anytype) TextStyle {
+        const layer = HighlightStyle.from(value);
+        var result = self;
+        if (layer.font_weight) |v| result.font_weight = v;
+        if (layer.font_style) |v| result.font_style = v;
+        if (layer.color) |color| result.color = result.color.blend(color);
+        if (layer.fade_out) |factor| result.color.fadeOut(factor);
+        if (layer.background_color) |v| result.background_color = v;
+        if (layer.underline) |v| result.underline = v;
+        if (layer.strikethrough) |v| result.strikethrough = v;
+        return result;
+    }
+
+    pub fn font(self: TextStyle) f.Font {
+        return .{
+            .family = self.font_family,
+            .features = self.font_features,
+            .fallbacks = self.font_fallbacks,
+            .weight = self.font_weight,
+            .style = self.font_style,
+        };
+    }
+
+    pub fn lineHeightInPixels(self: TextStyle, rem_size: g.Pixels) g.Pixels {
+        return self.line_height.toPixels(self.font_size, rem_size).round();
+    }
+
+    /// The run length counts UTF-8 bytes.
+    pub fn toRun(self: TextStyle, len: usize) f.TextRun {
+        return .{
+            .len = len,
+            .font = self.font(),
+            .color = self.color,
+            .background_color = self.background_color,
+            .underline = self.underline,
+            .strikethrough = self.strikethrough,
+        };
+    }
+};
+
+pub const TextStyleRefinement = struct {
+    color: ?c.Hsla = null,
+    font_family: ?[]const u8 = null,
+    font_features: ?f.FontFeatures = null,
+    font_fallbacks: ?f.FontFallbacks = null,
+    font_size: ?g.AbsoluteLength = null,
+    line_height: ?g.DefiniteLength = null,
+    font_weight: ?f.FontWeight = null,
+    font_style: ?f.FontStyle = null,
+    background_color: ?c.Hsla = null,
+    underline: ?f.UnderlineStyle = null,
+    strikethrough: ?f.StrikethroughStyle = null,
+    white_space: ?WhiteSpace = null,
+    text_overflow: ?TextOverflow = null,
+    text_align: ?f.TextAlign = null,
+    line_clamp: ?usize = null,
+
+    pub const Refinement = TextStyleRefinement;
+    const Ops = Updates(@This(), Refinement);
+    pub const refine = Ops.refine;
+    pub const refined = Ops.refined;
+    pub const fromCascade = Ops.fromCascade;
+    pub const eql = Ops.eql;
+    pub const isSupersetOf = Ops.isSupersetOf;
+    pub const subtract = Ops.subtract;
+    pub const isEmpty = Ops.isEmpty;
+    pub const isSome = Ops.isSome;
+    pub const json_schema = json.patchSchema(@This());
+    pub const jsonStringify = Ops.jsonStringify;
+
+    pub fn resolve(self: TextStyleRefinement) TextStyle {
+        return (TextStyle{}).refined(self);
+    }
+};
+
+test {
+    _ = @import("style/tests.zig");
+}
