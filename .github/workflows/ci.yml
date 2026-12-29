@@ -4,6 +4,7 @@ permissions:
   contents: read
 jobs:
   native:
+    name: Native on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +47,20 @@ jobs:
       - run: zig version
       - run: zig build check test --summary all
       - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: runner.os == 'Linux'
+        with:
+          repository: zed-industries/gpui
+          ref: 8033604e6b36262fd4548998ff5d0091d824ff37
+          path: upstream
+          persist-credentials: false
+      - name: Compare numeric and keyboard behavior with pinned Rust
+        if: runner.os == 'Linux'
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.0
+          python3 tools/color/compare.py --checkout upstream
+          python3 tools/keyboard/check.py upstream
   reference:
     runs-on: ubuntu-24.04
     steps:

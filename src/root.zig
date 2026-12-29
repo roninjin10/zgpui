@@ -70,9 +70,86 @@ pub const Transformation = transformation.Transformation;
 pub const Easing = transformation.Easing;
 pub const TimedTransformation = transformation.TimedTransformation;
 
+pub const color = @import("color.zig");
+pub const rgb = color.rgb;
+pub const rgba = color.rgba;
+pub const swapRgbaPaToBgra = color.swapRgbaPaToBgra;
+pub const unpremultiply = color.unpremultiply;
+pub const Rgba = color.Rgba;
+pub const hsla = color.hsla;
+pub const opaqueGrey = color.opaqueGrey;
+pub const transparentWhite = color.transparentWhite;
+pub const yellow = color.yellow;
+pub const red = color.red;
+pub const green = color.green;
+pub const blue = color.blue;
+pub const black = color.black;
+pub const white = color.white;
+pub const transparentBlack = color.transparentBlack;
+pub const Hsla = color.Hsla;
+pub const BackgroundTag = color.BackgroundTag;
+pub const ColorSpace = color.ColorSpace;
+pub const LinearColorStop = color.LinearColorStop;
+pub const Background = color.Background;
+pub const solidBackground = color.solidBackground;
+pub const patternSlash = color.patternSlash;
+pub const checkerboard = color.checkerboard;
+pub const linearColorStop = color.linearColorStop;
+pub const linearGradient = color.linearGradient;
+
+pub const colors = @import("colors.zig");
+pub const DefaultAppearance = colors.DefaultAppearance;
+pub const Colors = colors.Colors;
+pub const GlobalColors = colors.GlobalColors;
+pub const defaultColors = colors.defaultColors;
+
+pub const spring = @import("spring.zig");
+pub const SpringState = spring.SpringState;
+pub const SpringConfig = spring.SpringConfig;
+pub const AnimationPhase = spring.AnimationPhase;
+pub const Interpolate = spring.Interpolate;
+pub const SpringTarget = spring.SpringTarget;
+pub const SpringPlayback = spring.SpringPlayback;
+pub const SpringAnimation = spring.SpringAnimation;
+pub const SpringElementState = spring.SpringElementState;
+pub const SampledEasing = spring.SampledEasing;
+pub const sampledEasing = spring.sampledEasing;
+
+pub const keystroke = @import("keystroke.zig");
+pub const OperatingSystem = keystroke.OperatingSystem;
+pub const PlatformTarget = keystroke.PlatformTarget;
+pub const PlatformInfo = keystroke.PlatformInfo;
+pub const Capslock = keystroke.Capslock;
+pub const Modifiers = keystroke.Modifiers;
+pub const keystroke_parse_expected_message = keystroke.keystroke_parse_expected_message;
+pub const KEYSTROKE_PARSE_EXPECTED_MESSAGE = keystroke.keystroke_parse_expected_message;
+pub const InvalidKeystrokeError = keystroke.InvalidKeystrokeError;
+pub const Keystroke = keystroke.Keystroke;
+pub const KeybindingKeystroke = keystroke.KeybindingKeystroke;
+pub const KeystrokeDisplay = keystroke.KeystrokeDisplay;
+pub const KeyEquivalents = keystroke.KeyEquivalents;
+pub const PlatformKeyboardMapper = keystroke.PlatformKeyboardMapper;
+pub const DummyKeyboardMapper = keystroke.DummyKeyboardMapper;
+pub const PlatformKeyboardLayout = keystroke.PlatformKeyboardLayout;
+
+pub const keymap = @import("keymap.zig");
+pub const BindingIndex = keymap.BindingIndex;
+pub const KeyBinding = keymap.KeyBinding;
+pub const KeyBindingContextPredicate = keymap.KeyBindingContextPredicate;
+pub const KeyBindingMetaIndex = keymap.KeyBindingMetaIndex;
+pub const KeyContext = keymap.KeyContext;
+pub const ContextEntry = keymap.ContextEntry;
+pub const KeymapVersion = keymap.KeymapVersion;
+pub const Keymap = keymap.Keymap;
+
 test {
     _ = action;
     _ = geometry;
     _ = easing;
     _ = transformation;
+    _ = color;
+    _ = colors;
+    _ = spring;
+    _ = keystroke;
+    _ = keymap;
 }

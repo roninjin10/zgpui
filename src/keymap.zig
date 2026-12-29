@@ -1,0 +1,645 @@
+//! GPUI keyboard shortcut registration, dispatch and shortcut discovery.
+//!
+//! A Keymap owns copies of its bindings, including action payloads. Iterators
+//! and query results borrow bindings until the next mutation. Clone a binding
+//! before dispatch if the command might change the keymap.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const context = @import("keymap/context.zig");
+const binding = @import("keymap/binding.zig");
+const actions = @import("action.zig");
+const Action = actions.Action;
+const Keystroke = @import("keystroke.zig").Keystroke;
+
+pub const KeyContext = context.KeyContext;
+pub const ContextEntry = context.ContextEntry;
+pub const KeyBindingContextPredicate = context.KeyBindingContextPredicate;
+pub const KeyBinding = binding.KeyBinding;
+pub const KeyBindingMetaIndex = binding.KeyBindingMetaIndex;
+pub const KeymapVersion = enum(usize) { _ };
+pub const BindingIndex = enum(usize) { _ };
+
+/// Ordered full matches and whether a longer chord may still match.
+pub const Matches = struct {
+    bindings: []const *const KeyBinding,
+    pending: bool,
+
+    pub fn deinit(self: Matches, allocator: Allocator) void {
+        allocator.free(self.bindings);
+    }
+};
+
+fn isDisabled(item: *const KeyBinding) bool {
+    return item.action.isNoAction() or item.action.unbindTarget() != null;
+}
+
+fn unbinds(disabler: *const KeyBinding, target: *const KeyBinding) bool {
+    const name = disabler.action.unbindTarget() orelse return false;
+    return std.mem.eql(u8, name, target.action.name()) and disabler.sameKeystrokes(target);
+}
+
+fn coversContext(disabler: *const KeyBinding, target: *const KeyBinding) bool {
+    const predicate = disabler.context_predicate orelse return true;
+    return predicate.isSuperset(target.context_predicate orelse return false);
+}
+
+pub fn bindingEnabled(item: *const KeyBinding, stack: []const KeyContext) ?usize {
+    if (item.context_predicate) |predicate| return predicate.depthOf(stack);
+    return stack.len;
+}
+
+/// An allocation-free, double-ended view of all visible shortcuts for an action.
+pub const ActionBindings = struct {
+    map: *const Keymap,
+    action: Action,
+    remaining: []const usize,
+
+    fn visible(self: ActionBindings, index: usize) ?*const KeyBinding {
+        const item = &self.map.entries.items[index];
+        if (!item.action.eql(self.action)) return null;
+        for (self.map.disabled.items) |disabled_ix| {
+            if (disabled_ix <= index) continue;
+            const disabler = &self.map.entries.items[disabled_ix];
+            if (!disabler.sameKeystrokes(item) or !coversContext(disabler, item)) continue;
+            if (disabler.action.isNoAction() or unbinds(disabler, item)) return null;
+        }
+        return item;
+    }
+
+    pub fn next(self: *ActionBindings) ?*const KeyBinding {
+        while (self.remaining.len != 0) {
+            const i = self.remaining[0];
+            self.remaining = self.remaining[1..];
+            if (self.visible(i)) |item| return item;
+        }
+        return null;
+    }
+
+    /// The most recently registered shortcut takes display precedence.
+    pub fn nextBack(self: *ActionBindings) ?*const KeyBinding {
+        while (self.remaining.len != 0) {
+            self.remaining.len -= 1;
+            const i = self.remaining.ptr[self.remaining.len];
+            if (self.visible(i)) |item| return item;
+        }
+        return null;
+    }
+};
+
+pub const Keymap = struct {
+    allocator: Allocator,
+    entries: std.ArrayList(KeyBinding) = .empty,
+    action_indices: std.AutoHashMapUnmanaged(*const actions.Definition, std.ArrayList(usize)) = .empty,
+    disabled: std.ArrayList(usize) = .empty,
+    generation: usize = 0,
+
+    pub fn init(allocator: Allocator) Keymap {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn initWithBindings(allocator: Allocator, initial: []const KeyBinding) !Keymap {
+        var result = init(allocator);
+        errdefer result.deinit();
+        try result.addBindings(initial);
+        return result;
+    }
+
+    pub fn version(self: *const Keymap) KeymapVersion {
+        return @fromBackingInt(@intCast(self.generation));
+    }
+
+    pub fn clear(self: *Keymap) void {
+        for (self.entries.items) |*item| item.deinit(self.allocator);
+        self.entries.clearRetainingCapacity();
+        var lists = self.action_indices.valueIterator();
+        while (lists.next()) |list| list.deinit(self.allocator);
+        self.action_indices.clearRetainingCapacity();
+        self.disabled.clearRetainingCapacity();
+        self.generation +%= 1;
+    }
+
+    pub fn deinit(self: *Keymap) void {
+        self.clear();
+        self.entries.deinit(self.allocator);
+        self.action_indices.deinit(self.allocator);
+        self.disabled.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Append a batch atomically, including when the source is a slice of
+    /// this map. A failed batch leaves the order and version unchanged.
+    pub fn addBindings(self: *Keymap, items: []const KeyBinding) !void {
+        const allocator = self.allocator;
+        const copies = try allocator.alloc(KeyBinding, items.len);
+        defer allocator.free(copies);
+        var copied: usize = 0;
+        errdefer for (copies[0..copied]) |*item| item.deinit(allocator);
+        for (items, copies) |*original, *copy| {
+            copy.* = try original.clone(allocator);
+            copied += 1;
+        }
+
+        const base = self.entries.items.len;
+        var indexed: usize = 0;
+        errdefer while (indexed != 0) {
+            indexed -= 1;
+            const item = &copies[indexed];
+            if (isDisabled(item)) {
+                _ = self.disabled.pop();
+            } else {
+                const indices = self.action_indices.getPtr(item.action.definition).?;
+                _ = indices.pop();
+                if (indices.items.len == 0) {
+                    indices.deinit(allocator);
+                    _ = self.action_indices.remove(item.action.definition);
+                }
+            }
+        };
+        for (copies, base..) |*item, index| {
+            if (isDisabled(item)) {
+                try self.disabled.append(allocator, index);
+            } else {
+                const id = item.action.definition;
+                const entry = try self.action_indices.getOrPut(allocator, id);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                errdefer if (!entry.found_existing) {
+                    _ = self.action_indices.remove(id);
+                };
+                try entry.value_ptr.append(allocator, index);
+            }
+            indexed += 1;
+        }
+        try self.entries.appendSlice(allocator, copies);
+        self.generation +%= 1;
+    }
+
+    /// All bindings in registration order, including NoAction and Unbind.
+    pub fn bindings(self: *const Keymap) []const KeyBinding {
+        return self.entries.items;
+    }
+
+    pub fn bindingsForAction(self: *const Keymap, action: Action) ActionBindings {
+        const indices = self.action_indices.get(action.definition);
+        return .{ .map = self, .action = action, .remaining = if (indices) |list| list.items else &.{} };
+    }
+
+    /// Return shortcuts whose first dispatch winner equals this action.
+    /// Caller frees the returned pointer slice with allocator.free.
+    pub fn bindingsForActionInContext(self: *const Keymap, allocator: Allocator, action: Action, stack: []const KeyContext) ![]*const KeyBinding {
+        var candidates = self.bindingsForAction(action);
+        var result: std.ArrayList(*const KeyBinding) = .empty;
+        errdefer result.deinit(allocator);
+        var resolver: Resolver = .{ .allocator = allocator };
+        defer resolver.deinit();
+        while (candidates.next()) |candidate| {
+            try resolver.resolve(self, candidate.keystrokes, stack, null, false);
+            const winners = resolver.winners.items;
+            if (winners.len != 0 and winners[0].item.action.eql(action)) try result.append(allocator, candidate);
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    /// Ignore context and suppression. Includes disablers in reverse registration
+    /// order. Caller frees the returned pointer slice with allocator.free.
+    pub fn allBindingsForInput(self: *const Keymap, allocator: Allocator, input: []const Keystroke) ![]*const KeyBinding {
+        var result: std.ArrayList(*const KeyBinding) = .empty;
+        errdefer result.deinit(allocator);
+        var i = self.entries.items.len;
+        while (i != 0) {
+            i -= 1;
+            const item = &self.entries.items[i];
+            if (item.matchKeystrokes(input) == false) try result.append(allocator, item);
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    /// Deepest context wins, followed by latest registration. Context-free
+    /// bindings have the depth of the focused component.
+    pub fn bindingsForInput(self: *const Keymap, allocator: Allocator, input: []const Keystroke, stack: []const KeyContext) !Matches {
+        return self.bindingsForSequence(allocator, input, stack);
+    }
+
+    /// Generic version accepting a slice of any asKeystroke implementation.
+    pub fn bindingsForSequence(self: *const Keymap, allocator: Allocator, input: anytype, stack: []const KeyContext) !Matches {
+        var resolver: Resolver = .{ .allocator = allocator };
+        defer resolver.deinit();
+        try resolver.resolve(self, input, stack, null, true);
+        return .{ .bindings = try collect(allocator, resolver.winners.items), .pending = resolver.pending };
+    }
+
+    /// Return longer shortcuts that would dispatch if completed. Caller frees
+    /// the returned pointer slice with allocator.free.
+    pub fn possibleNextBindingsForInput(self: *const Keymap, allocator: Allocator, input: []const Keystroke, stack: []const KeyContext) ![]*const KeyBinding {
+        var extensions: std.ArrayList(Ranked) = .empty;
+        defer extensions.deinit(allocator);
+        for (self.entries.items, 0..) |*item, i| {
+            if (item.matchKeystrokes(input) != true) continue;
+            const depth = bindingEnabled(item, stack) orelse continue;
+            try extensions.append(allocator, .{ .index = i, .depth = depth, .item = item });
+        }
+        var resolver: Resolver = .{ .allocator = allocator };
+        defer resolver.deinit();
+        var full: std.ArrayList(Keystroke) = .empty;
+        defer full.deinit(allocator);
+        var candidates: std.ArrayList(Ranked) = .empty;
+        defer candidates.deinit(allocator);
+        // Keep the original typed prefix. Option-S can match both alt-s and ß.
+        try full.appendSlice(allocator, input);
+        for (extensions.items) |candidate| {
+            if (isDisabled(candidate.item)) continue;
+            full.items.len = input.len;
+            for (candidate.item.keystrokes[input.len..]) |stroke| try full.append(allocator, stroke.inner);
+            try resolver.resolve(self, full.items, stack, extensions.items, false);
+            for (resolver.winners.items) |winner| {
+                if (winner.index == candidate.index) {
+                    try candidates.append(allocator, candidate);
+                    break;
+                }
+            }
+        }
+        std.mem.sortUnstable(Ranked, candidates.items, {}, Ranked.before);
+        return collect(allocator, candidates.items);
+    }
+};
+
+const Ranked = struct {
+    index: usize,
+    depth: usize,
+    item: *const KeyBinding,
+
+    fn before(_: void, a: Ranked, b: Ranked) bool {
+        return if (a.depth == b.depth) a.index > b.index else a.depth > b.depth;
+    }
+};
+
+fn collect(allocator: Allocator, items: []const Ranked) ![]*const KeyBinding {
+    const result = try allocator.alloc(*const KeyBinding, items.len);
+    for (result, items) |*dest, src| dest.* = src.item;
+    return result;
+}
+
+/// The temporary lists are reused when testing multiple completions against
+/// one stack. Filtered candidates must retain disablers and registration order.
+const Resolver = struct {
+    allocator: Allocator,
+    winners: std.ArrayList(Ranked) = .empty,
+    longer: std.ArrayList(Ranked) = .empty,
+    unbound: std.ArrayList(*const KeyBinding) = .empty,
+    pending: bool = false,
+
+    fn deinit(self: *Resolver) void {
+        self.winners.deinit(self.allocator);
+        self.longer.deinit(self.allocator);
+        self.unbound.deinit(self.allocator);
+    }
+
+    fn resolve(self: *Resolver, map: *const Keymap, input: anytype, stack: []const KeyContext, filtered: ?[]const Ranked, comptime check_pending: bool) !void {
+        self.winners.clearRetainingCapacity();
+        self.longer.clearRetainingCapacity();
+        self.unbound.clearRetainingCapacity();
+        self.pending = false;
+        if (filtered) |subset| {
+            for (subset) |candidate| {
+                const more = candidate.item.matchSequence(input) orelse continue;
+                try self.record(candidate, more, check_pending);
+            }
+        } else {
+            for (map.entries.items, 0..) |*item, i| {
+                const more = item.matchSequence(input) orelse continue;
+                if (more and !check_pending) continue;
+                const depth = bindingEnabled(item, stack) orelse continue;
+                try self.record(.{ .index = i, .depth = depth, .item = item }, more, check_pending);
+            }
+        }
+        std.mem.sortUnstable(Ranked, self.winners.items, {}, Ranked.before);
+        var written: usize = 0;
+        var threshold: ?u32 = null;
+        dispatch: for (self.winners.items) |candidate| {
+            const item = candidate.item;
+            const source = item.meta orelse 0;
+            if (item.action.isNoAction()) {
+                threshold = @min(threshold orelse source, source);
+                continue;
+            }
+            if (threshold) |max| if (source >= max) continue;
+            if (item.action.unbindTarget() != null) {
+                try self.unbound.append(self.allocator, item);
+                continue;
+            }
+            for (self.unbound.items) |disabler| {
+                if (unbinds(disabler, item)) continue :dispatch;
+            }
+            self.winners.items[written] = candidate;
+            written += 1;
+        }
+        self.winners.items.len = written;
+        if (check_pending) self.pending = try self.hasPending(if (written == 0) 0 else self.winners.items[0].index);
+    }
+
+    fn record(self: *Resolver, candidate: Ranked, more: bool, comptime check_pending: bool) !void {
+        if (!more) {
+            try self.winners.append(self.allocator, candidate);
+        } else if (check_pending) try self.longer.append(self.allocator, candidate);
+    }
+
+    /// A later full binding overrides older prefixes. For each remaining
+    /// longer chord, only its latest registration determines pending state.
+    fn hasPending(self: *Resolver, first_index: usize) !bool {
+        var disabled: std.HashMapUnmanaged(*const KeyBinding, void, ChordContext, std.hash_map.default_max_load_percentage) = .empty;
+        defer disabled.deinit(self.allocator);
+        var i = self.longer.items.len;
+        while (i != 0) {
+            i -= 1;
+            const candidate = self.longer.items[i];
+            if (candidate.index < first_index) break;
+            if (isDisabled(candidate.item)) {
+                try disabled.put(self.allocator, candidate.item, {});
+            } else if (!disabled.contains(candidate.item)) return true;
+        }
+        return false;
+    }
+
+    const ChordContext = struct {
+        pub fn hash(_: ChordContext, item: *const KeyBinding) u64 {
+            var h = std.hash.Wyhash.init(0);
+            for (item.keystrokes) |stroke| {
+                h.update(&.{ stroke.inner.modifiers.bits(), stroke.display_modifiers.bits() });
+                h.update(stroke.inner.key);
+                h.update(stroke.inner.key_char orelse "");
+                h.update(stroke.display_key);
+            }
+            return h.final();
+        }
+        pub fn eql(_: ChordContext, left: *const KeyBinding, right: *const KeyBinding) bool {
+            return left.sameKeystrokes(right);
+        }
+    };
+};
+
+const testing = std.testing;
+const alloc = testing.allocator;
+const alpha = Action.unit("test_only::ActionAlpha");
+const beta = Action.unit("test_only::ActionBeta");
+const gamma = Action.unit("test_only::ActionGamma");
+const delta = Action.unit("test_only::ActionDelta");
+const no_action = Action.noAction();
+
+test "binding depth, action lookup, order, version and reset" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = [_]KeyBinding{
+        try KeyBinding.init(a, "ctrl-a", alpha, null),
+        try KeyBinding.init(a, "ctrl-a", beta, "Pane"),
+        try KeyBinding.init(a, "ctrl-a", gamma, "Editor && mode==full"),
+    };
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    const initial = map.version();
+    try map.addBindings(&items);
+    const added = map.version();
+    try testing.expect(added != initial);
+    try testing.expectEqual(3, map.bindings().len);
+    const stack = &[_]KeyContext{ try KeyContext.parse(a, "Pane"), try KeyContext.parse(a, "Editor mode=full") };
+    try testing.expectEqual(0, bindingEnabled(&items[0], &.{}));
+    try testing.expectEqual(2, bindingEnabled(&items[0], stack));
+    try testing.expectEqual(1, bindingEnabled(&items[1], stack));
+    try testing.expectEqual(2, bindingEnabled(&items[2], stack));
+    try testing.expectEqual(null, bindingEnabled(&items[2], &.{try KeyContext.parse(a, "Editor")}));
+    const ctrl_a = try Keystroke.parse(a, "ctrl-a");
+    const matches = try map.bindingsForInput(alloc, &.{ctrl_a}, stack);
+    defer matches.deinit(alloc);
+    try testing.expect(!matches.pending);
+    try expectActions(matches.bindings, &.{ gamma, alpha, beta });
+    const all = try map.allBindingsForInput(alloc, &.{ctrl_a});
+    defer alloc.free(all);
+    try expectActions(all, &.{ gamma, beta, alpha });
+    const active = try map.bindingsForActionInContext(alloc, gamma, stack);
+    defer alloc.free(active);
+    try expectActions(active, &.{gamma});
+    const shadowed = try map.bindingsForActionInContext(alloc, beta, stack);
+    defer alloc.free(shadowed);
+    try expectActions(shadowed, &.{});
+    try map.addBindings(map.bindings());
+    try testing.expectEqual(6, map.bindings().len);
+    map.clear();
+    try testing.expect(map.version() != added);
+    try testing.expectEqual(0, map.bindings().len);
+    var iter = map.bindingsForAction(alpha);
+    try testing.expect(iter.next() == null);
+}
+
+fn expectActions(actual: []const *const KeyBinding, expected: []const Action) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (actual, expected) |item, action| try testing.expect(item.action.eql(action));
+}
+
+test "context-specific suppression, source precedence and targeted unbinding" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stack = &[_]KeyContext{ try KeyContext.parse(a, "Workspace"), try KeyContext.parse(a, "Editor mode=full showing_completions edit_prediction") };
+    const input = &[_]Keystroke{try Keystroke.parse(a, "ctrl-x")};
+    const global = try KeyBinding.init(a, "ctrl-x", alpha, null);
+    const workspace = try KeyBinding.init(a, "ctrl-x", beta, "Workspace");
+    const editor = try KeyBinding.init(a, "ctrl-x", gamma, "Editor");
+    const extra = try KeyBinding.init(a, "ctrl-x", delta, "Editor && showing_completions");
+    const disable_workspace = try KeyBinding.init(a, "ctrl-x", no_action, "Workspace");
+    const disable_editor = try KeyBinding.init(a, "ctrl-x", no_action, "Editor");
+    const specific = try KeyBinding.init(a, "ctrl-x", no_action, "Editor && mode == full");
+    const disable_all = try KeyBinding.init(a, "ctrl-x", no_action, null);
+    const targeted = try KeyBinding.init(a, "ctrl-x", .unbind(gamma.name()), "Editor && edit_prediction");
+    const user = 0;
+    const vim = 1;
+    const base = 2;
+    const default = 3;
+
+    const cases = [_]struct { []const KeyBinding, []const Action }{
+        .{ &.{ workspace, editor }, &.{ gamma, beta } },
+        .{ &.{ editor, workspace }, &.{ gamma, beta } },
+        .{ &.{ editor, disable_workspace }, &.{gamma} },
+        .{ &.{ workspace, disable_editor }, &.{} },
+        .{ &.{ editor, disable_editor }, &.{} },
+        .{ &.{ global, disable_all }, &.{} },
+        .{ &.{ editor, specific }, &.{} },
+        .{ &.{ editor, extra, targeted }, &.{delta} },
+        .{ &.{ editor.withMeta(default), disable_editor.withMeta(base) }, &.{} },
+        .{ &.{ disable_editor.withMeta(default), disable_editor.withMeta(base), global.withMeta(user) }, &.{alpha} },
+        .{ &.{ disable_editor.withMeta(base), workspace.withMeta(user) }, &.{beta} },
+        .{ &.{ editor.withMeta(default), disable_editor.withMeta(base), extra.withMeta(vim) }, &.{delta} },
+        .{ &.{ editor.withMeta(default), extra.withMeta(vim), disable_editor.withMeta(user) }, &.{} },
+        .{ &.{ editor.withMeta(default), extra.withMeta(user) }, &.{ delta, gamma } },
+        .{ &.{ extra.withMeta(vim), disable_editor.withMeta(base) }, &.{delta} },
+        .{ &.{ editor.withMeta(default), specific.withMeta(base), disable_all.withMeta(default) }, &.{} },
+        .{ &.{ editor.withMeta(default), disable_editor.withMeta(vim), disable_all.withMeta(base) }, &.{} },
+    };
+    for (cases) |case| {
+        var map = try Keymap.initWithBindings(alloc, case[0]);
+        defer map.deinit();
+        const result = try map.bindingsForInput(alloc, input, stack);
+        defer result.deinit(alloc);
+        try expectActions(result.bindings, case[1]);
+        try testing.expect(!result.pending);
+    }
+    var map = try Keymap.initWithBindings(alloc, &.{ editor, specific });
+    defer map.deinit();
+    const regular = try map.bindingsForInput(a, input, &.{try KeyContext.parse(a, "Editor")});
+    try expectActions(regular.bindings, &.{gamma});
+    const elsewhere = try map.bindingsForInput(a, input, &.{try KeyContext.parse(a, "Terminal")});
+    try testing.expectEqual(0, elsewhere.bindings.len);
+}
+
+test "pending chords, disabled prefixes, later full bindings and surviving siblings" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stack = &[_]KeyContext{ try KeyContext.parse(a, "Workspace"), try KeyContext.parse(a, "Pane"), try KeyContext.parse(a, "Editor vim_mode=normal") };
+    const input = &[_]Keystroke{ try Keystroke.parse(a, "space"), try Keystroke.parse(a, "w"), try Keystroke.parse(a, "w") };
+    const chord = try KeyBinding.init(a, "space w w", alpha, "Workspace");
+    const disabled = try KeyBinding.init(a, "space w w", no_action, "Editor");
+    const sibling = try KeyBinding.init(a, "space w x", beta, "Editor");
+    const outer = try KeyBinding.init(a, "space w x", gamma, "Workspace");
+    const prefix = try KeyBinding.init(a, "space", delta, "vim_mode == normal");
+    const blocked_prefix = try KeyBinding.init(a, "space", no_action, "Editor");
+    var map = try Keymap.initWithBindings(alloc, &.{ chord, disabled });
+    defer map.deinit();
+    for (1..4) |length| {
+        const workspace = try map.bindingsForInput(a, input[0..length], stack[0..1]);
+        try testing.expectEqual(length < 3, workspace.pending);
+        try expectActions(workspace.bindings, if (length < 3) &.{} else &.{alpha});
+        const editor = try map.bindingsForInput(a, input[0..length], stack);
+        try testing.expect(!editor.pending and editor.bindings.len == 0);
+    }
+
+    const cases = [_]struct { []const KeyBinding, []const Action, bool }{
+        .{ &.{ chord, disabled, sibling }, &.{}, true }, .{ &.{ chord, sibling, disabled }, &.{}, true },
+        .{ &.{ chord, outer, disabled }, &.{}, true },   .{ &.{ chord, blocked_prefix }, &.{}, true },
+        .{ &.{ chord, prefix }, &.{delta}, false },      .{ &.{ prefix, chord }, &.{delta}, true },
+        .{ &.{ prefix, disabled }, &.{delta}, false },   .{ &.{ chord, disabled, chord }, &.{}, true },
+    };
+    for (cases) |case| {
+        map.clear();
+        try map.addBindings(case[0]);
+        const result = try map.bindingsForInput(a, input[0..1], stack);
+        try expectActions(result.bindings, case[1]);
+        try testing.expectEqual(case[2], result.pending);
+    }
+    map.clear();
+    try map.addBindings(&.{ chord, outer, disabled });
+    for (1..3) |length| {
+        const possible = try map.possibleNextBindingsForInput(alloc, input[0..length], stack);
+        defer alloc.free(possible);
+        try expectActions(possible, &.{gamma});
+        try testing.expectEqualStrings("x", possible[0].keystrokes[2].inner.key);
+    }
+}
+
+test "shortcut discovery resolves the complete chord and retains the original typed prefix" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stack = &[_]KeyContext{ try KeyContext.parse(a, "Workspace"), try KeyContext.parse(a, "Editor") };
+    const input = &[_]Keystroke{try Keystroke.parse(a, "ctrl-k")};
+    const first = try KeyBinding.init(a, "ctrl-k a", alpha, "Editor");
+    const second = try KeyBinding.init(a, "ctrl-k b", beta, "Editor");
+    const outer = try KeyBinding.init(a, "ctrl-k a", gamma, "Workspace");
+    const disabled = try KeyBinding.init(a, "ctrl-k a", no_action, "Editor");
+    const unbound = try KeyBinding.init(a, "ctrl-k a", .unbind(alpha.name()), "Editor");
+    const terminal = try KeyBinding.init(a, "ctrl-k b", no_action, "Terminal");
+    const user = try KeyBinding.init(a, "ctrl-k a", delta, "Editor");
+    const cases = [_]struct { []const KeyBinding, []const Action }{
+        .{ &.{ first, second, disabled }, &.{beta} },
+        .{ &.{ first, second, unbound }, &.{beta} },
+        .{ &.{ first.withMeta(3), disabled.withMeta(2), user.withMeta(0) }, &.{delta} },
+        .{ &.{ outer, first, second, unbound, terminal }, &.{ beta, gamma } },
+        .{ &.{ first, second, outer }, &.{ beta, alpha, gamma } },
+    };
+    for (cases) |case| {
+        var map = try Keymap.initWithBindings(alloc, case[0]);
+        defer map.deinit();
+        const possible = try map.possibleNextBindingsForInput(alloc, input, stack);
+        defer alloc.free(possible);
+        try expectActions(possible, case[1]);
+    }
+    var map = try Keymap.initWithBindings(alloc, &.{
+        try KeyBinding.init(a, "ß a", alpha, null),
+        try KeyBinding.init(a, "alt-s a", no_action, null),
+    });
+    defer map.deinit();
+    const typed = &[_]Keystroke{ try Keystroke.parse(a, "alt-s->ß"), try Keystroke.parse(a, "a") };
+    try expectActions(try map.possibleNextBindingsForInput(a, typed[0..1], &.{}), &.{});
+    try expectActions((try map.bindingsForInput(a, typed, &.{})).bindings, &.{});
+}
+
+test "action iterator uses payload equality and only hides covered predicates" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Payload = struct {
+        pub const action_name = "test_only::Select";
+        count: u32,
+    };
+    const one = try Action.init(a, Payload{ .count = 1 });
+    const two = try Action.init(a, Payload{ .count = 2 });
+    var map = try Keymap.initWithBindings(alloc, &.{
+        try KeyBinding.init(a, "ctrl-a", alpha, "Pane"),
+        try KeyBinding.init(a, "ctrl-b", beta, "Editor && mode == full"),
+        try KeyBinding.init(a, "ctrl-c", gamma, "Workspace"),
+        try KeyBinding.init(a, "ctrl-a", no_action, "Pane && active"),
+        try KeyBinding.init(a, "ctrl-b", no_action, "Editor"),
+        try KeyBinding.init(a, "tab", alpha, "Editor"),
+        try KeyBinding.init(a, "tab", .unbind(alpha.name()), "Editor && edit_prediction"),
+        try KeyBinding.init(a, "tab", beta, "Editor && edit_prediction"),
+        try KeyBinding.init(a, "tab", .unbind(beta.name()), "Editor"),
+        try KeyBinding.init(a, "1", one, null),
+        try KeyBinding.init(a, "2", two, null),
+        try KeyBinding.init(a, "1", no_action, "Editor"),
+    });
+    defer map.deinit();
+    var as = map.bindingsForAction(alpha);
+    try testing.expectEqualStrings("tab", as.nextBack().?.keystrokes[0].inner.key);
+    try testing.expectEqualStrings("a", as.next().?.keystrokes[0].inner.key);
+    try testing.expect(as.nextBack() == null);
+    var bs = map.bindingsForAction(beta);
+    try testing.expect(bs.next() == null);
+    var gs = map.bindingsForAction(gamma);
+    try testing.expectEqualStrings("c", gs.next().?.keystrokes[0].inner.key);
+    var ones = map.bindingsForAction(one);
+    try testing.expectEqualStrings("1", ones.next().?.keystrokes[0].inner.key);
+    try testing.expect(ones.next() == null);
+    var disabled = map.bindingsForAction(no_action);
+    try testing.expect(disabled.next() == null);
+}
+
+fn exerciseOwnership(gpa: Allocator) !void {
+    var ctx = try KeyContext.parse(gpa, "Workspace active mode=normal");
+    defer ctx.deinit(gpa);
+    var predicate = try KeyBindingContextPredicate.parse(gpa, "Workspace && !(mode == preview)");
+    defer predicate.deinit(gpa);
+    var item = try KeyBinding.load(gpa, "ctrl-k a->α", alpha, .{ .context_predicate = predicate, .action_input = "{}" });
+    defer item.deinit(gpa);
+    var disable = try KeyBinding.init(gpa, "ctrl-k a->α", .unbind(alpha.name()), null);
+    defer disable.deinit(gpa);
+    var map = try Keymap.initWithBindings(gpa, &.{item});
+    defer map.deinit();
+    const before = map.version();
+    map.addBindings(&.{ disable, item, disable }) catch |err| {
+        try testing.expectEqual(before, map.version());
+        try testing.expectEqual(1, map.bindings().len);
+        try testing.expectEqual(0, map.disabled.items.len);
+        var iter = map.bindingsForAction(alpha);
+        try testing.expect(iter.next() != null and iter.next() == null);
+        return err;
+    };
+    const first: Keystroke = .{ .key = "k", .modifiers = .controlKey() };
+    const matches = try map.bindingsForInput(gpa, &.{first}, &.{ctx});
+    defer matches.deinit(gpa);
+    try testing.expect(!matches.pending);
+    const possible = try map.possibleNextBindingsForInput(gpa, &.{first}, &.{ctx});
+    defer gpa.free(possible);
+    try testing.expectEqual(0, possible.len);
+}
+
+test "allocation failures preserve keymap and release partial parses, clones and results" {
+    try testing.checkAllAllocationFailures(alloc, exerciseOwnership, .{});
+}

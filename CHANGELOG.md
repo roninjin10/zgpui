@@ -2,7 +2,8 @@
 
 ## Unreleased
 
+- Added keyboard layout mapping, context predicates, key chords, action lookup, and Unicode-aware keystrokes.
+- Added color conversion, palettes, gradients, analytic spring animations, and a pinned Rust comparison.
 - Added typed geometry, unit conversion, refinement cascades, easing, affine matrices, and timed SVG transforms.
-
 - Added typed actions, explicit registration, aliases, schema generation, keymap JSON decoding, and the NoAction and Unbind markers.
 - Recorded the reference tree, public facade, example entry points, and visual scenes.

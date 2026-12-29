@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&unit_tests.step);
     b.default_step.dependOn(check);
 
-    for ([_][]const u8{"actions"}) |name| {
+    for ([_][]const u8{ "actions", "keymap" }) |name| {
         const example = b.addExecutable(.{
             .name = name,
             .root_module = b.createModule(.{
