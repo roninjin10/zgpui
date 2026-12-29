@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     @import("build/svg.zig").add(b, gpui);
+    @import("build/image_codec.zig").add(b, gpui);
     if (target.result.os.tag == .macos or target.result.os.tag == .ios) {
         gpui.link_libc = true;
         gpui.linkSystemLibrary("objc", .{});
@@ -26,6 +27,10 @@ pub fn build(b: *std.Build) void {
         gpui.linkFramework("QuartzCore", .{ .needed = true });
         for ([_][]const u8{ "CoreFoundation", "CoreText", "CoreGraphics", "CoreVideo", "Metal", "Security", "ImageIO", "UniformTypeIdentifiers" }) |framework| {
             gpui.linkFramework(framework, .{});
+        }
+        if (target.result.os.tag == .ios) {
+            gpui.linkFramework("UIKit", .{ .needed = true });
+            gpui.linkFramework("SafariServices", .{ .needed = true });
         }
         if (target.result.os.tag == .macos) {
             for ([_][]const u8{ "AppKit", "Carbon", "ColorSync", "UserNotifications" }) |framework| {
@@ -38,7 +43,7 @@ pub fn build(b: *std.Build) void {
         gpui.linkSystemLibrary("dl", .{});
     }
     if (target.result.os.tag == .windows) {
-        for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32", "shell32", "shlwapi", "windowscodecs", "propsys", "advapi32", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0" }) |lib| {
+        for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32", "shell32", "shlwapi", "windowscodecs", "propsys", "advapi32", "ntdll", "winmm", "dwmapi", "shcore", "gdi32", "imm32", "oleaut32", "uiautomationcore", "uxtheme", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0" }) |lib| {
             gpui.linkSystemLibrary(lib, .{});
         }
     }
@@ -48,7 +53,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&run_tests.step);
 
     const check = b.step("check", "Check library, examples, and formatting");
-    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("examples"), b.path("build/svg.zig"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("examples"), b.path("build"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     check.dependOn(&fmt.step);
     check.dependOn(&unit_tests.step);
     b.default_step.dependOn(check);
@@ -68,8 +73,8 @@ pub fn build(b: *std.Build) void {
         if (std.mem.eql(u8, name, "hello_world")) {
             const capture = b.addRunArtifact(example);
             capture.addPassthruArgs();
-            b.step(name, "Render hello_world, with optional --window, --headless or a PNG path on macOS").dependOn(&capture.step);
-            if (target.result.os.tag == .macos) {
+            b.step(name, "Render hello_world, with --window or --headless on desktop or a PNG path on macOS").dependOn(&capture.step);
+            if (target.result.os.tag == .macos or target.result.os.tag == .windows) {
                 const hosted = b.addRunArtifact(example);
                 hosted.addArg("--headless");
                 tests.dependOn(&hosted.step);

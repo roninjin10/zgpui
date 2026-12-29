@@ -111,6 +111,12 @@ pub fn PlatformFor(comptime Handler: type) type {
             return .{ .impl = try .initPinned(a, ptr) };
         }
 
+        /// Dispatch through a borrowed field of a pinned object. On success
+        /// the final platform release calls owner.deinit() on the UI thread.
+        pub fn initPinnedOwner(a: Allocator, backend: anytype, owner: anytype) !Self {
+            return .{ .impl = try .initPinnedOwner(a, backend, owner) };
+        }
+
         /// Move the backend on success. Its deinit runs after the final release.
         pub fn initOwned(a: Allocator, backend: anytype) !Self {
             return .{ .impl = try .initOwned(a, backend) };

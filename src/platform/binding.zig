@@ -93,10 +93,16 @@ pub fn Binding(comptime Methods: type) type {
         /// Adopt a pinned backend on success. Its deinit method must also
         /// release its own allocation. The backend is never moved or copied.
         pub fn initPinned(a: Allocator, ptr: anytype) !Self {
+            return initPinnedOwner(a, ptr, ptr);
+        }
+
+        /// Keep a separate, pinned owner alive for the borrowed dispatch
+        /// target. The owner is consumed on success and releases the target.
+        pub fn initPinnedOwner(a: Allocator, ptr: anytype, owner: anytype) !Self {
             const Box = struct {
                 header: Owner,
                 allocator: Allocator,
-                value: @TypeOf(ptr),
+                value: @TypeOf(owner),
                 fn release(header: *Owner) void {
                     const box: *@This() = @alignCast(@fieldParentPtr("header", header));
                     const allocator = box.allocator;
@@ -105,7 +111,7 @@ pub fn Binding(comptime Methods: type) type {
                 }
             };
             const box = try a.create(Box);
-            box.* = .{ .header = .{ .destroy = Box.release }, .allocator = a, .value = ptr };
+            box.* = .{ .header = .{ .destroy = Box.release }, .allocator = a, .value = owner };
             var result = init(ptr);
             result.owner = &box.header;
             return result;

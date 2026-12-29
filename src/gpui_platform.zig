@@ -15,6 +15,14 @@ pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platf
             errdefer backend.deinit();
             return try p.Platform.initPinned(a, backend);
         },
+        .windows => {
+            const W = @import("windows_window.zig");
+            const Backend = @import("windows_platform.zig").Native(W, @import("windows_services.zig"), @import("windows_text.zig"), @import("d3d11.zig"));
+            const backend = try Backend.init(a, io, without_display, W.InputMethods.forHandler(@import("window.zig").Window.PlatformInputHandler));
+            errdefer backend.deinit();
+            return try p.Platform.initPinned(a, backend);
+        },
+        .ios => return @import("ios.zig").currentPlatform(a, io, without_display, @import("apple_keychain.zig").internet_store),
         else => return error.UnsupportedPlatform,
     }
 }
@@ -36,7 +44,8 @@ pub fn init(a: Allocator, io: std.Io, without_display: bool, options: gp.Applica
 }
 
 test "ApplicationSession native platform survives factory scope, window creation and shutdown" {
-    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const target = @import("builtin").os.tag;
+    if (target != .macos and target != .windows) return error.SkipZigTest;
     const t = std.testing;
     // Dispatching a real foreground frame records timing on the test
     // runner's thread. Scope its registry entry to this run loop.
@@ -71,7 +80,7 @@ test "ApplicationSession native platform survives factory scope, window creation
         };
         pub fn call(self: *@This(), cx: *App) !void {
             errdefer cx.quit();
-            try t.expect(cx.platform().platformInfo().isMac());
+            try t.expectEqual(if (target == .macos) @as(@import("keystroke.zig").OperatingSystem, .mac) else .windows, cx.platform().platformInfo().os);
             const handle = try cx.openWindow(.{ .focus = false, .show = false }, Root.make);
             const w = (try handle.erase().resolve(cx)).window;
             try w.onNextFrame(Finish{ .launch = &self.completed });

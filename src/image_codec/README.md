@@ -1,0 +1,113 @@
+# Portable GPUI raster images
+
+This module implements the raster behavior of `assets/image_adapter.rs`
+and `assets/image.rs` at GPUI revision
+`8033604e6b36262fd4548998ff5d0091d824ff37`. It works on owned or borrowed
+memory and never opens files, requests a URL or calls a platform image
+service.
+
+## Registration and ownership
+
+Run `@import("build/image_codec.zig").add(b, gpui)` immediately after the
+SVG module setup. The build shares the [existing dependency pins and
+licenses](../../vendor/svg/README.md) for z2dimg, z2d, VP8 and RIFF.
+An isolated build-cache copy of z2dimg uses `straight.zig` to keep
+straight channels in the codec's private ARGB scratch surfaces. This
+keeps RGB values at zero alpha intact without changing the surfaces
+used by SVG. There is no additional package download or Rust runtime.
+
+Use a thread-safe allocator that outlives all returned handles. Transfer
+the decoder to `image_loader.Services` at application setup.
+
+```zig
+var services: image_loader.Services = .{
+    .decoder = try image_codec.initImageDecoder(allocator),
+};
+defer services.deinit();
+var rendered = try image.toImageDataWith(&services, &services.decoder);
+defer rendered.deinit();
+```
+
+The core `assets.DefaultImageDecoder` still permits applications without
+raster decoding. Unsupported declarations and unknown signatures return
+null so a resource loader can try SVG. A declared MIME type selects the
+reader. Recognized malformed images report an error. TGA requires an
+explicit declaration and has no advertised extension. The default
+upstream feature set has no AVIF or PCX reader.
+
+`ImageCodec.init(allocator)` is a lightweight direct adapter. Its
+`formats()` and `extensions()` borrow static storage. Its
+`convertClipboardImage` retains an identical representation byte for
+byte and otherwise encodes the primary frame. `convertToPng` returns an
+owned slice for clipboard providers that sniff the input bytes. Free
+this slice with the allocator passed in. The other encoding APIs return
+owned `assets.Image` handles. Call `deinit()` on each one.
+
+`fromRgba` and `frameFromRgba` take ownership on success. They exchange
+red and blue and trim trailing capacity. `fromLegacyFrames` copies
+borrowed BGRA pixels and skips zero-area frames. Decoded frames are
+top-down, tightly packed, straight BGRA8 with a raw frame duration.
+Static images use zero duration. EXIF correction applies to static
+JPEG, PNG, WebP and TIFF images when orientation is available.
+
+## Format support
+
+| Format | Decode | Encode |
+|---|---|---|
+| PNG | Gray, RGB, indexed, alpha, 1–16 bit and Adam7. APNG uses its default image. | RGBA8 and APNG |
+| JPEG | Huffman baseline, extended sequential and progressive 8-bit, including grayscale, CMYK and YCCK | Baseline 8-bit. Alpha is discarded. Quality is a fraction from 0 to 1. |
+| WebP | Lossy VP8, lossless VP8L, animation and alpha | Lossless stills and timed full-canvas frames |
+| GIF | GIF87a and GIF89a including interlace, cropped rectangles, delays and disposal | Still and animated. Alpha threshold 128, exact palette up to 256 entries, then a 6×7×6 color cube. |
+| ICO | Highest-ranked embedded PNG or DIB image | One embedded PNG |
+| BMP | Windows and OS/2 bitmaps supported by z2dimg | Windows bitmap |
+| TIFF | First page, classic TIFF or declared BigTIFF with 32-bit-addressable fields, tiles or strips, chunky or planar | Little-endian classic TIFF, straight RGBA8, one or more pages |
+| TGA | Declared true-color, indexed and grayscale, raw and RLE | Top-down uncompressed BGRA32 |
+| PNM | P1–P7, ASCII and binary, packed bits and 8/16-bit samples | RGBA PAM |
+| farbfeld | RGBA16 big endian | RGBA16 big endian |
+| OpenEXR | Flat RGB or RGBA, UINT, HALF and FLOAT, scanlines or full-resolution tiles, NONE, RLE, ZIPS and ZIP | Uncompressed RGBA FLOAT scanlines |
+| QOI | RGB and RGBA | RGBA |
+| DDS | First surface, first mip, DXT1/3/5 or DX10 BC1/2/3 | Read only |
+| Radiance HDR | RGBE scanlines with legacy or planar RLE | RGBE, with opaque output |
+
+`encodeBgra` accepts a bitmap and `encodeFrame` selects a poster frame.
+`encode` preserves the frame count or rejects a still-only destination.
+GIF, WebP and APNG require equally sized frames. Encoded TIFF pages may
+differ in size. Loop count zero means indefinite playback. GIF uses
+centisecond timing. WebP uses millisecond timing. Re-encoding starts
+from decoded pixels and omits source metadata, profiles and filenames.
+
+## Limits and differences
+
+- The defaults check 512 MiB per still image and 128 MiB per animation
+  frame, including native output depth and the BGRA allocation. GIF
+  checks the unclipped frame descriptor too. Decoder working storage
+  and the compressed input are separate from those limits. A caller
+  needing a hard process budget should also bound the allocator.
+- As an additional bound, animations permit at most 1,024 frame
+  attempts and 268,435,456 cumulative pixels for both stored snapshots
+  and decoded frame rectangles. The first canvas is transparent.
+  Recoverable frame errors skip to the next record. Resource and
+  allocation errors fail the complete image. A damaged record with no
+  recoverable boundary ends playback and retains earlier valid frames.
+- The TIFF reader handles unsigned 1/2/4/8/16/32-bit and floating
+  32-bit samples, grayscale, palette, RGB(A) and CMYK. It supports
+  uncompressed, PackBits, LZW and Deflate strips or tiles, integer
+  horizontal differencing, and common JPEG-compressed grayscale and
+  color strips. Fax compression, floating predictors, arbitrary
+  multispectral samples, and raw subsampled YCbCr are unsupported.
+- EXR requires a single flat part with unit sampling and up to 64
+  channels including R, G and B. Deep and multipart files, PIZ,
+  PXR24, B44/B44A, DWAA and DWAB are unsupported. The display window
+  determines the output bounds. Input values outside the normalized
+  interval are clipped for 8-bit display. Radiance expects Y followed
+  by X in the resolution line.
+- Lossy JPEG and VP8 results may vary by rounding or interpolation.
+  JPEG arithmetic, lossless, hierarchical and 12-bit files are
+  unsupported. The lossless WebP writer uses literal codes, which
+  favors bounded working memory over file compression. The adapter
+  preserves raw delays and pixels, without a color-management step.
+
+The test suite uses GPUI reference fixtures, native size boundaries,
+malformed records, orientation mappings, transparent clipboard pixels,
+animated and static round trips, and exhaustive allocation failure
+injection on representative formats.

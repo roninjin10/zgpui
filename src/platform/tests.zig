@@ -829,3 +829,35 @@ test "platform.contract native view bridge uninstalls all borrowed callbacks syn
     try expect(source.hits.invoke(.{.{}}).? == null and !source.keys_down.invoke(.{key}).?);
     bridge.deinit();
 }
+
+test "platform.contract separate owner pins borrowed backend until the last clone" {
+    const Provider = struct {
+        drops: *usize,
+        backend: Native,
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+            self.backend.deinit();
+            a.destroy(self);
+        }
+    };
+    var runtime = try scheduler.TestRuntime.init(a, std.testing.io, .{});
+    defer runtime.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(runtime.scheduler().foreground());
+    defer fg.deinit();
+    var windows = try p.HeadlessWindows.init(a, fg);
+    defer windows.deinit();
+    var drops: usize = 0;
+    const provider = try a.create(Provider);
+    provider.* = .{ .drops = &drops, .backend = .{ .windows = &windows, .screens = &.{} } };
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, p.Platform.initPinnedOwner(failing.allocator(), &provider.backend, provider));
+    try eq(0, drops);
+    var platform = try p.Platform.initPinnedOwner(a, &provider.backend, provider);
+    var clone = platform.clone();
+    platform.deinit();
+    try eq(0, drops);
+    try expect(clone.platformInfo().isMac());
+    clone.setCursorStyle(.arrow);
+    clone.deinit();
+    try eq(1, drops);
+}

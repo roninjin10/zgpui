@@ -421,3 +421,45 @@ test "ApplicationSession replacement menu hooks survive older application shutdo
     defer state.deinit(a);
     try t.expect(!state.enabled);
 }
+
+test "ApplicationSession native services preserve ownership and settings through window creation" {
+    const Clip = @import("../clipboard.zig").ClipboardItem;
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    t.refAllDecls(App);
+    cx.setName("test-app");
+    try t.expectEqualStrings("test-app", cx.getName().?);
+    try t.expect(cx.isTest());
+    try t.expect(cx.textSystem() == &application.runtime.text_system);
+    try t.expectEqual(host.platformInfo(), cx.platformInfo());
+    try t.expectEqualStrings("gpui.keyboard.example", cx.keyboardLayout().id);
+    try t.expectEqual(@as(f32, 1), cx.textScaleFactor());
+    cx.writeClipboard(.standard, try Clip.newString(a, "synthetic"));
+    var value = cx.readClipboard(.standard).?;
+    defer value.deinit();
+    const plain = (try value.text(a)).?;
+    defer a.free(plain);
+    try t.expectEqualStrings("synthetic", plain);
+    try t.expect((try cx.windowStack(a)) == null);
+    cx.setQuitMode(.explicit);
+    cx.setCursorHideMode(.never);
+    cx.setTextRenderingMode(.grayscale);
+    const handle = try cx.openWindow(.{}, Counter.make);
+    const w = (try handle.erase().resolve(cx)).window;
+    try t.expectEqual(.never, w.keyboard.cursor_hide_mode);
+    try t.expectEqual(.grayscale, w.sprite_options.text_rendering_mode);
+    cx.setCursorHideMode(.on_typing);
+    cx.setTextRenderingMode(.subpixel);
+    try t.expectEqual(.on_typing, w.keyboard.cursor_hide_mode);
+    try t.expectEqual(.subpixel, w.sprite_options.text_rendering_mode);
+    try t.expect(w.dirty);
+    try handle.close(cx);
+    try application.check();
+}

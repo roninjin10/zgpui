@@ -40,7 +40,7 @@ Nested entity updates share one queue. Notifications coalesce until dispatch, wh
 
 ## Hosted windows and assets
 
-On macOS, run `zig build hello_world -- --window` to open a centered AppKit window with Metal rendering. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
+On macOS or Windows, run `zig build hello_world -- --window` to open a centered native window using Metal or Direct3D 11. Close the window to exit. To exercise the native event loop without a desktop, run `zig build hello_world -- --headless`. That mode checks the first virtual frame and then closes the window. The example selects `.last_window_closed` as its quit policy.
 
 ```zig
 var app = try gpui.gpui_platform.application(allocator, io);
@@ -54,11 +54,15 @@ Call `cx.setMenus(menus)` with borrowed menus. The application copies them, vali
 
 Create an `Application` with `try Application.init(allocator, io, platform)`. The platform supplies the foreground executor and the text system. Keep any borrowed backend at a stable address until after `application.deinit()`. Pass a launch function accepting `*App` to `application.run`. Call `cx.openWindow(options, builder)` in that function. The builder receives `*Window` and `*App` and returns an entity whose `render` method builds the view. A typed `WindowHandle(T)` identifies the window without keeping it open. Closing it invalidates later updates. Use `application.check()` to retrieve failures from deferred callbacks.
 
-Use `Application.initWithOptions` to provide an asset source, file system, image decoder, HTTP client, clipboard format preferences, initial windowing mode or quit policy. Providers must support background use. The app retains shared providers and borrows the resources behind borrowed ones. Use a thread-safe allocator. The default file system reads local paths. URI loading requires an HTTP client. Apple hosts use ImageIO by default. On other hosts supply an image decoder for raster sources.
+Use `Application.initWithOptions` to provide an asset source, file system, image decoder, HTTP client, clipboard format preferences, initial windowing mode or quit policy. Providers must support background use. The app retains shared providers and borrows the resources behind borrowed ones. Use a thread-safe allocator. The default file system reads local paths. URI loading requires an HTTP client. Apple hosts use ImageIO by default. Other hosts use the [portable raster codec](src/image_codec/README.md). Its format support and limits vary by image subtype.
 
 A stable ID lets `img(Window, allocator, source)` retain animation timing and show a delayed placeholder. For an embedded icon use `(try svg(Window, allocator)).path("icon.svg")`. Direct SVG byte input never opens external files. Path-backed SVG may ask the supplied file system for referenced paths, including absolute paths and parent directories. Use a restricted file provider for untrusted documents. See [the pinned SVG dependencies](vendor/svg/README.md) for licenses and rendering constraints.
 
 Linux text uses Fontconfig, FreeType, HarfBuzz and FriBidi. The Linux test suite also uses DejaVu fonts. Windows text uses DirectWrite. The Windows renderer uses Direct3D 11 and compiles HLSL through D3DCompiler 47 unless the caller supplies a shader archive.
+
+On iOS, the [platform module](src/ios.zig) expects a single UIKit scene with `GPUIIosSceneDelegate`. The factory always uses UIKit on iOS, including when called through the headless entry point. Device execution still needs verification.
+
+The [WebGPU backend](src/wgpu/README.md) supports offscreen readback, native surfaces and browser canvases. Native use needs the matching wgpu-native shared library. The linked guide includes checksums, ownership rules and optional GPU tests.
 
 ## Upgrading
 

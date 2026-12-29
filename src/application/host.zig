@@ -127,6 +127,7 @@ pub const Host = struct {
         if (options.window_decorations) |decorations| native.requestDecorations(decorations);
         const w = try Window.create(cx, &rt.text_system, .{
             .viewport = native.contentSize(),
+            .text_rendering_mode = cx.textRenderingMode(),
             .accessibility = .{ .force_disabled = rt.accessibility_force_disabled },
             .scale_factor = native.scaleFactor(),
             .sprite_atlas = native.spriteAtlas(),
@@ -151,6 +152,7 @@ pub const Host = struct {
         };
         w.host = self;
         commands.connect(w);
+        w.keyboard.cursor_hide_mode = cx.cursorHideMode();
         self.editor.connect(&w.keyboard);
         w.pointer.boundsChanged(w.viewportSize(), native.mousePosition());
         w.pointer.setHovered(native.isHovered());

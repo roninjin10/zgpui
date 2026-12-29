@@ -206,6 +206,8 @@ pub const Runtime = struct {
             services.decoder = decoder.clone();
         } else if (comptime @import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios) {
             services.decoder = try @import("apple_image.zig").initImageDecoder(a);
+        } else {
+            services.decoder = try @import("image_codec.zig").initImageDecoder(a);
         }
         try SvgServices.register(cx, services.asset_source, services.file_system, &self.text_system);
         services.svg_renderer = try cx.global(SvgServices).imageRenderer();

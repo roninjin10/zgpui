@@ -12,6 +12,11 @@ const Allocator = std.mem.Allocator;
 const e = @import("entity.zig");
 const sub = @import("subscription.zig");
 const focus = @import("focus.zig");
+const p = @import("platform.zig");
+const t = p.types;
+const clip = @import("clipboard.zig");
+const keys = @import("keystroke.zig");
+const executor = @import("executor.zig");
 const application = @import("application.zig");
 const invalidations = @import("app/invalidations.zig");
 pub const WindowInvalidator = invalidations.WindowInvalidator;
@@ -224,6 +229,8 @@ pub const App = struct {
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
     runtime: ?*application.Runtime = null,
+    text_rendering: @import("font.zig").TextRenderingMode = .platform_default,
+    app_name: ?[]const u8 = null,
     cursor_hide_mode: @import("window_keyboard.zig").CursorHideMode = .default,
     window_dependencies: invalidations.Dependencies = .{},
     image_windows: @import("image_cache.zig").Windows = .{},
@@ -364,6 +371,244 @@ pub const App = struct {
     /// A borrowed native backend for platform-specific capabilities.
     pub fn platform(self: *const App) @import("platform.zig").Platform {
         return (self.runtime orelse @panic("a hosted application is required")).platform;
+    }
+
+    /// The application retains its foreground session. The background executor returned here belongs to the caller.
+    pub fn backgroundExecutor(self: *const App) executor.BackgroundExecutor {
+        return self.platform().backgroundExecutor();
+    }
+
+    /// Windowing requests may complete asynchronously. A queried environment borrows its platform.
+    pub fn platformInfo(self: *const App) t.PlatformInfo {
+        return self.platform().platformInfo();
+    }
+    pub fn compositorName(self: *const App) []const u8 {
+        return self.platform().compositorName();
+    }
+    pub fn graphicalEnvironment(self: *const App) ?t.GraphicalEnvironment {
+        return self.platform().graphicalEnvironment();
+    }
+    pub fn requestWindowing(self: *const App, request: t.WindowingRequest) p.ResultTask {
+        return self.platform().requestWindowing(request);
+    }
+    pub fn setActivationPolicy(self: *const App, policy: t.ActivationPolicy) void {
+        return self.platform().setActivationPolicy(policy);
+    }
+    pub fn hide(self: *const App) void {
+        return self.platform().hide();
+    }
+    pub fn hideOtherApps(self: *const App) void {
+        return self.platform().hideOtherApps();
+    }
+    pub fn unhideOtherApps(self: *const App) void {
+        return self.platform().unhideOtherApps();
+    }
+
+    /// Display handles and the display slice are borrowed. Clone before saving one across display changes.
+    pub fn displays(self: *const App) []const p.PlatformDisplay {
+        return self.platform().displays();
+    }
+    pub fn primaryDisplay(self: *const App) ?p.PlatformDisplay {
+        return self.platform().primaryDisplay();
+    }
+
+    /// Window appearance and text defaults follow the native application settings.
+    pub fn windowAppearance(self: *const App) t.WindowAppearance {
+        return self.platform().windowAppearance();
+    }
+    pub fn setWindowAppearance(self: *const App, appearance: ?t.WindowAppearance) void {
+        return self.platform().setWindowAppearance(appearance);
+    }
+    pub fn buttonLayout(self: *const App) ?t.WindowButtonLayout {
+        return self.platform().buttonLayout();
+    }
+    pub fn textScaleFactor(self: *const App) f32 {
+        return self.platform().textScaleFactor();
+    }
+    pub fn keyboardLayout(self: *const App) keys.PlatformKeyboardLayout {
+        return self.platform().keyboardLayout();
+    }
+    pub fn keyboardMapper(self: *const App) keys.PlatformKeyboardMapper {
+        return self.platform().keyboardMapper();
+    }
+    pub fn isCursorVisible(self: *const App) bool {
+        return self.platform().isCursorVisible();
+    }
+    pub fn shouldAutoHideScrollbars(self: *const App) bool {
+        return self.platform().shouldAutoHideScrollbars();
+    }
+
+    /// Own the activity guard or task until the requested activity ends.
+    pub fn thermalState(self: *const App) t.ThermalState {
+        return self.platform().thermalState();
+    }
+    pub fn powerMode(self: *const App) t.PowerMode {
+        return self.platform().powerMode();
+    }
+    pub fn preventAppNap(self: *const App, reason: []const u8) t.ActivityGuard {
+        return self.platform().preventAppNap(reason);
+    }
+    pub fn preventIdleSleep(self: *const App, reason: []const u8) p.ActivityTask {
+        return self.platform().preventIdleSleep(reason);
+    }
+
+    /// Reads return owned data. A write consumes the clipboard item.
+    pub fn readClipboard(self: *const App, kind: clip.ClipboardKind) ?clip.ClipboardItem {
+        return self.platform().readClipboard(kind);
+    }
+    pub fn readClipboardAsync(self: *const App, kind: clip.ClipboardKind) p.ClipboardTask {
+        return self.platform().readClipboardAsync(kind);
+    }
+    pub fn writeClipboard(self: *const App, kind: clip.ClipboardKind, item: clip.ClipboardItem) void {
+        return self.platform().writeClipboard(kind, item);
+    }
+
+    /// Arguments are borrowed for submission. Results belong to the caller.
+    pub fn writeCredentials(self: *const App, key: []const u8, username: []const u8, password: []const u8) p.ResultTask {
+        return self.platform().writeCredentials(key, username, password);
+    }
+    pub fn writeCredentialsIfNotExists(self: *const App, key: []const u8, username: []const u8, password: []const u8) p.AtomicWriteTask {
+        return self.platform().writeCredentialsIfNotExists(key, username, password);
+    }
+    pub fn readCredentials(self: *const App, key: []const u8) p.CredentialsTask {
+        return self.platform().readCredentials(key);
+    }
+    pub fn deleteCredentials(self: *const App, key: []const u8) p.ResultTask {
+        return self.platform().deleteCredentials(key);
+    }
+
+    /// Open and reveal operations go through the application's platform.
+    pub fn openUrl(self: *const App, url: []const u8) void {
+        return self.platform().openUrl(url);
+    }
+    pub fn registerUrlScheme(self: *const App, url: []const u8) p.ResultTask {
+        return self.platform().registerUrlScheme(url);
+    }
+    pub fn appPath(self: *const App) anyerror!p.Path {
+        return self.platform().appPath();
+    }
+    pub fn pathForAuxiliaryExecutable(self: *const App, name: []const u8) anyerror!p.Path {
+        return self.platform().pathForAuxiliaryExecutable(name);
+    }
+    pub fn promptForPaths(self: *const App, options: t.PathPromptOptions) p.PathsTask {
+        return self.platform().promptForPaths(options);
+    }
+    pub fn promptForNewPath(self: *const App, directory: []const u8, suggested_name: ?[]const u8) p.NewPathTask {
+        return self.platform().promptForNewPath(directory, suggested_name);
+    }
+    pub fn canSelectMixedFilesAndDirs(self: *const App) bool {
+        return self.platform().canSelectMixedFilesAndDirs();
+    }
+    pub fn revealPath(self: *const App, path: []const u8) void {
+        return self.platform().revealPath(path);
+    }
+    pub fn openWithSystem(self: *const App, path: []const u8) void {
+        return self.platform().openWithSystem(path);
+    }
+    pub fn addRecentDocument(self: *const App, path: []const u8) void {
+        return self.platform().addRecentDocument(path);
+    }
+
+    /// The platform borrows menu items and takes ownership of jump list entries.
+    pub fn performDockMenuAction(self: *const App, action: usize) void {
+        return self.platform().performDockMenuAction(action);
+    }
+    pub fn updateJumpList(self: *const App, menus: []const t.MenuItem, entries: p.JumpList) p.JumpListTask {
+        return self.platform().updateJumpList(menus, entries);
+    }
+
+    /// Set an application identity before submitting native notifications.
+    pub fn setAppIdentity(self: *const App, identifier: []const u8, name: []const u8) void {
+        return self.platform().setAppIdentity(identifier, name);
+    }
+    pub fn showSystemNotification(self: *const App, notification: t.SystemNotification) void {
+        return self.platform().showSystemNotification(notification);
+    }
+    pub fn dismissSystemNotification(self: *const App, tag: []const u8) executor.Task(void) {
+        return self.platform().dismissSystemNotification(tag);
+    }
+
+    /// Borrowed from the application's pinned runtime.
+    pub fn foregroundExecutor(self: *const App) executor.ForegroundExecutor {
+        return self.runtime.?.foreground;
+    }
+
+    pub fn textSystem(self: *const App) *@import("text_system.zig").TextSystem {
+        return &self.runtime.?.text_system;
+    }
+
+    /// Move the future on success. It runs on the foreground session.
+    pub fn spawn(self: *const App, future: anytype) !executor.Task(@TypeOf(future).Output) {
+        return self.foregroundExecutor().spawn(future);
+    }
+    pub fn spawnWithPriority(self: *const App, priority: executor.Priority, future: anytype) !executor.Task(@TypeOf(future).Output) {
+        return self.foregroundExecutor().spawnWithPriority(priority, future);
+    }
+
+    pub fn isTest(self: *const App) bool {
+        const rt = self.runtime orelse return false;
+        const background = rt.foreground.backgroundExecutor();
+        defer background.deinit();
+        return background.isTest();
+    }
+
+    pub fn setQuitMode(self: *App, mode: application.QuitMode) void {
+        self.runtime.?.quit_mode = mode;
+    }
+    pub fn disableAccessibility(self: *App) void {
+        self.runtime.?.accessibility_force_disabled = true;
+    }
+
+    /// Name storage must remain valid for the application's lifetime.
+    pub fn setName(self: *App, comptime value: []const u8) void {
+        self.app_name = value;
+    }
+    pub fn getName(self: *const App) ?[]const u8 {
+        return self.app_name;
+    }
+
+    pub fn findDisplay(self: *const App, id: t.DisplayId) ?p.PlatformDisplay {
+        for (self.displays()) |screen| if (screen.id() == id) return screen;
+        return null;
+    }
+    pub fn activeDisplay(self: *const App) ?p.PlatformDisplay {
+        const rt = self.runtime orelse return null;
+        const host = rt.active() orelse return null;
+        const screen = host.native.display() orelse return null;
+        return self.findDisplay(screen.id());
+    }
+
+    /// Return the native front-to-back order, omitting closed or foreign
+    /// windows. Null means that the compositor cannot report the order.
+    pub fn windowStack(self: *const App, a: Allocator) !?[]application.AnyWindowHandle {
+        const rt = self.runtime orelse return null;
+        const ids = rt.platform.windowStack() orelse return null;
+        var handles: std.ArrayList(application.AnyWindowHandle) = .empty;
+        errdefer handles.deinit(a);
+        try handles.ensureTotalCapacity(a, ids.len);
+        for (ids) |id| if (rt.lookup(id)) |host| handles.appendAssumeCapacity(host.handle());
+        return try handles.toOwnedSlice(a);
+    }
+
+    pub fn cursorHideMode(self: *const App) @import("window_keyboard.zig").CursorHideMode {
+        return self.cursor_hide_mode;
+    }
+    pub fn setCursorHideMode(self: *App, policy: @import("window_keyboard.zig").CursorHideMode) void {
+        self.cursor_hide_mode = policy;
+        const rt = self.runtime orelse return;
+        for (rt.windows.values()) |host| host.window.keyboard.cursor_hide_mode = policy;
+    }
+    pub fn textRenderingMode(self: *const App) @import("font.zig").TextRenderingMode {
+        return self.text_rendering;
+    }
+    pub fn setTextRenderingMode(self: *App, mode: @import("font.zig").TextRenderingMode) void {
+        if (self.text_rendering == mode) return;
+        self.text_rendering = mode;
+        const rt = self.runtime orelse return;
+        for (rt.windows.values()) |host| {
+            host.window.sprite_options.text_rendering_mode = mode;
+            host.window.refresh();
+        }
     }
 
     pub fn openWindow(self: *App, options: @import("platform_types.zig").WindowOptions, builder: anytype) anyerror!application.WindowHandle(application.RootType(@TypeOf(builder))) {

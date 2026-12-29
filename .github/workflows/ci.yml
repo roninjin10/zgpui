@@ -45,11 +45,20 @@ jobs:
               print(dest / base, file=output)
           PY
       - run: zig version
-      - name: Install native text libraries and test fonts
+      - name: Install native text libraries, fonts and Vulkan
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install --no-install-recommends -y libfontconfig1 libfreetype6 libharfbuzz0b libfribidi0 fonts-dejavu-core
+          sudo apt-get install --no-install-recommends -y libfontconfig1 libfreetype6 libharfbuzz0b libfribidi0 fonts-dejavu-core mesa-vulkan-drivers libvulkan1
+      - name: Exercise WebGPU readback and device recovery with Vulkan
+        if: runner.os == 'Linux'
+        run: |
+          sdk="$(mktemp -d)"
+          trap 'rm -rf "$sdk"' EXIT
+          curl -fL --retry 3 https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip -o "$sdk/sdk.zip"
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $sdk/sdk.zip" | sha256sum -c -
+          unzip -q "$sdk/sdk.zip" lib/libwgpu_native.so -d "$sdk"
+          ZGPUI_WGPU_LIBRARY="$sdk/lib/libwgpu_native.so" zig test -j2 -lc src/wgpu.zig --test-filter wgpu
       - run: zig run tools/style/generate.zig -- check
         if: runner.os == 'Linux'
       - run: zig build check test --summary all

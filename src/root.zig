@@ -1101,6 +1101,33 @@ pub const Extensions = images.Extensions;
 pub const img = images.img;
 pub const Img = images.Img;
 
+pub const image_codec = @import("image_codec.zig");
+pub const ImageCodec = image_codec.ImageCodec;
+
+pub const wgpu = @import("wgpu.zig");
+pub const WgpuContext = wgpu.WgpuContext;
+pub const WgpuRenderer = wgpu.WgpuRenderer;
+pub const WgpuHeadlessRenderer = wgpu.WgpuHeadlessRenderer;
+pub const WgpuAtlas = wgpu.WgpuAtlas;
+pub const WgpuSurfaceConfig = wgpu.WgpuSurfaceConfig;
+pub const WebRenderer = wgpu.WebRenderer;
+
+pub const windows_window = @import("windows_window.zig");
+pub const WindowsKeyboardLayout = windows_window.WindowsKeyboardLayout;
+
+pub const windows_platform = @import("windows_platform.zig");
+pub const WindowsPlatform = windows_platform.WindowsPlatform;
+pub const WindowsDispatcher = windows_platform.WindowsDispatcher;
+pub const WindowsDisplay = windows_platform.WindowsDisplay;
+pub const WindowsSystemSettings = windows_platform.WindowsSystemSettings;
+
+pub const ios = @import("ios.zig");
+pub const IosPlatform = ios.IosPlatform;
+pub const IosWindow = ios.IosWindow;
+pub const IosDisplay = ios.IosDisplay;
+pub const StatusBarContentStyle = ios.StatusBarContentStyle;
+pub const setStatusBarStyle = ios.setStatusBarStyle;
+
 test {
     _ = linux_text;
     _ = windows_services;
@@ -1195,4 +1222,9 @@ test {
     _ = svg_renderer;
     _ = vectors;
     _ = images;
+    _ = image_codec;
+    _ = wgpu;
+    _ = windows_window;
+    _ = windows_platform;
+    _ = ios;
 }
