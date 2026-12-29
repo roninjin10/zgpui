@@ -98,7 +98,15 @@ pub const GraphemeIterator = struct {
 };
 
 test "Unicode 18 extended GraphemeBreakTest" {
-    var lines = std.mem.tokenizeScalar(u8, @embedFile("fixtures/grapheme_break.txt"), '\n');
+    try checkBreaks(@embedFile("fixtures/grapheme_break.txt"), 853);
+}
+
+test "grapheme conformance reader accepts CRLF and mixed checkout line endings" {
+    try checkBreaks("# ignored\r\n61+308 62\r\n\r\nd+a\n63\r\n", 3);
+}
+
+fn checkBreaks(input: []const u8, expected: usize) !void {
+    var lines = std.mem.tokenizeAny(u8, input, "\r\n");
     var count: usize = 0;
     while (lines.next()) |line| {
         if (line[0] == '#') continue;
@@ -123,5 +131,5 @@ test "Unicode 18 extended GraphemeBreakTest" {
         try std.testing.expect(it.next() == null);
         count += 1;
     }
-    try std.testing.expectEqual(853, count);
+    try std.testing.expectEqual(expected, count);
 }
