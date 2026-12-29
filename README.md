@@ -24,6 +24,33 @@ The [keymap example](examples/keymap.zig) checks that a two-stroke shortcut stay
 
 The [entities example](examples/entities.zig) updates a counter twice inside one transaction. Its observer runs after both writes and prints `count=2 notifications=1`.
 
+## Deterministic tests
+
+[`gpuiTest` and `propertyTest`](src/property_test.zig) inject borrowed app or
+visual contexts into a test function. Strategies supply the remaining arguments.
+Each shrink attempt starts fresh apps with the same scheduler seed. The runner
+retries Zig errors and persists failing cases. A panic terminates the process.
+
+```zig
+const std = @import("std");
+const ui = @import("zgpui");
+
+test "generated coordinates survive an axis query" {
+    const Check = struct {
+        fn compare(x: i32, y: i32) !void {
+            const point = ui.Point(i32).init(x, y);
+            try std.testing.expectEqual(x, ui.along(&point, .horizontal));
+            try std.testing.expectEqual(y, ui.along(&point, .vertical));
+        }
+    };
+    try ui.propertyTest(std.testing.allocator, std.testing.io, "point axes", .{}, .{}, Check.compare);
+}
+```
+
+Set `SEED` and `ITERATIONS` for deterministic scheduling. To reproduce a
+shrunk failure, pass its printed token as `GPUI_PROPTEST_REPLAY`. The token
+belongs to Zig’s generator and replay format.
+
 ## Example gallery
 
 List all 47 examples from the pinned GPUI release, then launch one in a native window.

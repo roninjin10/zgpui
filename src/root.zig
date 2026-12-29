@@ -1340,6 +1340,11 @@ pub const benchMain = bench.benchMain;
 pub const benchGroup = bench.benchGroup;
 pub const Benchmark = bench.Benchmark;
 
+pub const property_test = @import("property_test.zig");
+pub const gpuiTest = property_test.gpuiTest;
+pub const propertyTest = property_test.propertyTest;
+pub const ProptestConfig = property_test.ProptestConfig;
+
 test {
     _ = prelude;
     _ = action_registry.AppTests(App);
@@ -1464,4 +1469,5 @@ test {
     _ = action_registry;
     _ = util;
     _ = bench;
+    _ = property_test;
 }

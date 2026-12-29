@@ -54,7 +54,7 @@ pub const isZero = arith.isZero;
 /// For edges, reading sums both sides and transforming visits each separately.
 pub fn Along(comptime T: type) type {
     return struct {
-        pub const Unit = @TypeOf(@as(T, undefined).along(.horizontal));
+        pub const Unit = @typeInfo(@TypeOf(arith.Value(T).along)).@"fn".return_type.?;
 
         pub fn along(value: T, axis: Axis) Unit {
             return value.along(axis);

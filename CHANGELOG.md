@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add deterministic property tests with typed app contexts, shrinking and replay. Preserve SVG and checksum inputs on Windows and support axis queries on borrowed coordinates.
 - Expose the prelude, typed contexts, action inventories, consuming element conversions, timeout futures and geometry protocols. Compare geometry and derived refinements against the original Rust modules.
 - Restore focus cleanup when the last handle is dropped, release successful task values on cancellation and prevent adjacent scratch blocks from corrupting layout. Add editable browser text, context shaping, composition handling and browser tests.
 - Add a shared runner for the 47 examples, the 27-scene visual suite, image comparison tools and benchmark contexts. Add in-window and custom prompts, FreeBSD support and focused Rust layout comparisons. Integrate native view adapters, cancel outstanding Apple work at shutdown and defer system image format discovery until first use.
