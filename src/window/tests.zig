@@ -1,3 +1,4 @@
+//! Window integration tests. Zig rewrite of crates/gpui/src/window.rs under Apache-2.0.
 const std = @import("std");
 const t = std.testing;
 const Window = @import("../window.zig").Window;
@@ -198,7 +199,7 @@ test "WindowSession callbacks drain once, defer new jobs and preserve in-frame i
             }
         };
         fn last(w: *Window, _: *App) void {
-            w.inspector_picking = true;
+            w.requestAnimationFrame();
         }
     };
     {
@@ -206,9 +207,10 @@ test "WindowSession callbacks drain once, defer new jobs and preserve in-frame i
         defer w.destroy();
         try w.onNextFrame(Job{ .counts = &log });
         try w.onNextFrame(Job.last);
+        const queued = w.update_count;
         try t.expectError(error.CallbackFailed, w.draw(Window.E.Empty{}));
         try t.expectEqual([3]u8{ 1, 1, 0 }, log);
-        try t.expect(w.dirty and w.inspector_picking);
+        try t.expect(w.dirty and w.update_count == queued + 2);
         try t.expectEqual(0, w.generation);
         _ = try w.draw(Window.E.Empty{});
         try t.expectEqual([3]u8{ 1, 1, 1 }, log);

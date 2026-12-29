@@ -59,6 +59,8 @@ pub const AnyWindowHandle = struct {
         defer cx.finishUpdate();
         host.busy = true;
         defer host.leave();
+        const scope = @import("../window_context/routes.zig").CreationScope.init(cx, host.id);
+        defer scope.deinit();
         return e.invoke(callback, .{ @as(*const AnyView, &host.root.?), host.window, cx });
     }
 };
@@ -109,6 +111,8 @@ pub fn WindowHandle(comptime V: type) type {
             defer cx.finishUpdate();
             host.busy = true;
             defer host.leave();
+            const scope = @import("../window_context/routes.zig").CreationScope.init(cx, host.id);
+            defer scope.deinit();
             var lease = try cx.entities.tryLease(&root);
             defer cx.entities.endLease(&lease);
             var context = app.Context(V){ .app = cx, .handle = &root };

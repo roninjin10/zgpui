@@ -445,10 +445,20 @@ pub const PointerRecord = struct {
     }
 
     pub fn reconcileNativeViewHitboxes(self: *PointerRecord, kept: []const HitboxId) bool {
+        return self.reconcileNative(kept);
+    }
+
+    /// Use the surviving placements directly without allocating a second ID list.
+    pub fn reconcileNativeViewPaints(self: *PointerRecord, kept: []const scene.PaintNativeView) bool {
+        return self.reconcileNative(kept);
+    }
+
+    fn reconcileNative(self: *PointerRecord, kept: anytype) bool {
         var changed = false;
         for (self.hitboxes.items) |*hit| {
             if (hit.native_id == null) continue;
-            const behavior: HitboxBehavior = for (kept) |id| {
+            const behavior: HitboxBehavior = for (kept) |item| {
+                const id = if (@TypeOf(item) == HitboxId) item else item.hitbox_id;
                 if (hit.id.eql(id)) break .block_mouse;
             } else .normal;
             changed = changed or hit.behavior != behavior;

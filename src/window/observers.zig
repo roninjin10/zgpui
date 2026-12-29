@@ -110,5 +110,7 @@ pub fn onWindowShouldClose(w: *Window, callback: anytype) !void {
             };
         }
     };
+    const first = host.observers.close.value == null;
     host.observers.close.replace(try Veto.initOwned(w.allocator, Capture{ .value = callback }, Capture.call));
+    if (first) host.installCloseVeto();
 }

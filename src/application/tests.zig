@@ -642,7 +642,8 @@ test "ApplicationSession close handlers can open a replacement and native quit w
     try application.check();
     try t.expectEqual(1, cx.global(Log).quits);
     try t.expectEqual(0, application.runtime.windows.count());
-    try t.expectError(error.Quitting, handle.tryRead(Log.read));
+    try handle.tryRead(Log.read);
+    try t.expectError(error.Quitting, cx.openWindow(.{}, Counter.make));
     try application.shutdown();
     try t.expectEqual(1, cx.global(Log).quits);
 }
@@ -918,5 +919,48 @@ test "ApplicationSession window changes, subscription cancellation and replaceab
     try t.expect(!native.simulateShouldClose());
     try t.expectError(error.SaveFailed, application.check());
     try t.expect(native.simulateShouldClose());
+    try application.check();
+}
+
+test "ApplicationSession app propagation reaches window listeners and a direct simulated key can close its host" {
+    const input = @import("../interactive.zig");
+    const View = struct {
+        fn make(_: *Window, cx: *App) !e.Entity(@This()) {
+            return cx.create(@This(){});
+        }
+        fn down(_: *const input.MouseDownEvent, w: *Window, cx: *App) void {
+            w.preventDefault();
+            cx.stopPropagation();
+        }
+        fn key(_: *const @import("../window_keyboard.zig").KeystrokeEvent, w: *Window, cx: *App) void {
+            cx.stopPropagation();
+            w.removeWindow();
+        }
+        pub fn render(_: *@This(), _: *Window, cx: *app.Context(@This())) !d.Div(Window) {
+            return (try d.div(Window, cx.app.allocator)).sizeFull().onMouseDown(.left, down);
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var platform = try sim.TestPlatform.init(a, fg);
+    defer platform.deinit();
+    var application = try gp.Application.init(a, t.io, platform.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    const handle = try cx.openWindow(.{}, View.make);
+    try platform.setActiveWindow(handle.id);
+    try timer.scheduler().run();
+    const w = (try handle.erase().resolve(cx)).window;
+    const result = try w.dispatchEvent(&.{ .mouse_down = .{ .position = .init(px(4), px(4)) } });
+    try t.expect(!result.propagate and result.default_prevented);
+    try t.expect(cx.active_propagation == null);
+    var intercept = try cx.interceptKeystrokes(View.key);
+    defer intercept.deinit();
+    var stroke = try @import("../keystroke.zig").Keystroke.parse(a, "k");
+    defer stroke.deinit(a);
+    try t.expect(try w.dispatchKeystroke(stroke));
+    try t.expect(!handle.erase().isOpen(cx) and cx.active_propagation == null);
     try application.check();
 }

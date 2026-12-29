@@ -1,4 +1,4 @@
-//! GPUI Div and shared interaction APIs. Zig port of elements/div.rs and
+//! GPUI Div and shared interaction APIs. Zig rewrite of elements/div.rs and
 //! elements/interactivity.rs at 8033604e6b36262fd4548998ff5d0091d824ff37
 //! from zed-industries/gpui under Apache-2.0.
 //!
@@ -78,9 +78,14 @@ pub fn Stateful(comptime E: type) type {
     return E;
 }
 
-/// Create a div. Use Div(W).initAt(allocator, @src()) for source labels.
+/// Create a div. Use divAt(W, allocator, @src()) for the precise caller location.
 pub fn div(comptime W: type, allocator: @import("std").mem.Allocator) !Div(W) {
-    return .init(allocator);
+    return divAt(W, allocator, @src());
+}
+
+/// Record a caller-supplied location, including for anonymous siblings.
+pub fn divAt(comptime W: type, allocator: @import("std").mem.Allocator, location: @import("std").lang.SourceLocation) !Div(W) {
+    return if (@import("inspector.zig").enabled) .initAt(allocator, location) else .init(allocator);
 }
 
 test {

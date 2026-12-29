@@ -1,6 +1,7 @@
 //! Paint installs reference-counted listener bundles, separate from the
 //! element arena. Both pointer snapshots and keyboard records may survive a
 //! redraw or run a callback that publishes a new frame.
+//! Zig rewrite of crates/gpui/src/elements/interactivity.rs under Apache-2.0.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const input = @import("../interactive.zig");
@@ -137,8 +138,14 @@ pub fn Bindings(comptime W: type) type {
                 }
                 const self = item.parent;
                 const pointer = &self.window.pointer;
+                const outer = self.cx.active_propagation;
+                defer self.cx.active_propagation = outer;
+                self.cx.active_propagation = &pointer.propagating;
                 pointer.propagating = propagation.active;
                 const actual = if (item.boxed) |*v| v else &value;
+                const profile = comptime std.meta.hasFn(W, "beginActionProfile");
+                const started = profile and self.window.beginActionProfile(value);
+                defer if (profile and started) self.window.endActionProfile();
                 item.listener.call(.{ actual, self.window, self.cx }) catch |err| self.window.interactions.report(err);
                 propagation.active = pointer.propagating;
             }
@@ -568,6 +575,9 @@ pub fn Bindings(comptime W: type) type {
 
         fn dispatchKey(self: *Self, event: input.KeyEvent, phase: Phase, propagation: *key.Propagation) void {
             const pointer = &self.window.pointer;
+            const outer = self.cx.active_propagation;
+            defer self.cx.active_propagation = outer;
+            self.cx.active_propagation = &pointer.propagating;
             pointer.propagating = propagation.active;
             defer propagation.active = pointer.propagating;
             if (phase == .bubble and self.focused and self.hasClicks() and !pointer.keyboard.?.default_prevented) {

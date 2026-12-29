@@ -40,6 +40,12 @@ const Scene = @import("scene.zig").Scene;
 const ui = @import("window/state.zig");
 const common = @import("element/common.zig");
 const div = @import("div.zig");
+const hosted_views = @import("window/native_view.zig");
+const inspection = @import("inspector.zig");
+const overlay = @import("debug_overlay.zig");
+const profiler = @import("profiler.zig");
+const profile = @import("window/profiler.zig");
+pub const DebugFrameOverlayMode = overlay.DebugFrameOverlayMode;
 
 pub const paint = @import("window/paint.zig");
 pub const PaintQuad = paint.PaintQuad;
@@ -79,6 +85,10 @@ pub const Window = struct {
     const services = @import("window/services.zig");
     pub const windowId = services.windowId;
     pub const toAsync = services.toAsync;
+    pub const recordDebugBounds = @import("test_context/rendering.zig").recordDebugBounds;
+    pub const windowContext = @import("window_context.zig").toAsync;
+    pub const focusView = @import("window_context.zig").focusView;
+    pub const replaceRoot = @import("window_context.zig").replaceRoot;
     pub const bounds = services.bounds;
     pub const windowBounds = services.windowBounds;
     pub const innerWindowBounds = services.innerWindowBounds;
@@ -87,7 +97,6 @@ pub const Window = struct {
     pub const setRemSize = services.setRemSize;
     pub const displayId = services.displayId;
     pub const display = services.display;
-    pub const refreshInterval = services.refreshInterval;
     pub const visualViewportBounds = services.visualViewportBounds;
     pub const insets = services.insets;
     pub const fullyVisibleBounds = services.fullyVisibleBounds;
@@ -194,6 +203,10 @@ pub const Window = struct {
     pub const DrawPhase = enum { idle, layout, prepaint, paint, publishing };
     pub const Hitbox = input.Hitbox;
     pub const HitboxBehavior = input.HitboxBehavior;
+    pub const attachNativeView = hosted_views.attachNativeView;
+    pub const hitTestNativeView = hosted_views.hitTestNativeView;
+    pub const focusNativeView = hosted_views.focusNativeView;
+    pub const dispatchKeyDownBeforeNativeView = hosted_views.dispatchKeyDownBeforeNativeView;
 
     allocator: Allocator,
     app: *App,
@@ -211,6 +224,7 @@ pub const Window = struct {
     tree_update: ?A11y.TreeUpdate = null,
     rendered_frame: Frame,
     previous_scene: Scene,
+    native_views: ?*@import("native_view.zig").NativeViews = null,
     focus_state: focus_types.WindowFocus,
     keyboard: Keyboard,
     pointer: input.WindowPointer,
@@ -222,7 +236,11 @@ pub const Window = struct {
     owned_atlas: ?atlas.HeadlessAtlas,
     sprite_painter: sprites.SpritePainter,
     sprite_options: sprites.FrameOptions,
-    inspector_picking: bool = false,
+    inspector: inspection.WindowInspector = .{},
+    profile_request: if (profiler.enabled) ?*profile.Request else void = if (profiler.enabled) null else {},
+    window_profiler: if (profiler.enabled) profiler.WindowProfiler else void,
+    debug_frame_overlay: if (profiler.enabled) overlay.DebugFrameOverlay else void = if (profiler.enabled) .{} else {},
+    frame_dirty: if (profiler.enabled) profile.Dirty else void = if (profiler.enabled) .{} else {},
     invalidator: @import("app.zig").WindowInvalidator,
     refreshing: bool = true,
     refresh_pending: bool = false,
@@ -267,6 +285,8 @@ pub const Window = struct {
         errdefer frame.deinit();
         var headless: ?atlas.HeadlessAtlas = if (config.sprite_atlas == null) try atlas.HeadlessAtlas.init(a) else null;
         errdefer if (headless) |*owned| owned.deinit();
+        var timer = if (profiler.enabled) try profile.init(cx) else {};
+        errdefer if (profiler.enabled) timer.deinit();
         const keyboard = try Keyboard.init(a, &self.rendered_frame.dispatch_tree, &self.focus_state, config.keyboard_hooks orelse .{
             .context = self,
             .os = operatingSystem(),
@@ -292,6 +312,7 @@ pub const Window = struct {
             .sprite_options = .{ .scale_factor = config.scale_factor, .full_refresh = true, .subpixel_supported = config.subpixel_supported, .background_appearance = config.background_appearance, .text_rendering_mode = config.text_rendering_mode },
             .focus_state = focus_state,
             .keyboard = keyboard,
+            .window_profiler = timer,
             .pointer = .init(a, config.viewport, config.pointer_hooks orelse .{
                 .context = self,
                 .now_ns = now,
@@ -302,9 +323,10 @@ pub const Window = struct {
         };
         self.sprite_painter = .init(a, &self.rendered_frame.scene, &self.layouts, config.sprite_atlas orelse self.owned_atlas.?.platform(), config.scale_factor, self.contentMask());
         self.sprite_painter.records = .init(&self.rendered_frame.records);
-        self.rendered_frame.dispatch_tree.global_action = cx.globalActionListener();
+        self.rendered_frame.dispatch_tree.global_action = cx.windowActionListener(self);
         self.keyboard.connectFocus();
         self.pointer.keyboard = &self.keyboard;
+        if (inspection.enabled) Inspect.connectPointer(self);
         self.rendered_frame.bindPointer(&self.pointer.frame);
         return self;
     }
@@ -322,6 +344,8 @@ pub const Window = struct {
         self.text_style_stack.deinit(a);
         self.tab_groups.deinit(a);
         if (self.tree_update) |*update| update.deinit();
+        self.inspector.deinit();
+        if (self.native_views) |registry| registry.deinit();
         self.keyboard.deinit();
         self.pointer.deinit();
         self.interactions.deinit();
@@ -335,6 +359,7 @@ pub const Window = struct {
         self.layouts.deinit();
         self.a11y.deinit();
         self.state.deinit();
+        if (profiler.enabled) self.window_profiler.deinit();
         a.destroy(self);
     }
 
@@ -401,6 +426,7 @@ pub const Window = struct {
     pub fn setWindowTitle(self: *Window, title: []const u8) !void {
         const host = self.host orelse return error.NoPlatformWindow;
         try host.native.setTitle(title);
+        try @import("application/tabs.zig").titleChanged(self.app, host.id, title);
         try self.a11y.setWindowTitle(title);
     }
     pub fn isWindowActive(self: *const Window) bool {
@@ -415,6 +441,7 @@ pub const Window = struct {
         const newly_dirty = !self.dirty;
         self.dirty = true;
         self.update_count +%= 1;
+        if (profiler.enabled) self.frame_dirty.invalidate(self, newly_dirty);
         if (newly_dirty) if (self.host) |host| host.scheduleFrame();
     }
     fn invalidateView(ctx: *anyopaque, id: EntityId) void {
@@ -467,6 +494,9 @@ pub const Window = struct {
 
     pub fn runHostedCallbacks(self: *Window) !void {
         if (self.phase != .idle) return error.FrameInProgress;
+        if (profiler.enabled) {
+            if (self.profile_request) |request| request.callbacks = true;
+        }
         try self.runCallbacks();
         self.host_delivered_callbacks = true;
     }
@@ -502,9 +532,31 @@ pub const Window = struct {
         return entity.invoke(callback, .{self});
     }
 
-    pub fn isInspectorPicking(self: *const Window, _: *App) bool {
-        return self.inspector_picking;
-    }
+    const Overlay = overlay.WindowMethods(Window);
+    pub const debugFrameOverlayMode = Overlay.debugFrameOverlayMode;
+    pub const setDebugFrameOverlayMode = Overlay.setDebugFrameOverlayMode;
+    pub const cycleDebugFrameOverlayMode = Overlay.cycleDebugFrameOverlayMode;
+    pub const resetDebugFrameOverlayStats = Overlay.resetDebugFrameOverlayStats;
+    pub const refreshInterval = profile.refreshInterval;
+    pub const recordPresentation = profile.recordPresentation;
+    pub const recordVisibility = profile.recordVisibility;
+    pub const inputLatencySnapshot = profile.inputLatencySnapshot;
+    pub const frameDurationSnapshot = profile.frameDurationSnapshot;
+    pub const beginViewProfile = profile.beginViewProfile;
+    pub const endViewProfile = profile.endViewProfile;
+    pub const beginActionProfile = profile.beginActionProfile;
+    pub const endActionProfile = profile.endActionProfile;
+
+    pub const InspectorElementId = frames.InspectorElementId;
+    const Inspect = inspection.WindowMethods(Window);
+    pub const toggleInspector = Inspect.toggleInspector;
+    pub const inspectorEnabled = Inspect.inspectorEnabled;
+    pub const isInspectorPicking = Inspect.isInspectorPicking;
+    pub const withInspectorState = Inspect.withInspectorState;
+    pub const buildInspectorElementId = Inspect.buildInspectorElementId;
+    pub const divInspectorState = Inspect.divInspectorState;
+    pub const insertInspectorHitbox = Inspect.insertInspectorHitbox;
+
     pub fn recordDepth(self: *Window) usize {
         return self.rendered_frame.records.depth();
     }
@@ -630,6 +682,13 @@ pub const Window = struct {
     }
     pub fn focus(self: *Window, handle: *const FocusHandle, _: *App) !void {
         if (handle.state != self.app.focus_registry.state) return error.ForeignFocusHandle;
+        // A direct focus call outside an app update can also transfer
+        // composition to a native view. Flush the effect only after all
+        // focus hooks have run and the target has become current.
+        const cx = self.app;
+        const outer = self.native_views != null and cx.depth == 0;
+        if (outer) cx.startUpdate();
+        defer if (outer) cx.finishUpdate();
         self.focus_state.focus(handle.*);
     }
     pub fn isFocused(self: *const Window, id: FocusId) bool {
@@ -702,9 +761,43 @@ pub const Window = struct {
         return self.pointer.insertHitbox(rect, behavior);
     }
     pub fn dispatchEvent(self: *Window, event: *const @import("interactive.zig").PlatformInput) !@import("window_keyboard.zig").DispatchEventResult {
+        return self.dispatchInput(event, false);
+    }
+
+    /// Simulated text delivery runs under the same host lease as its key
+    /// event. A listener can close the window before the IME handoff.
+    pub fn dispatchInput(self: *Window, event: *const @import("interactive.zig").PlatformInput, simulate_text: bool) !@import("window_keyboard.zig").DispatchEventResult {
         if (self.invalid_frame or self.phase != .idle) return error.FrameUnavailable;
-        const result = try self.pointer.dispatchEvent(event);
+        const cx = self.app;
+        const active_host = self.host;
+        if (active_host) |host| if (host.closing) return error.WindowClosed;
+        var guard = if (active_host) |host| host.rt.owner.clone() else null;
+        defer if (guard) |*app| app.deinit();
+        cx.startUpdate();
+        defer cx.finishUpdate();
+        const acquired = if (active_host) |host| !host.busy else false;
+        if (acquired) active_host.?.busy = true;
+        defer if (acquired) active_host.?.leave();
+        const previous = cx.active_propagation;
+        cx.active_propagation = &self.pointer.propagating;
+        defer cx.active_propagation = previous;
+        const creation = if (active_host) |host| @import("window_context/routes.zig").CreationScope.init(cx, host.id) else null;
+        defer if (creation) |scope| scope.deinit();
+        if (profiler.enabled) try self.window_profiler.beginInput(event.kindName());
+        const before = self.update_count;
+        defer {
+            const invalidated = self.update_count != before;
+            if (invalidated) {
+                const at = if (self.host) |host| host.now() else self.pointer.instant();
+                self.pointer.input_rate.recordInput(at);
+            }
+            if (profiler.enabled) self.window_profiler.endInput(invalidated);
+        }
+        var result = try self.pointer.dispatchEvent(event);
         try self.interactions.checkCallbacks();
+        if (simulate_text and result.propagate and event.* == .key_down and (active_host == null or !active_host.?.closing)) {
+            result.propagate = !try self.keyboard.forwardText(event.key_down.keystroke);
+        }
         return result;
     }
 
@@ -870,6 +963,7 @@ pub const Window = struct {
         std.mem.swap(Scene, &next.scene, &self.rendered_frame.scene);
         self.rendered_frame.deinit();
         self.rendered_frame = next;
+        self.rendered_frame.dispatch_tree.global_action = self.app.windowActionListener(self);
         self.rendered_frame.bindPointer(&self.pointer.frame);
         self.invalid_frame = false;
     }
@@ -907,6 +1001,8 @@ pub const Window = struct {
         if (self.invalid_frame) try self.recoverFrame();
         cx.startUpdate();
         defer cx.finishUpdate();
+        var timing = if (profiler.enabled) try profile.Draw.begin(self) else {};
+        errdefer if (profiler.enabled) timing.abort(self);
         self.phase = .layout;
         defer self.phase = .idle;
         self.dirty = false;
@@ -934,14 +1030,21 @@ pub const Window = struct {
         try self.a11y.startFrame(self.viewportSize(), self.scaleFactor());
         var access = try @import("frame_records/replay.zig").AccessScope.begin(&cx.entities);
         defer access.deinit();
+        const root_size = if (inspection.enabled) self.inspector.rootSize(self) else self.viewportSize();
+        if (profiler.enabled) timing.layout = self.window_profiler.now();
         var root = try E.intoAnyElement(try common.unwrap(make(ctx, self, cx)));
         defer root.deinit();
-        _ = try root.layoutAsRoot(AvailableSpace.fromSize(self.viewportSize()), self, cx);
+        const root_id = try root.requestLayout(self, cx);
+        if (profiler.enabled) timing.prepaint = self.window_profiler.now();
+        try self.engine.stretchAutoSizeToFill(root_id, root_size, self.scaleFactor());
+        _ = try root.layoutAsRoot(AvailableSpace.fromSize(root_size), self, cx);
         self.phase = .prepaint;
         if (try root.prepaint(self, cx)) |handle| {
             var owned = handle;
             owned.deinit();
         }
+        var panel: ?AnyElement = if (inspection.enabled) try self.inspector.prepaintInspector(self, cx) else null;
+        defer if (panel) |*item| item.deinit();
         try frame.prepaintDeferredDraws(0, self, cx);
         self.pointer.prepaintOverlay();
         try self.pointer.finishPrepaint();
@@ -949,10 +1052,14 @@ pub const Window = struct {
         self.sprite_options.scale_factor = self.scaleFactor();
         self.sprite_options.full_refresh = self.refreshing;
         self.sprite_painter.beginFrame(self.sprite_options);
+        if (profiler.enabled) timing.paint = self.window_profiler.now();
         self.phase = .paint;
         try root.paint(self, cx);
+        if (inspection.enabled) try self.inspector.paintInspector(&panel, self, cx);
         try frame.paintDeferredDraws(0, frame.active_deferred_draws.items.len, self, cx);
         self.pointer.paintOverlay();
+        if (inspection.enabled) try self.inspector.paintInspectorHitbox(self, cx);
+        if (profiler.enabled) timing.finishPhases(self);
         try self.interactions.checkCallbacks();
         if (self.draw_error) |err| return err;
         if (!self.state.balanced() or self.text_style_stack.items.len != 0 or self.tab_groups.items.len != 0 or
@@ -963,10 +1070,14 @@ pub const Window = struct {
         self.phase = .publishing;
         var update = try self.a11y.finishFrame(.{});
         errdefer if (update) |*tree| tree.deinit();
+        if (profiler.enabled) try Overlay.paintDebugFrameOverlay(self);
         _ = try frame.finishFrame(self.pointer.active);
         try image_caches.finishFrame(self);
         try self.pointer.finishFrame();
+        const routes = @import("window_context/routes.zig");
+        try routes.prepareFrame(self);
         try cx.window_dependencies.replace(self.allocator, &self.invalidator, &deps);
+        try routes.recordFrame(self);
         self.engine.clearDropping(frame.freed.layout_scopes.items);
         self.layouts.finishFrame();
         if (self.tree_update) |*old| old.deinit();
@@ -979,11 +1090,15 @@ pub const Window = struct {
         const current = try frame.focusPath();
         defer self.allocator.free(current);
         _ = try self.focus_state.dispatchFocusEvents(previous_focus, was_active, current, frame.window_active);
+        if (profiler.enabled) try timing.end(self);
         return &frame.scene;
     }
 };
 
 test {
     _ = paint;
+    _ = inspection;
+    _ = overlay;
     _ = @import("window/tests.zig");
+    if (profiler.enabled) _ = @import("window/profile_tests.zig");
 }

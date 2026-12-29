@@ -486,7 +486,7 @@ pub const WindowKeyboard = struct {
         return matches.bindings.len == 0;
     }
 
-    fn forwardText(self: *WindowKeyboard, stroke: Keystroke) Allocator.Error!bool {
+    pub fn forwardText(self: *WindowKeyboard, stroke: Keystroke) Allocator.Error!bool {
         const text = stroke.key_char orelse return false;
         const send = self.hooks.dispatch_input orelse return false;
         return send(self.textContext(), text);

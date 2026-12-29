@@ -560,6 +560,8 @@ pub fn IntegrationTests(comptime p: type, comptime w: type) type {
         const Probe = struct {
             inputs: usize = 0,
             focused: ?p.NativeViewId = null,
+            position: ?p.Point = null,
+            keys: usize = 0,
             closes: usize = 0,
             fn event(self: *@This(), value: *const input.PlatformInput) p.DispatchEventResult {
                 if (value.* == .modifiers_changed) self.inputs += 1;
@@ -567,6 +569,14 @@ pub fn IntegrationTests(comptime p: type, comptime w: type) type {
             }
             fn focus(self: *@This(), id: p.NativeViewId) void {
                 self.focused = id;
+            }
+            fn hit(self: *@This(), point: p.Point) ?p.NativeViewId {
+                self.position = point;
+                return if (point.x.value < 40) self.focused else null;
+            }
+            fn beforeKey(self: *@This(), key: input.KeyDownEvent) bool {
+                self.keys += 1;
+                return key.keystroke.modifiers.platform and std.mem.eql(u8, key.keystroke.key, "k");
             }
             fn close(self: *@This()) void {
                 self.closes += 1;
@@ -600,6 +610,8 @@ pub fn IntegrationTests(comptime p: type, comptime w: type) type {
             var probe: Probe = .{};
             handle.onInput(.init(&probe, Probe.event));
             handle.onNativeViewFocused(.init(&probe, Probe.focus));
+            handle.onHitTestNativeView(.init(&probe, Probe.hit));
+            handle.onKeyDownBeforeNativeView(.init(&probe, Probe.beforeKey));
             handle.onClose(.init(&probe, Probe.close));
             handle.onShouldClose(.init(&probe, Probe.shouldClose));
             const event: input.PlatformInput = .{ .modifiers_changed = .{ .modifiers = .command() } };
@@ -610,6 +622,13 @@ pub fn IntegrationTests(comptime p: type, comptime w: type) type {
             const hooks = raw.views.callbacks.?;
             hooks.on_native_view_focused(hooks.context, .{ .value = 123 });
             try testing.expectEqual(123, probe.focused.?.value);
+            const pos = p.Point.init(.init(20), .init(60));
+            try testing.expectEqual(probe.focused, hooks.hit_test_native_view(hooks.context, pos));
+            try testing.expectEqual(pos, probe.position.?);
+            try testing.expectEqual(null, hooks.hit_test_native_view(hooks.context, .init(.init(50), .init(60))));
+            try testing.expect(!hooks.key_down_before_native_view(hooks.context, .{ .keystroke = .{ .key = "k" } }));
+            try testing.expect(hooks.key_down_before_native_view(hooks.context, .{ .keystroke = .{ .key = "k", .modifiers = .command() } }));
+            try testing.expectEqual(2, probe.keys);
             try testing.expect(!raw.emit("should_close", .{}).?);
             raw.callbacks.close.?(raw.callbacks.context);
             raw.callbacks.close.?(raw.callbacks.context);

@@ -98,6 +98,32 @@ pub const LongPressTicket = struct {
     deadline_ns: u64,
 };
 
+/// Six invalidating inputs within 100 ms sustain presentation for one second.
+/// Only the six newest timestamps can affect the threshold. The ring avoids
+/// allocating on input dispatch, even during very long pointer gestures.
+pub const InputRateTracker = struct {
+    const Instant = std.Io.Timestamp;
+    const period = std.Io.Duration.fromMilliseconds(100);
+    const sustain = std.Io.Duration.fromSeconds(1);
+    timestamps: [6]Instant = undefined,
+    count: usize = 0,
+    cursor: usize = 0,
+    sustain_until: ?Instant = null,
+
+    pub fn recordInput(self: *InputRateTracker, at: Instant) void {
+        self.timestamps[self.cursor] = at;
+        self.cursor = (self.cursor + 1) % self.timestamps.len;
+        self.count = @min(self.count + 1, self.timestamps.len);
+        if (self.count == self.timestamps.len and
+            self.timestamps[self.cursor].durationTo(at).nanoseconds <= period.nanoseconds)
+            self.sustain_until = .fromNanoseconds(at.nanoseconds +| sustain.nanoseconds);
+    }
+
+    pub fn isHighRate(self: *const InputRateTracker, at: Instant) bool {
+        return at.nanoseconds < (self.sustain_until orelse return false).nanoseconds;
+    }
+};
+
 pub const WindowPointer = struct {
     allocator: Allocator,
     viewport_size: Size,
@@ -109,6 +135,7 @@ pub const WindowPointer = struct {
     active: bool,
     modifiers: Modifiers = .{},
     last_input_modality: keyboard_module.InputModality = .mouse,
+    input_rate: InputRateTracker = .{},
     captured_hitbox: ?HitboxId = null,
     long_press_capture: ?EntityId = null,
     mouse_hit_test: HitTest = .{},
@@ -150,6 +177,9 @@ pub const WindowPointer = struct {
         start_external_drag: ?*const fn (?*anyopaque, *const inputs.ExternalDragPayload) bool = null,
         long_press_timer_changed: ?*const fn (?*anyopaque, ?LongPressTicket) void = null,
         request_next_frame: ?*const fn (?*anyopaque) void = null,
+        /// Separate inspector receiver for a pinned window with platform hooks.
+        /// Standalone pointer clients default to the ordinary hook context.
+        inspector_context: ?*anyopaque = null,
         inspector_picking: ?*const fn (?*anyopaque) bool = null,
         inspect_mouse: ?*const fn (?*anyopaque, MouseEvent, *WindowPointer) void = null,
         /// Optional invalidation accounting shared with keyboard events.
@@ -432,7 +462,8 @@ pub const WindowPointer = struct {
         return self.hooks.now_ns(self.hooks.context);
     }
 
-    fn instant(self: *const WindowPointer) gestures.Instant {
+    /// Read the monotonic clock used for pointer and gesture timestamps.
+    pub fn instant(self: *const WindowPointer) gestures.Instant {
         return .fromNanoseconds(self.now());
     }
 
@@ -547,9 +578,10 @@ pub const WindowPointer = struct {
     fn dispatchMouseEvent(self: *WindowPointer, event: MouseEvent) !void {
         try self.pointerHitTest();
         if (self.hooks.inspector_picking) |picking| {
-            if (picking(self.hooks.context)) {
+            const context = self.hooks.inspector_context orelse self.hooks.context;
+            if (picking(context)) {
                 self.resetCursorStyle();
-                if (self.hooks.inspect_mouse) |inspect| inspect(self.hooks.context, event, self);
+                if (self.hooks.inspect_mouse) |inspect| inspect(context, event, self);
                 return;
             }
         }
@@ -691,4 +723,23 @@ pub const WindowPointer = struct {
 
 test {
     _ = @import("window_pointer/tests.zig");
+}
+
+test "pointer input rate matches a sliding 100 ms window through bursts and pauses" {
+    var prng = std.Random.DefaultPrng.init(0x6075);
+    var tracker: InputRateTracker = .{};
+    var history: [2000]std.Io.Timestamp = undefined;
+    var start: usize = 0;
+    var active_until = std.Io.Timestamp.zero;
+    var now = std.Io.Timestamp.zero;
+    for (&history, 0..) |*event, index| {
+        const gap = if (index % 37 == 0) 1100 else prng.random().intRangeAtMost(i64, 0, 40);
+        now = now.addDuration(.fromMilliseconds(gap));
+        try std.testing.expectEqual(now.nanoseconds < active_until.nanoseconds, tracker.isHighRate(now));
+        event.* = now;
+        while (history[start].durationTo(now).nanoseconds > 100 * std.time.ns_per_ms) start += 1;
+        if (index + 1 - start >= 6) active_until = now.addDuration(.fromSeconds(1));
+        tracker.recordInput(now);
+        try std.testing.expectEqual(now.nanoseconds < active_until.nanoseconds, tracker.isHighRate(now));
+    }
 }

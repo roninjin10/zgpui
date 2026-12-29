@@ -70,9 +70,6 @@ pub fn displayId(self: *const Window) ?t.DisplayId {
 pub fn display(self: *const Window) ?p.PlatformDisplay {
     return self.app.findDisplay(self.displayId() orelse return null);
 }
-pub fn refreshInterval(self: *const Window) ?std.Io.Duration {
-    return self.app.displayRefreshInterval(self.displayId() orelse return null);
-}
 pub fn visualViewportBounds(self: *const Window) p.Bounds {
     return if (self.host) |host| host.native.visualViewportBounds() else .init(.{}, self.viewportSize());
 }
@@ -294,7 +291,11 @@ pub fn dispatchAction(self: *Window, action: Action) !void {
     return self.keyboard.dispatchAction(action);
 }
 pub fn dispatchKeystroke(self: *Window, stroke: Keystroke) !bool {
-    return self.keyboard.dispatchKeystroke(stroke);
+    const a = self.allocator;
+    var simulated = try stroke.withSimulatedIme(a);
+    defer simulated.deinit(a);
+    const result = try self.dispatchInput(&.{ .key_down = .{ .keystroke = simulated } }, true);
+    return !result.propagate;
 }
 pub fn contextStack(self: *const Window, a: Allocator) ![]KeyContext {
     return self.keyboard.contextStack(a);

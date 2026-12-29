@@ -6,10 +6,13 @@ const p = @import("../platform.zig");
 const t = p.types;
 const gp = @import("../application.zig");
 const Window = @import("../window.zig").Window;
+const profiler = @import("../profiler.zig");
+const profile = @import("../window/profiler.zig");
 const sprites = @import("../window_sprites.zig");
 const Input = @import("../interactive.zig").PlatformInput;
 const commands = @import("commands.zig");
 const ime = @import("text_input.zig");
+const tabs = @import("tabs.zig");
 const ax = @import("../a11y.zig");
 
 /// A backend can keep an event slot alive after a window closes. No slot
@@ -35,11 +38,18 @@ const Link = struct {
                     const link: *Link = @ptrCast(@alignCast(ctx.?));
                     const host = link.owner orelse return fallback;
                     if (host.closing) return fallback;
+                    // AppKit can synchronously ask for a hit or focus change
+                    // while moving the native controls during presentation.
+                    if (comptime C == p.HitTestNativeViewCallback or C == p.NativeViewCallback or C == p.NativeKeyCallback) {
+                        if (host.busy or host.rendering) return fallback;
+                    }
                     var app_guard = host.rt.owner.clone();
                     defer app_guard.deinit();
                     const cx = host.window.app;
                     cx.startUpdate();
                     defer cx.finishUpdate();
+                    const scope = @import("../window_context/routes.zig").CreationScope.init(cx, host.id);
+                    defer scope.deinit();
                     const was_busy = host.busy;
                     host.busy = true;
                     defer if (!was_busy) host.leave();
@@ -128,6 +138,8 @@ pub const Host = struct {
         errdefer a.destroy(self);
         var native = try rt.platform.openWindow(id, params);
         errdefer native.deinit();
+        try tabs.opened(cx, id, native);
+        errdefer tabs.closed(cx, id);
         native.setBackgroundAppearance(options.window_background);
         if (options.window_decorations) |decorations| native.requestDecorations(decorations);
         const w = try Window.create(cx, &rt.text_system, .{
@@ -158,6 +170,10 @@ pub const Host = struct {
         w.host = self;
         self.last_display = w.displayId();
         self.last_visibility = native.visibility();
+        if (profiler.enabled) {
+            w.window_profiler.window_id = @backingInt(id);
+            w.recordVisibility(self.last_visibility) catch |err| cx.recordEffectError(err);
+        }
         commands.connect(w);
         w.keyboard.cursor_hide_mode = cx.cursorHideMode();
         self.editor.connect(&w.keyboard);
@@ -171,6 +187,7 @@ pub const Host = struct {
         const native = self.native;
         const link = self.link;
         try Accessibility.attach(self);
+        try tabs.attach(self.window.app, self.id, native);
         native.onRequestFrame(link.bind(p.FrameCallback, requested, {}));
         native.onInput(link.bind(p.InputCallback, input, .{}));
         native.onResize(link.bind(p.ResizeCallback, resized, {}));
@@ -180,17 +197,20 @@ pub const Host = struct {
         native.onMoved(link.bind(p.VoidCallback, moved, {}));
         native.onDisplayChanged(link.bind(p.VoidCallback, moved, {}));
         native.onAppearanceChanged(link.bind(p.VoidCallback, appearance, {}));
-        native.onShouldClose(link.bind(p.PredicateCallback, shouldClose, true));
         native.onInsetsChanged(link.bind(p.InsetsCallback, insets, {}));
         native.onButtonLayoutChanged(link.bind(p.VoidCallback, buttonLayout, {}));
         native.onVisualViewportChanged(link.bind(p.VoidCallback, refresh, {}));
         native.onHitTestWindowControl(link.bind(p.ControlCallback, control, null));
+        native.onHitTestNativeView(link.bind(p.HitTestNativeViewCallback, nativeHit, null));
+        native.onNativeViewFocused(link.bind(p.NativeViewCallback, nativeFocused, {}));
+        native.onKeyDownBeforeNativeView(link.bind(p.NativeKeyCallback, beforeNativeKey, false));
         native.onClose(link.bind(p.VoidCallback, close, {}));
     }
 
     pub fn destroy(self: *Host) void {
         const a = self.window.allocator;
         self.link.owner = null;
+        tabs.closed(self.window.app, self.id);
         Link.release(self.link);
         if (self.waker) |*waker| waker.deinit();
         if (self.key_timer) |*task| task.deinit();
@@ -223,8 +243,24 @@ pub const Host = struct {
         self.syncCursor();
         return result;
     }
+    fn nativeHit(self: *Host, point: p.Point) ?p.NativeViewId {
+        return self.window.hitTestNativeView(point);
+    }
+    fn nativeFocused(self: *Host, id: p.NativeViewId) void {
+        self.window.focusNativeView(id);
+    }
+    fn beforeNativeKey(self: *Host, event: @import("../interactive.zig").KeyDownEvent) bool {
+        const taken = self.window.dispatchKeyDownBeforeNativeView(event) catch |err| {
+            self.window.app.recordEffectError(err);
+            return false;
+        };
+        if (taken) self.syncCursor();
+        return taken;
+    }
     fn active(self: *Host, value: bool) void {
         self.window.pointer.active = value;
+        if (self.root != null) tabs.activated(self.window.app, self.native, value);
+        defer if (self.root != null) tabs.activityChanged(self.window.app, self.id);
         self.window.keyboard.setActive(value, self.native.modifiers(), self.native.capslock());
     }
     fn refresh(self: *Host) void {
@@ -236,6 +272,9 @@ pub const Host = struct {
     }
     fn syncCursor(self: *Host) void {
         if (self.window.pointer.hovered) self.rt.platform.setCursorStyle(self.window.pointer.cursorStyle() orelse .arrow);
+    }
+    pub fn installCloseVeto(self: *Host) void {
+        self.native.onShouldClose(self.link.bind(p.PredicateCallback, shouldClose, true));
     }
     fn shouldClose(self: *Host) bool {
         return self.observers.close.invoke(.{self.window}) orelse true;
@@ -271,6 +310,7 @@ pub const Host = struct {
     fn visibility(self: *Host, value: t.WindowVisibility) void {
         if (self.last_visibility == value) return;
         self.last_visibility = value;
+        if (profiler.enabled) self.window.recordVisibility(value) catch |err| self.window.app.recordEffectError(err);
         self.observers.send(self.window, .{ .visibility = value });
         if (value.isVisible()) {
             self.refresh();
@@ -305,6 +345,23 @@ pub const Host = struct {
         _ = w.dispatchEvent(&event) catch |err| w.app.recordEffectError(err);
     }
     fn requested(self: *Host, request: t.RequestFrameOptions) void {
+        if (!profiler.enabled) return self.processRequest(request);
+        var turn = profiler.journal.foregroundTurn();
+        defer turn.deinit();
+        const w = self.window;
+        const nested = self.drawInProgress();
+        profile.signal(w, request, nested);
+        if (nested) return self.processRequest(request);
+        var measurement: profile.Request = .{ .signal_at = request.signal_at };
+        const previous = w.profile_request;
+        w.profile_request = &measurement;
+        defer w.profile_request = previous;
+        const options = measurement.forHost(self, request);
+        self.processRequest(options);
+        if (!self.closing) measurement.complete(self, options);
+    }
+
+    fn processRequest(self: *Host, request: t.RequestFrameOptions) void {
         self.scheduled = false;
         if (self.drawInProgress()) {
             self.pacer.deferred_force_render = self.pacer.deferred_force_render or request.force_render;
@@ -393,6 +450,14 @@ pub const Host = struct {
     }
     pub fn present(self: *Host) !t.DrawOutcome {
         if (self.closing) return .presented;
-        return self.native.draw(self.window.scene());
+        const w = self.window;
+        if (!profiler.enabled) return self.native.draw(w.scene());
+        var turn = profiler.journal.foregroundTurn();
+        defer turn.deinit();
+        const started = w.window_profiler.now();
+        const outcome = self.native.draw(w.scene());
+        if (w.profile_request) |request| request.outcome = outcome;
+        w.recordPresentation(started, outcome) catch |err| w.app.recordEffectError(err);
+        return outcome;
     }
 };

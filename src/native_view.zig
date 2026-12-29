@@ -5,11 +5,12 @@
 //! The press routing and background selection also follow the portable
 //! rules in crates/gpui_platform_macos/src/window/native_views.rs.
 //!
-//! Use one NativeViews per window on the UI thread. Attach with NativeView.init,
-//! clone for each additional owner and deinit each owner. Neither the window
+//! Attach a native control with NativeView.new on the UI thread. Pass
+//! view.clone() as a child and deinit each other owner. Neither the window
 //! registry nor a cached frame keeps a view alive. The allocator and the
 //! independent platform attachment must outlive the last handle.
 //!
+//! For standalone renderers, use NativeViews and NativeView.init.
 //! Build in prepaint order (including ordinary hitboxes), call preparePaint,
 //! then paint in actual insertion order and finishFrame. Replay cached records
 //! in the same two passes. Only the first surviving paint for a given view
@@ -114,6 +115,9 @@ pub const WindowHooks = struct {
     /// on replay too, since intervening layers may have changed. Without
     /// this hook the caller assigns order directly on every insertion.
     insert_native_view: ?*const fn (*anyopaque, PaintNativeView) anyerror!u32 = null,
+    /// Hosted views use the window's reconciled pointer records. A standalone
+    /// renderer uses its own completed native frame instead.
+    hit_test: ?*const fn (*anyopaque, Point) ?NativeViewId = null,
     key_input: ?*const fn (*anyopaque) KeyInput = null,
     begin_update: ?*const fn (*anyopaque) anyerror!void = null,
     end_update: ?*const fn (*anyopaque) void = null,
@@ -135,6 +139,14 @@ const NativeViewState = struct {
 /// visibility, frame and stacking until the last handle is released.
 pub const NativeView = struct {
     state: *NativeViewState,
+
+    /// Retain and attach an unparented platform view (NSView on macOS).
+    /// The caller must supply a live toolkit object and leave its parent,
+    /// visibility and layout under GPUI's control until the last release.
+    pub fn new(view: *anyopaque, window: *@import("window.zig").Window, cx: *@import("app.zig").App) !NativeView {
+        if (window.app != cx) return error.ForeignApplication;
+        return window.attachNativeView(view);
+    }
 
     /// view must be a live, unparented object accepted by the platform
     /// (an NSView on macOS). A failed attach consumes neither view nor ID.
@@ -206,8 +218,14 @@ pub const NativeView = struct {
         try self.state.reserved_actions.put(self.state.allocator, action.definitionFor(A), {});
     }
 
-    /// Retains an independent reference for the element's lifetime.
-    pub fn intoElement(self: NativeView) NativeViewElement {
+    /// Consume one handle, including on allocation failure. A clone can be
+    /// passed straight to Div.child to keep the original in the parent view.
+    pub fn intoElement(self: NativeView) !@import("div.zig").Div(@import("window.zig").Window) {
+        return @import("window/native_view.zig").intoElement(self);
+    }
+
+    /// Retain an independent reference for a standalone Frame.
+    pub fn standaloneElement(self: NativeView) NativeViewElement {
         return .{ .view = self.clone() };
     }
 
@@ -215,6 +233,10 @@ pub const NativeView = struct {
     /// borrows the handle and child takes ownership on success. The div
     /// supplies the outer layout node, focus listeners and tab traversal.
     pub fn mount(self: NativeView, div: anytype) !void {
+        if (comptime @TypeOf(div) == *@import("div.zig").Div(@import("window.zig").Window)) {
+            div.* = @import("window/native_view.zig").mount(div.*, self.clone());
+            return;
+        }
         var handle = self.focusHandle({});
         defer handle.deinit();
         try div.trackFocus(handle);
@@ -494,7 +516,7 @@ pub const NativeViews = struct {
 
     /// Explicit position tests ignore modality and pointer capture.
     pub fn hitTestNativeView(self: *const NativeViews, position: Point) ?NativeViewId {
-        const id = self.rendered.hitTestNativeView(position) orelse return null;
+        const id = (if (self.hooks.hit_test) |hit| hit(self.hooks.context, position) else self.rendered.hitTestNativeView(position)) orelse return null;
         return if (self.viewForId(id) != null) id else null;
     }
 };
@@ -747,6 +769,10 @@ pub const MouseRouter = struct {
     }
 };
 
+test {
+    _ = @import("window/native_view_tests.zig");
+}
+
 const testing = std.testing;
 const alloc = testing.allocator;
 const keymap = @import("keymap.zig");
@@ -982,7 +1008,7 @@ test "native view attachment is fallible, window local and released only by the 
     try testing.expectEqual(NativeViewId.FIRST, first_id);
     try testing.expectEqual(first_id, host.last_attached_id);
     var clone = first.clone();
-    var element = first.intoElement();
+    var element = first.standaloneElement();
     var handle = focus.focusHandle(first, {});
     defer handle.deinit();
     first.deinit();
@@ -1009,7 +1035,7 @@ test "native view outlives its window, severs deferred work and cannot migrate" 
     try host.init(alloc);
     var native = try host.newView();
     defer native.deinit();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     host.views.deinit();
     try testing.expectEqual(null, host.callbacks);
@@ -1084,7 +1110,7 @@ test "native view callbacks reject busy updates and preserve fallback behavior" 
     defer host.deinit();
     var native = try host.newView();
     defer native.deinit();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     const frame = try host.views.beginFrame(1);
     const box = try element.prepaint(frame, tile, viewport);
@@ -1132,9 +1158,9 @@ test "native view frame changes, background, restacking, hiding and presentation
     defer a.deinit();
     var b = try host.newView();
     defer b.deinit();
-    var first = a.intoElement();
+    var first = a.standaloneElement();
     defer first.deinit();
-    var second = b.intoElement();
+    var second = b.standaloneElement();
     defer second.deinit();
     const w = host.views;
     try testing.expectError(error.InvalidScaleFactor, w.beginFrame(0));
@@ -1290,7 +1316,7 @@ test "native view layout, focus path, binding precedence, reservation and pendin
     defer host.deinit();
     var native = try host.newView();
     defer native.deinit();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     var layout: Layout = .{};
     try testing.expectEqual(2, try element.requestLayout(&layout));
@@ -1394,7 +1420,7 @@ test "native view occlusion, scroll-through, capture, watcher and outside presse
     defer host.deinit();
     var native = try host.newView();
     defer native.deinit();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     const frame = try host.views.beginFrame(1);
     const behind = try frame.insertHitbox(tile, viewport, .normal);
@@ -1485,7 +1511,7 @@ test "native view cached prepaint and paint reselect the first occurrence across
     defer host.deinit();
     var native = try host.newView();
     defer native.deinit();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     var cached_box: ?Hitbox = null;
     var cached_paint: ?PaintNativeView = null;
@@ -1529,7 +1555,7 @@ test "native view deferred and invisible duplicates reconcile the current pointe
     defer host.deinit();
     var native = try host.newView();
     defer native.deinit();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     for (0..3) |pass| {
         const frame = try host.views.beginFrame(1);
@@ -1560,9 +1586,9 @@ test "native view clipped and subpixel copies, prepaint rollback, and overlappin
     defer first.deinit();
     var second = try host.newView();
     defer second.deinit();
-    var a = first.intoElement();
+    var a = first.standaloneElement();
     defer a.deinit();
-    var b = second.intoElement();
+    var b = second.standaloneElement();
     defer b.deinit();
     const frame = try host.views.beginFrame(1);
     host.views.next_hitbox_id = .{ .value = std.math.maxInt(u64) };
@@ -1603,7 +1629,7 @@ test "native view detach during a drag invalidates stale frame and pointer targe
     try host.init(alloc);
     defer host.deinit();
     var native = try host.newView();
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     const frame = try host.views.beginFrame(1);
     const box = try element.prepaint(frame, tile, viewport);
     try frame.preparePaint(null);
@@ -1636,7 +1662,7 @@ test "native view randomized paint order and hit testing agree with a reverse sc
     for (&elements) |*element| {
         var native = try host.newView();
         defer native.deinit();
-        element.* = native.intoElement();
+        element.* = native.standaloneElement();
         initialized += 1;
     }
     const Record = struct {
@@ -1733,7 +1759,7 @@ fn exerciseNativeViews(a: Allocator) !void {
     var native = try host.newView();
     defer native.deinit();
     try native.reserveAction(Reserved);
-    var element = native.intoElement();
+    var element = native.standaloneElement();
     defer element.deinit();
     host.platformFocus(native.id());
     try host.drain();
@@ -1858,7 +1884,7 @@ test "native view simultaneous windows isolate equal local IDs and never paint a
     var second = try b.newView();
     defer second.deinit();
     try testing.expectEqual(first.id(), second.id());
-    var element = first.intoElement();
+    var element = first.standaloneElement();
     defer element.deinit();
     const own = try a.views.beginFrame(1);
     const foreign = try b.views.beginFrame(1);

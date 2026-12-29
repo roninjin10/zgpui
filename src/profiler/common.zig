@@ -8,6 +8,26 @@ const Allocator = std.mem.Allocator;
 const Instant = std.Io.Timestamp;
 const Duration = std.Io.Duration;
 
+/// wasm32 in a single-threaded browser cannot issue native 64-bit
+/// atomic operations. Preserve the full sequence number and trace flag.
+pub const AtomicU64 = if (!builtin.single_threaded) std.atomic.Value(u64) else struct {
+    raw: u64,
+
+    pub fn init(value: u64) @This() {
+        return .{ .raw = value };
+    }
+
+    pub fn load(self: *const @This(), comptime order: std.builtin.AtomicOrder) u64 {
+        _ = order;
+        return self.raw;
+    }
+
+    pub fn store(self: *@This(), value: u64, comptime order: std.builtin.AtomicOrder) void {
+        _ = order;
+        self.raw = value;
+    }
+};
+
 /// Borrowed clock. A scheduler clock must outlive every journal/monitor using
 /// it, and allow cross-thread reads. Scheduler clocks that only supply now()
 /// still use the native suspend clock. Simulations can supply suspendedTime()

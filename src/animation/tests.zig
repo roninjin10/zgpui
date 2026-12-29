@@ -513,10 +513,10 @@ const Cached = struct {
     trace: *Trace,
     motion: Animation,
 
-    pub fn requestLayout(_: *@This(), _: ?*const GlobalId, _: ?*const void, w: *Window, cx: *App) !Window.E.LayoutRequest(RequestLayoutState) {
+    pub fn requestLayout(_: *@This(), _: ?*const GlobalId, _: ?*const Window.InspectorElementId, w: *Window, cx: *App) !Window.E.LayoutRequest(RequestLayoutState) {
         return .{ .layout_id = try w.requestLayout(.{}, &.{}, cx), .state = null };
     }
-    pub fn prepaint(self: *@This(), _: ?*const GlobalId, _: ?*const void, bounds: Bounds, body: *RequestLayoutState, w: *Window, cx: *App) !void {
+    pub fn prepaint(self: *@This(), _: ?*const GlobalId, _: ?*const Window.InspectorElementId, bounds: Bounds, body: *RequestLayoutState, w: *Window, cx: *App) !void {
         const frame = &w.rendered_frame;
         try w.setViewId(self.view);
         if (self.record.*) |id| {
@@ -537,7 +537,7 @@ const Cached = struct {
         entered = false;
         try frame.endPrepaint();
     }
-    pub fn paint(self: *@This(), _: ?*const GlobalId, _: ?*const void, _: Bounds, body: *RequestLayoutState, _: *void, w: *Window, cx: *App) !void {
+    pub fn paint(self: *@This(), _: ?*const GlobalId, _: ?*const Window.InspectorElementId, _: Bounds, body: *RequestLayoutState, _: *void, w: *Window, cx: *App) !void {
         const frame = &w.rendered_frame;
         const id = self.record.*.?;
         if (body.*) |*child| {
@@ -608,11 +608,11 @@ test "animation scene presentation shares the phase of the transformed element w
             result.pose = .translate(.init(px(20 * delta), px(0)));
             return result;
         }
-        pub fn requestLayout(_: *@This(), _: ?*const GlobalId, _: ?*const void, w: *Window, cx: *App) !Window.E.LayoutRequest(void) {
+        pub fn requestLayout(_: *@This(), _: ?*const GlobalId, _: ?*const Window.InspectorElementId, w: *Window, cx: *App) !Window.E.LayoutRequest(void) {
             return .{ .layout_id = try w.requestLayout(.{}, &.{}, cx), .state = {} };
         }
-        pub fn prepaint(_: *@This(), _: ?*const GlobalId, _: ?*const void, _: Bounds, _: *void, _: *Window, _: *App) void {}
-        pub fn paint(self: *@This(), _: ?*const GlobalId, _: ?*const void, _: Bounds, _: *void, _: *void, w: *Window, _: *App) !void {
+        pub fn prepaint(_: *@This(), _: ?*const GlobalId, _: ?*const Window.InspectorElementId, _: Bounds, _: *void, _: *Window, _: *App) void {}
+        pub fn paint(self: *@This(), _: ?*const GlobalId, _: ?*const Window.InspectorElementId, _: Bounds, _: *void, _: *void, w: *Window, _: *App) !void {
             const rect = g.bounds(g.point(px(0), px(0)), g.size(px(16), px(16))).scale(w.scaleFactor());
             const pose = self.pose;
             const timed = a.transformation.TimedTransformation.init(.fromSeconds(1)).from(pose).to(pose.withAlpha(0)).withMaxFps(20);
@@ -684,13 +684,13 @@ const Label = struct {
     pub fn deinit(self: *@This()) void {
         self.label.deinit();
     }
-    pub fn requestLayout(self: *@This(), key: ?*const GlobalId, inspector: ?*const void, w: *Window, cx: *App) !Window.E.LayoutRequest(text.TextLayout) {
+    pub fn requestLayout(self: *@This(), key: ?*const GlobalId, inspector: ?*const Window.InspectorElementId, w: *Window, cx: *App) !Window.E.LayoutRequest(text.TextLayout) {
         return self.label.requestLayout(key, inspector, w, cx);
     }
-    pub fn prepaint(self: *@This(), key: ?*const GlobalId, inspector: ?*const void, bounds: Bounds, layout: *text.TextLayout, w: *Window, cx: *App) !void {
+    pub fn prepaint(self: *@This(), key: ?*const GlobalId, inspector: ?*const Window.InspectorElementId, bounds: Bounds, layout: *text.TextLayout, w: *Window, cx: *App) !void {
         try self.label.prepaint(key, inspector, bounds, layout, w, cx);
     }
-    pub fn paint(self: *@This(), key: ?*const GlobalId, inspector: ?*const void, bounds: Bounds, layout: *text.TextLayout, state: *void, _: *Window, cx: *App) !void {
+    pub fn paint(self: *@This(), key: ?*const GlobalId, inspector: ?*const Window.InspectorElementId, bounds: Bounds, layout: *text.TextLayout, state: *void, _: *Window, cx: *App) !void {
         try t.expect(layout.isMeasured() and layout.isPlaced());
         try self.label.paint(key, inspector, bounds, layout, state, self.recorder, cx);
     }

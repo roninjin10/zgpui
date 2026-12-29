@@ -269,6 +269,15 @@ const Dispatch = struct {
     pub fn call(self: *const Dispatch, cx: *App) void {
         const rt = cx.runtime orelse return;
         if (rt.shutting_down) return;
+        const profiler = @import("../profiler.zig");
+        if (profiler.enabled) switch (self.event) {
+            .sleep => profiler.journal.recordPowerTransition(.suspended),
+            .wake => {
+                profiler.journal.recordPowerTransition(.awake);
+                cx.deferCallback(@import("../window/profiler.zig").resync) catch |err| cx.recordEffectError(err);
+            },
+            else => {},
+        };
         switch (self.event) {
             .displays_changed => rt.events.changed(cx) catch |err| cx.recordEffectError(err),
             else => rt.events.emit(cx, self.event),
@@ -376,7 +385,12 @@ pub const Events = struct {
             error.Released => return true,
             error.Quitting => cx.update(begin),
         };
+        // GPUI clears its quitting guard when app_will_quit futures finish.
+        // A test harness can inspect final state until application teardown.
+        const cell = rt.owner.cell.?;
+        const previous = cell.quitting;
         rt.owner.beginShutdown() catch |err| if (err != error.Quitting) unreachable;
+        defer cell.quitting = previous;
         self.pending.finish(rt);
         return true;
     }

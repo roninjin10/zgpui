@@ -59,6 +59,7 @@ pub const Application = struct {
         const fg = platform.foregroundExecutor();
         errdefer fg.deinit();
         const cx = &owner.cell.?.app;
+        try app.SystemWindowTabController.init(cx);
         try animation.install(cx, fg.inner);
         try @import("asset_cache.zig").install(cx, fg);
         const epoch = try animation.syncedAnimationEpoch(cx);
@@ -98,6 +99,7 @@ pub const Application = struct {
         const a = cx.allocator;
         std.debug.assert(cx.depth == 0);
         if (!rt.events.shutdown(rt)) @panic("application released during callback");
+        rt.owner.cell.?.quitting = true;
         rt.windows.deinit(a);
         commands.uninstall(rt);
         rt.events.deinit(a, rt.platform);
@@ -291,6 +293,8 @@ pub const Runtime = struct {
         defer params.deinit();
         const host = try Host.create(self, id, options, params);
         errdefer host.destroy();
+        const scope = @import("window_context/routes.zig").CreationScope.init(cx, host.id);
+        defer scope.deinit();
         const value = try common.unwrap(entity.invoke(builder, .{ host.window, cx }));
         host.root = Window.Views.AnyView.from(value);
         host.window.root_view = host.root.?.entityId();

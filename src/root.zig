@@ -151,6 +151,7 @@ pub const EntityId = entity.EntityId;
 pub const Reservation = entity.Reservation;
 pub const GpuiBorrow = entity.GpuiBorrow;
 pub const EntityMap = entity.EntityMap;
+pub const LeakDetectorSnapshot = entity.LeakDetectorSnapshot;
 pub const EntitySet = entity.EntitySet;
 
 pub const subscription = @import("subscription.zig");
@@ -858,6 +859,7 @@ pub const VisualTestPlatform = platform.VisualTestPlatform;
 pub const AnyInputHandler = platform.AnyInputHandler;
 pub const GpuSpecs = platform.GpuSpecs;
 pub const SystemWindowTab = platform.SystemWindowTab;
+pub const SystemWindowTabController = app.SystemWindowTabController;
 pub const PlatformDisplay = platform.PlatformDisplay;
 pub const PlatformHeadlessRenderer = platform.PlatformHeadlessRenderer;
 pub const NativeWindowHandle = platform.NativeWindowHandle;
@@ -1145,6 +1147,7 @@ pub const linux_platform = @import("linux_platform.zig");
 pub const LinuxPlatform = linux_platform.LinuxPlatform;
 pub const LinuxDispatcher = linux_platform.LinuxDispatcher;
 
+pub const linux_accessibility = if (host_os == .linux or host_os == .macos) @import("linux_accessibility.zig") else void;
 pub const linux_native = @import("linux_native.zig");
 pub const linuxPlatform = linux_native.linuxPlatform;
 pub const linuxPlatformWithOptions = linux_native.linuxPlatformWithOptions;
@@ -1177,6 +1180,80 @@ pub const SceneSnapshot = randomized_element_tree.SceneSnapshot;
 pub const ChangeLocality = randomized_element_tree.ChangeLocality;
 pub const RecoloredChildren = randomized_element_tree.RecoloredChildren;
 pub const reportSceneStats = randomized_element_tree.reportSceneStats;
+
+pub const window_context = @import("window_context.zig");
+pub const WindowContext = window_context.WindowContext;
+pub const StrongWindowContext = window_context.StrongWindowContext;
+pub const ScopedWindowContext = window_context.ScopedWindowContext;
+pub const VisualContext = window_context.VisualContext;
+pub const PromptReceiver = window_context.PromptReceiver;
+pub const PromptBuilder = window_context.PromptBuilder;
+
+pub const inspector = @import("inspector.zig");
+pub const Inspector = inspector.Inspector;
+pub const InspectorRenderer = inspector.InspectorRenderer;
+pub const inspector_reflection = inspector.inspector_reflection;
+pub const styled_reflection = inspector.styled_reflection;
+
+pub const debug_overlay = @import("debug_overlay.zig");
+pub const DebugFrameOverlayMode = debug_overlay.DebugFrameOverlayMode;
+pub const DebugFrameOverlay = debug_overlay.DebugFrameOverlay;
+
+pub const ActiveTiming = profiler.ActiveTiming;
+pub const FRAME_BUDGET_FLOOR = profiler.FRAME_BUDGET_FLOOR;
+pub const FRAME_DURATION_BUCKETS_MS = profiler.FRAME_DURATION_BUCKETS_MS;
+pub const FRAME_WORK_BUCKETS_PERCENT = profiler.FRAME_WORK_BUCKETS_PERCENT;
+pub const GlobalThreadTimings = profiler.GlobalThreadTimings;
+pub const GuardedTaskTimings = profiler.GuardedTaskTimings;
+pub const RefreshIntervalFrames = profiler.RefreshIntervalFrames;
+pub const ThreadTimings = profiler.ThreadTimings;
+pub const UNKNOWN_REFRESH_FRAME_BUDGET = profiler.UNKNOWN_REFRESH_FRAME_BUDGET;
+pub const VIEW_TIMING_FLOOR = profiler.VIEW_TIMING_FLOOR;
+pub const YieldTime = profiler.YieldTime;
+pub const getAllTimings = profiler.getAllTimings;
+pub const getCurrentThreadTaskTimings = profiler.getCurrentThreadTaskTimings;
+pub const getCurrentThreadTimings = profiler.getCurrentThreadTimings;
+pub const hang = profiler.hang;
+pub const histogramBucketCounts = profiler.histogramBucketCounts;
+pub const journal = profiler.journal;
+pub const recordFrameEvent = profiler.recordFrameEvent;
+pub const saveTaskTiming = profiler.saveTaskTiming;
+pub const setTraceEnabled = profiler.setTraceEnabled;
+pub const takeActionStats = profiler.takeActionStats;
+pub const takeAllStats = profiler.takeAllStats;
+pub const traceEnabled = profiler.traceEnabled;
+pub const updateRunningTask = profiler.updateRunningTask;
+
+pub const AssetLogger = asset_cache.AssetLogger;
+pub const hash = asset_cache.hash;
+
+pub const Orientation = a11y.Orientation;
+pub const Role = a11y.Role;
+pub const Toggled = a11y.Toggled;
+
+pub const PathPaint = scene.PathPaint;
+pub const quadDepth = scene.quadDepth;
+pub const quadDepthScale = scene.quadDepthScale;
+
+pub const divAt = containers.divAt;
+
+pub const svgAt = vectors.svgAt;
+
+pub const imgAt = images.imgAt;
+
+pub const accesskit = a11y;
+pub const SchedulerLocalExecutor = scheduler.LocalExecutor;
+
+pub const test_context = @import("test_context.zig");
+pub const TestAppBuilder = test_context.TestAppBuilder;
+pub const TestAppContext = test_context.TestAppContext;
+pub const VisualTestContext = test_context.VisualTestContext;
+pub const WindowStatus = test_context.WindowStatus;
+pub const startTestApp = test_context.startTestApp;
+pub const testWindowOptions = test_context.testWindowOptions;
+
+pub const visual_test_context = @import("visual_test_context.zig");
+pub const VisualTestAppContext = visual_test_context.VisualTestAppContext;
 
 test {
     _ = linux_text;
@@ -1281,10 +1358,16 @@ test {
     // The Linux dispatch loop requires POSIX poll and a Unix dynamic loader.
     if (host_os == .linux or host_os == .macos) {
         _ = linux_platform;
+        _ = linux_accessibility;
         _ = linux_native;
         _ = x11;
         _ = wayland;
     }
     _ = seeds;
     _ = randomized_element_tree;
+    _ = window_context;
+    _ = inspector;
+    _ = debug_overlay;
+    _ = test_context;
+    _ = visual_test_context;
 }

@@ -10,6 +10,7 @@ const p = @import("platform.zig");
 const linux = @import("linux_platform.zig");
 const x11 = @import("x11.zig");
 const wayland = @import("wayland.zig");
+const atspi = @import("linux_accessibility.zig");
 const linux_text = @import("linux_text.zig");
 const gpu = @import("wgpu.zig");
 const Handler = @import("window.zig").Window.PlatformInputHandler;
@@ -30,6 +31,10 @@ pub const Options = struct {
     enable_xim: bool = true,
     wayland_desktop_files: bool = true,
     wayland_locale: ?[:0]const u8 = null,
+    /// Share one AT-SPI service across enabled backends. Custom hooks win.
+    /// Null disables the built-in service. All strings are borrowed for
+    /// the lifetime of the desktop.
+    accessibility: ?atspi.Options = .{},
     x11_accessibility: ?x11.Accessibility = null,
     wayland_accessibility_context: ?*anyopaque = null,
     wayland_accessibility: @FieldType(wayland.Config, "accessibility") = null,
@@ -41,6 +46,7 @@ pub const Desktop = struct {
     allocator: Allocator,
     backend: linux.LinuxPlatform,
     graphics: *Graphics,
+    accessibility: ?*atspi.Factory = null,
     x_options: x11.Options,
     wl_config: wayland.Config,
 
@@ -73,6 +79,27 @@ pub const Desktop = struct {
                 .accessibility = options.wayland_accessibility,
             },
         };
+        const x_access = allowed_modes.x11 and options.x11_accessibility == null;
+        const wl_access = allowed_modes.wayland and options.wayland_accessibility == null;
+        if (options.desktop_services and (x_access or wl_access)) {
+            if (options.accessibility) |config| {
+                self.accessibility = atspi.Factory.init(a, io, config) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => blk: {
+                        std.log.warn("AT-SPI unavailable ({t})", .{err});
+                        break :blk null;
+                    },
+                };
+                if (self.accessibility) |factory| {
+                    if (x_access) self.x_options.accessibility = factory.x11();
+                    if (wl_access) {
+                        self.wl_config.accessibility_context = factory;
+                        self.wl_config.accessibility = atspi.Factory.waylandHook(wayland.Accessibility);
+                    }
+                }
+            }
+        }
+        errdefer if (self.accessibility) |factory| factory.deinit();
         var opts = linux.desktopOptions(x11, &self.x_options, wayland, &self.wl_config, linux_text);
         if (!allowed_modes.x11) opts.x11 = null;
         if (!allowed_modes.wayland) opts.wayland = null;
@@ -85,6 +112,7 @@ pub const Desktop = struct {
     }
     pub fn deinit(self: *Desktop) void {
         self.backend.deinit();
+        if (self.accessibility) |factory| factory.deinit();
         self.graphics.release();
         if (self.wl_config.locale) |s| self.allocator.free(s);
         self.allocator.destroy(self);

@@ -110,3 +110,16 @@ zig test -j2 -lc --test-filter 'linux native policy' \
   --dep zafi -Mroot=src/linux_native.zig --dep zafi_options \
   -Mzafi=vendor/zafi/src/root.zig -Mzafi_options=src/linux_native/zafi_options.zig
 ```
+
+
+## Screen readers
+
+With desktop services enabled, X11 and Wayland share an AT-SPI2 bridge.
+The bridge follows the session bus screen reader setting and reconnects
+when the registry changes. The desktop releases the bridge after closing
+the backends. Only graphical modes start the service.
+
+Set `Options.accessibility` to configure application metadata or to `null`
+to opt out. Custom backend hooks override the built-in adapter for that
+backend. The bridge uses dynamic libdbus. If the library is missing, the
+desktop logs a warning and continues. See [the isolated bus checks](../linux_accessibility/CI.md).

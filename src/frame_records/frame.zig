@@ -170,7 +170,15 @@ pub fn Frame(comptime P: type) type {
             self.dirty_views.clearRetainingCapacity();
             self.previous = null;
             self.window_active = active;
-            return self.records.reconcileNativeViewHitboxes(self.scene.native_views.items);
+            const kept = self.scene.native_views.items;
+            const changed = self.records.reconcileNativeViewHitboxes(kept);
+            // Bound windows replay exact ranges of PointerRecord. Use the
+            // survivors of the flattened scene, including cached placements,
+            // so pixel snapping and clipping cannot leave a phantom blocker.
+            if (Pointer != void and @hasDecl(Pointer, "reconcileNativeViewPaints")) {
+                if (self.pointer) |p| return p.reconcileNativeViewPaints(kept) or changed;
+            }
+            return changed;
         }
 
         pub fn pushDispatchNode(self: *Self) !Node {
@@ -248,7 +256,14 @@ pub fn Frame(comptime P: type) type {
             };
             scratch.clearRetainingCapacity();
             var test_hit: Test = .{ .a = self.allocator, .point = position, .ids = scratch };
-            self.records.hitboxesRev(&test_hit, Test.visit);
+            if (Pointer != void and @hasField(Pointer, "hitboxes") and self.pointer != null and self.pointer.?.hitboxes.items.len != 0) {
+                const boxes = self.pointer.?.hitboxes.items;
+                var i = boxes.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (!test_hit.visit(&boxes[i])) break;
+                }
+            } else self.records.hitboxesRev(&test_hit, Test.visit);
             if (test_hit.failed) return error.OutOfMemory;
             return .{ .ids = scratch.items, .hover_hitbox_count = test_hit.cut orelse scratch.items.len };
         }

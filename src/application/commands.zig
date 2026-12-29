@@ -232,11 +232,10 @@ fn keyEvent(comptime before: bool, ptr: ?*anyopaque, event: keyboard.KeystrokeEv
     const w = window(ptr);
     const cx = w.app;
     const rt = cx.runtime orelse return;
-    const saved = cx.global_actions.propagation;
-    defer cx.global_actions.propagation = saved;
-    cx.global_actions.propagation = propagation.*;
+    const saved = cx.active_propagation;
+    defer cx.active_propagation = saved;
+    cx.active_propagation = &propagation.active;
     if (before) rt.events.emit(cx, .{ .intercept_key = .{ .event = &event, .window = w } }) else rt.events.emit(cx, .{ .observe_key = .{ .event = &event, .window = w } });
-    propagation.* = cx.global_actions.propagation;
 }
 fn intercept(ptr: ?*anyopaque, event: keyboard.KeystrokeEvent, propagation: *Propagation) void {
     keyEvent(true, ptr, event, propagation);

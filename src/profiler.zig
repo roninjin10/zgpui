@@ -578,7 +578,7 @@ pub fn profileBlockingTask(metadata: anytype) !BlockingTaskGuard {
 }
 
 const trace_setting: u64 = 1 << 63;
-var trace_state: std.atomic.Value(u64) = .init(0);
+var trace_state: common.AtomicU64 = .init(0);
 var trace_lock: common.SpinLock = .{};
 
 /// Only the explicit setting is changed. Scopes keep tracing enabled until

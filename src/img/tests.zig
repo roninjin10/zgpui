@@ -602,7 +602,7 @@ test "img: interactivity and accessibility are delegated to the same image eleme
     defer data.deinit();
     var listener = Click{};
     var item = (try Img.initAt(a, &data, @src())).id("picture").role(.button).ariaLabel("Activate thumbnail").onClick(&listener);
-    try t.expect(item.sourceLocation() != null);
+    try t.expectEqual(@import("../inspector.zig").enabled, item.sourceLocation() != null);
     try item.check();
     _ = try h.draw(item);
     const key = @import("../element.zig").ElementId.from("picture").hash();

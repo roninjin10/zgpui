@@ -1,5 +1,6 @@
 //! Common interaction state machine. The closures supplied by each element
 //! perform its layout, prepaint or paint inside the appropriate style scopes.
+//! Zig rewrite of crates/gpui/src/elements/interactivity.rs under Apache-2.0.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const App = @import("../app.zig").App;
@@ -169,13 +170,21 @@ pub fn Interactivity(comptime W: type) type {
         pub const tooltipShowDelay = Register.tooltipShowDelay;
 
         pub fn init(allocator: Allocator) Self {
-            return .{ .allocator = allocator };
+            return initAt(allocator, @src());
+        }
+        /// Zig's @src() describes its lexical site. Custom interactive
+        /// elements can pass their caller's location for inspector navigation.
+        pub fn initAt(allocator: Allocator, location: std.lang.SourceLocation) Self {
+            return .{
+                .allocator = allocator,
+                .source_location = if (@import("../inspector.zig").enabled) location else null,
+            };
         }
         pub fn boxed(allocator: Allocator) !Box(Self) {
             return .init(allocator, init(allocator));
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
-            return self.source_location;
+            return if (@import("../inspector.zig").enabled) self.source_location else null;
         }
         pub fn deinit(self: *Self) void {
             inline for (.{ "hover_style", "focus_style", "in_focus_style", "focus_visible_style", "active_style", "group_hover_style", "group_active_style", "tracked_focus_handle", "tracked_scroll_handle", "scroll_anchor", "tooltip_builder", "aria", "synthetic" }) |name|
@@ -388,7 +397,7 @@ pub fn Interactivity(comptime W: type) type {
         pub fn prepaint(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!common.Payload(@TypeOf(entity.invoke(callback, .{ @as(*const Style, undefined), Point{}, @as(?p.Hitbox, null), window, cx }))) {
             const R = common.Payload(@TypeOf(entity.invoke(callback, .{ @as(*const Style, undefined), Point{}, @as(?p.Hitbox, null), window, cx })));
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
-                if (try window.divInspectorState(inspector_id, self.base_style)) |state| {
+                if (try window.divInspectorState(inspector_id, null)) |state| {
                     state.bounds = bounds;
                     state.content_size = content_size;
                 }

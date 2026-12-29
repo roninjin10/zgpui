@@ -1,7 +1,7 @@
 //! Interactive GPUI image element. A stable element ID enables animated
 //! playback and delayed placeholders. A cache is selected first from an
 //! explicit override, then an ancestor, then the application's asset table.
-//! Port of crates/gpui/src/elements/img.rs (Apache-2.0).
+//! Zig rewrite of crates/gpui/src/elements/img.rs under Apache-2.0.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const g = @import("geometry.zig");
@@ -115,7 +115,12 @@ pub const Extensions = struct {
 /// The source is borrowed for construction. The element retains an
 /// independent handle through layout, prepaint, and paint.
 pub fn img(comptime W: type, a: Allocator, source: anytype) !Img(W) {
-    return Img(W).init(a, source);
+    return imgAt(W, a, source, @src());
+}
+
+/// Pass @src() at the composition site for accurate inspector navigation.
+pub fn imgAt(comptime W: type, a: Allocator, source: anytype, location: std.lang.SourceLocation) !Img(W) {
+    return if (@import("inspector.zig").enabled) Img(W).initAt(a, source, location) else Img(W).init(a, source);
 }
 
 fn axisLength(other: g.Length, rem: g.Pixels, intrinsic: g.Pixels, opposite: g.Pixels) g.Length {
@@ -165,7 +170,7 @@ pub fn Img(comptime W: type) type {
         }
         pub fn initAt(a: Allocator, value: anytype, location: std.lang.SourceLocation) !Self {
             var result = try init(a, value);
-            result.interactivity().source_location = location;
+            if (@import("inspector.zig").enabled) result.interactivity().source_location = location;
             return result;
         }
         pub fn deinit(self: *Self) void {

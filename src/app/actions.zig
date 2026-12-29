@@ -95,8 +95,9 @@ pub const Listeners = struct {
     pub fn windowPhase(context: ?*anyopaque, command: Action, phase: dispatch.DispatchPhase, propagation: *dispatch.Propagation) void {
         if (phase.isCapture()) return;
         const app: *App = @ptrCast(@alignCast(context.?));
-        app.global_actions.propagation = propagation.*;
+        const previous = app.active_propagation;
+        defer app.active_propagation = previous;
+        app.active_propagation = &propagation.active;
         app.global_actions.run(app, command, true);
-        propagation.* = app.global_actions.propagation;
     }
 };

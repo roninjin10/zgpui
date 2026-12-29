@@ -91,6 +91,8 @@ pub fn TestPlatformFor(comptime Handler: type) type {
             registered: std.ArrayList(WindowEntry) = .empty,
             active: ?t.WindowId = null,
             screens: std.ArrayList(p.PlatformDisplay) = .empty,
+            sleep: p.Slot(p.VoidCallback) = .{},
+            wake: p.Slot(p.VoidCallback) = .{},
             displays_changed: p.Slot(p.VoidCallback) = .{},
             cursor: Cursor = .arrow,
             visible: bool = true,
@@ -134,6 +136,8 @@ pub fn TestPlatformFor(comptime Handler: type) type {
                 self.registered.deinit(a);
                 for (self.screens.items) |*screen| screen.deinit();
                 self.screens.deinit(a);
+                self.sleep.deinit();
+                self.wake.deinit();
                 self.displays_changed.deinit();
                 for (&self.clipboards) |*item| if (item.*) |*value| value.deinit();
                 self.prompts.deinit(a);
@@ -228,6 +232,18 @@ pub fn TestPlatformFor(comptime Handler: type) type {
         pub fn findDisplay(self: Self, id: t.DisplayId) ?p.PlatformDisplay {
             for (self.displays()) |screen| if (screen.id() == id) return screen;
             return null;
+        }
+        pub fn onSystemSleep(self: Self, cb: p.VoidCallback) void {
+            self.state.sleep.replace(cb);
+        }
+        pub fn onSystemWake(self: Self, cb: p.VoidCallback) void {
+            self.state.wake.replace(cb);
+        }
+        pub fn simulateSystemSleep(self: Self) void {
+            _ = self.state.sleep.invoke(.{});
+        }
+        pub fn simulateSystemWake(self: Self) void {
+            _ = self.state.wake.invoke(.{});
         }
         pub fn onDisplaysChanged(self: Self, cb: p.VoidCallback) void {
             self.state.displays_changed.replace(cb);

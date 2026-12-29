@@ -1,4 +1,4 @@
-//! Main-thread entity and effect runtime, rewritten from GPUI's app.rs,
+//! Main-thread entity and effect runtime, a Zig rewrite of crates/gpui/src/app.rs,
 //! app/context.rs and global.rs under Apache-2.0.
 //!
 //! App is a single owner. Use update for a transaction containing multiple
@@ -18,7 +18,10 @@ const clip = @import("clipboard.zig");
 const keys = @import("keystroke.zig");
 const executor = @import("executor.zig");
 const lifecycle = @import("application/events.zig");
+const routes = @import("window_context/routes.zig");
+const wc = @import("window_context.zig");
 const application = @import("application.zig");
+const profiler = @import("profiler.zig");
 const invalidations = @import("app/invalidations.zig");
 pub const WindowInvalidator = invalidations.WindowInvalidator;
 const Arena = @import("arena.zig").Arena;
@@ -27,6 +30,8 @@ const cell_types = @import("app/cell.zig");
 pub const AsyncApp = cell_types.AsyncApp;
 pub const ApplicationHandle = cell_types.ApplicationHandle;
 pub const AppAccessError = cell_types.AppAccessError;
+pub const SystemWindowTab = @import("application/tabs.zig").SystemWindowTab;
+pub const SystemWindowTabController = @import("application/tabs.zig").SystemWindowTabController;
 pub const BorrowConflict = cell_types.BorrowConflict;
 const dispatch = @import("key_dispatch.zig");
 const GlobalActions = @import("app/actions.zig").Listeners;
@@ -205,7 +210,15 @@ const Listener = struct {
                         var lease = try app.entities.tryLease(&handle);
                         defer app.entities.endLease(&lease);
                         var cx = Context(T){ .app = app, .handle = &handle };
-                        try unwrap(invoke(f, .{ lease.getMut(), null, &cx }));
+                        const owner = routes.creation(app, handle.entityId());
+                        const host = if (owner != null and !owner.?.busy) owner else null;
+                        if (host) |h| h.busy = true;
+                        defer if (host) |h| h.leave();
+                        const previous = app.window_routes.inserting;
+                        defer app.window_routes.inserting = previous;
+                        app.window_routes.inserting = if (host) |h| h.id else null;
+                        const window: ?*@import("window.zig").Window = if (host) |h| h.window else null;
+                        try unwrap(invoke(f, .{ lease.getMut(), window, &cx }));
                     },
                 }
                 return true;
@@ -224,8 +237,16 @@ const EntityListeners = sub.SubscriberSet(EntityId, Listener);
 const TypeListeners = sub.SubscriberSet(Token, Listener);
 
 pub const App = struct {
+    pub const setInspectorRenderer = @import("inspector.zig").setInspectorRenderer;
+    pub const registerInspectorElement = @import("inspector.zig").registerInspectorElement;
+
     allocator: Allocator,
     io: std.Io,
+    /// Points at the innermost synchronous input or command dispatch.
+    active_propagation: ?*bool = null,
+    profile_action: ?struct { window: *@import("window.zig").Window, command: Action } = null,
+    foreground_journal: if (profiler.enabled) profiler.journal.ForegroundJournal else void,
+    hang_monitor: if (profiler.enabled) profiler.hang.HangMonitor else void = if (profiler.enabled) .{} else {},
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
@@ -234,6 +255,8 @@ pub const App = struct {
     app_name: ?[]const u8 = null,
     cursor_hide_mode: @import("window_keyboard.zig").CursorHideMode = .default,
     window_dependencies: invalidations.Dependencies = .{},
+    window_routes: routes.Routes = .{},
+
     image_windows: @import("image_cache.zig").Windows = .{},
     actions: ActionRegistry,
     global_actions: GlobalActions = .{},
@@ -272,6 +295,8 @@ pub const App = struct {
         errdefer releases.deinit();
         var news = try TypeListeners.init(a);
         errdefer news.deinit();
+        var journal = if (profiler.enabled) try profiler.journal.installForegroundJournal(a, profiler.systemClock(io)) else {};
+        errdefer if (profiler.enabled) journal.deinit();
         return .{
             .allocator = a,
             .io = io,
@@ -284,8 +309,23 @@ pub const App = struct {
             .event_listeners = listeners,
             .release_listeners = releases,
             .new_observers = news,
+            .foreground_journal = journal,
             .global_observers = try TypeListeners.init(a),
         };
+    }
+
+    /// Retains the foreground stream. Release the returned clone with deinit.
+    /// The first App's allocator and clock must outlive all thread-local
+    /// users sharing this journal, including monitors and retained handles.
+    pub fn foregroundJournal(self: *const App) profiler.journal.ForegroundJournal {
+        return self.foreground_journal.clone();
+    }
+
+    /// Start one native monitor. The callback context and the thread-safe
+    /// allocator must live through the final flush and join in App.deinit.
+    pub fn startHangMonitor(self: *App, config: profiler.hang.HangMonitorConfig, context: anytype, comptime on_poll: fn (@TypeOf(context), profiler.hang.HangMonitorPoll) void) !void {
+        if (!profiler.enabled) return error.Unsupported;
+        try self.hang_monitor.start(self.allocator, self.io, self.foreground_journal, config, context, on_poll);
     }
 
     /// Handles share one generational registry across all app windows.
@@ -295,6 +335,14 @@ pub const App = struct {
 
     pub fn deinit(self: *App) void {
         std.debug.assert(self.depth == 0);
+        if (profiler.enabled) {
+            // Requests already queued are completed before the monitor exits.
+            if (self.hang_monitor.requestFlush() catch null) |receipt| {
+                var pending = receipt;
+                pending.deinit();
+            }
+            self.hang_monitor.deinit();
+        }
         const a = self.allocator;
         var guard = self.entities.refCountsDropHandle();
         defer guard.deinit();
@@ -319,7 +367,9 @@ pub const App = struct {
         self.entities.deinit();
         self.focus_registry.deinit();
         self.window_dependencies.deinit(a);
+        self.window_routes.deinit(a);
         self.image_windows.deinit(a);
+        if (profiler.enabled) self.foreground_journal.deinit();
         self.* = undefined;
     }
 
@@ -612,6 +662,9 @@ pub const App = struct {
         }
     }
 
+    pub const withWindow = wc.withWindow;
+    pub const ensureWindow = wc.ensureWindow;
+
     pub fn openWindow(self: *App, options: @import("platform_types.zig").WindowOptions, builder: anytype) anyerror!application.WindowHandle(application.RootType(@TypeOf(builder))) {
         const runtime = self.runtime orelse return error.NoApplication;
         return runtime.open(options, builder);
@@ -776,10 +829,10 @@ pub const App = struct {
 
     fn releaseDropped(self: *App) !void {
         while (true) {
-            var batch = try self.entities.takeDropped();
-            defer batch.deinit();
-            if (batch.items.len == 0) break;
-            for (batch.items) |*item| {
+            var storage: [32]e.DroppedEntity = undefined;
+            const batch = try self.entities.takeDroppedInto(&storage);
+            if (batch.len == 0) break;
+            for (batch) |*item| {
                 var observers = self.observers.remove(item.id);
                 observers.deinit();
                 var listeners = self.event_listeners.remove(item.id);
@@ -828,7 +881,22 @@ pub const App = struct {
 
     /// Installs a global bubble handler. Handlers run newest first.
     pub fn onAction(self: *App, comptime T: type, callback: anytype) !void {
-        try self.global_actions.register(self.allocator, T, callback);
+        if (!profiler.enabled) return self.global_actions.register(self.allocator, T, callback);
+        const F = @TypeOf(callback);
+        const Handler = struct {
+            inner: if (@typeInfo(F) == .@"fn") *const F else F,
+            pub fn call(handler: *@This(), value: *const T, cx: *App) anyerror!void {
+                const current = cx.profile_action;
+                const started = if (current) |entry| entry.window.beginActionProfile(entry.command) else false;
+                defer if (started) current.?.window.endActionProfile();
+                const f = if (@typeInfo(@TypeOf(handler.inner)) == .pointer) handler.inner else &handler.inner;
+                return invoke(f, .{ value, cx });
+            }
+            pub fn deinit(handler: *@This(), a: Allocator) void {
+                drop(a, &handler.inner);
+            }
+        };
+        try self.global_actions.register(self.allocator, T, Handler{ .inner = callback });
     }
 
     pub fn hasGlobalActionListener(self: *const App, command: Action) bool {
@@ -841,12 +909,13 @@ pub const App = struct {
     }
 
     pub fn propagate(self: *App) void {
-        self.global_actions.propagation.propagate();
+        if (self.active_propagation) |active| active.* = true else self.global_actions.propagation.propagate();
     }
     pub fn stopPropagation(self: *App) void {
-        self.global_actions.propagation.stop();
+        if (self.active_propagation) |active| active.* = false else self.global_actions.propagation.stop();
     }
     pub fn isPropagating(self: *const App) bool {
+        if (self.active_propagation) |active| return active.*;
         return self.global_actions.propagation.active;
     }
 
@@ -858,13 +927,36 @@ pub const App = struct {
             host.window.keyboard.dispatchAction(command) catch |err| self.recordEffectError(err);
             return;
         };
-        self.propagate();
+        const previous_dispatch = self.active_propagation;
+        defer self.active_propagation = previous_dispatch;
+        var propagating = true;
+        self.active_propagation = &propagating;
+        const previous = self.profile_action;
+        self.profile_action = null;
+        defer self.profile_action = previous;
         self.global_actions.run(self, command, false);
     }
 
     /// A window starts each matching bubble handler with propagation stopped.
     pub fn globalActionListener(self: *App) dispatch.ActionListener {
         return .{ .context = self, .call = GlobalActions.windowPhase };
+    }
+
+    /// Keep timing scoped to the window dispatching this command. Nested
+    /// command handlers may target another window or dispatch without one.
+    pub fn windowActionListener(self: *App, window: *@import("window.zig").Window) dispatch.ActionListener {
+        if (!profiler.enabled) return self.globalActionListener();
+        const Adapter = struct {
+            fn run(raw: ?*anyopaque, command: Action, phase: dispatch.DispatchPhase, propagation: *dispatch.Propagation) void {
+                const w: *@import("window.zig").Window = @ptrCast(@alignCast(raw.?));
+                const cx = w.app;
+                const previous = cx.profile_action;
+                cx.profile_action = .{ .window = w, .command = command };
+                defer cx.profile_action = previous;
+                GlobalActions.windowPhase(cx, command, phase, propagation);
+            }
+        };
+        return .{ .context = window, .call = Adapter.run };
     }
 
     pub fn buildAction(self: *const App, name: []const u8, params: ?[]const u8) !Action {
@@ -897,7 +989,9 @@ pub const App = struct {
         var value: T = try unwrap(invoke(build, .{&cx}));
         errdefer drop(self.allocator, &value);
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        try routes.prepareInsertion(self);
         const result = try self.entities.insert(slot, value);
+        routes.inserted(self, result.entityId());
         self.pending.pushBackAssumeCapacity(.{ .created = copy.intoAny() });
         return result;
     }
@@ -918,7 +1012,9 @@ pub const App = struct {
         var copy = try slot.clone();
         defer copy.deinit();
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        try routes.prepareInsertion(self);
         const result = try self.entities.insert(&slot, value);
+        routes.inserted(self, result.entityId());
         self.pending.pushBackAssumeCapacity(.{ .created = copy.intoAny() });
         return result;
     }
@@ -1097,6 +1193,19 @@ pub fn Context(comptime T: type) type {
         const Self = @This();
         app: *App,
         handle: *const Entity(T),
+
+        pub const onNextFrameIn = wc.onNextFrameIn;
+        pub const deferIn = wc.deferIn;
+        pub const observeIn = wc.observeIn;
+        pub const subscribeIn = wc.subscribeIn;
+        pub const observeGlobalIn = wc.observeGlobalIn;
+        pub const onReleaseIn = wc.onReleaseIn;
+        pub const observeReleaseIn = wc.observeReleaseIn;
+        pub const listener = wc.listener;
+        pub const processor = wc.processor;
+        pub const focusSelf = wc.focusSelf;
+        pub const spawnIn = wc.spawnIn;
+        pub const spawnInWithPriority = wc.spawnInWithPriority;
 
         pub fn borrowMut(self: *Self) *App {
             return self.app;

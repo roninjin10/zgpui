@@ -886,7 +886,9 @@ test "list: uniform render containers, decoration entity and sample-based sizing
             try t.expectEqual(3, count);
             try t.expectEqual(d.RowRange{ .start = 0, .end = 3 }, range);
             try t.expectEqual(0, delta.y.value);
-            try t.expectEqual(30, bounds.size.height.value);
+            // An auto-sized window root fills its viewport. A nested list
+            // infers its own height from the sample and row count.
+            try t.expectEqual(@as(f32, if (self.calls == 0) 60 else 30), bounds.size.height.value);
             try t.expectEqual(10, height.value);
             self.calls += 1;
             return (try d.div(W, t.allocator)).h(p(1)).wFull().bg(color.blue());
@@ -922,6 +924,10 @@ test "list: uniform render containers, decoration entity and sample-based sizing
     try t.expectEqual(4, scene.quads.items.len);
     try t.expectEqual(1, scene.quads.items[3].bounds.size.height.value);
     try t.expectEqual(1, entity.read(&h.app).calls);
+    const nested = (try u.uniformList(W, t.allocator, "entries", 3, Containers.owned))
+        .withDecoration(&entity).withSizingBehavior(.infer).wFull();
+    _ = try h.window.draw((try d.div(W, t.allocator)).sizeFull().child(nested));
+    try t.expectEqual(2, entity.read(&h.app).calls);
     _ = try h.window.draw((try u.uniformList(W, t.allocator, "entries", 3, Containers.slice)).sizeFull());
     try t.expectEqual(3, h.window.rendered_frame.scene.quads.items.len);
     _ = try h.window.draw((try u.uniformList(W, t.allocator, "entries", 3, Containers.array)).sizeFull());

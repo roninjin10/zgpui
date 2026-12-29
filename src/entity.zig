@@ -822,9 +822,38 @@ pub const EntityMap = struct {
             }
         }
         const items = try self.allocator.alloc(DroppedEntity, len);
+        const drained = self.drainLocked(items);
+        std.debug.assert(drained.len == len);
+        return .{ .items = drained, .allocator = self.allocator };
+    }
+
+    /// Drain a bounded prefix without allocating, including during teardown.
+    /// All returned values transfer to the caller. Release the lock before
+    /// invoking destructors, which can queue more entities for the next batch.
+    pub fn takeDroppedInto(self: *EntityMap, storage: []DroppedEntity) ![]DroppedEntity {
+        std.debug.assert(storage.len != 0);
+        const refs = self.ref_counts;
+        refs.lock();
+        defer refs.unlock();
+        var index = refs.dropped_head;
+        var count: usize = 0;
+        while (index != 0 and count < storage.len) : (index = refs.slots.items[index - 1].next) {
+            switch (self.entities.items[index - 1].state) {
+                .stored => count += 1,
+                .leased => return error.ActiveLease,
+                .reserved => {},
+                .free => unreachable,
+            }
+        }
+        return self.drainLocked(storage);
+    }
+
+    fn drainLocked(self: *EntityMap, items: []DroppedEntity) []DroppedEntity {
+        const refs = self.ref_counts;
         var written: usize = 0;
         while (refs.dropped_head != 0) {
-            index = refs.dropped_head;
+            const index = refs.dropped_head;
+            if (written == items.len and self.entities.items[index - 1].state != .reserved) break;
             const slot = &refs.slots.items[index - 1];
             const entry = &self.entities.items[index - 1];
             std.debug.assert(slot.count == 0 and slot.generation == entry.id.generationOf());
@@ -840,8 +869,8 @@ pub const EntityMap = struct {
             }
             entry.state = .free;
         }
-        refs.dropped_tail = 0;
-        return .{ .items = items, .allocator = self.allocator };
+        if (refs.dropped_head == 0) refs.dropped_tail = 0;
+        return items[0..written];
     }
 };
 
@@ -2247,4 +2276,33 @@ test "generation rollover, empty leak baseline and scope checks" {
         defer frame.deinit(testing.allocator);
         try testing.expectEqual(0, frame.count());
     }
+}
+
+test "bounded release batches drain reservations and nested final releases without allocating" {
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    var map = try EntityMap.init(fail.allocator(), testing.io);
+    defer map.deinit();
+    var last = try map.create(TestEntity, .{ .i = 70 });
+    defer last.deinit();
+    for (0..70) |i| {
+        var item = try map.create(TestEntity, .{ .i = @intCast(i) });
+        item.deinit();
+        var unused = try map.reserve(TestEntity);
+        unused.deinit();
+    }
+    fail.fail_index = fail.alloc_index;
+    var storage: [7]DroppedEntity = undefined;
+    var seen: usize = 0;
+    while (true) {
+        const items = try map.takeDroppedInto(&storage);
+        if (items.len == 0) break;
+        for (items) |*item| {
+            try testing.expectEqual(@as(i32, @intCast(seen)), item.entity.downcast(TestEntity).?.i);
+            if (seen == 2) last.deinit();
+            item.entity.deinit(fail.allocator());
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(71, seen);
+    try testing.expect(!fail.has_induced_failure);
 }

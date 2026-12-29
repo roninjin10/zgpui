@@ -271,8 +271,8 @@ const Ring = struct {
     clock: p.Clock,
     slots: []JournalSlot,
     refs: Atomic(usize) = .init(1),
-    finalized: Atomic(u64) = .init(0),
-    offered: Atomic(u64) = .init(0),
+    finalized: common.AtomicU64 = .init(0),
+    offered: common.AtomicU64 = .init(0),
 
     fn init(a: Allocator, clock: p.Clock, capacity: usize) !*Ring {
         const self = try a.create(Ring);
