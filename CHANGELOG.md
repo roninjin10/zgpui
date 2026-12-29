@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added shared strings and URIs, reference-counted immutable data, and generated partial updates with cascades.
 - Added generational entities, weak handles, reserved slots, scoped leases, and access tracking.
 - Added cancellable subscriptions with deferred activation, scoped arena storage, and priority queues.
 - Added keyboard layout mapping, context predicates, key chords, action lookup, and Unicode-aware keystrokes.

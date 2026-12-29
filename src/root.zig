@@ -167,6 +167,23 @@ pub const PriorityQueueReceiver = queue.PriorityQueueReceiver;
 pub const PriorityQueueSender = queue.PriorityQueueSender;
 pub const PriorityQueue = queue.PriorityQueue;
 
+pub const shared_string = @import("shared_string.zig");
+pub const SharedString = shared_string.SharedString;
+
+pub const shared_uri = @import("shared_uri.zig");
+pub const SharedUri = shared_uri.SharedUri;
+
+pub const arc_cow = @import("arc_cow.zig");
+pub const Arc = arc_cow.Arc;
+pub const ArcCow = arc_cow.ArcCow;
+pub const ArcCowStr = arc_cow.ArcCowStr;
+
+pub const refineable = @import("refineable.zig");
+pub const Refineable = refineable.Refineable;
+pub const Refinement = refineable.Refinement;
+pub const Cascade = refineable.Cascade;
+pub const CascadeSlot = refineable.CascadeSlot;
+
 test {
     _ = action;
     _ = geometry;
@@ -181,4 +198,8 @@ test {
     _ = subscription;
     _ = arena;
     _ = queue;
+    _ = shared_string;
+    _ = shared_uri;
+    _ = arc_cow;
+    _ = refineable;
 }
