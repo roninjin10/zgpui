@@ -1,0 +1,327 @@
+//! Single-owner frame cache with atomically retained layout handles. Lookup
+//! keys borrow the caller's bytes. On a miss one shared copy of the text and
+//! font runs backs every width variant and any externally held references.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const g = @import("../geometry.zig");
+const Pixels = g.Pixels;
+const api = @import("../line_layout.zig");
+const FontRun = api.FontRun;
+const Atomic = std.atomic.Value(usize);
+
+const Key = struct {
+    text: []const u8,
+    size: Pixels,
+    runs: []const FontRun,
+    wrap_width: ?Pixels = null,
+    max_lines: ?usize = null,
+    force_width: ?Pixels = null,
+
+    fn bits(p: ?Pixels) ?u32 {
+        return if (p) |value| g.canonicalFloatBits(value.value) else null;
+    }
+
+    pub fn eql(_: Context, a: Key, b: Key) bool {
+        if (bits(a.size) != bits(b.size) or bits(a.wrap_width) != bits(b.wrap_width) or
+            a.max_lines != b.max_lines or bits(a.force_width) != bits(b.force_width) or
+            a.runs.len != b.runs.len or !std.mem.eql(u8, a.text, b.text)) return false;
+        for (a.runs, b.runs) |x, y| {
+            if (x.len != y.len or !x.font_id.eql(y.font_id)) return false;
+        }
+        return true;
+    }
+
+    pub fn hash(_: Context, key: Key) u64 {
+        var h = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&h, key.text.len);
+        h.update(key.text);
+        std.hash.autoHash(&h, bits(key.size));
+        std.hash.autoHash(&h, bits(key.wrap_width));
+        std.hash.autoHash(&h, key.max_lines);
+        std.hash.autoHash(&h, bits(key.force_width));
+        std.hash.autoHash(&h, key.runs.len);
+        for (key.runs) |run| {
+            std.hash.autoHash(&h, run.len);
+            std.hash.autoHash(&h, run.font_id.value);
+        }
+        return h.final();
+    }
+
+    const Context = struct {
+        pub const eql = Key.eql;
+        pub const hash = Key.hash;
+    };
+};
+
+/// Treat layout as immutable. Retain when making an additional long-lived
+/// reference. The allocator must outlive all handles, including after eviction.
+pub const LineRef = struct {
+    allocator: Allocator,
+    refs: Atomic = .init(1),
+    used: bool = false,
+    text: []const u8,
+    runs: []const FontRun,
+    layout: api.LineLayout,
+    plan: ?[]const api.Break = null,
+
+    pub fn retain(self: *LineRef) *LineRef {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *LineRef) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const allocator = self.allocator;
+        if (self.plan) |plan| allocator.free(plan);
+        self.layout.deinit(allocator);
+        allocator.free(self.text);
+        allocator.free(self.runs);
+        allocator.destroy(self);
+    }
+
+    fn wrap(self: *LineRef, width: ?Pixels, max_lines: ?usize, scratch: *api.WrapScratch) !api.WrappedLineLayout {
+        var result = api.WrappedLineLayout{ .unwrapped_layout = &self.layout, .wrap_width = width };
+        const w = width orelse return result;
+        if (max_lines == 1 or self.layout.fits(w)) return result;
+        if (self.plan == null) self.plan = try self.layout.wrapPlan(self.allocator, self.text, scratch);
+        result.wrap_boundaries = try self.layout.wrap(self.allocator, self.plan.?, w, max_lines);
+        return result;
+    }
+};
+
+/// Retains the unwrapped line and owns the width-specific row boundaries.
+pub const WrappedRef = struct {
+    refs: Atomic = .init(1),
+    used: bool = false,
+    line: *LineRef,
+    layout: api.WrappedLineLayout,
+
+    pub fn retain(self: *WrappedRef) *WrappedRef {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *WrappedRef) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const allocator = self.line.allocator;
+        self.layout.deinit(allocator);
+        self.line.release();
+        allocator.destroy(self);
+    }
+};
+
+pub const LineLayoutIndex = struct {
+    font_generation: usize = 0,
+    lines_index: usize = 0,
+    wrapped_lines_index: usize = 0,
+};
+
+const Platform = struct {
+    context: *anyopaque,
+    shape: *const fn (*anyopaque, Allocator, []const u8, Pixels, []const FontRun) anyerror!api.LineLayout,
+
+    fn init(platform: anytype) Platform {
+        const T = @TypeOf(platform);
+        return .{
+            .context = @ptrCast(@constCast(platform)),
+            .shape = struct {
+                fn shape(ctx: *anyopaque, allocator: Allocator, text: []const u8, size: Pixels, runs: []const FontRun) anyerror!api.LineLayout {
+                    const system: T = @ptrCast(@alignCast(ctx));
+                    return system.layoutLine(allocator, text, size, runs);
+                }
+            }.shape,
+        };
+    }
+};
+
+// Entries are stable heap allocations. A single map and one current-use
+// flag represent the union of the two frames. Each frame separately records
+// every access so replay can start after the first use of a duplicate key.
+fn Store(comptime Entry: type) type {
+    return struct {
+        const Self = @This();
+        const Map = std.HashMapUnmanaged(Key, *Entry, Key.Context, std.hash_map.default_max_load_percentage);
+        entries: Map = .empty,
+        previous: std.ArrayList(*Entry) = .empty,
+        current: std.ArrayList(*Entry) = .empty,
+
+        fn deinit(self: *Self, allocator: Allocator) void {
+            var it = self.entries.valueIterator();
+            while (it.next()) |entry| entry.*.release();
+            self.entries.deinit(allocator);
+            self.previous.deinit(allocator);
+            self.current.deinit(allocator);
+            self.* = .{};
+        }
+
+        fn record(self: *Self, entry: *Entry) void {
+            entry.used = true;
+            self.current.appendAssumeCapacity(entry);
+        }
+
+        fn prepare(self: *Self, allocator: Allocator, key: Key) !?*Entry {
+            try self.current.ensureUnusedCapacity(allocator, 1);
+            if (self.entries.get(key)) |entry| {
+                self.record(entry);
+                return entry;
+            }
+            try self.entries.ensureUnusedCapacity(allocator, 1);
+            return null;
+        }
+
+        fn insert(self: *Self, key: Key, entry: *Entry) void {
+            self.entries.putAssumeCapacityNoClobber(key, entry);
+            self.record(entry);
+        }
+
+        fn finish(self: *Self, allocator: Allocator) void {
+            var it = self.entries.iterator();
+            while (it.next()) |entry| {
+                const value = entry.value_ptr.*;
+                if (!value.used and value.refs.load(.acquire) == 1) {
+                    self.entries.removeByPtr(entry.key_ptr);
+                    value.release();
+                } else value.used = false;
+            }
+            const recent = @max(self.current.items.len, self.previous.items.len);
+            std.mem.swap(std.ArrayList(*Entry), &self.current, &self.previous);
+            self.current.clearRetainingCapacity();
+            if (self.current.capacity > @max(1024, recent *| 4)) {
+                self.current.clearAndFree(allocator);
+                self.current.ensureTotalCapacityPrecise(allocator, recent) catch {};
+            }
+            if (self.entries.capacity() > @max(1024, @max(self.entries.count(), recent) *| 4)) {
+                // Shrinking is optional. Preserve the map on allocation failure.
+                const compact = self.entries.clone(allocator) catch return;
+                self.entries.deinit(allocator);
+                self.entries = compact;
+            }
+        }
+    };
+}
+
+/// The platform and generation counter are borrowed. Platform.layoutLine
+/// receives (allocator, text, font_size, runs) and returns an owned LineLayout
+/// or an error union containing one. Only retained handles cross threads.
+pub const LineLayoutCache = struct {
+    allocator: Allocator,
+    platform: Platform,
+    font_generation: *const Atomic,
+    cached_generation: usize,
+    lines: Store(LineRef) = .{},
+    wrapped_lines: Store(WrappedRef) = .{},
+    scratch: api.WrapScratch = .{},
+
+    pub fn init(allocator: Allocator, platform: anytype, font_generation: *const Atomic) LineLayoutCache {
+        return .{
+            .allocator = allocator,
+            .platform = .init(platform),
+            .font_generation = font_generation,
+            .cached_generation = font_generation.load(.acquire),
+        };
+    }
+
+    pub fn deinit(self: *LineLayoutCache) void {
+        self.wrapped_lines.deinit(self.allocator);
+        self.lines.deinit(self.allocator);
+        self.scratch.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn syncGeneration(self: *LineLayoutCache) void {
+        const generation = self.font_generation.load(.acquire);
+        if (generation == self.cached_generation) return;
+        self.wrapped_lines.deinit(self.allocator);
+        self.lines.deinit(self.allocator);
+        self.cached_generation = generation;
+    }
+
+    pub fn layoutIndex(self: *LineLayoutCache) LineLayoutIndex {
+        self.syncGeneration();
+        return .{
+            .font_generation = self.cached_generation,
+            .lines_index = self.lines.current.items.len,
+            .wrapped_lines_index = self.wrapped_lines.current.items.len,
+        };
+    }
+
+    /// Replay a half-open range of the previous frame's uses. Ranges
+    /// recorded before a font installation are ignored.
+    pub fn reuseLayouts(self: *LineLayoutCache, start: LineLayoutIndex, end: LineLayoutIndex) !void {
+        self.syncGeneration();
+        if (start.font_generation != self.cached_generation or end.font_generation != self.cached_generation) return;
+        if (start.lines_index > end.lines_index or end.lines_index > self.lines.previous.items.len or
+            start.wrapped_lines_index > end.wrapped_lines_index or end.wrapped_lines_index > self.wrapped_lines.previous.items.len)
+            return error.InvalidLayoutRange;
+        const lines = self.lines.previous.items[start.lines_index..end.lines_index];
+        const wrapped = self.wrapped_lines.previous.items[start.wrapped_lines_index..end.wrapped_lines_index];
+        try self.lines.current.ensureUnusedCapacity(self.allocator, lines.len);
+        try self.wrapped_lines.current.ensureUnusedCapacity(self.allocator, wrapped.len);
+        for (lines) |line| self.lines.record(line);
+        for (wrapped) |line| self.wrapped_lines.record(line);
+    }
+
+    pub fn truncateLayouts(self: *LineLayoutCache, index: LineLayoutIndex) void {
+        self.syncGeneration();
+        if (index.font_generation != self.cached_generation) return;
+        self.lines.current.shrinkRetainingCapacity(@min(index.lines_index, self.lines.current.items.len));
+        self.wrapped_lines.current.shrinkRetainingCapacity(@min(index.wrapped_lines_index, self.wrapped_lines.current.items.len));
+    }
+
+    pub fn finishFrame(self: *LineLayoutCache) void {
+        self.syncGeneration();
+        // Evict wrapped entries first so unused base layouts can expire too.
+        self.wrapped_lines.finish(self.allocator);
+        self.lines.finish(self.allocator);
+    }
+
+    pub fn lastFrameWrappedLineCount(self: *const LineLayoutCache) usize {
+        return self.wrapped_lines.previous.items.len;
+    }
+
+    /// Return a retained line. A lookup hit does not copy any text or runs.
+    pub fn layoutLine(self: *LineLayoutCache, text: []const u8, size: Pixels, runs: []const FontRun, force_width: ?Pixels) !*LineRef {
+        self.syncGeneration();
+        return (try self.base(text, size, runs, force_width)).retain();
+    }
+
+    fn base(self: *LineLayoutCache, text: []const u8, size: Pixels, runs: []const FontRun, force_width: ?Pixels) !*LineRef {
+        var key = Key{ .text = text, .size = size, .runs = runs, .force_width = force_width };
+        const a = self.allocator;
+        if (try self.lines.prepare(a, key)) |line| return line;
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+        key.text = try a.dupe(u8, text);
+        errdefer a.free(key.text);
+        key.runs = try a.dupe(FontRun, runs);
+        errdefer a.free(key.runs);
+        const line = try a.create(LineRef);
+        errdefer a.destroy(line);
+        line.* = .{
+            .allocator = a,
+            .text = key.text,
+            .runs = key.runs,
+            .layout = try self.platform.shape(self.platform.context, a, key.text, size, key.runs),
+        };
+        if (force_width) |w| line.layout.applyForceWidth(w);
+        self.lines.insert(key, line);
+        return line;
+    }
+
+    /// Return a retained width-specific layout. Plans are computed lazily
+    /// and reused across widths, line limits and frames.
+    pub fn layoutWrappedLine(self: *LineLayoutCache, text: []const u8, size: Pixels, runs: []const FontRun, width: ?Pixels, max_lines: ?usize) !*WrappedRef {
+        self.syncGeneration();
+        var key = Key{ .text = text, .size = size, .runs = runs, .wrap_width = width, .max_lines = max_lines };
+        const a = self.allocator;
+        if (try self.wrapped_lines.prepare(a, key)) |entry| return entry.retain();
+        const line = try self.base(text, size, runs, null);
+        key.text = line.text;
+        key.runs = line.runs;
+        const result = try a.create(WrappedRef);
+        errdefer a.destroy(result);
+        const wrapped = try line.wrap(width, max_lines, &self.scratch);
+        result.* = .{ .line = line.retain(), .layout = wrapped };
+        self.wrapped_lines.insert(key, result);
+        return result.retain();
+    }
+};

@@ -36,11 +36,12 @@ python3 tools/reference.py --missing
 python3 tools/reference.py --checkout ../gpui
 ```
 
-Run the [color and animation comparison](tools/color/README.md) to check packed pixels, palettes, easing and spring motion against Rust. The [keyboard comparison](tools/keyboard/check.py) checks Unicode tables and cross-platform keyboard parsing. Use Python 3.9+, Git, Zig 0.17.1 and Rust 1.100.0 with a clean reference checkout. Only reference comparisons need Rust.
+Run the [color and animation comparison](tools/color/README.md) to check packed pixels, palettes, easing and spring motion against Rust. The [keyboard comparison](tools/keyboard/check.py) checks Unicode tables and cross-platform keyboard parsing. Use Python 3.9+, Git, Zig 0.17.1 and Rust 1.100.0 with a clean reference checkout. The [line comparison](tools/line_wrapper/README.md) checks Unicode line breaks, wrapping, and truncation using synthetic glyph advances. Only reference comparisons need Rust.
 
 ```sh
 python3 tools/color/compare.py --checkout ../gpui
 python3 tools/keyboard/check.py ../gpui
+python3 tools/line_wrapper/compare.py --checkout ../gpui
 ```
 
 The inventory checks names only. A complete port requires behavioral comparisons against the reference, including errors and lifecycle, layout and text metrics, keyboard and pointer routing, accessibility, rendered frames and cache invalidation, and performance under load. Each supported backend must run real-window tests on its platform. macOS, Linux, FreeBSD, Windows, the browser, and experimental iOS are in scope. A successful package build alone establishes none of these guarantees.

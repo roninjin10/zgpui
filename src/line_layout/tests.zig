@@ -1,0 +1,485 @@
+const std = @import("std");
+const l = @import("../line_layout.zig");
+const g = @import("../geometry.zig");
+const font = @import("../font.zig");
+const t = std.testing;
+const a = t.allocator;
+const px = g.px;
+const point = g.point;
+
+fn glyph(x: f32, index: usize) l.ShapedGlyph {
+    return .{ .position = point(px(x), px(0)), .index = index };
+}
+
+fn fixture(allocator: std.mem.Allocator, len: usize, indices: []const usize, advance: f32) !l.LineLayout {
+    var result = l.LineLayout{ .len = len, .font_size = px(14), .ascent = px(10), .descent = px(2) };
+    errdefer result.deinit(allocator);
+    try result.runs.append(allocator, .{ .font_id = .init(7) });
+    for (indices) |index| {
+        try result.runs.items[0].glyphs.push(allocator, glyph(result.width.value, index));
+        result.width.value += advance;
+    }
+    return result;
+}
+
+const Platform = struct {
+    calls: usize = 0,
+    pub fn layoutLine(self: *@This(), allocator: std.mem.Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
+        self.calls += 1;
+        var result = l.LineLayout{ .len = text.len, .font_size = size };
+        errdefer result.deinit(allocator);
+        var start: usize = 0;
+        for (runs) |run| {
+            try result.runs.append(allocator, .{ .font_id = run.font_id });
+            const dest = &result.runs.items[result.runs.items.len - 1].glyphs;
+            var iter = try font.GraphemeIterator.init(text[start..][0..run.len]);
+            while (iter.next()) |group| {
+                try dest.push(allocator, glyph(result.width.value, start + iter.offset() - group.len));
+                result.width.value += 10;
+            }
+            start += run.len;
+        }
+        return result;
+    }
+};
+
+test "layout word wrapping, placement and row metrics" {
+    var line = try fixture(a, 7, &.{ 0, 1, 2, 3, 4, 5, 6 }, 10);
+    defer line.deinit(a);
+    var wrapped = try line.wrapped(a, "one two", px(40), null);
+    defer wrapped.deinit(a);
+    try t.expectEqual(2, wrapped.rowCount());
+    try t.expectEqual(px(40), wrapped.contentWidth());
+    try t.expectEqual(7, wrapped.len());
+    try t.expectEqual(px(10), wrapped.ascent());
+    try t.expectEqual(px(2), wrapped.descent());
+    try t.expectEqual(px(14), wrapped.fontSize());
+    try t.expectEqual(px(12), line.baselineOffset(px(16)));
+    try t.expectEqual(1, wrapped.runs().len);
+    try t.expectEqual(1, wrapped.wrapBoundaries().len);
+    try t.expectEqual(g.size(px(40), px(32)), wrapped.size(px(16)));
+    const breaks = try wrapped.sourceBreaks(a);
+    defer a.free(breaks);
+    try t.expectEqualSlices(usize, &.{4}, breaks);
+    const placed = wrapped.placed(px(16), .center, px(100)).at(point(px(5), px(10)));
+    try t.expectEqual(point(px(75), px(10)), placed.positionForIndex(4, .upstream).?);
+    try t.expectEqual(point(px(40), px(26)), placed.positionForIndex(4, .downstream).?);
+    try t.expectEqual(l.Hit{ .inside = 4 }, placed.indexForPosition(point(px(40), px(26))));
+    try t.expectEqual(l.Hit{ .outside = 7 }, placed.closestIndexForPosition(point(px(70), px(26))));
+    try t.expectEqual(l.Hit{ .outside = 0 }, wrapped.indexForPosition(point(px(-1), px(1)), px(16)));
+    try t.expectEqual(l.Hit{ .inside = 1 }, wrapped.closestIndexForPosition(point(px(6), px(1)), px(16)));
+    try t.expectEqual(point(px(40), px(0)), wrapped.positionForIndex(4, px(16)).?);
+    try t.expectEqual(null, wrapped.positionForIndex(8, px(16)));
+    var rows = placed.rows();
+    try t.expectEqual(2, rows.len());
+    try t.expectEqual(px(35), rows.next().?.origin.x);
+}
+
+test "layout lazy cache and generation" {
+    var gen = std.atomic.Value(usize).init(0);
+    var platform: Platform = .{};
+    var cache = l.LineLayoutCache.init(a, &platform, &gen);
+    defer cache.deinit();
+    const text = "one café two three four";
+    const runs = [_]l.FontRun{.{ .font_id = .init(1), .len = text.len }};
+    const start = cache.layoutIndex();
+    const unwrapped = try cache.layoutLine(text, px(14), &runs, null);
+    defer unwrapped.release();
+    const wide = try cache.layoutWrappedLine(text, px(14), &runs, px(1000), null);
+    defer wide.release();
+    try t.expectEqual(null, unwrapped.plan);
+    const clamped = try cache.layoutWrappedLine(text, px(14), &runs, px(30), 1);
+    defer clamped.release();
+    try t.expectEqual(null, unwrapped.plan);
+    const narrow = try cache.layoutWrappedLine(text, px(14), &runs, px(30), null);
+    defer narrow.release();
+    const plan = unwrapped.plan.?.ptr;
+    try t.expect(narrow.line == unwrapped);
+    try t.expect(narrow.layout.rowCount() > 1);
+    const end = cache.layoutIndex();
+    cache.finishFrame();
+    try t.expectEqual(3, cache.lastFrameWrappedLineCount());
+    try cache.reuseLayouts(start, end);
+    cache.truncateLayouts(start);
+    const again = try cache.layoutWrappedLine(text, px(14), &runs, px(70), null);
+    defer again.release();
+    try t.expect(again.line.plan.?.ptr == plan);
+    try t.expect(again.layout.rowCount() < narrow.layout.rowCount());
+    try t.expectEqual(1, platform.calls);
+    gen.store(1, .release);
+    try cache.reuseLayouts(start, end);
+    try t.expectEqual(0, cache.layoutIndex().lines_index);
+    const fresh = try cache.layoutWrappedLine(text, px(14), &runs, px(30), null);
+    defer fresh.release();
+    try t.expect(fresh.line != unwrapped);
+    try t.expectEqual(2, platform.calls);
+}
+
+test "glyph order survives joins, translations, splits and buffer reuse" {
+    const order = l.GlyphIndexOrder;
+    for ([_][4]usize{ .{ 1, 1, 1, 1 }, .{ 0, 0, 2, 3 }, .{ 3, 1, 1, 0 }, .{ 1, 3, 0, 2 }, .{ 0, 2, 1, 0 } }, [_]order{ .constant, .ascending, .descending, .unordered, .unordered }) |indices, expected_order| {
+        var source: [4]l.ShapedGlyph = undefined;
+        for (&source, indices, 0..) |*item, index, i| item.* = glyph(@floatFromInt(i), index);
+        for (0..source.len + 1) |join| {
+            var left = try l.ShapedGlyphs.fromSlice(a, source[0..join]);
+            defer left.deinit(a);
+            var right = try l.ShapedGlyphs.withCapacity(a, source.len - join);
+            defer right.deinit(a);
+            for (source[join..]) |item| try right.push(a, item);
+            try left.append(a, &right);
+            try t.expectEqual(expected_order, left.order);
+            try t.expectEqual(order.constant, right.order);
+            try t.expectEqual(0, right.items().len);
+            for (0..5) |split| {
+                var halves = try left.splitAtIndex(a, split, px(10));
+                defer for (&halves) |*half| half.deinit(a);
+                halves[1].translate(split, px(10));
+                for (&halves, 0..) |*half, side| {
+                    const before = half.order;
+                    half.* = l.ShapedGlyphs.fromVec(half.intoVec());
+                    try t.expectEqual(before, half.order);
+                    var count: usize = 0;
+                    for (source) |item| {
+                        if (@intFromBool(item.index >= split) != side) continue;
+                        try t.expectEqual(item, half.items()[count]);
+                        count += 1;
+                    }
+                    try t.expectEqual(count, half.items().len);
+                }
+            }
+        }
+    }
+}
+
+test "logical split rebases and compacts mixed-direction visual positions" {
+    for ([_][4]usize{ .{ 0, 1, 2, 3 }, .{ 3, 2, 1, 0 }, .{ 1, 3, 0, 2 }, .{ 0, 3, 2, 1 } }) |indices| {
+        var line = try fixture(a, 4, &indices, 10);
+        defer line.deinit(a);
+        for (0..5) |split| {
+            var halves = try line.splitAt(a, split);
+            defer for (&halves) |*half| half.deinit(a);
+            for (&halves, 0..) |*half, side| {
+                try t.expectEqual(if (side == 0) split else 4 - split, half.len);
+                try t.expectEqual(px(@as(f32, @floatFromInt(half.len)) * 10), half.width);
+                try t.expectEqual(line.font_size, half.font_size);
+                if (half.len == 0) continue;
+                var i: usize = 0;
+                for (indices) |index| {
+                    if (@intFromBool(index >= split) != side) continue;
+                    const item = half.runs.items[0].glyphs.items()[i];
+                    try t.expectEqual(if (side == 0) index else index - split, item.index);
+                    try t.expectEqual(px(@as(f32, @floatFromInt(i)) * 10), item.position.x);
+                    i += 1;
+                }
+            }
+        }
+        try t.expectError(error.InvalidBoundary, line.splitAt(a, 5));
+    }
+}
+
+test "RTL and mixed-direction source lookup, logical breaks and visual hit testing" {
+    const Case = struct { []const u8, [7]usize, []const usize, []const usize };
+    for ([_]Case{
+        .{ "אבג דהו", .{ 11, 9, 7, 6, 4, 2, 0 }, &.{4}, &.{6} },
+        .{ "a אבג b", .{ 0, 1, 6, 4, 2, 8, 9 }, &.{ 2, 6 }, &.{ 2, 9 } },
+    }) |case| {
+        var line = try fixture(a, case[0].len, &case[1], 10);
+        defer line.deinit(a);
+        try t.expect(!line.isByteOrdered());
+        var wrapped = try line.wrapped(a, case[0], px(40), null);
+        defer wrapped.deinit(a);
+        try t.expectEqual(case[2].len, wrapped.wrap_boundaries.len);
+        for (wrapped.wrap_boundaries, case[2]) |b, i| try t.expectEqual(i, b.glyph_ix);
+        const logical = try wrapped.sourceBreaks(a);
+        defer a.free(logical);
+        try t.expectEqualSlices(usize, case[3], logical);
+        for (case[1], 0..) |ix, i| {
+            try t.expectEqual(px(@as(f32, @floatFromInt(i)) * 10), line.xForIndex(ix));
+            try t.expectEqual(font.FontId.init(7), line.fontIdForIndex(ix).?);
+            const placed = wrapped.placed(px(17), .right, px(100));
+            const pos = placed.positionForIndex(ix, .downstream).?;
+            try t.expectEqual(ix, placed.indexForPosition(pos).inside);
+        }
+        try t.expectEqual(null, line.fontIdForIndex(line.len));
+    }
+}
+
+test "indivisible shaping clusters, graphemes and ligatures in either direction" {
+    for ([_][3]usize{ .{ 0, 2, 4 }, .{ 4, 2, 0 } }) |indices| {
+        const text = "fi\u{301}x";
+        var line = try fixture(a, text.len, &indices, 10);
+        defer line.deinit(a);
+        var wrapped = try line.wrapped(a, text, px(1), null);
+        defer wrapped.deinit(a);
+        const logical = try wrapped.sourceBreaks(a);
+        defer a.free(logical);
+        try t.expectEqualSlices(usize, &.{4}, logical);
+        try t.expectEqual(2, wrapped.rowCount());
+    }
+    const Case = struct { []const u8, []const usize, f32, usize };
+    for ([_]Case{
+        .{ "你好", &.{ 0, 0, 3, 3 }, 15, 2 },
+        .{ "a", &.{ 0, 0 }, 10, 0 },
+        .{ "x a-bcde", &.{ 0, 1, 2, 5, 6, 7 }, 60, 2 },
+        .{ "👩‍💻x", &.{ 0, 4, 7, 11 }, 1, 3 },
+        .{ "🇯🇵a", &.{ 0, 4, 8 }, 0, 2 },
+    }) |case| {
+        var line = try fixture(a, case[0].len, case[1], if (case[2] == 15) 5 else 10);
+        defer line.deinit(a);
+        if (case[2] == 60) {
+            for (line.runs.items[0].glyphs.buffer.items) |*item| item.position.x = px(@as(f32, @floatFromInt(item.index)) * 10);
+            line.width = px(80);
+        }
+        var wrapped = try line.wrapped(a, case[0], px(case[2]), null);
+        defer wrapped.deinit(a);
+        if (case[3] == 0) try t.expectEqual(1, wrapped.rowCount()) else try t.expectEqual(case[3], wrapped.wrap_boundaries[0].glyph_ix);
+    }
+}
+
+test "caret ties, duplicated cluster indices and visual fragments across fonts" {
+    var line = try fixture(a, 6, &.{ 0, 0 }, 10);
+    defer line.deinit(a);
+    try line.runs.append(a, .{ .font_id = .init(8) });
+    try line.runs.append(a, .{ .font_id = .init(9), .glyphs = try l.ShapedGlyphs.fromSlice(a, &.{ glyph(20, 3), glyph(30, 4), glyph(40, 5) }) });
+    line.width = px(50);
+    try t.expectEqual(0, line.closestIndexForX(px(10)));
+    try t.expectEqual(3, line.closestIndexForX(px(11)));
+    try t.expectEqual(5, line.closestIndexForX(px(45)));
+    try t.expectEqual(6, line.closestIndexForX(px(46)));
+    try t.expectEqual(3, line.indexForX(px(20)).?);
+    try t.expectEqual(null, line.indexForX(px(50)));
+    try t.expectEqual(px(20), line.xForIndex(2));
+    try t.expectEqual(font.FontId.init(9), line.fontIdForIndex(1).?);
+    var wrapped = try line.wrapped(a, "a\u{301}bcd", px(30), null);
+    defer wrapped.deinit(a);
+    var runs = wrapped.row(0).runs();
+    try t.expectEqual(2, runs.next().?.glyphs.len);
+    try t.expectEqual(1, runs.nextBack().?.glyphs.len);
+    try t.expectEqual(null, runs.next());
+    try t.expectEqual(point(px(30), px(0)), wrapped.positionForIndex(4, px(16)).?);
+    try t.expectEqual(point(px(0), px(16)), wrapped.placed(px(16), .left, px(30)).positionForIndex(4, .downstream).?);
+}
+
+test "fractional row edges and zero-advance glyph drift use half-open positions" {
+    var line = try fixture(a, 12, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, 10);
+    defer line.deinit(a);
+    var wrapped = try line.wrapped(a, "aaaaaaaaaaaa", px(10), null);
+    defer wrapped.deinit(a);
+    for (100..201) |tenths| {
+        const height = px(@as(f32, @floatFromInt(tenths)) / 10);
+        for (1..13) |row| {
+            const edge = height.value * @as(f32, @floatFromInt(row));
+            const before: f32 = @bitCast(@as(u32, @bitCast(edge)) - 1);
+            try t.expectEqual(row - 1, wrapped.indexForPosition(point(px(1), px(before)), height).inside);
+            const hit = wrapped.indexForPosition(point(px(1), px(edge)), height);
+            try t.expectEqual(row, hit.index());
+            try t.expectEqual(row == 12, hit == .outside);
+        }
+    }
+    try t.expectEqual(0, wrapped.indexForPosition(point(px(1), px(-1)), px(16)).outside);
+    var drift = try fixture(a, 6, &.{ 0, 1, 2, 3 }, 10);
+    defer drift.deinit(a);
+    drift.width = px(30);
+    drift.runs.items[0].glyphs.buffer.items[3].position.x = px(@bitCast(@as(u32, @bitCast(@as(f32, 30))) + 1));
+    const zero = l.WrappedLineLayout{ .unwrapped_layout = &drift, .wrap_boundaries = &.{ .{ .glyph_ix = 2 }, .{ .glyph_ix = 3 } }, .wrap_width = px(10) };
+    for ([_]font.TextAlign{ .left, .center, .right }, [_]f32{ 10, 15, 20 }) |alignment, end| {
+        const placed = zero.placed(px(20), alignment, px(20));
+        const edge = point(px(end), px(20));
+        try t.expectEqual(3, placed.indexForPosition(edge).outside);
+        try t.expectEqual(edge, placed.positionForIndex(3, .upstream).?);
+        try t.expectEqual(placed.positionForIndex(3, .downstream), placed.positionForIndex(6, .upstream));
+    }
+}
+
+test "empty and oversized rows and repeated emergency wrapping with clamping" {
+    var empty: l.LineLayout = .{};
+    var one = try empty.wrapped(a, "", px(0), null);
+    defer one.deinit(a);
+    try t.expectEqual(1, one.rowCount());
+    try t.expectEqual(px(0), one.contentWidth());
+    try t.expectEqual(point(px(0), px(0)), one.positionForIndex(0, px(16)).?);
+    var line = try fixture(a, 4, &.{ 0, 1, 2, 3 }, 1);
+    defer line.deinit(a);
+    line.width = px(6);
+    for ([_]?usize{ null, 2, 1, 0 }, [_]usize{ 2, 1, 0, 0 }) |limit, count| {
+        var wrapped = try line.wrapped(a, "a aa", px(3), limit);
+        defer wrapped.deinit(a);
+        try t.expectEqual(count, wrapped.wrap_boundaries.len);
+        for (wrapped.wrap_boundaries, 0..) |b, i| try t.expectEqual(i + 2, b.glyph_ix);
+        if (count == 0) try t.expectEqual(px(6), wrapped.contentWidth());
+        try t.expectEqual(px(3), wrapped.width());
+    }
+}
+
+test "forced-width marks track their base even across run boundaries" {
+    var line = try fixture(a, 5, &.{ 0, 1 }, 0);
+    defer line.deinit(a);
+    line.runs.items[0].glyphs.buffer.items[0].position.x = px(0.5);
+    line.runs.items[0].glyphs.buffer.items[1].position.x = px(0.5);
+    try line.runs.append(a, .{ .font_id = .init(2), .glyphs = try l.ShapedGlyphs.fromSlice(a, &.{ glyph(0.75, 2), glyph(10.2, 3), glyph(19.8, 4) }) });
+    var copy = try line.clone(a);
+    defer copy.deinit(a);
+    copy.applyForceWidth(px(8));
+    for ([_]f32{ 0.5, 0.5, 0.75, 8, 16 }, 0..) |expected, index| try t.expectEqual(px(expected), copy.xForIndex(index));
+    try t.expectEqual(px(10.2), line.xForIndex(3));
+}
+
+test "replay keeps duplicate uses outside the original insertion range until the next idle frame" {
+    var gen = std.atomic.Value(usize).init(0);
+    var p: Platform = .{};
+    var cache = l.LineLayoutCache.init(a, &p, &gen);
+    defer cache.deinit();
+    const text = "abcdefgh";
+    const runs = [_]l.FontRun{.{ .font_id = .init(1), .len = text.len }};
+    for ([_]bool{ false, true }) |retry| {
+        const checkpoint = cache.layoutIndex();
+        (try cache.layoutLine(text, px(14), &runs, px(6))).release();
+        (try cache.layoutWrappedLine(text, px(14), &runs, px(24), null)).release();
+        if (retry) cache.truncateLayouts(checkpoint);
+        const start = cache.layoutIndex();
+        (try cache.layoutLine(text, px(14), &runs, px(6))).release();
+        (try cache.layoutWrappedLine(text, px(14), &runs, px(24), null)).release();
+        const end = cache.layoutIndex();
+        cache.finishFrame();
+        try cache.reuseLayouts(start, end);
+        try t.expectError(error.InvalidLayoutRange, cache.reuseLayouts(end, start));
+        cache.finishFrame();
+        try t.expectEqual(2, cache.lines.entries.count());
+        try t.expectEqual(1, cache.wrapped_lines.entries.count());
+        cache.finishFrame();
+        try t.expectEqual(0, cache.lines.entries.count());
+        try t.expectEqual(0, cache.wrapped_lines.entries.count());
+    }
+}
+
+test "cache owns transient inputs, keeps live identities and distinguishes line limits and fonts" {
+    var gen = std.atomic.Value(usize).init(0);
+    var p: Platform = .{};
+    var cache = l.LineLayoutCache.init(a, &p, &gen);
+    var bytes = "abc".*;
+    var runs = [_]l.FontRun{.{ .len = 3, .font_id = .init(1) }};
+    const held = try cache.layoutWrappedLine(&bytes, px(14), &runs, px(-0.0), null);
+    defer held.release();
+    bytes[0] = 'z';
+    runs[0].font_id = .init(2);
+    const other = try cache.layoutWrappedLine("abc", px(14), &runs, px(0), null);
+    try t.expect(held != other);
+    other.release();
+    for (0..3) |_| cache.finishFrame();
+    try t.expectEqual(1, cache.lines.entries.count());
+    try t.expectEqual(1, cache.wrapped_lines.entries.count());
+    runs[0].font_id = .init(1);
+    const hit = try cache.layoutWrappedLine("abc", px(14), &runs, px(0), null);
+    try t.expect(hit == held);
+    hit.release();
+    const limited = try cache.layoutWrappedLine("abc", px(14), &runs, px(0), 1);
+    try t.expect(limited != held and limited.line == held.line);
+    try t.expectEqual(1, limited.layout.rowCount());
+    try t.expectEqual(3, held.layout.rowCount());
+    limited.release();
+    const different_size = try cache.layoutLine("abc", px(16), &runs, null);
+    try t.expect(different_size != held.line);
+    different_size.release();
+    cache.deinit();
+    try t.expectEqualStrings("abc", held.line.text);
+    try t.expectEqual(font.FontId.init(1), held.line.runs[0].font_id);
+    try t.expectEqual(3, held.layout.rowCount());
+}
+
+test "frame buffers shrink after a burst of unique layouts" {
+    var gen = std.atomic.Value(usize).init(0);
+    var p: Platform = .{};
+    var cache = l.LineLayoutCache.init(a, &p, &gen);
+    defer cache.deinit();
+    const runs = [_]l.FontRun{.{ .font_id = .init(1), .len = 4 }};
+    for ([_]usize{ 2048, 32, 32, 32 }) |count| {
+        for (0..count) |i| {
+            var buf: [4]u8 = undefined;
+            const text = try std.fmt.bufPrint(&buf, "{d:0>4}", .{i});
+            (try cache.layoutWrappedLine(text, px(14), &runs, px(24), null)).release();
+        }
+        cache.finishFrame();
+    }
+    inline for (.{ &cache.lines, &cache.wrapped_lines }) |store| {
+        try t.expectEqual(32, store.entries.count());
+        try t.expect(store.entries.capacity() <= 1024);
+        try t.expect(store.previous.capacity <= 1024 and store.current.capacity <= 1024);
+    }
+}
+
+test "generated word advances match greedy preferred and emergency boundaries" {
+    var generator = std.Random.DefaultPrng.init(0xd2b1f7);
+    const rng = generator.random();
+    var scratch: l.WrapScratch = .{};
+    defer scratch.deinit(a);
+    for (0..128) |_| {
+        var text: [32]u8 = undefined;
+        var steps: [32]u8 = undefined;
+        var line = l.LineLayout{ .len = text.len };
+        defer line.deinit(a);
+        try line.runs.append(a, .{ .font_id = .init(1) });
+        for (0..text.len) |i| {
+            const space = i > 0 and i + 1 < text.len and text[i - 1] != ' ' and rng.uintLessThan(u8, 5) == 0;
+            text[i] = if (space) ' ' else 'a';
+            steps[i] = if (space) 1 else rng.uintLessThan(u8, 12) + 1;
+            try line.runs.items[0].glyphs.push(a, glyph(line.width.value, i));
+            line.width.value += @floatFromInt(steps[i]);
+        }
+        const plan = try line.wrapPlan(a, &text, &scratch);
+        defer a.free(plan);
+        for ([_]usize{ 1, 5, 12, 23, 46 }) |width| {
+            const actual = try line.wrap(a, plan, px(@floatFromInt(width)), null);
+            defer a.free(actual);
+            var start: usize = 0;
+            var i: usize = 0;
+            while (start < text.len) {
+                var fits = start;
+                var used: usize = 0;
+                while (fits < text.len and used + steps[fits] <= width) : (fits += 1) used += steps[fits];
+                fits = @max(start + 1, fits);
+                if (fits == text.len) break;
+                var split = fits;
+                while (split > start and text[split - 1] != ' ') split -= 1;
+                if (split == start) split = fits;
+                try t.expect(i < actual.len);
+                try t.expectEqual(split, actual[i].glyph_ix);
+                start = split;
+                i += 1;
+            }
+            try t.expectEqual(i, actual.len);
+        }
+    }
+}
+
+fn allocationExercise(allocator: std.mem.Allocator) !void {
+    var gen = std.atomic.Value(usize).init(0);
+    var p: Platform = .{};
+    var cache = l.LineLayoutCache.init(allocator, &p, &gen);
+    defer cache.deinit();
+    const text = "one café two";
+    const runs = [_]l.FontRun{ .{ .font_id = .init(1), .len = 4 }, .{ .font_id = .init(2), .len = text.len - 4 } };
+    const start = cache.layoutIndex();
+    const wrapped = try cache.layoutWrappedLine(text, px(14), &runs, px(24), null);
+    defer wrapped.release();
+    const end = cache.layoutIndex();
+    cache.finishFrame();
+    try cache.reuseLayouts(start, end);
+    var halves = try wrapped.line.layout.splitAt(allocator, 6);
+    defer for (&halves) |*half| half.deinit(allocator);
+    var copy = try wrapped.line.layout.clone(allocator);
+    defer copy.deinit(allocator);
+}
+
+test "partial cache, wrap, split and clone allocations are released" {
+    try t.checkAllAllocationFailures(a, allocationExercise, .{});
+}
+
+test "invalid shaping indices and inconsistent text sizes fail safely" {
+    var line = try fixture(a, 2, &.{1}, 10);
+    defer line.deinit(a);
+    var scratch: l.WrapScratch = .{};
+    defer scratch.deinit(a);
+    try t.expectError(error.InvalidTextLength, line.wrapPlan(a, "a", &scratch));
+    try t.expectError(error.InvalidGlyphIndex, line.wrapPlan(a, "é", &scratch));
+    try t.expectError(error.InvalidUtf8, line.wrapPlan(a, "\xffa", &scratch));
+}

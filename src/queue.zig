@@ -12,23 +12,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
 
-/// Mirrors crates/gpui_scheduler/src/gpui_scheduler.rs. A dispatcher with its
-/// own Priority type can instantiate PriorityQueue(T, SchedulerPriority).
-pub const Priority = enum {
-    realtime_audio,
-    high,
-    medium,
-    low,
-
-    pub fn weight(self: Priority) u32 {
-        return switch (self) {
-            .realtime_audio => 0,
-            .high => 60,
-            .medium => 30,
-            .low => 10,
-        };
-    }
-};
+pub const Priority = @import("scheduler.zig").Priority;
 
 pub const SendError = Allocator.Error || error{Disconnected};
 pub const RecvError = error{Disconnected};

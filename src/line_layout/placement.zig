@@ -1,0 +1,398 @@
+//! Borrowed views of shaped lines. Coordinate tests use half-open row and
+//! glyph edges in the same coordinate system as the painted positions.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const g = @import("../geometry.zig");
+const font = @import("../font.zig");
+const layout = @import("../line_layout.zig");
+const LineLayout = layout.LineLayout;
+const ShapedGlyph = layout.ShapedGlyph;
+const WrapBoundary = layout.WrapBoundary;
+const Pixels = g.Pixels;
+const px = g.px;
+const point = g.point;
+const Point = g.Point(Pixels);
+const TextAlign = font.TextAlign;
+
+pub const WrapAffinity = enum { upstream, downstream };
+
+/// An outside hit retains the byte offset of the nearest row edge.
+pub const Hit = union(enum) {
+    inside: usize,
+    outside: usize,
+
+    pub fn index(self: Hit) usize {
+        return switch (self) {
+            inline else => |ix| ix,
+        };
+    }
+};
+
+pub const RunFragment = struct {
+    font_id: font.FontId,
+    glyphs: []const ShapedGlyph,
+};
+
+pub const RunIterator = struct {
+    row: VisualRow,
+    first: usize,
+    limit: usize,
+
+    fn fragment(self: RunIterator, i: usize) ?RunFragment {
+        const run = &self.row.line.runs.items[i];
+        const glyphs = run.glyphs.items();
+        var start: usize = 0;
+        var end = glyphs.len;
+        if (self.row.start) |at| {
+            if (at.run_ix == i) start = at.glyph_ix;
+        }
+        if (self.row.end) |at| {
+            if (at.run_ix == i) end = at.glyph_ix;
+        }
+        if (start >= end) return null;
+        return .{ .font_id = run.font_id, .glyphs = glyphs[start..end] };
+    }
+
+    pub fn next(self: *RunIterator) ?RunFragment {
+        while (self.first < self.limit) {
+            const i = self.first;
+            self.first += 1;
+            if (self.fragment(i)) |f| return f;
+        }
+        return null;
+    }
+
+    pub fn nextBack(self: *RunIterator) ?RunFragment {
+        while (self.first < self.limit) {
+            self.limit -= 1;
+            if (self.fragment(self.limit)) |f| return f;
+        }
+        return null;
+    }
+};
+
+pub const VisualRow = struct {
+    line: *const LineLayout,
+    start: ?WrapBoundary = null,
+    end: ?WrapBoundary = null,
+
+    fn init(line: *const LineLayout, boundaries: []const WrapBoundary, i: usize) VisualRow {
+        return .{
+            .line = line,
+            .start = if (i > 0) boundaries[i - 1] else null,
+            .end = if (i < boundaries.len) boundaries[i] else null,
+        };
+    }
+
+    /// Nonempty fragments, in paint order, with unwrapped positions.
+    pub fn runs(self: VisualRow) RunIterator {
+        return .{
+            .row = self,
+            .first = if (self.start) |at| at.run_ix else 0,
+            .limit = if (self.end) |at| at.run_ix + 1 else self.line.runs.items.len,
+        };
+    }
+
+    pub fn startX(self: VisualRow) Pixels {
+        return if (self.start) |at| self.line.glyph(at).position.x else px(0);
+    }
+
+    pub fn endIndex(self: VisualRow) usize {
+        return if (self.end) |at| self.line.glyph(at).index else self.line.len;
+    }
+
+    /// Actual advance, even for a row wider than the wrapping constraint.
+    pub fn width(self: VisualRow) Pixels {
+        const end = if (self.end) |at| self.line.glyph(at).position.x.value else self.line.width.value;
+        return px(@max(0, @min(end, self.line.width.value) - self.startX().value));
+    }
+};
+
+pub const PlacedRow = struct {
+    row: VisualRow,
+    origin: Point,
+    start_x: Pixels,
+
+    pub fn unwrapped(line: *const LineLayout, origin: Point) PlacedRow {
+        return .{ .row = .{ .line = line }, .origin = origin, .start_x = px(0) };
+    }
+
+    pub fn glyphX(self: PlacedRow, glyph: *const ShapedGlyph) Pixels {
+        return px(self.origin.x.value + (glyph.position.x.value - self.start_x.value));
+    }
+
+    pub fn endX(self: PlacedRow) Pixels {
+        return px(self.origin.x.value + self.row.width().value);
+    }
+
+    pub fn indexForX(self: PlacedRow, x: Pixels) usize {
+        var fragments = self.row.runs();
+        while (fragments.nextBack()) |run| {
+            var i = run.glyphs.len;
+            while (i > 0) {
+                i -= 1;
+                const glyph = &run.glyphs[i];
+                if (self.glyphX(glyph).value <= x.value) return glyph.index;
+            }
+        }
+        return if (self.row.start) |at| self.row.line.glyph(at).index else 0;
+    }
+
+    /// Ties choose the earlier paint-order stop. Repeated glyphs of a
+    /// cluster do not introduce extra caret stops, even across font runs.
+    pub fn closestIndexForX(self: PlacedRow, x: Pixels) usize {
+        var previous: ?usize = null;
+        var previous_x: f32 = 0;
+        var fragments = self.row.runs();
+        while (fragments.next()) |run| {
+            for (run.glyphs) |*glyph| {
+                const next_x = self.glyphX(glyph).value;
+                if (previous) |ix| {
+                    if (ix == glyph.index) continue;
+                    if (next_x >= x.value) return if (next_x - x.value < x.value - previous_x) glyph.index else ix;
+                }
+                previous = glyph.index;
+                previous_x = next_x;
+            }
+        }
+        if (previous) |ix| {
+            if (self.endX().value - x.value >= x.value - previous_x) return ix;
+        }
+        return self.row.endIndex();
+    }
+};
+
+fn Rows(comptime Row: type) type {
+    return struct {
+        line: if (Row == PlacedRow) PlacedLine else WrappedLineLayout,
+        index: usize = 0,
+
+        pub fn len(self: @This()) usize {
+            return self.line.rowCount() - self.index;
+        }
+
+        pub fn next(self: *@This()) ?Row {
+            if (self.index == self.line.rowCount()) return null;
+            defer self.index += 1;
+            return self.line.row(self.index);
+        }
+    };
+}
+
+const Cluster = struct {
+    index: usize,
+    row: usize,
+
+    fn lessThan(_: void, a: Cluster, b: Cluster) bool {
+        return if (a.index == b.index) a.row < b.row else a.index < b.index;
+    }
+};
+
+pub const WrappedLineLayout = struct {
+    unwrapped_layout: *const LineLayout,
+    wrap_boundaries: []const WrapBoundary = &.{},
+    wrap_width: ?Pixels = null,
+
+    /// Release boundaries allocated by LineLayout.wrapped. The underlying
+    /// line is borrowed and must remain alive while this value is in use.
+    pub fn deinit(self: *WrappedLineLayout, allocator: Allocator) void {
+        allocator.free(self.wrap_boundaries);
+        self.* = undefined;
+    }
+
+    pub fn rows(self: WrappedLineLayout) Rows(VisualRow) {
+        return .{ .line = self };
+    }
+
+    pub fn rowCount(self: WrappedLineLayout) usize {
+        return self.wrap_boundaries.len + 1;
+    }
+
+    pub fn row(self: WrappedLineLayout, i: usize) VisualRow {
+        return .init(self.unwrapped_layout, self.wrap_boundaries, i);
+    }
+
+    pub fn contentWidth(self: WrappedLineLayout) Pixels {
+        var widest: f32 = 0;
+        var it = self.rows();
+        while (it.next()) |visual| widest = @max(widest, visual.width().value);
+        return px(widest);
+    }
+
+    /// Owned source offsets at which adjacent logical clusters occupy
+    /// different rows. A bidirectional row can cover disjoint source spans.
+    pub fn sourceBreaks(self: WrappedLineLayout, allocator: Allocator) ![]usize {
+        const line = self.unwrapped_layout;
+        if (self.wrap_boundaries.len == 0 or line.isByteOrdered()) {
+            const result = try allocator.alloc(usize, self.wrap_boundaries.len);
+            for (self.wrap_boundaries, result) |at, *index| index.* = line.glyph(at).index;
+            return result;
+        }
+        var clusters: std.ArrayList(Cluster) = .empty;
+        defer clusters.deinit(allocator);
+        for (0..self.rowCount()) |i| {
+            var fragments = self.row(i).runs();
+            while (fragments.next()) |run| {
+                for (run.glyphs) |glyph| try clusters.append(allocator, .{ .index = glyph.index, .row = i });
+            }
+        }
+        std.mem.sortUnstable(Cluster, clusters.items, {}, Cluster.lessThan);
+        var result: std.ArrayList(usize) = .empty;
+        defer result.deinit(allocator);
+        var previous: ?Cluster = null;
+        for (clusters.items) |cluster| {
+            if (previous) |prev| {
+                if (prev.index == cluster.index) continue;
+                if (prev.row != cluster.row) try result.append(allocator, cluster.index);
+            }
+            previous = cluster;
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    pub fn len(self: WrappedLineLayout) usize {
+        return self.unwrapped_layout.len;
+    }
+
+    pub fn width(self: WrappedLineLayout) Pixels {
+        const available = if (self.wrap_width) |w| w.value else std.math.floatMax(f32);
+        return px(@min(available, self.unwrapped_layout.width.value));
+    }
+
+    pub fn size(self: WrappedLineLayout, line_height: Pixels) g.Size(Pixels) {
+        return g.size(self.width(), px(line_height.value * @as(f32, @floatFromInt(self.rowCount()))));
+    }
+
+    pub fn ascent(self: WrappedLineLayout) Pixels {
+        return self.unwrapped_layout.ascent;
+    }
+
+    pub fn descent(self: WrappedLineLayout) Pixels {
+        return self.unwrapped_layout.descent;
+    }
+
+    pub fn fontSize(self: WrappedLineLayout) Pixels {
+        return self.unwrapped_layout.font_size;
+    }
+
+    pub fn runs(self: WrappedLineLayout) []const layout.ShapedRun {
+        return self.unwrapped_layout.runs.items;
+    }
+
+    pub fn wrapBoundaries(self: WrappedLineLayout) []const WrapBoundary {
+        return self.wrap_boundaries;
+    }
+
+    pub fn placed(self: WrappedLineLayout, line_height: Pixels, alignment: TextAlign, available_width: Pixels) PlacedLine {
+        return .init(self.unwrapped_layout, self.wrap_boundaries, line_height, alignment, available_width);
+    }
+
+    pub fn indexForPosition(self: WrappedLineLayout, pos: Point, line_height: Pixels) Hit {
+        return self.placed(line_height, .left, self.width()).indexForPosition(pos);
+    }
+
+    pub fn closestIndexForPosition(self: WrappedLineLayout, pos: Point, line_height: Pixels) Hit {
+        return self.placed(line_height, .left, self.width()).closestIndexForPosition(pos);
+    }
+
+    pub fn positionForIndex(self: WrappedLineLayout, index: usize, line_height: Pixels) ?Point {
+        return self.placed(line_height, .left, self.width()).positionForIndex(index, .upstream);
+    }
+};
+
+pub const PlacedLine = struct {
+    line: *const LineLayout,
+    boundaries: []const WrapBoundary,
+    origin: Point = .{},
+    line_height: Pixels,
+    alignment: TextAlign,
+    available_width: Pixels,
+
+    pub fn init(line: *const LineLayout, boundaries: []const WrapBoundary, line_height: Pixels, alignment: TextAlign, available_width: Pixels) PlacedLine {
+        return .{ .line = line, .boundaries = boundaries, .line_height = line_height, .alignment = alignment, .available_width = available_width };
+    }
+
+    pub fn at(self: PlacedLine, origin: Point) PlacedLine {
+        var result = self;
+        result.origin = origin;
+        return result;
+    }
+
+    fn rowY(self: PlacedLine, i: usize) f32 {
+        return self.origin.y.value + self.line_height.value * @as(f32, @floatFromInt(i));
+    }
+
+    pub fn rowCount(self: PlacedLine) usize {
+        return self.boundaries.len + 1;
+    }
+
+    pub fn rows(self: PlacedLine) Rows(PlacedRow) {
+        return .{ .line = self };
+    }
+
+    pub fn row(self: PlacedLine, i: usize) PlacedRow {
+        const visual = VisualRow.init(self.line, self.boundaries, i);
+        const x = self.origin.x.value + switch (self.alignment) {
+            .left => @as(f32, 0),
+            .center => (self.available_width.value - visual.width().value) / 2,
+            .right => self.available_width.value - visual.width().value,
+        };
+        return .{ .row = visual, .origin = point(px(x), px(self.rowY(i))), .start_x = visual.startX() };
+    }
+
+    pub fn indexForPosition(self: PlacedLine, pos: Point) Hit {
+        return self.hitTest(pos, PlacedRow.indexForX);
+    }
+
+    pub fn closestIndexForPosition(self: PlacedLine, pos: Point) Hit {
+        return self.hitTest(pos, PlacedRow.closestIndexForX);
+    }
+
+    fn hitTest(self: PlacedLine, pos: Point, comptime lookup: fn (PlacedRow, Pixels) usize) Hit {
+        const y = pos.y.value;
+        if (y < self.origin.y.value) return .{ .outside = 0 };
+        if (!(y < self.rowY(self.rowCount()))) return .{ .outside = self.line.len };
+        var i: usize = 0;
+        if (self.boundaries.len > 0) {
+            const quotient = (y - self.origin.y.value) / self.line_height.value;
+            if (std.math.isFinite(quotient) and quotient > 0) {
+                i = @intFromFloat(@min(quotient, @as(f32, @floatFromInt(self.rowCount()))));
+            }
+            // Test edges in paint coordinates to avoid fractional rounding at
+            // integer multiples of the line height.
+            if (y < self.rowY(i)) i -|= 1 else if (y >= self.rowY(i + 1)) i += 1;
+            if (i >= self.rowCount()) return .{ .outside = self.line.len };
+        }
+        const placed = self.row(i);
+        if (pos.x.value < placed.origin.x.value) {
+            var fragments = placed.row.runs();
+            return .{ .outside = if (fragments.next()) |run| run.glyphs[0].index else 0 };
+        }
+        if (pos.x.value >= placed.endX().value) return .{ .outside = placed.row.endIndex() };
+        return .{ .inside = lookup(placed, pos.x) };
+    }
+
+    pub fn positionForIndex(self: PlacedLine, index: usize, affinity: WrapAffinity) ?Point {
+        if (index > self.line.len) return null;
+        if (self.boundaries.len == 0 and self.alignment == .left) {
+            return point(px(self.origin.x.value + self.line.xForIndex(index).value), self.origin.y);
+        }
+        const found = self.line.glyphForIndex(index);
+        var low: usize = 0;
+        var high = self.boundaries.len;
+        if (found) |target| {
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                const boundary = self.boundaries[mid];
+                const before = if (affinity == .upstream) boundary.lessThan(target) else !target.lessThan(boundary);
+                if (before) low = mid + 1 else high = mid;
+            }
+        } else low = high;
+        const placed = self.row(low);
+        const x = if (found) |target|
+            if (placed.row.end != null and placed.row.end.?.eql(target)) placed.endX() else placed.glyphX(self.line.glyph(target))
+        else
+            placed.endX();
+        return point(x, placed.origin.y);
+    }
+};

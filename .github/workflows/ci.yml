@@ -56,13 +56,14 @@ jobs:
           ref: 8033604e6b36262fd4548998ff5d0091d824ff37
           path: upstream
           persist-credentials: false
-      - name: Compare numeric and keyboard behavior with pinned Rust
+      - name: Compare numeric, keyboard, and text wrapping behavior with pinned Rust
         if: runner.os == 'Linux'
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           export RUSTUP_TOOLCHAIN=1.100.0
           python3 tools/color/compare.py --checkout upstream
           python3 tools/keyboard/check.py upstream
+          python3 tools/line_wrapper/compare.py --checkout upstream
   reference:
     runs-on: ubuntu-24.04
     steps:

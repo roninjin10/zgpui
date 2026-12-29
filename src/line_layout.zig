@@ -1,0 +1,531 @@
+//! Shaped text in paint order. All text indices are UTF-8 byte offsets.
+//! LineLayout owns its runs and each ShapedRun owns its glyphs. A wrapped
+//! layout borrows its source line, and visual rows borrow their wrapped line.
+//! The frame cache returns retained references with a release method.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const g = @import("geometry.zig");
+const px = g.px;
+const Pixels = g.Pixels;
+const font = @import("font.zig");
+const FontId = font.FontId;
+const wrapper = @import("line_wrapper.zig");
+const placement = @import("line_layout/placement.zig");
+const cache = @import("line_layout/cache.zig");
+
+pub const Hit = placement.Hit;
+pub const VisualRow = placement.VisualRow;
+pub const PlacedRow = placement.PlacedRow;
+pub const PlacedLine = placement.PlacedLine;
+pub const WrappedLineLayout = placement.WrappedLineLayout;
+pub const WrapAffinity = placement.WrapAffinity;
+pub const LineLayoutCache = cache.LineLayoutCache;
+pub const LineLayoutIndex = cache.LineLayoutIndex;
+pub const LineRef = cache.LineRef;
+pub const WrappedRef = cache.WrappedRef;
+
+pub const FontRun = struct {
+    len: usize,
+    font_id: FontId,
+};
+
+/// The first glyph of a new visual row.
+pub const WrapBoundary = struct {
+    run_ix: usize = 0,
+    glyph_ix: usize = 0,
+
+    pub fn lessThan(self: WrapBoundary, other: WrapBoundary) bool {
+        return if (self.run_ix == other.run_ix) self.glyph_ix < other.glyph_ix else self.run_ix < other.run_ix;
+    }
+
+    pub fn eql(self: WrapBoundary, other: WrapBoundary) bool {
+        return self.run_ix == other.run_ix and self.glyph_ix == other.glyph_ix;
+    }
+};
+
+pub const ShapedGlyph = struct {
+    id: font.GlyphId = .init(0),
+    position: g.Point(Pixels) = .{},
+    index: usize,
+    is_emoji: bool = false,
+};
+
+pub const ShapedRun = struct {
+    font_id: FontId,
+    glyphs: ShapedGlyphs = .{},
+
+    pub fn deinit(self: *ShapedRun, allocator: Allocator) void {
+        self.glyphs.deinit(allocator);
+    }
+
+    pub fn clone(self: *const ShapedRun, allocator: Allocator) !ShapedRun {
+        return .{ .font_id = self.font_id, .glyphs = try self.glyphs.clone(allocator) };
+    }
+};
+
+pub const GlyphIndexOrder = enum {
+    constant,
+    ascending,
+    descending,
+    unordered,
+
+    fn between(a: usize, b: usize) GlyphIndexOrder {
+        return if (a < b) .ascending else if (a > b) .descending else .constant;
+    }
+
+    fn combine(a: GlyphIndexOrder, b: GlyphIndexOrder) GlyphIndexOrder {
+        if (a == .constant) return b;
+        if (b == .constant or a == b) return a;
+        return .unordered;
+    }
+};
+
+/// A vector with cached monotonicity, enabling binary search for both
+/// left-to-right and right-to-left glyph runs. Use intoVec before editing
+/// source indices and fromVec to restore the order invariant afterwards.
+pub const ShapedGlyphs = struct {
+    pub const Buffer = std.ArrayList(ShapedGlyph);
+    buffer: Buffer = .empty,
+    order: GlyphIndexOrder = .constant,
+
+    pub fn fromVec(buffer: Buffer) ShapedGlyphs {
+        var result = ShapedGlyphs{ .buffer = buffer };
+        for (buffer.items, 0..) |glyph, i| {
+            if (i != 0) result.order = result.order.combine(.between(buffer.items[i - 1].index, glyph.index));
+            if (result.order == .unordered) break;
+        }
+        return result;
+    }
+
+    pub fn withCapacity(allocator: Allocator, capacity: usize) !ShapedGlyphs {
+        return .{ .buffer = try .initCapacity(allocator, capacity) };
+    }
+
+    pub fn fromSlice(allocator: Allocator, glyphs: []const ShapedGlyph) !ShapedGlyphs {
+        const copy = try allocator.dupe(ShapedGlyph, glyphs);
+        return fromVec(.fromOwnedSlice(copy));
+    }
+
+    pub fn clone(self: *const ShapedGlyphs, allocator: Allocator) !ShapedGlyphs {
+        return .{ .order = self.order, .buffer = try self.buffer.clone(allocator) };
+    }
+
+    pub fn intoVec(self: *ShapedGlyphs) Buffer {
+        const result = self.buffer;
+        self.* = .{};
+        return result;
+    }
+
+    pub fn deinit(self: *ShapedGlyphs, allocator: Allocator) void {
+        self.buffer.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn items(self: *const ShapedGlyphs) []const ShapedGlyph {
+        return self.buffer.items;
+    }
+
+    pub const Positions = struct {
+        remaining: []ShapedGlyph,
+
+        pub fn next(self: *Positions) ?*g.Point(Pixels) {
+            if (self.remaining.len == 0) return null;
+            defer self.remaining = self.remaining[1..];
+            return &self.remaining[0].position;
+        }
+    };
+
+    pub fn positionsMut(self: *ShapedGlyphs) Positions {
+        return .{ .remaining = self.buffer.items };
+    }
+
+    fn joinedOrder(self: *const ShapedGlyphs, first: usize) GlyphIndexOrder {
+        const last = self.buffer.getLastOrNull() orelse return self.order;
+        return self.order.combine(.between(last.index, first));
+    }
+
+    pub fn push(self: *ShapedGlyphs, allocator: Allocator, glyph: ShapedGlyph) !void {
+        const order = self.joinedOrder(glyph.index);
+        try self.buffer.append(allocator, glyph);
+        self.order = order;
+    }
+
+    /// Move the glyphs out of other, retaining its buffer for subsequent use.
+    pub fn append(self: *ShapedGlyphs, allocator: Allocator, other: *ShapedGlyphs) !void {
+        if (other.items().len == 0) return;
+        std.debug.assert(self != other);
+        const order = self.joinedOrder(other.items()[0].index).combine(other.order);
+        try self.buffer.appendSlice(allocator, other.items());
+        self.order = order;
+        other.buffer.clearRetainingCapacity();
+        other.order = .constant;
+    }
+
+    pub fn translate(self: *ShapedGlyphs, text_offset: usize, x_offset: Pixels) void {
+        for (self.buffer.items) |*glyph| {
+            glyph.index += text_offset;
+            glyph.position.x.value += x_offset.value;
+        }
+    }
+
+    fn partition(self: *const ShapedGlyphs, index: usize, comptime op: std.math.CompareOperator) usize {
+        var low: usize = 0;
+        var high = self.items().len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (std.math.compare(self.items()[mid].index, op, index)) low = mid + 1 else high = mid;
+        }
+        return low;
+    }
+
+    fn atOrAfter(self: *const ShapedGlyphs, index: usize) ?usize {
+        switch (self.order) {
+            .constant, .ascending => {
+                const i = self.partition(index, .lt);
+                return if (i < self.items().len) i else null;
+            },
+            .descending => {
+                const end = self.partition(index, .gte);
+                if (end == 0) return null;
+                return self.partition(self.items()[end - 1].index, .gt);
+            },
+            .unordered => {
+                var best: ?usize = null;
+                for (self.items(), 0..) |glyph, i| {
+                    if (glyph.index >= index and (best == null or glyph.index < self.items()[best.?].index)) best = i;
+                }
+                return best;
+            },
+        }
+    }
+
+    pub fn splitAtIndex(self: *const ShapedGlyphs, allocator: Allocator, index: usize, offset: Pixels) ![2]ShapedGlyphs {
+        const glyphs = self.items();
+        var halves: [2]ShapedGlyphs = .{ .{}, .{} };
+        errdefer for (&halves) |*half| half.deinit(allocator);
+        if (self.order == .unordered) {
+            for (glyphs) |glyph| try halves[@intFromBool(glyph.index >= index)].push(allocator, glyph);
+        } else {
+            const descending = self.order == .descending;
+            const mid = if (descending) self.partition(index, .gte) else self.partition(index, .lt);
+            halves[@intFromBool(descending)] = try fromSlice(allocator, glyphs[0..mid]);
+            halves[@intFromBool(!descending)] = try fromSlice(allocator, glyphs[mid..]);
+        }
+        for (halves[1].buffer.items) |*glyph| {
+            glyph.index -= index;
+            glyph.position.x.value -= offset.value;
+        }
+        return halves;
+    }
+};
+
+pub const Break = enum { continuation, emergency, preferred };
+
+/// Temporary tables reused when wrapping multiple lines.
+pub const WrapScratch = struct {
+    cluster_starts: std.ArrayList(usize) = .empty,
+    break_indices: std.ArrayList(usize) = .empty,
+
+    pub fn deinit(self: *WrapScratch, allocator: Allocator) void {
+        self.cluster_starts.deinit(allocator);
+        self.break_indices.deinit(allocator);
+        self.* = .{};
+    }
+};
+
+pub const LineLayout = struct {
+    font_size: Pixels = .{},
+    width: Pixels = .{},
+    ascent: Pixels = .{},
+    descent: Pixels = .{},
+    runs: std.ArrayList(ShapedRun) = .empty,
+    len: usize = 0,
+
+    pub fn deinit(self: *LineLayout, allocator: Allocator) void {
+        for (self.runs.items) |*run| run.deinit(allocator);
+        self.runs.deinit(allocator);
+        self.* = .{};
+    }
+
+    pub fn clone(self: *const LineLayout, allocator: Allocator) !LineLayout {
+        var result = self.*;
+        result.runs = try .initCapacity(allocator, self.runs.items.len);
+        errdefer result.deinit(allocator);
+        for (self.runs.items) |*run| result.runs.appendAssumeCapacity(try run.clone(allocator));
+        return result;
+    }
+
+    pub fn glyphForIndex(self: *const LineLayout, index: usize) ?WrapBoundary {
+        var best: ?WrapBoundary = null;
+        var best_index: usize = std.math.maxInt(usize);
+        for (self.runs.items, 0..) |*run, ri| {
+            const gi = run.glyphs.atOrAfter(index) orelse continue;
+            const found = run.glyphs.items()[gi].index;
+            if (found < best_index) {
+                best = .{ .run_ix = ri, .glyph_ix = gi };
+                if (found == index) break;
+                best_index = found;
+            }
+        }
+        return best;
+    }
+
+    pub fn glyph(self: *const LineLayout, at: WrapBoundary) *const ShapedGlyph {
+        return &self.runs.items[at.run_ix].glyphs.items()[at.glyph_ix];
+    }
+
+    pub fn isByteOrdered(self: *const LineLayout) bool {
+        var last: usize = 0;
+        for (self.runs.items) |*run| {
+            const glyphs = run.glyphs.items();
+            if (glyphs.len == 0) continue;
+            if (glyphs[0].index < last or run.glyphs.order == .descending or run.glyphs.order == .unordered) return false;
+            last = glyphs[glyphs.len - 1].index;
+        }
+        return true;
+    }
+
+    pub fn baselineOffset(self: *const LineLayout, line_height: Pixels) Pixels {
+        return px((line_height.value - self.ascent.value - self.descent.value) / 2 + self.ascent.value);
+    }
+
+    pub fn indexForX(self: *const LineLayout, x: Pixels) ?usize {
+        if (!(x.value < self.width.value)) return null;
+        return PlacedRow.unwrapped(self, .{}).indexForX(x);
+    }
+
+    pub fn closestIndexForX(self: *const LineLayout, x: Pixels) usize {
+        return PlacedRow.unwrapped(self, .{}).closestIndexForX(x);
+    }
+
+    pub fn xForIndex(self: *const LineLayout, index: usize) Pixels {
+        return if (self.glyphForIndex(index)) |at| self.glyph(at).position.x else self.width;
+    }
+
+    pub fn fontIdForIndex(self: *const LineLayout, index: usize) ?FontId {
+        const at = self.glyphForIndex(index) orelse return null;
+        return self.runs.items[at.run_ix].font_id;
+    }
+
+    /// Split without reshaping. Each half owns independent buffers. Mixed
+    /// direction runs are packed by their actual paint-order advances.
+    pub fn splitAt(self: *const LineLayout, allocator: Allocator, byte_index: usize) ![2]LineLayout {
+        if (byte_index > self.len) return error.InvalidBoundary;
+        const ordered = self.isByteOrdered();
+        const offset = if (ordered) self.xForIndex(byte_index) else px(0);
+        var result: [2]LineLayout = .{ self.*, self.* };
+        for (&result) |*line| line.runs = .empty;
+        errdefer for (&result) |*line| line.deinit(allocator);
+        result[0].len = byte_index;
+        result[1].len = self.len - byte_index;
+        result[0].width = offset;
+        result[1].width = if (ordered) px(self.width.value - offset.value) else px(0);
+        for (&result) |*line| try line.runs.ensureTotalCapacity(allocator, self.runs.items.len);
+        for (self.runs.items) |*run| {
+            var pieces = try run.glyphs.splitAtIndex(allocator, byte_index, offset);
+            for (&result, &pieces) |*line, *piece| {
+                if (piece.items().len == 0) {
+                    piece.deinit(allocator);
+                    continue;
+                }
+                line.runs.appendAssumeCapacity(.{ .font_id = run.font_id, .glyphs = piece.* });
+            }
+        }
+        if (!ordered) {
+            var source: Cursor = .{};
+            var targets: [2]Cursor = .{ .{}, .{} };
+            var at = source.next(self);
+            var start: f32 = 0;
+            while (at) |here| {
+                const original = self.glyph(here);
+                const side = @intFromBool(original.index >= byte_index);
+                const line = &result[side];
+                const dest = targets[side].next(line).?;
+                const position = &line.runs.items[dest.run_ix].glyphs.buffer.items[dest.glyph_ix].position;
+                position.x = px(line.width.value + (original.position.x.value - start));
+                at = source.next(self);
+                if (at) |following| {
+                    if (@intFromBool(self.glyph(following).index >= byte_index) == side) continue;
+                }
+                const end = if (at) |following| self.glyph(following).position.x.value else self.width.value;
+                line.width.value += end - start;
+                start = end;
+            }
+        }
+        return result;
+    }
+
+    /// Align base glyphs to the requested cell grid, preserving the relative
+    /// offsets of zero-advance combining marks, including across runs.
+    pub fn applyForceWidth(self: *LineLayout, force_width: Pixels) void {
+        var cells: usize = 0;
+        var last_shaped = -std.math.inf(f32);
+        var last_actual: f32 = 0;
+        for (self.runs.items) |*run| {
+            var positions = run.glyphs.positionsMut();
+            while (positions.next()) |pos| {
+                const x = pos.x.value;
+                if (x > last_shaped + force_width.value * 0.5) {
+                    const forced = @as(f32, @floatFromInt(cells)) * force_width.value;
+                    if (@abs(x - forced) > 1) pos.x = px(forced);
+                    last_shaped = x;
+                    last_actual = pos.x.value;
+                    cells += 1;
+                } else pos.x = px(last_actual + (x - last_shaped));
+            }
+        }
+    }
+
+    /// One width-independent decision per glyph. Boundaries are valid only
+    /// where grapheme and shaping clusters agree. The caller owns the plan.
+    pub fn wrapPlan(self: *const LineLayout, allocator: Allocator, text: []const u8, scratch: *WrapScratch) ![]Break {
+        if (text.len != self.len) return error.InvalidTextLength;
+        var breaks = try wrapper.LineWrapper.breakIndices(text);
+        try scratch.cluster_starts.resize(allocator, text.len);
+        const starts = scratch.cluster_starts.items;
+        @memset(starts, text.len);
+        var count: usize = 0;
+        for (self.runs.items) |*run| {
+            count += run.glyphs.items().len;
+            for (run.glyphs.items()) |item| {
+                if (item.index >= text.len or text[item.index] & 0xc0 == 0x80) return error.InvalidGlyphIndex;
+                starts[item.index] = item.index;
+            }
+        }
+        const ascii = for (text) |byte| {
+            if (byte >= 128) break false;
+        } else true;
+        if (!ascii) {
+            var start: usize = 0;
+            var iter = try font.GraphemeIterator.init(text);
+            while (iter.next()) |group| {
+                const ix = iter.offset() - group.len;
+                if (starts[ix] == ix) start = ix;
+                for (group[1..], 1..) |byte, offset| {
+                    if (byte & 0xc0 != 0x80) starts[ix + offset] = start;
+                }
+            }
+        }
+        scratch.break_indices.clearRetainingCapacity();
+        while (breaks.next()) |ix| {
+            if (ix < starts.len and starts[ix] == ix) try scratch.break_indices.append(allocator, ix);
+        }
+        const indices = scratch.break_indices.items;
+        const plan = try allocator.alloc(Break, count);
+        var segment: ?wrapper.ByteRange = null;
+        var previous: ?usize = null;
+        var i: usize = 0;
+        for (self.runs.items) |*run| {
+            for (run.glyphs.items()) |item| {
+                defer i += 1;
+                const index = starts[item.index];
+                if (previous == index) {
+                    plan[i] = .continuation;
+                    continue;
+                }
+                previous = index;
+                plan[i] = .emergency;
+                if (text[index] == ' ') continue;
+                if (segment) |s| {
+                    if (s.start <= index and index < s.end) continue;
+                    plan[i] = .preferred;
+                }
+                // Segment changes also work for right-to-left paint order.
+                var lo: usize = 0;
+                var hi = indices.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (indices[mid] <= index) lo = mid + 1 else hi = mid;
+                }
+                segment = .{
+                    .start = if (lo == 0) 0 else indices[lo - 1],
+                    .end = if (lo == indices.len) text.len else indices[lo],
+                };
+            }
+        }
+        return plan;
+    }
+
+    pub fn fits(self: *const LineLayout, width: Pixels) bool {
+        if (!(self.width.value <= width.value)) return false;
+        for (self.runs.items) |*run| {
+            for (run.glyphs.items()) |item| {
+                if (!(item.position.x.value <= width.value)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// Apply a plan produced by this layout. A limited layout retains all
+    /// remaining glyphs in the final row even if they overflow.
+    pub fn wrap(self: *const LineLayout, allocator: Allocator, plan: []const Break, width: Pixels, max_lines: ?usize) ![]WrapBoundary {
+        var result: std.ArrayList(WrapBoundary) = .empty;
+        defer result.deinit(allocator);
+        var wrapping = wrapper.WrapState(WrapBoundary).init(.{});
+        var cursor: Cursor = .{};
+        var next = cursor.nextCluster(self, plan);
+        while (next) |cluster| {
+            const item = cluster.item;
+            if (cluster.choice == .preferred) wrapping.prefer(item);
+            next = cursor.nextCluster(self, plan);
+            const end = if (next) |n| n.item.x else self.width.value;
+            while (wrapping.nextBreak(item, end, width.value)) |boundary| {
+                if (max_lines) |limit| {
+                    if (result.items.len >= limit -| 1) return result.toOwnedSlice(allocator);
+                }
+                try result.append(allocator, boundary.at);
+            }
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    pub fn computeWrapBoundaries(self: *const LineLayout, allocator: Allocator, text: []const u8, width: Pixels, max_lines: ?usize, scratch: *WrapScratch) ![]WrapBoundary {
+        const plan = try self.wrapPlan(allocator, text, scratch);
+        defer allocator.free(plan);
+        return self.wrap(allocator, plan, width, max_lines);
+    }
+
+    pub fn wrapped(self: *const LineLayout, allocator: Allocator, text: []const u8, width: ?Pixels, max_lines: ?usize) !WrappedLineLayout {
+        var scratch: WrapScratch = .{};
+        defer scratch.deinit(allocator);
+        var result = WrappedLineLayout{ .unwrapped_layout = self, .wrap_width = width };
+        if (width) |w| {
+            if (max_lines != 1 and !self.fits(w)) result.wrap_boundaries = try self.computeWrapBoundaries(allocator, text, w, max_lines, &scratch);
+        }
+        return result;
+    }
+};
+
+const Cursor = struct {
+    at: WrapBoundary = .{},
+    flat: usize = 0,
+
+    fn next(self: *Cursor, line: *const LineLayout) ?WrapBoundary {
+        while (self.at.run_ix < line.runs.items.len) {
+            if (self.at.glyph_ix < line.runs.items[self.at.run_ix].glyphs.items().len) {
+                const result = self.at;
+                self.at.glyph_ix += 1;
+                self.flat += 1;
+                return result;
+            }
+            self.at.run_ix += 1;
+            self.at.glyph_ix = 0;
+        }
+        return null;
+    }
+
+    const Cluster = struct { item: wrapper.WrapState(WrapBoundary).Item, choice: Break };
+
+    fn nextCluster(self: *Cursor, line: *const LineLayout, plan: []const Break) ?Cluster {
+        while (self.next(line)) |at| {
+            const choice = plan[self.flat - 1];
+            if (choice == .continuation) continue;
+            return .{ .item = .{ .at = at, .x = line.glyph(at).position.x.value }, .choice = choice };
+        }
+        return null;
+    }
+};
+
+test {
+    _ = @import("line_layout/tests.zig");
+}
