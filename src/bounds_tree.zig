@@ -1,0 +1,1274 @@
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/scene/bounds_tree.rs
+//! and PrimitiveKind from crates/gpui/src/scene.rs in zed-industries/gpui
+//! at 8033604e6b36262fd4548998ff5d0091d824ff37.
+//!
+//! Scene can re-export PrimitiveKind directly. Own one BoundsTree per scene,
+//! initialized with BoundsTree.init(allocator), and defer tree.deinit().
+//! In paint order, pass clipped geometry.Bounds(geometry.ScaledPixels) to
+//! `try tree.insert(bounds, kind, kind.maxSharedKind())`. For a whole layer,
+//! use its greatest kind and the least of its members' maxSharedKind values.
+//! The returned u32 is the draw order. Call clear() between frames to reuse
+//! the page allocations.
+
+const std = @import("std");
+const geometry = @import("geometry.zig");
+const Allocator = std.mem.Allocator;
+const ScaledBounds = geometry.Bounds(geometry.ScaledPixels);
+const assert = std.debug.assert;
+
+/// Kinds sharing a draw order are rendered in this sequence, from back to
+/// front. The enum values also form the low byte of the tree's sort keys.
+pub const PrimitiveKind = enum(u8) {
+    shadow,
+    quad,
+    path,
+    underline,
+    monochrome_sprite,
+    subpixel_sprite,
+    polychrome_sprite,
+    surface,
+    native_view,
+
+    pub const default: PrimitiveKind = .quad;
+
+    pub fn min(a: PrimitiveKind, b: PrimitiveKind) PrimitiveKind {
+        return if (@backingInt(a) < @backingInt(b)) a else b;
+    }
+
+    pub fn max(a: PrimitiveKind, b: PrimitiveKind) PrimitiveKind {
+        return if (@backingInt(a) > @backingInt(b)) a else b;
+    }
+
+    /// Sprites of one kind may be reordered by atlas texture. Overlapping
+    /// sprites of that kind must therefore have different draw orders.
+    pub fn maxSharedKind(self: PrimitiveKind) PrimitiveKind {
+        return switch (self) {
+            .monochrome_sprite => .underline,
+            .subpixel_sprite => .monochrome_sprite,
+            .polychrome_sprite => .subpixel_sprite,
+            .shadow, .quad, .path, .underline, .surface, .native_view => self,
+        };
+    }
+};
+
+const page_capacity = 8;
+const split_left_len = 4;
+const tier_count = 3;
+const large_tier_min_fraction = 0.25;
+const medium_tier_min_fraction = 0.0625;
+
+/// There are at most 2^31 leaf pages per tier. At depth d >= 1, the root
+/// has at least two children and every other internal page has at least
+/// four, requiring at least 2 * 4^(d - 1) leaves. Thus both traversals can
+/// keep their entire path on the stack, even at the page index limit.
+const max_depth = 16;
+const page_limit = 1 << 31;
+
+fn checkPageLimit(current: usize, additional: usize) error{PageLimitExceeded}!void {
+    if (additional > page_limit - current) return error.PageLimitExceeded;
+}
+
+const NodeId = packed struct(u32) {
+    index: u31,
+    leaf: bool,
+};
+
+/// Ordering zero is reserved for an unsuccessful search.
+const Key = u64;
+
+inline fn makeKey(ordering: u32, kind: PrimitiveKind) Key {
+    return (@as(Key, ordering) << 8) | @backingInt(kind);
+}
+
+inline fn keyOrdering(key: Key) u32 {
+    return @intCast(key >> 8);
+}
+
+/// The sign bit sorts negative values first. Invert their remaining bits
+/// to reverse their order. Applying the same operation decodes the result.
+inline fn totalOrderBits(bits: i32) i32 {
+    return bits ^ ((bits >> 31) & 0x7fff_ffff);
+}
+
+inline fn encode(value: geometry.ScaledPixels) i32 {
+    return totalOrderBits(@bitCast(value.bits()));
+}
+
+inline fn decode(key: i32) f32 {
+    return @bitCast(totalOrderBits(key));
+}
+
+fn heuristicExtent(low: i32, high: i32) f32 {
+    const length = decode(high) - decode(low);
+    return if (length > 0) length else 0;
+}
+
+/// Center keys use raw float total order, including signed zeros and NaNs.
+fn centerKey(low: i32, high: i32) i32 {
+    const center = decode(low) * 0.5 + decode(high) * 0.5;
+    return totalOrderBits(@bitCast(center));
+}
+
+/// Store exact encoded corners so successive unions never round an edge
+/// inward. Negative extents retain their original corner order.
+const NodeBounds = struct {
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+
+    fn fromBounds(b: ScaledBounds) NodeBounds {
+        return .{
+            .min_x = encode(b.left()),
+            .min_y = encode(b.top()),
+            .max_x = encode(b.right()),
+            .max_y = encode(b.bottom()),
+        };
+    }
+
+    fn halfPerimeter(self: NodeBounds) f32 {
+        return heuristicExtent(self.min_x, self.max_x) + heuristicExtent(self.min_y, self.max_y);
+    }
+
+    inline fn intersects(self: NodeBounds, other: NodeBounds) bool {
+        return self.min_x < other.max_x and self.max_x > other.min_x and
+            self.min_y < other.max_y and self.max_y > other.min_y;
+    }
+
+    /// Every query intersecting inner must then intersect self, including
+    /// when either rectangle has zero or negative width or height.
+    inline fn contains(self: NodeBounds, inner: NodeBounds) bool {
+        return self.min_x <= inner.min_x and inner.max_x <= self.max_x and
+            self.min_y <= inner.min_y and inner.max_y <= self.max_y;
+    }
+
+    inline fn unite(self: NodeBounds, other: NodeBounds) NodeBounds {
+        return .{
+            .min_x = @min(self.min_x, other.min_x),
+            .min_y = @min(self.min_y, other.min_y),
+            .max_x = @max(self.max_x, other.max_x),
+            .max_y = @max(self.max_y, other.max_y),
+        };
+    }
+};
+
+const IntLanes = @Vector(page_capacity, i32);
+const FloatLanes = @Vector(page_capacity, f32);
+
+inline fn broadcast(value: i32) IntLanes {
+    return @splat(value);
+}
+
+inline fn decodeLanes(keys: IntLanes) FloatLanes {
+    return @bitCast(keys ^ ((keys >> @splat(31)) & broadcast(0x7fff_ffff)));
+}
+
+inline fn extentLanes(low: IntLanes, high: IntLanes) FloatLanes {
+    const length = decodeLanes(high) - decodeLanes(low);
+    const zero: FloatLanes = @splat(0);
+    return @select(f32, length > zero, length, zero);
+}
+
+inline fn slotMask(bits: @Vector(page_capacity, bool)) u8 {
+    const mask: u8 = @bitCast(bits);
+    return if (@import("builtin").target.cpu.arch.endian() == .big) @bitReverse(mask) else mask;
+}
+
+/// Each aligned coordinate array spans two 128-bit SIMD registers. Keep
+/// unused lanes initialized because every mask reads the entire page.
+const BoundsLanes = struct {
+    min_x: [page_capacity]i32 align(16) = @splat(0),
+    min_y: [page_capacity]i32 align(16) = @splat(0),
+    max_x: [page_capacity]i32 align(16) = @splat(0),
+    max_y: [page_capacity]i32 align(16) = @splat(0),
+
+    inline fn get(self: *const BoundsLanes, slot: usize) NodeBounds {
+        return .{
+            .min_x = self.min_x[slot],
+            .min_y = self.min_y[slot],
+            .max_x = self.max_x[slot],
+            .max_y = self.max_y[slot],
+        };
+    }
+
+    inline fn set(self: *BoundsLanes, slot: usize, b: NodeBounds) void {
+        self.min_x[slot] = b.min_x;
+        self.min_y[slot] = b.min_y;
+        self.max_x[slot] = b.max_x;
+        self.max_y[slot] = b.max_y;
+    }
+
+    inline fn intersectionMask(self: *const BoundsLanes, q: NodeBounds) u8 {
+        return slotMask(@as(IntLanes, self.min_x) < broadcast(q.max_x)) &
+            slotMask(@as(IntLanes, self.max_x) > broadcast(q.min_x)) &
+            slotMask(@as(IntLanes, self.min_y) < broadcast(q.max_y)) &
+            slotMask(@as(IntLanes, self.max_y) > broadcast(q.min_y));
+    }
+
+    inline fn containedMask(self: *const BoundsLanes, outer: NodeBounds) u8 {
+        return slotMask(@as(IntLanes, self.min_x) >= broadcast(outer.min_x)) &
+            slotMask(@as(IntLanes, self.max_x) <= broadcast(outer.max_x)) &
+            slotMask(@as(IntLanes, self.min_y) >= broadcast(outer.min_y)) &
+            slotMask(@as(IntLanes, self.max_y) <= broadcast(outer.max_y));
+    }
+};
+
+inline fn highestSlot(mask: u8) u3 {
+    assert(mask != 0);
+    return @intCast(7 - @clz(mask));
+}
+
+const LeafPage = Page(void);
+const InternalPage = Page(NodeId);
+const Split = struct { left: InternalPage.Entry, right: InternalPage.Entry };
+
+/// A leaf stores individual bounds. Each internal slot holds a child ID,
+/// a covering rectangle and that child's exact maximum key. Keys ascend
+/// within each page, so a single bit scan finds the best intersecting slot.
+fn Page(comptime Child: type) type {
+    return struct {
+        const Self = @This();
+        const Entry = struct {
+            bounds: NodeBounds,
+            key: Key,
+            child: Child,
+        };
+
+        lanes: BoundsLanes = .{},
+        keys: [page_capacity]Key = undefined,
+        children: [page_capacity]Child = undefined,
+        len: u8 = 0,
+
+        fn isFull(self: *const Self) bool {
+            return self.len == page_capacity;
+        }
+
+        fn maxKey(self: *const Self) Key {
+            return self.keys[self.len - 1];
+        }
+
+        inline fn usedMask(self: *const Self) u8 {
+            return @intCast((@as(u16, 1) << @intCast(self.len)) - 1);
+        }
+
+        inline fn intersectionMask(self: *const Self, query: NodeBounds) u8 {
+            return self.lanes.intersectionMask(query) & self.usedMask();
+        }
+
+        fn bounds(self: *const Self) NodeBounds {
+            var result = self.lanes.get(0);
+            for (1..self.len) |slot| result = result.unite(self.lanes.get(slot));
+            return result;
+        }
+
+        fn summary(self: *const Self, index: usize) InternalPage.Entry {
+            return .{
+                .bounds = self.bounds(),
+                .key = self.maxKey(),
+                .child = .{ .index = @intCast(index), .leaf = Child == void },
+            };
+        }
+
+        inline fn entry(self: *const Self, slot: usize) Entry {
+            return .{ .bounds = self.lanes.get(slot), .key = self.keys[slot], .child = self.children[slot] };
+        }
+
+        inline fn set(self: *Self, slot: usize, item: Entry) void {
+            self.lanes.set(slot, item.bounds);
+            self.keys[slot] = item.key;
+            self.children[slot] = item.child;
+        }
+
+        /// Move only the intervening entries. Strict comparisons retain
+        /// the relative order of ties during both updates and appends.
+        fn putSorted(self: *Self, start: usize, item: Entry) void {
+            var slot = start;
+            while (slot > 0 and self.keys[slot - 1] > item.key) : (slot -= 1) {
+                self.set(slot, self.entry(slot - 1));
+            }
+            while (slot + 1 < self.len and self.keys[slot + 1] < item.key) : (slot += 1) {
+                self.set(slot, self.entry(slot + 1));
+            }
+            self.set(slot, item);
+        }
+
+        fn update(self: *Self, slot: usize, b: NodeBounds, key: Key) void {
+            self.putSorted(slot, .{ .bounds = b, .key = key, .child = self.children[slot] });
+        }
+
+        fn push(self: *Self, item: Entry) void {
+            assert(!self.isFull());
+            const slot = self.len;
+            self.len += 1;
+            self.putSorted(slot, item);
+        }
+
+        /// Split nine entries by center on the longer axis. The caller
+        /// reserves every possible sibling on the path before editing it.
+        /// Keeping the sort out of line avoids reserving its scratch
+        /// space on the common insertion path.
+        noinline fn split(pages: *std.ArrayList(Self), index: usize, extra: Entry) Split {
+            const left = &pages.items[index];
+            assert(left.isFull());
+            var entries: [page_capacity + 1]Entry = undefined;
+            var overall = extra.bounds;
+            for (0..page_capacity) |i| {
+                entries[i] = left.entry(i);
+                overall = overall.unite(entries[i].bounds);
+            }
+            entries[page_capacity] = extra;
+
+            const width = heuristicExtent(overall.min_x, overall.max_x);
+            const height = heuristicExtent(overall.min_y, overall.max_y);
+            var centers: [entries.len]i32 = undefined;
+            for (0..entries.len) |i| {
+                const item = entries[i];
+                const b = item.bounds;
+                const center = if (height > width) centerKey(b.min_y, b.max_y) else centerKey(b.min_x, b.max_x);
+                var j = i;
+                while (j > 0 and centers[j - 1] > center) : (j -= 1) {
+                    centers[j] = centers[j - 1];
+                    entries[j] = entries[j - 1];
+                }
+                centers[j] = center;
+                entries[j] = item;
+            }
+
+            left.len = 0;
+            for (entries[0..split_left_len]) |item| left.push(item);
+            const right_index = pages.items.len;
+            const right = pages.addOneAssumeCapacity();
+            right.* = .{};
+            for (entries[split_left_len..]) |item| right.push(item);
+            return .{ .left = left.summary(index), .right = right.summary(right_index) };
+        }
+    };
+}
+
+/// Only the first contained slot needs checking. If its key is too high,
+/// so is every later key. We only attempt replacement in this leaf.
+fn subsumedSlot(page: *const LeafPage, outer: NodeBounds, key: Key) ?usize {
+    const mask = page.lanes.containedMask(outer) & page.usedMask();
+    if (mask == 0) return null;
+    const slot = @ctz(mask);
+    return if (page.keys[slot] <= key) slot else null;
+}
+
+/// Choose the smallest increase in half perimeter, then the smaller
+/// existing perimeter. Ties and unordered comparisons favor the first slot.
+fn chooseSubtree(page: *const InternalPage, b: NodeBounds) u3 {
+    const lanes = &page.lanes;
+    const min_x: IntLanes = lanes.min_x;
+    const min_y: IntLanes = lanes.min_y;
+    const max_x: IntLanes = lanes.max_x;
+    const max_y: IntLanes = lanes.max_y;
+    const perimeters = extentLanes(min_x, max_x) + extentLanes(min_y, max_y);
+    const widths = extentLanes(@min(min_x, broadcast(b.min_x)), @max(max_x, broadcast(b.max_x)));
+    const heights = extentLanes(@min(min_y, broadcast(b.min_y)), @max(max_y, broadcast(b.max_y)));
+    const sizes: [page_capacity]f32 = perimeters;
+    const growth: [page_capacity]f32 = widths + heights - perimeters;
+    var best: usize = 0;
+    for (1..page.len) |slot| {
+        if (growth[slot] < growth[best] or
+            (growth[slot] == growth[best] and sizes[slot] < sizes[best]))
+        {
+            best = slot;
+        }
+    }
+    return @intCast(best);
+}
+
+/// A search borrows a page only until the redundancy check preceding
+/// insertion. A nonzero key without a page denotes the cached maximum.
+const SearchResult = struct {
+    key: Key = 0,
+    lanes: ?*const BoundsLanes = null,
+    slot: u3 = 0,
+};
+
+inline fn scanLeaf(page: *const LeafPage, query: NodeBounds, best: *SearchResult) void {
+    assert(page.maxKey() > best.key);
+    const mask = page.intersectionMask(query);
+    if (mask == 0) return;
+    const slot = highestSlot(mask);
+    if (page.keys[slot] > best.key) {
+        best.* = .{ .key = page.keys[slot], .lanes = &page.lanes, .slot = slot };
+    }
+}
+
+const PageTree = struct {
+    leaf_pages: std.ArrayList(LeafPage) = .empty,
+    internal_pages: std.ArrayList(InternalPage) = .empty,
+    root: ?NodeId = null,
+    root_bounds: NodeBounds = undefined,
+    root_max_key: Key = 0,
+
+    const PathStep = struct { page_index: u31, slot: u3 };
+    const Pending = struct { page_index: u31, mask: u8 };
+
+    fn deinit(self: *PageTree, allocator: Allocator) void {
+        self.leaf_pages.deinit(allocator);
+        self.internal_pages.deinit(allocator);
+    }
+
+    fn clear(self: *PageTree) void {
+        self.leaf_pages.clearRetainingCapacity();
+        self.internal_pages.clearRetainingCapacity();
+        self.root = null;
+        self.root_max_key = 0;
+    }
+
+    fn search(self: *const PageTree, query: NodeBounds, best: *SearchResult) void {
+        const root = self.root orelse return;
+        if (self.root_max_key <= best.key or !self.root_bounds.intersects(query)) return;
+        if (root.leaf) return scanLeaf(&self.leaf_pages.items[root.index], query, best);
+
+        var stack: [max_depth]Pending = undefined;
+        var depth: usize = 0;
+        var index = root.index;
+        var mask = self.internal_pages.items[index].intersectionMask(query);
+        descend: while (true) {
+            const page = &self.internal_pages.items[index];
+            while (mask != 0) {
+                const slot = highestSlot(mask);
+                // A better hit can rule out every remaining sibling.
+                if (page.keys[slot] <= best.key) break;
+                mask &= ~(@as(u8, 1) << slot);
+                const child = page.children[slot];
+                if (child.leaf) {
+                    scanLeaf(&self.leaf_pages.items[child.index], query, best);
+                } else {
+                    // Save one mask per branch, skipping single-child paths.
+                    if (mask != 0) {
+                        stack[depth] = .{ .page_index = index, .mask = mask };
+                        depth += 1;
+                    }
+                    index = child.index;
+                    mask = self.internal_pages.items[index].intersectionMask(query);
+                    continue :descend;
+                }
+            }
+            if (best.key == self.root_max_key or depth == 0) return;
+            depth -= 1;
+            index = stack[depth].page_index;
+            mask = stack[depth].mask;
+        }
+    }
+
+    /// Count the full suffix of the insertion path. Only these pages
+    /// need siblings. Splitting the root also allocates a new parent.
+    /// Nothing in the tree has been edited if either allocation fails.
+    fn reserveSplit(self: *PageTree, allocator: Allocator, path: []const PathStep) BoundsTree.InsertError!void {
+        var count: usize = 0;
+        while (count < path.len) : (count += 1) {
+            const step = path[path.len - count - 1];
+            if (!self.internal_pages.items[step.page_index].isFull()) break;
+        }
+        if (count == path.len) count += 1;
+        try checkPageLimit(self.leaf_pages.items.len, 1);
+        try checkPageLimit(self.internal_pages.items.len, count);
+        try self.leaf_pages.ensureUnusedCapacity(allocator, 1);
+        try self.internal_pages.ensureUnusedCapacity(allocator, count);
+    }
+
+    fn insert(self: *PageTree, allocator: Allocator, b: NodeBounds, key: Key) BoundsTree.InsertError!void {
+        const item: LeafPage.Entry = .{ .bounds = b, .key = key, .child = {} };
+        var node = self.root orelse {
+            const page = try self.leaf_pages.addOne(allocator);
+            page.* = .{};
+            page.push(item);
+            self.root = .{ .index = 0, .leaf = true };
+            self.root_bounds = b;
+            self.root_max_key = key;
+            return;
+        };
+
+        var path: [max_depth]PathStep = undefined;
+        var depth: usize = 0;
+        while (!node.leaf) {
+            const page = &self.internal_pages.items[node.index];
+            const slot = chooseSubtree(page, b);
+            path[depth] = .{ .page_index = node.index, .slot = slot };
+            depth += 1;
+            node = page.children[slot];
+        }
+
+        var split: ?Split = null;
+        const leaf = &self.leaf_pages.items[node.index];
+        if (subsumedSlot(leaf, b, key)) |slot| {
+            leaf.update(slot, b, key);
+        } else if (!leaf.isFull()) {
+            leaf.push(item);
+        } else {
+            // reserveSplit can relocate both arrays. All subsequent lookups
+            // use indices, including the one for the leaf being split.
+            try self.reserveSplit(allocator, path[0..depth]);
+            split = LeafPage.split(&self.leaf_pages, node.index, item);
+        }
+
+        self.root_bounds = self.root_bounds.unite(b);
+        self.root_max_key = @max(self.root_max_key, key);
+        while (depth > 0) {
+            depth -= 1;
+            const step = path[depth];
+            const page = &self.internal_pages.items[step.page_index];
+            const slot = step.slot;
+            if (split) |parts| {
+                page.update(slot, parts.left.bounds, parts.left.key);
+                if (page.isFull()) {
+                    split = InternalPage.split(&self.internal_pages, step.page_index, parts.right);
+                } else {
+                    page.push(parts.right);
+                    split = null;
+                }
+            } else {
+                // Redistribution below this point adds only b and its key.
+                // If both are already covered, all ancestors are up to date.
+                const previous = page.lanes.get(slot);
+                if (key <= page.keys[slot] and previous.contains(b)) break;
+                page.update(slot, previous.unite(b), @max(page.keys[slot], key));
+            }
+        }
+
+        if (split) |parts| {
+            self.root = .{ .index = @intCast(self.internal_pages.items.len), .leaf = false };
+            const new_root = self.internal_pages.addOneAssumeCapacity();
+            new_root.* = .{};
+            new_root.push(parts.left);
+            new_root.push(parts.right);
+        }
+    }
+};
+
+/// A paged R-tree for assigning draw orders to overlapping scene primitives.
+/// Large, medium and small rectangles use separate trees to keep large
+/// overlays from inflating the pages holding small primitives. Search
+/// considers all three tiers. Placement heuristics never decide an order.
+///
+/// The tree owns its page buffers. Move it by value only when transferring
+/// ownership, and keep its allocator alive until deinit.
+pub const BoundsTree = struct {
+    allocator: Allocator,
+    tiers: [tier_count]PageTree = @splat(.{}),
+    scene_bounds: ?NodeBounds = null,
+    max_leaf: ?struct { bounds: NodeBounds, key: Key } = null,
+
+    pub const InsertError = Allocator.Error || error{ DrawOrderOverflow, PageLimitExceeded };
+
+    /// Construct an empty tree. Storage is allocated on demand.
+    pub fn init(allocator: Allocator) BoundsTree {
+        return .{ .allocator = allocator };
+    }
+
+    /// Release all storage, including the capacity retained by clear.
+    pub fn deinit(self: *BoundsTree) void {
+        for (&self.tiers) |*tier| tier.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Begin a new scene with the current allocation capacity.
+    pub fn clear(self: *BoundsTree) void {
+        for (&self.tiers) |*tier| tier.clear();
+        self.scene_bounds = null;
+        self.max_leaf = null;
+    }
+
+    /// Assign order 1 when nothing intersects. Otherwise reuse the highest
+    /// intersecting order if every kind there is <= max_shared_kind, or
+    /// advance by one. The tree remains usable and logical contents are
+    /// unchanged on allocation failure, u32 order overflow or page exhaustion.
+    pub fn insert(self: *BoundsTree, bounds: ScaledBounds, kind: PrimitiveKind, max_shared_kind: PrimitiveKind) InsertError!u32 {
+        const b = NodeBounds.fromBounds(bounds);
+        const best = self.findMaxKey(b);
+        var ordering: u32 = 1;
+        if (best.key != 0) {
+            ordering = keyOrdering(best.key);
+            if (best.key > makeKey(ordering, max_shared_kind)) {
+                if (ordering == std.math.maxInt(u32)) return error.DrawOrderOverflow;
+                ordering += 1;
+            }
+        }
+        const key = makeKey(ordering, kind);
+
+        // Future queries touching b must also touch its container. A
+        // replacement of that container must cover it with at least its key.
+        if (key <= best.key) {
+            const winner = if (best.lanes) |lanes| lanes.get(best.slot) else self.max_leaf.?.bounds;
+            if (winner.contains(b)) return ordering;
+        }
+
+        const scene = if (self.scene_bounds) |old| old.unite(b) else b;
+        try self.tiers[tierFor(b, scene)].insert(self.allocator, b, key);
+        self.scene_bounds = scene;
+        if (self.max_leaf == null or key >= self.max_leaf.?.key) {
+            self.max_leaf = .{ .bounds = b, .key = key };
+        }
+        return ordering;
+    }
+
+    fn tierFor(b: NodeBounds, scene: NodeBounds) usize {
+        const size = b.halfPerimeter();
+        const total = scene.halfPerimeter();
+        if (size > total * large_tier_min_fraction) return 0;
+        if (size > total * medium_tier_min_fraction) return 1;
+        return 2;
+    }
+
+    fn findMaxKey(self: *const BoundsTree, query: NodeBounds) SearchResult {
+        const greatest = self.max_leaf orelse return .{};
+        if (greatest.bounds.intersects(query)) return .{ .key = greatest.key };
+
+        var best: SearchResult = .{};
+        for (&self.tiers) |*tier| {
+            tier.search(query, &best);
+            if (best.key == greatest.key) break;
+        }
+        return best;
+    }
+};
+
+const testing = std.testing;
+
+fn rect(x: f32, y: f32, width: f32, height: f32) ScaledBounds {
+    return .init(.init(.init(x), .init(y)), .init(.init(width), .init(height)));
+}
+
+test "overlap chains advance order and disjoint primitives reuse it" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    for ([_]f32{ 0, 5, 10, 20, 40, 25 }, [_]u32{ 1, 2, 3, 1, 1, 2 }) |offset, expected| {
+        try testing.expectEqual(expected, try tree.insert(rect(offset, offset, 10, 10), .quad, .shadow));
+    }
+}
+
+const all_kinds = [_]PrimitiveKind{
+    .shadow,          .quad,              .path,    .underline,   .monochrome_sprite,
+    .subpixel_sprite, .polychrome_sprite, .surface, .native_view,
+};
+
+test "scene kind order, default, atlas batching and layer limits" {
+    try testing.expectEqual(PrimitiveKind.quad, PrimitiveKind.default);
+    const shared_limits = [_]PrimitiveKind{
+        .shadow,            .quad,            .path,    .underline,   .underline,
+        .monochrome_sprite, .subpixel_sprite, .surface, .native_view,
+    };
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    const b = rect(1, 2, 3, 4);
+    for (all_kinds, shared_limits, 0..) |kind, limit, i| {
+        try testing.expectEqual(i, @backingInt(kind));
+        try testing.expectEqual(limit, kind.maxSharedKind());
+        for (all_kinds, 0..) |previous, j| {
+            try testing.expectEqual(all_kinds[@min(i, j)], previous.min(kind));
+            try testing.expectEqual(all_kinds[@max(i, j)], previous.max(kind));
+            tree.clear();
+            try testing.expectEqual(1, try tree.insert(b, previous, previous.maxSharedKind()));
+            const expected: u32 = if (j <= @backingInt(limit)) 1 else 2;
+            try testing.expectEqual(expected, try tree.insert(b, kind, kind.maxSharedKind()));
+        }
+    }
+    tree.clear();
+    try testing.expectEqual(1, try tree.insert(b, .path, .path));
+    const low = PrimitiveKind.quad;
+    const high = PrimitiveKind.surface;
+    try testing.expectEqual(2, try tree.insert(b, high.max(low), high.maxSharedKind().min(low.maxSharedKind())));
+    try testing.expectEqual(3, try tree.insert(b, .underline, .underline));
+}
+
+test "exact corner unions, touching edges and signed zero" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    try testing.expectEqual(1, try tree.insert(rect(0, 0, 0.1, 10), .quad, .shadow));
+    try testing.expectEqual(1, try tree.insert(rect(-1000, 0, 1, 10), .path, .shadow));
+    // Recomputing the right edge as -1000 + 1000.1 loses this overlap.
+    try testing.expectEqual(2, try tree.insert(rect(0.09999, 0, 1, 10), .quad, .shadow));
+    tree.clear();
+    try testing.expectEqual(1, try tree.insert(rect(-1, 0, 1, 1), .quad, .shadow));
+    try testing.expectEqual(1, try tree.insert(rect(-0.0, 0, 1, 1), .quad, .shadow));
+    tree.clear();
+    for ([_]ScaledBounds{
+        rect(0, 0, 10, 10),   rect(10, 0, 10, 10),    rect(0, 10, 10, 10),
+        rect(10, 10, 10, 10), rect(-10, -10, 10, 10),
+    }) |b| try testing.expectEqual(1, try tree.insert(b, .quad, .shadow));
+    try testing.expectEqual(2, try tree.insert(rect(9, 9, 2, 2), .quad, .shadow));
+}
+
+test "zero and negative sizes preserve strict corner comparisons" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    const items = [_]ScaledBounds{
+        rect(0, 0, 100, 100),   rect(10, 10, 0, 0),       rect(10, 10, 0, 10),
+        rect(50, 50, -10, -10), rect(50, 50, 10, 10),     rect(200, 200, 0, 0),
+        rect(200, 200, 0, 0),   rect(300, 300, -10, -10), rect(300, 300, -10, -10),
+    };
+    for (items, [_]u32{ 1, 2, 2, 2, 2, 1, 1, 1, 1 }) |b, expected| {
+        try testing.expectEqual(expected, try tree.insert(b, .quad, .shadow));
+    }
+}
+
+test "tier thresholds are strict and the cached maximum can miss a winning leaf" {
+    const scene = NodeBounds.fromBounds(rect(0, 0, 128, 128));
+    for ([_]f32{ 33, 32, 9, 8, 0 }, [_]usize{ 0, 1, 1, 2, 2 }) |size, expected| {
+        try testing.expectEqual(expected, BoundsTree.tierFor(NodeBounds.fromBounds(rect(0, 0, size, size)), scene));
+    }
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    try testing.expectEqual(1, try tree.insert(rect(0, 0, 128, 128), .shadow, .shadow));
+    try testing.expectEqual(1, try tree.insert(rect(0, 0, 32, 32), .quad, .quad));
+    try testing.expectEqual(1, try tree.insert(rect(0, 0, 8, 8), .path, .path));
+    try testing.expectEqual(1, try tree.insert(rect(120, 120, 8, 8), .path, .path));
+    const query = rect(1, 1, 5, 5);
+    try testing.expect(tree.findMaxKey(NodeBounds.fromBounds(query)).lanes != null);
+    try testing.expectEqual(1, try tree.insert(query, .path, .path));
+    try testing.expectEqual(4, (try checkInvariants(&tree, 5)).count);
+    try testing.expectEqual(2, try tree.insert(query, .quad, .quad));
+}
+
+const Stats = struct {
+    count: usize = 0,
+    height: usize = 0,
+};
+
+/// Check reachability, occupancy, balance, key order, coverage and the
+/// exact branch maxima on which the search's early exits depend.
+const Audit = struct {
+    tier: *const PageTree,
+    seen: []bool,
+    leaf_depth: ?usize = null,
+    count: usize = 0,
+
+    fn visit(self: *Audit, node: NodeId, depth: usize) anyerror!InternalPage.Entry {
+        const mark = if (node.leaf) @as(usize, node.index) else self.tier.leaf_pages.items.len + node.index;
+        try testing.expect(mark < self.seen.len and !self.seen[mark]);
+        self.seen[mark] = true;
+        try testing.expect(depth <= max_depth);
+        if (node.leaf) {
+            try testing.expect(node.index < self.tier.leaf_pages.items.len);
+            const page = &self.tier.leaf_pages.items[node.index];
+            try checkKeys(page, if (depth == 0) 1 else split_left_len);
+            try testing.expectEqual(self.leaf_depth orelse depth, depth);
+            self.leaf_depth = depth;
+            self.count += page.len;
+            return page.summary(node.index);
+        }
+        const page = &self.tier.internal_pages.items[node.index];
+        try checkKeys(page, if (depth == 0) 2 else split_left_len);
+        for (0..page.len) |slot| {
+            const child = page.children[slot];
+            try testing.expectEqual(page.children[0].leaf, child.leaf);
+            const summary = try self.visit(child, depth + 1);
+            try testing.expectEqual(summary.key, page.keys[slot]);
+            try testing.expect(page.lanes.get(slot).contains(summary.bounds));
+        }
+        return page.summary(node.index);
+    }
+
+    fn checkKeys(page: anytype, minimum: usize) !void {
+        try testing.expect(page.len >= minimum and page.len <= page_capacity);
+        try testing.expect(page.keys[0] != 0);
+        for (1..page.len) |slot| try testing.expect(page.keys[slot - 1] <= page.keys[slot]);
+    }
+};
+
+fn checkInvariants(tree: *const BoundsTree, inserted: usize) !Stats {
+    var stats: Stats = .{};
+    var max_key: Key = 0;
+    var found_cache = false;
+    for (&tree.tiers, 0..) |*tier, tier_index| {
+        errdefer std.debug.print("while checking tier {d}, {d} inserted\n", .{ tier_index, inserted });
+        const page_count = tier.leaf_pages.items.len + tier.internal_pages.items.len;
+        const root = tier.root orelse {
+            try testing.expectEqual(0, page_count);
+            continue;
+        };
+        const seen = try testing.allocator.alloc(bool, page_count);
+        defer testing.allocator.free(seen);
+        @memset(seen, false);
+        var audit: Audit = .{ .tier = tier, .seen = seen };
+        const summary = try audit.visit(root, 0);
+        try testing.expect(std.mem.indexOfScalar(bool, seen, false) == null);
+        try testing.expectEqual(summary.key, tier.root_max_key);
+        try testing.expect(tier.root_bounds.contains(summary.bounds));
+        try testing.expect(tree.scene_bounds != null and tree.scene_bounds.?.contains(tier.root_bounds));
+        stats.count += audit.count;
+        stats.height = @max(stats.height, audit.leaf_depth.? + 1);
+        max_key = @max(max_key, summary.key);
+        if (tree.max_leaf) |cached| {
+            for (tier.leaf_pages.items) |*page| {
+                for (0..page.len) |slot| {
+                    if (page.keys[slot] == cached.key and std.meta.eql(page.lanes.get(slot), cached.bounds)) {
+                        found_cache = true;
+                    }
+                }
+            }
+        }
+    }
+    try testing.expect(stats.count <= inserted);
+    try testing.expectEqual(inserted == 0, stats.count == 0);
+    try testing.expectEqual(max_key == 0, tree.scene_bounds == null);
+    try testing.expectEqual(max_key == 0, tree.max_leaf == null);
+    if (tree.max_leaf) |cached| {
+        try testing.expectEqual(max_key, cached.key);
+        try testing.expect(found_cache);
+    }
+    return stats;
+}
+
+const item_count = 2500;
+const check_interval = 97;
+
+fn nested(index: usize) ScaledBounds {
+    const inset = @as(f32, @floatFromInt(index)) * 0.2;
+    return rect(inset, inset, 1200 - 2 * inset, 1000 - 2 * inset);
+}
+
+test "nested entries are subsumed, disjoint entries stay balanced" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    for (0..item_count) |i| try testing.expectEqual(1, try tree.insert(nested(i), .quad, .quad));
+    try testing.expectEqual(1, (try checkInvariants(&tree, item_count)).count);
+    tree.clear();
+    for (0..item_count) |i| try testing.expectEqual(1, try tree.insert(nested(item_count - i - 1), .quad, .quad));
+    try testing.expectEqual(1, (try checkInvariants(&tree, item_count)).count);
+    tree.clear();
+    for (0..item_count) |i| try testing.expectEqual(i + 1, try tree.insert(nested(item_count - i - 1), .quad, .shadow));
+    try testing.expectEqual(1, (try checkInvariants(&tree, item_count)).count);
+    tree.clear();
+    for (0..item_count) |i| {
+        const x: f32 = @floatFromInt(i * 10);
+        try testing.expectEqual(1, try tree.insert(rect(x, 0, 5, 5), .quad, .shadow));
+    }
+    const stats = try checkInvariants(&tree, item_count);
+    try testing.expectEqual(item_count, stats.count);
+    try testing.expect(stats.height <= 6);
+}
+
+const KindMode = enum {
+    shared,
+    monochrome_sprite_underline,
+    quad_shadow,
+    all,
+
+    fn kinds(self: KindMode, rng: std.Random) [2]PrimitiveKind {
+        return switch (self) {
+            .shared => .{ .quad, .quad },
+            .monochrome_sprite_underline => .{ .monochrome_sprite, .underline },
+            .quad_shadow => .{ .quad, .shadow },
+            .all => .{ randomKind(rng, &all_kinds), randomKind(rng, &all_kinds) },
+        };
+    }
+};
+
+const kind_modes = [_]KindMode{ .shared, .monochrome_sprite_underline, .quad_shadow, .all };
+
+fn randomKind(rng: std.Random, kinds: []const PrimitiveKind) PrimitiveKind {
+    return kinds[rng.uintLessThan(usize, kinds.len)];
+}
+
+fn uniform(rng: std.Random, low: f32, high: f32) f32 {
+    return low + rng.float(f32) * (high - low);
+}
+
+fn logUniform(rng: std.Random, low: f32, high: f32) f32 {
+    return @exp(uniform(rng, @log(low), @log(high)));
+}
+
+const edge_values = [_]f32{
+    -0.0,                            0,                               std.math.inf(f32), -std.math.inf(f32),
+    std.math.floatMax(f32),          -std.math.floatMax(f32),         std.math.nan(f32), -std.math.nan(f32),
+    @bitCast(@as(u32, 0x7fc0_0001)), @bitCast(@as(u32, 0xffc0_0001)),
+};
+
+fn edgeValue(rng: std.Random, low: f32, high: f32) f32 {
+    return if (rng.uintLessThan(u8, 6) == 0)
+        edge_values[rng.uintLessThan(usize, edge_values.len)]
+    else
+        uniform(rng, low, high);
+}
+
+const Scenario = enum {
+    overlap,
+    nested_shrinking,
+    nested_growing,
+    clusters,
+    grid,
+    stripes,
+    overlay,
+    random,
+    touching,
+    negative_sizes,
+    negative_coordinates,
+    edge_values,
+
+    fn generate(self: Scenario, rng: std.Random, items: []ScaledBounds) void {
+        var centers: [24][2]f32 = undefined;
+        if (self == .clusters) {
+            for (&centers) |*center| center.* = .{ uniform(rng, 0, 4000), uniform(rng, 0, 3000) };
+        }
+        for (items, 0..) |*item, i| {
+            item.* = switch (self) {
+                .overlap => rect(uniform(rng, 0, 200), uniform(rng, 0, 200), uniform(rng, 10, 100), uniform(rng, 10, 100)),
+                .nested_shrinking => nested(i),
+                .nested_growing => nested(items.len - i - 1),
+                .clusters => blk: {
+                    const center = centers[rng.uintLessThan(usize, centers.len)];
+                    break :blk rect(
+                        center[0] + uniform(rng, -60, 60),
+                        center[1] + uniform(rng, -60, 60),
+                        uniform(rng, 1, 40),
+                        uniform(rng, 1, 40),
+                    );
+                },
+                .grid => blk: {
+                    const x: f32 = @floatFromInt(i % 50 * 20);
+                    const y: f32 = @floatFromInt(i / 50 * 20);
+                    break :blk if (rng.uintLessThan(u8, 10) == 0)
+                        rect(x - 5, y - 5, uniform(rng, 20, 90), uniform(rng, 20, 90))
+                    else
+                        rect(x, y, 20, 20);
+                },
+                .stripes => blk: {
+                    const offset: f32 = @floatFromInt(i % 200 * 18);
+                    const thickness = uniform(rng, 4, 24);
+                    break :blk if (i % 2 == 0)
+                        rect(0, offset, 3600, thickness)
+                    else
+                        rect(offset, 0, thickness, 3600);
+                },
+                .overlay => if (i % 250 == 249)
+                    rect(uniform(rng, -50, 50), uniform(rng, -50, 50), uniform(rng, 800, 1200), uniform(rng, 600, 900))
+                else
+                    rect(uniform(rng, 0, 1000), uniform(rng, 0, 800), uniform(rng, 2, 60), uniform(rng, 2, 20)),
+                .random => rect(
+                    uniform(rng, -500, 3000),
+                    uniform(rng, -500, 2000),
+                    logUniform(rng, 0.5, 2000),
+                    logUniform(rng, 0.5, 2000),
+                ),
+                .touching => rect(
+                    @floatFromInt(rng.uintLessThan(u32, 40) * 5),
+                    @floatFromInt(rng.uintLessThan(u32, 40) * 5),
+                    @floatFromInt(rng.uintLessThan(u32, 6) * 5),
+                    @floatFromInt(rng.uintLessThan(u32, 6) * 5),
+                ),
+                .negative_sizes => rect(
+                    uniform(rng, -300, 300),
+                    uniform(rng, -300, 300),
+                    uniform(rng, -80, 80),
+                    uniform(rng, -80, 80),
+                ),
+                .negative_coordinates => rect(
+                    uniform(rng, -5000, -1000),
+                    uniform(rng, -5000, -1000),
+                    logUniform(rng, 1, 1500),
+                    logUniform(rng, 1, 1500),
+                ),
+                .edge_values => rect(
+                    edgeValue(rng, -200, 200),
+                    edgeValue(rng, -200, 200),
+                    edgeValue(rng, -20, 100),
+                    edgeValue(rng, -20, 100),
+                ),
+            };
+        }
+    }
+};
+
+/// Keep every input, including those elided by the tree. Compute the
+/// lexicographic maximum using geometry directly, without encoded corners,
+/// packed keys, tiers or the tree's cached maximum.
+const OracleEntry = struct {
+    bounds: ScaledBounds,
+    order: u32,
+    kind: PrimitiveKind,
+
+    const Winner = struct {
+        order: u32 = 0,
+        kind: PrimitiveKind = .shadow,
+
+        fn next(self: Winner, limit: PrimitiveKind) u32 {
+            if (self.order == 0) return 1;
+            return if (@backingInt(self.kind) <= @backingInt(limit)) self.order else self.order + 1;
+        }
+    };
+
+    fn maximum(previous: []const OracleEntry, b: ScaledBounds) Winner {
+        var best: Winner = .{};
+        var i = previous.len;
+        while (i != 0) {
+            i -= 1;
+            const candidate = previous[i];
+            if (candidate.order < best.order or
+                (candidate.order == best.order and @backingInt(candidate.kind) <= @backingInt(best.kind))) continue;
+            if (candidate.bounds.intersects(b)) {
+                best = .{ .order = candidate.order, .kind = candidate.kind };
+            }
+        }
+        return best;
+    }
+
+    fn check(tree: *BoundsTree, entries: []OracleEntry, i: usize, b: ScaledBounds, kind: PrimitiveKind, limit: PrimitiveKind) !void {
+        errdefer std.debug.print("item {d}, {any}, kind {s}, sharing through {s}\n", .{ i, b, @tagName(kind), @tagName(limit) });
+        const best = maximum(entries[0..i], b);
+        const hit = tree.findMaxKey(NodeBounds.fromBounds(b));
+        try testing.expectEqual(best.order, keyOrdering(hit.key));
+        try testing.expectEqual(@backingInt(best.kind), @as(u8, @truncate(hit.key)));
+        const order = best.next(limit);
+        try testing.expectEqual(order, try tree.insert(b, kind, limit));
+        entries[i] = .{ .bounds = b, .order = order, .kind = kind };
+    }
+};
+
+fn checkScenario(tree: *BoundsTree, scenario: Scenario, seed: u64, mode: KindMode) !void {
+    errdefer std.debug.print("scenario {s}, seed {d}, mode {s}\n", .{ @tagName(scenario), seed, @tagName(mode) });
+    var gen = std.Random.DefaultPrng.init(seed);
+    var items: [item_count]ScaledBounds = undefined;
+    scenario.generate(gen.random(), &items);
+    var kinds = std.Random.DefaultPrng.init(seed);
+    var previous: [item_count]OracleEntry = undefined;
+    for (items, 0..) |b, i| {
+        const pair = mode.kinds(kinds.random());
+        try OracleEntry.check(tree, &previous, i, b, pair[0], pair[1]);
+        if (i % check_interval == 0) _ = try checkInvariants(tree, i + 1);
+    }
+    _ = try checkInvariants(tree, item_count);
+}
+
+fn checkModes(scenario: Scenario, seed: u64, modes: []const KindMode) !void {
+    for (modes) |mode| {
+        var tree = BoundsTree.init(testing.allocator);
+        defer tree.deinit();
+        try checkScenario(&tree, scenario, seed, mode);
+    }
+}
+
+test "brute force oracle for 1000 short random scenes" {
+    for (1..1001) |seed| {
+        errdefer std.debug.print("short scene seed {d}\n", .{seed});
+        var tree = BoundsTree.init(testing.allocator);
+        defer tree.deinit();
+        var gen = std.Random.DefaultPrng.init(seed);
+        const rng = gen.random();
+        var previous: [100]OracleEntry = undefined;
+        const count = rng.intRangeAtMost(usize, 1, previous.len);
+        for (0..count) |i| {
+            const b = rect(uniform(rng, -100, 100), uniform(rng, -100, 100), uniform(rng, 0, 50), uniform(rng, 0, 50));
+            const kind = randomKind(rng, all_kinds[0..4]);
+            const limit = randomKind(rng, all_kinds[0..4]);
+            try OracleEntry.check(&tree, &previous, i, b, kind, limit);
+        }
+        _ = try checkInvariants(&tree, count);
+    }
+}
+
+test "oracle for dense overlap" {
+    try checkModes(.overlap, 1, &kind_modes);
+}
+
+test "oracle for shrinking and growing nested bounds" {
+    try checkModes(.nested_shrinking, 2, &kind_modes);
+    try checkModes(.nested_growing, 3, &kind_modes);
+}
+
+test "oracle for clusters" {
+    try checkModes(.clusters, 4, &kind_modes);
+}
+
+test "oracle for regular grids interspersed with larger items" {
+    try checkModes(.grid, 5, &kind_modes);
+}
+
+test "oracle for crossing stripes" {
+    try checkModes(.stripes, 6, &kind_modes);
+}
+
+test "oracle for periodic overlays" {
+    try checkModes(.overlay, 7, &kind_modes);
+}
+
+test "oracle for random scenes across size tiers" {
+    for (8..11) |seed| try checkModes(.random, seed, &kind_modes);
+}
+
+test "oracle for touching edges, negative sizes and negative coordinates" {
+    try checkModes(.touching, 11, &.{.all});
+    try checkModes(.negative_sizes, 12, &kind_modes);
+    try checkModes(.negative_coordinates, 13, &.{.all});
+}
+
+test "oracle across frames after clear" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    for (15..18) |seed| {
+        tree.clear();
+        _ = try checkInvariants(&tree, 0);
+        try checkScenario(&tree, .random, seed, .all);
+    }
+}
+
+test "oracle for infinities, NaN payloads, signed zeros and extreme finite pixels" {
+    try checkModes(.edge_values, 20, &kind_modes);
+}
+
+test "every page growth can fail, retry cleanly and reuse all capacity after clear" {
+    // Fail each allocation once, including the second reservation when
+    // both the leaf and internal arrays grow. Force relocation on growth.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    var tree = BoundsTree.init(failing.allocator());
+    defer tree.deinit();
+
+    var failures: usize = 0;
+    for (0..item_count) |i| {
+        const b = rect(@floatFromInt(i * 3), 0, 5, 5);
+        const before = tree.scene_bounds;
+        const max_before = tree.max_leaf;
+        while (true) {
+            const result = tree.insert(b, .quad, .shadow) catch |err| {
+                if (err != error.OutOfMemory or !failing.has_induced_failure) return err;
+                try testing.expect(std.meta.eql(before, tree.scene_bounds));
+                try testing.expect(std.meta.eql(max_before, tree.max_leaf));
+                try testing.expectEqual(i, (try checkInvariants(&tree, i)).count);
+                const expected_key = if (i == 0) 0 else makeKey(@intCast(i), .quad);
+                try testing.expectEqual(expected_key, tree.findMaxKey(NodeBounds.fromBounds(b)).key);
+                failing.has_induced_failure = false;
+                failing.fail_index += 1;
+                failures += 1;
+                continue;
+            };
+            try testing.expectEqual(i + 1, result);
+            break;
+        }
+    }
+    try testing.expect(failures > 3);
+    try testing.expectEqual(failures, failing.allocations);
+    try testing.expect((try checkInvariants(&tree, item_count)).height >= 4);
+    tree.clear();
+    _ = try checkInvariants(&tree, 0);
+    // The next allocation still fails. This identical frame must fit.
+    for (0..item_count) |i| {
+        const b = rect(@floatFromInt(i * 3), 0, 5, 5);
+        try testing.expectEqual(i + 1, try tree.insert(b, .quad, .shadow));
+    }
+    try testing.expectEqual(failures, failing.allocations);
+    try testing.expect(!failing.has_induced_failure);
+    try testing.expectEqual(item_count, (try checkInvariants(&tree, item_count)).count);
+}
+
+test "page ID capacity and draw order exhaustion never wrap" {
+    try checkPageLimit(page_limit - 1, 1);
+    try checkPageLimit(page_limit, 0);
+    try testing.expectError(error.PageLimitExceeded, checkPageLimit(page_limit, 1));
+    try testing.expectError(error.PageLimitExceeded, checkPageLimit(page_limit - 3, 4));
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    const b = rect(0, 0, 100, 100);
+    _ = try tree.insert(b, .quad, .shadow);
+    // Put the sole leaf at the last representable order without inserting
+    // four billion overlapping primitives.
+    const last = std.math.maxInt(u32);
+    const key = makeKey(last, .quad);
+    tree.tiers[0].leaf_pages.items[0].keys[0] = key;
+    tree.tiers[0].root_max_key = key;
+    tree.max_leaf.?.key = key;
+    try testing.expectError(error.DrawOrderOverflow, tree.insert(b, .quad, .shadow));
+    try testing.expectEqual(last, try tree.insert(b, .quad, .quad));
+    try testing.expectEqual(1, try tree.insert(rect(200, 200, 10, 10), .quad, .shadow));
+    _ = try checkInvariants(&tree, 3);
+}
+
+test "signed corner keys match scaled pixel order and preserve NaN payloads" {
+    for (edge_values) |a| {
+        const key = encode(.init(a));
+        try testing.expectEqual(geometry.canonicalFloatBits(a), @as(u32, @bitCast(decode(key))));
+        for (edge_values) |b| {
+            try testing.expectEqual(geometry.canonicalFloatCmp(a, b), std.math.order(key, encode(.init(b))));
+        }
+    }
+    var gen = std.Random.DefaultPrng.init(0xcd034eab);
+    const rng = gen.random();
+    for (0..10000) |_| {
+        const a: f32 = @bitCast(rng.int(u32));
+        const b: f32 = @bitCast(rng.int(u32));
+        const key = encode(.init(a));
+        try testing.expectEqual(geometry.canonicalFloatBits(a), @as(u32, @bitCast(decode(key))));
+        try testing.expectEqual(geometry.canonicalFloatCmp(a, b), std.math.order(key, encode(.init(b))));
+    }
+}
+
+test "SIMD masks exclude unused slots and choose the same subtree as scalar geometry" {
+    try testing.expectEqual(16, @alignOf(BoundsLanes));
+    try testing.expectEqual(128, @sizeOf(BoundsLanes));
+    try testing.expectEqual(4, @sizeOf(NodeId));
+    try testing.expectEqual(208, @sizeOf(LeafPage));
+    try testing.expectEqual(240, @sizeOf(InternalPage));
+    var gen = std.Random.DefaultPrng.init(0x7a21_fbd8);
+    const rng = gen.random();
+    for (0..2048) |iteration| {
+        var inputs: [page_capacity + 1]ScaledBounds = undefined;
+        const scenario: Scenario = if (iteration % 2 == 0) .edge_values else .overlap;
+        scenario.generate(rng, &inputs);
+        const q = inputs[page_capacity];
+        const query = NodeBounds.fromBounds(q);
+        var page: InternalPage = .{};
+        var hits: u8 = 0;
+        var contained: u8 = 0;
+        var best: usize = 0;
+        var best_size: f32 = 0;
+        var best_growth: f32 = 0;
+        for (inputs[0..page_capacity], 0..) |b, i| {
+            const corners = NodeBounds.fromBounds(b);
+            const bit = @as(u8, 1) << @intCast(i);
+            page.push(.{ .bounds = corners, .key = i + 1, .child = .{ .index = @intCast(i), .leaf = true } });
+            if (b.intersects(q)) hits |= bit;
+            if (query.contains(corners)) contained |= bit;
+            try testing.expectEqual(hits, page.intersectionMask(query));
+            try testing.expectEqual(contained, page.lanes.containedMask(query) & page.usedMask());
+            const size = corners.halfPerimeter();
+            const growth = corners.unite(query).halfPerimeter() - size;
+            if (i == 0 or growth < best_growth or (growth == best_growth and size < best_size)) {
+                best = i;
+                best_size = size;
+                best_growth = growth;
+            }
+            try testing.expectEqual(best, chooseSubtree(&page, query));
+        }
+    }
+}
+
+test "splits partition by the longer axis, prefer x on ties and preserve child identities" {
+    var pages = try std.ArrayList(InternalPage).initCapacity(testing.allocator, 2);
+    defer pages.deinit(testing.allocator);
+    for ([_]f32{ 0.5, 1, 2 }) |y_scale| {
+        pages.clearRetainingCapacity();
+        pages.appendAssumeCapacity(.{});
+        var extra: InternalPage.Entry = undefined;
+        for (0..9) |i| {
+            const y: f32 = @floatFromInt(i);
+            const item: InternalPage.Entry = .{
+                .bounds = NodeBounds.fromBounds(rect(8 - y, y * y_scale, 1, 1)),
+                .key = makeKey(@intCast(i / 3 + 1), .quad),
+                .child = .{ .index = @intCast(i), .leaf = true },
+            };
+            if (i == 8) extra = item else pages.items[0].push(item);
+        }
+        const parts = InternalPage.split(&pages, 0, extra);
+        const expected: [9]u31 = if (y_scale > 1)
+            .{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }
+        else
+            .{ 5, 8, 7, 6, 2, 1, 0, 4, 3 };
+        try testing.expectEqual(4, pages.items[0].len);
+        try testing.expectEqual(5, pages.items[1].len);
+        for (pages.items, [_]InternalPage.Entry{ parts.left, parts.right }, 0..) |*page, summary, index| {
+            try testing.expect(!summary.child.leaf and summary.child.index == index);
+            try testing.expectEqual(page.maxKey(), summary.key);
+            try testing.expectEqual(page.bounds(), summary.bounds);
+            for (0..page.len) |slot| {
+                const id = expected[4 * index + slot];
+                try testing.expectEqual(id, page.children[slot].index);
+                try testing.expectEqual(makeKey(id / 3 + 1, .quad), page.keys[slot]);
+                const y: f32 = @floatFromInt(id);
+                try testing.expectEqual(NodeBounds.fromBounds(rect(8 - y, y * y_scale, 1, 1)), page.lanes.get(slot));
+            }
+        }
+    }
+}

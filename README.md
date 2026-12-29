@@ -6,7 +6,7 @@ A Zig rewrite of [GPUI](https://gpui.rs/), the GPU-accelerated UI framework from
 
 ## Run the checks
 
-Use [Zig 0.17.1](https://ziglang.org/download/). From a clean checkout, run the following commands.
+Use [Zig 0.17.1](https://ziglang.org/download/). The package includes [Zafi](https://github.com/Addonay/zafi/tree/fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be), a Zig port of the Taffy layout engine. Its [source and license](vendor/zafi) are pinned in the repository so builds work offline. From a clean checkout, run the following commands.
 
 ```sh
 zig build check test --summary all

@@ -3,8 +3,17 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const zafi_options = b.addOptions();
+    zafi_options.addOption(bool, "serde", false);
+    const zafi = b.createModule(.{
+        .root_source_file = b.path("vendor/zafi/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zafi_options", .module = zafi_options.createModule() }},
+    });
     const gpui = b.addModule("zgpui", .{
         .root_source_file = b.path("src/root.zig"),
+        .imports = &.{.{ .name = "zafi", .module = zafi }},
         .target = target,
         .optimize = optimize,
     });

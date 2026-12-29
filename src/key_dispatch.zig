@@ -700,6 +700,13 @@ pub const DispatchTree = struct {
         const path = try self.dispatchPath(self.allocator, target);
         defer self.allocator.free(path);
         var propagation: Propagation = .{};
+        try self.dispatchKeyEventOnPath(path, event, &propagation);
+        return propagation.active;
+    }
+
+    /// Keep both the original path and propagation state across interception
+    /// and replay. The first raw handler can explicitly resume propagation.
+    pub fn dispatchKeyEventOnPath(self: *const DispatchTree, path: []const DispatchNodeId, event: events.KeyEvent, propagation: *Propagation) !void {
         for ([_]DispatchPhase{ .capture, .bubble }) |phase| {
             for (0..path.len) |i| {
                 const id = path[if (phase == .capture) i else path.len - 1 - i];
@@ -708,12 +715,12 @@ pub const DispatchTree = struct {
                 defer listeners.deinit();
                 for (listeners.items) |entry| {
                     const listener = entry.value;
-                    listener.call(listener.context, event, phase, &propagation);
-                    if (!propagation.active) return false;
+                    listener.call(listener.context, event, phase, propagation);
+                    if (!propagation.active) return;
                 }
             }
         }
-        if (event == .modifiers_changed) {
+        if (propagation.active and event == .modifiers_changed) {
             var i = path.len;
             while (i != 0) {
                 i -= 1;
@@ -723,12 +730,11 @@ pub const DispatchTree = struct {
                 defer listeners.deinit();
                 for (listeners.items) |entry| {
                     const listener = entry.value;
-                    listener.call(listener.context, event.modifiers_changed, .bubble, &propagation);
-                    if (!propagation.active) return false;
+                    listener.call(listener.context, event.modifiers_changed, .bubble, propagation);
+                    if (!propagation.active) return;
                 }
             }
         }
-        return true;
     }
 
     /// Borrow the returned bindings until keymap mutation. Free the pointer slice.

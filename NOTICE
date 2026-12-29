@@ -12,3 +12,7 @@ copyright 2012-2018 The Rust Project Developers, under Apache-2.0.
 
 Line-breaking tables derive from ICU4X icu_segmenter_data 2.4.0.
 Copyright Unicode, Inc. See src/line_wrapper/UNICODE-LICENSE.txt.
+
+The layout engine uses Zafi at revision fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be.
+Copyright 2026 Zafi contributors. Copyright 2018 Visly Inc. and 2026 Taffy Authors.
+Distributed under the MIT License. See vendor/zafi/LICENSE.

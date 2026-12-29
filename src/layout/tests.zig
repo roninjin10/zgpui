@@ -1,0 +1,828 @@
+//! Regression and differential tests for the Apache-2.0 Zig rewrite of
+//! crates/gpui/src/taffy.rs. Exercise the public engine without a renderer.
+
+const std = @import("std");
+const t = std.testing;
+const g = @import("../geometry.zig");
+const l = @import("../layout.zig");
+const Engine = l.TaffyLayoutEngine;
+const Style = l.LayoutStyle;
+const Id = l.LayoutId;
+const px = g.px;
+const rem = px(16);
+const max_space = l.AvailableSpace.maxSize();
+const Size = g.Size(g.Pixels);
+const Bounds = g.Bounds(g.Pixels);
+
+fn size(w: f32, h: f32) Size {
+    return .init(px(w), px(h));
+}
+
+fn available(w: f32, h: f32) l.Constraints {
+    return l.AvailableSpace.fromSize(size(w, h));
+}
+
+fn fixed(w: f32, h: f32) Style {
+    return .{ .size = .init(.from(px(w)), .from(px(h))) };
+}
+
+fn bounds(x: f32, y: f32, w: f32, h: f32) Bounds {
+    return .init(.init(px(x), px(y)), size(w, h));
+}
+
+test "a stretched root restored as a child and an explicit axis preserved" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const root = try engine.requestLayout(0, .{}, rem, 1.5, &.{});
+    try engine.stretchAutoSizeToFill(root, size(201, 101), 1.5);
+    try engine.computeLayout(root, max_space, 1.5, {});
+    try t.expectEqual(size(301.0 / 1.5, 151.0 / 1.5), (try engine.layoutBounds(root, 1.5)).size);
+    engine.clear();
+    const child = try engine.requestLayout(0, .{}, rem, 1.5, &.{});
+    try t.expectEqual(root, child);
+    const parent = try engine.requestLayout(0, .{ .size = .init(.from(px(100)), .auto) }, rem, 1.5, &.{child});
+    try engine.stretchAutoSizeToFill(parent, size(200, 80), 1.5);
+    try engine.computeLayout(parent, max_space, 1.5, {});
+    try t.expectEqual(bounds(0, 0, 100, 80), try engine.layoutBounds(parent, 1.5));
+    try t.expectEqual(bounds(0, 0, 100, 0), try engine.layoutBounds(child, 1.5));
+    try t.expectEqual(1, engine.requestedScopeCount());
+}
+
+test "unrequested ancestors detach when a previous descendant becomes the root" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const leaf = try engine.requestLayout(0, fixed(5, 5), rem, 1, &.{});
+    const mid = try engine.requestLayout(0, .{ .padding = .all(.from(px(7))) }, rem, 1, &.{leaf});
+    const root = try engine.requestLayout(0, .{ .padding = .all(.from(px(10))) }, rem, 1, &.{mid});
+    try engine.computeLayout(root, max_space, 1, {});
+    try t.expectEqual(bounds(17, 17, 5, 5), try engine.layoutBounds(leaf, 1));
+    try t.expectEqual(2, try engine.countAllChildren(root));
+    try t.expectEqual(3, try engine.maxDepth(root));
+    const edges = try engine.getEdges(root);
+    defer t.allocator.free(edges);
+    try t.expectEqualSlices(l.Edge, &.{ .{ .parent = root, .child = mid }, .{ .parent = mid, .child = leaf } }, edges);
+    engine.clear();
+    const current = try engine.requestLayout(0, fixed(50, 50), rem, 1, &.{});
+    try t.expectEqual(leaf, current);
+    try engine.computeLayout(current, max_space, 1, {});
+    try t.expectEqual(bounds(0, 0, 50, 50), try engine.layoutBounds(current, 1));
+    try t.expectEqual(0, try engine.countAllChildren(mid));
+}
+
+test "hidden subtree is measured again when shown and rem changes invalidate resolved lengths" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const sized = Style{ .size = .init(.from(g.rems(2.5)), .from(g.rems(1.25))) };
+    for ([_]bool{ false, false, true, false, true, true, true }, [_]f32{ 16, 16, 16, 16, 16, 13, 13 }) |shown, em| {
+        const leaf = try engine.requestLayout(1, sized, px(em), 1, &.{});
+        const wrapper = try engine.requestLayout(1, .{ .display = if (shown) .block else .none }, px(em), 1, &.{leaf});
+        const root = try engine.requestLayout(2, .{ .display = .flex }, px(em), 1, &.{wrapper});
+        try engine.computeLayout(root, max_space, 1, {});
+        try t.expectEqual(if (!shown) size(0, 0) else if (em == 16) size(40, 20) else size(32, 16), (try engine.layoutBounds(leaf, 1)).size);
+        engine.clear();
+    }
+}
+
+test "flex shares close at absolute edges and recomputation drops descendant bounds" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const share = Style{ .flex_grow = 1, .flex_basis = .ZERO };
+    var ids: [3]Id = undefined;
+    for (&ids) |*id| id.* = try engine.requestLayout(1, share, rem, 1, &.{});
+    const row = try engine.requestLayout(1, .{ .display = .flex }, rem, 1, &ids);
+    const root = try engine.requestLayout(2, .{ .padding = .{ .top = .from(px(4)) } }, rem, 1, &.{row});
+    for ([_]f32{ 101, 97, 302, 1, 0, 102, 101 }) |width| {
+        try engine.computeLayout(root, available(width, 100), 1, {});
+        var prior: f32 = 0;
+        for (ids, 1..) |child, i| {
+            const box = try engine.layoutBounds(child, 1);
+            try t.expectEqual(prior, box.origin.x.value);
+            try t.expectEqual(4, box.origin.y.value);
+            prior += box.size.width.value;
+            try t.expectEqual(l.roundHalfTowardZero(width * @as(f32, @floatFromInt(i)) / 3), prior);
+        }
+        try t.expectEqual(width, prior);
+    }
+}
+
+test "wrap, reverse order, relative offset and absolute positioning" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    var children: [4]Id = undefined;
+    for (children[0..3]) |*id| id.* = try engine.requestLayout(1, fixed(30, 10), rem, 1, &.{});
+    var absolute = fixed(5, 6);
+    absolute.position = .absolute;
+    absolute.inset.right = .from(px(7));
+    absolute.inset.bottom = .from(px(9));
+    children[3] = try engine.requestLayout(1, absolute, rem, 1, &.{});
+    var style = fixed(70, 40);
+    style.display = .flex;
+    style.flex_direction = .row_reverse;
+    style.flex_wrap = .wrap;
+    style.gap = .init(.from(px(4)), .from(px(2)));
+    style.align_content = .start;
+    const root = try engine.requestLayout(1, style, rem, 1, &children);
+    try engine.computeLayout(root, max_space, 1, {});
+    try t.expectEqual(bounds(40, 0, 30, 10), try engine.layoutBounds(children[0], 1));
+    try t.expectEqual(bounds(6, 0, 30, 10), try engine.layoutBounds(children[1], 1));
+    try t.expectEqual(bounds(40, 12, 30, 10), try engine.layoutBounds(children[2], 1));
+    try t.expectEqual(bounds(58, 25, 5, 6), try engine.layoutBounds(children[3], 1));
+}
+
+test "grid repeats, negative lines, spans, gaps and borrowed track lifetimes across tree growth" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    for ([_]u16{ 3, 3, 4, 2, 3 }) |columns| {
+        const first = try engine.requestLayout(10, .{ .grid_location = .{
+            .row = .{ .start = .{ .line = 1 } },
+            .column = .{ .start = .{ .line = 1 }, .end = .{ .span = 2 } },
+        } }, rem, 1, &.{});
+        const last = try engine.requestLayout(11, .{ .grid_location = .{
+            .row = .{ .start = .{ .line = -2 } },
+            .column = .{ .start = .{ .line = -2 } },
+        } }, rem, 1, &.{});
+        var grid = fixed(118, 50);
+        grid.display = .grid;
+        grid.grid_cols = .{ .repeat = columns };
+        grid.grid_rows = .{ .repeat = 2, .min_size = .min_content };
+        grid.gap = .init(.from(px(2)), .from(px(4)));
+        const root = try engine.requestLayout(12, grid, rem, 1, &.{ first, last });
+        for (0..100) |i| _ = try engine.requestLayout(i + 20, .{}, rem, 1, &.{});
+        try engine.computeLayout(root, max_space, 1, {});
+        const step = 120 / @as(f32, @floatFromInt(columns));
+        try t.expectEqual(bounds(0, 0, 2 * step - 2, 23), try engine.layoutBounds(first, 1));
+        try t.expectEqual(bounds(120 - step, 27, step - 2, 23), try engine.layoutBounds(last, 1));
+        engine.clear();
+    }
+}
+
+test "intrinsic max-content tracks do not consume spare width" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const a = try engine.requestLayout(1, fixed(15, 8), rem, 1, &.{});
+    const b = try engine.requestLayout(2, fixed(30, 8), rem, 1, &.{});
+    var grid = fixed(150, 20);
+    grid.display = .grid;
+    grid.grid_cols = .{ .repeat = 2, .min_size = .max_content };
+    const root = try engine.requestLayout(3, grid, rem, 1, &.{ a, b });
+    try engine.computeLayout(root, max_space, 1, {});
+    try t.expectEqual(bounds(15, 0, 30, 8), try engine.layoutBounds(b, 1));
+}
+
+test "snapped padding uses the absolute outer edges across signed midpoint ties" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    var padded = fixed(10, 10);
+    padded.padding = .all(.from(px(2)));
+    padded.inset.left = .from(g.relative(-0.025));
+    padded.inset.top = .from(g.relative(-0.025));
+    const child = try engine.requestLayout(1, padded, rem, 1, &.{});
+    const parent = try engine.requestLayout(1, fixed(20, 20), rem, 1, &.{child});
+    try engine.computeLayout(parent, max_space, 1, {});
+    try t.expectEqual(bounds(0, 0, 9, 9), try engine.layoutBounds(child, 1));
+    try t.expectEqual(g.Edges(g.Pixels){ .left = px(1), .top = px(1), .right = px(2), .bottom = px(2) }, try engine.snappedPadding(child, 1));
+}
+
+test "scope ordinals, retained views, dropped tails, recycling and stale handles" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    var ids: [9]Id = undefined;
+    for (&ids) |*id| id.* = try engine.requestLayout(1, fixed(5, 5), rem, 1, &.{});
+    const other = try engine.requestLayout(2, .{}, rem, 1, &.{});
+    try t.expectEqual(2, engine.requestedScopeCount());
+    engine.clearDropping(&.{});
+    try t.expectEqual(0, engine.requestedScopeCount());
+    for (ids[0..5]) |id| try t.expectEqual(id, try engine.requestLayout(1, .{}, rem, 1, &.{}));
+    engine.clearDropping(&.{ 1, 1, 12345 });
+    try t.expectEqual(10, engine.nodeCount());
+    try t.expectError(error.InvalidInputNode, engine.layoutBounds(ids[5], 1));
+    try t.expectEqual(other, try engine.requestLayout(2, .{}, rem, 1, &.{}));
+    const recycled = try engine.requestLayout(3, fixed(17, 6), rem, 1, &.{});
+    try t.expectEqual(ids[8], recycled);
+    try engine.computeLayout(recycled, max_space, 1, {});
+    try t.expectEqual(bounds(0, 0, 17, 6), try engine.layoutBounds(recycled, 1));
+    engine.clearDropping(&.{1});
+    try t.expectEqual(7, engine.nodeCount());
+    engine.clearDropping(&.{});
+    try t.expectEqual(2, engine.nodeCount());
+    const fresh = try engine.requestLayout(4, .{}, rem, 1, &.{});
+    try t.expect(fresh != ids[0]);
+    try t.expectError(error.InvalidInputNode, engine.computeLayout(ids[0], max_space, 1, {}));
+    engine.clearLayoutCache();
+    try t.expectEqual(0, engine.nodeCount());
+    try t.expectError(error.InvalidInputNode, engine.stretchAutoSizeToFill(fresh, size(2, 2), 1));
+}
+
+test "changing every element id each frame bounds the retained tree" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    for (0..40) |frame| {
+        var children: [64]Id = undefined;
+        for (&children, 0..) |*child, i| child.* = try engine.requestLayout(100 * frame + i, fixed(2, 2), rem, 1, &.{});
+        const root = try engine.requestLayout(100 * frame + 99, .{ .display = .flex }, rem, 1, &children);
+        try engine.computeLayout(root, max_space, 1, {});
+        try t.expectEqual(size(128, 2), (try engine.layoutBounds(root, 1)).size);
+        engine.clear();
+        try t.expectEqual(@as(usize, if (frame == 0) 65 else 130), engine.nodeCount());
+    }
+    engine.clear();
+    try t.expectEqual(65, engine.nodeCount());
+    engine.clear();
+    try t.expectEqual(0, engine.nodeCount());
+}
+
+const Counter = struct {
+    probes: usize = 0,
+    finals: usize = 0,
+    constrained: bool = false,
+    last_width: ?f32 = null,
+};
+
+const Content = struct {
+    width: f32,
+    height: f32,
+    baseline: ?f32 = null,
+    font_generation: u32 = 0,
+
+    fn same(next: *Content, previous: *Content) bool {
+        return std.meta.eql(next.*, previous.*);
+    }
+
+    fn measure(self: *const Content, known: l.KnownDimensions, space: l.Constraints, final: bool, counter: *Counter) l.LeafMeasurement {
+        if (final) {
+            counter.finals += 1;
+            counter.last_width = if (space.width == .definite) space.width.definite.value else null;
+        } else {
+            counter.probes += 1;
+            if (known.width != null or known.height != null) counter.constrained = true;
+        }
+        return .{ .size = size(self.width, self.height), .first_baseline = if (self.baseline) |v| px(v) else null };
+    }
+};
+
+const Measured = l.LayoutEngine(*Counter);
+
+test "cached measures survive equivalent style conversion, change with key, font generation and scale" {
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    var previous: ?Id = null;
+    const KeyFrame = struct { width: f32 = 10, font: u32 = 0, scale: f32 = 1, padding: f32 = 0, measured: bool = true };
+    for ([_]KeyFrame{
+        .{},                                                       .{ .measured = false },                        .{ .padding = 0.25, .measured = false },
+        .{ .width = 30 },                                          .{ .width = 30, .measured = false },           .{ .width = 5 },
+        .{ .width = 5, .font = 1 },                                .{ .width = 5, .font = 1, .measured = false }, .{ .width = 5, .font = 1, .scale = 2 },
+        .{ .width = 5, .font = 1, .scale = 2, .measured = false }, .{ .width = 5, .font = 1, .scale = 1 },        .{ .width = 5, .font = 1, .padding = 2 },
+    }) |frame| {
+        var counter = Counter{};
+        engine.clearIfScaleFactorChanged(frame.scale);
+        const cleared = engine.nodeCount() == 0;
+        const leaf = try engine.requestKeyedMeasure(10, .{ .padding = .all(.from(px(frame.padding))) }, rem, frame.scale, Content{
+            .width = frame.width,
+            .height = 7,
+            .font_generation = frame.font,
+        }, Content.same, Content.measure);
+        if (previous) |old| try t.expectEqual(cleared, old != leaf);
+        previous = leaf;
+        const parent = try engine.requestLayout(11, .{ .display = .flex, .align_items = .start }, rem, frame.scale, &.{leaf});
+        try engine.computeLayout(parent, available(200, 200), frame.scale, &counter);
+        try t.expectEqual(frame.measured, counter.probes + counter.finals > 0);
+        const inset = 2 * l.roundToDevicePixel(frame.padding, frame.scale) / frame.scale;
+        try t.expectEqual(size(frame.width + inset, 7 + inset), (try engine.layoutBounds(leaf, frame.scale)).size);
+        engine.clear();
+    }
+}
+
+test "a flexible measured item receives sizing probes and a final content-box constraint" {
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    var counter = Counter{};
+    const leaf = try engine.requestKeyedMeasure(1, .{
+        .display = .flex,
+        .padding = .all(.from(px(2))),
+        .border_widths = .all(.from(px(0.25))),
+        .overflow = .{ .x = .hidden, .y = .scroll },
+        .scrollbar_width = .from(px(3)),
+        .flex_grow = 1,
+    }, rem, 2, Content{ .width = 16, .height = 10 }, Content.same, Content.measure);
+    var row = fixed(80, 40);
+    row.display = .flex;
+    row.align_items = .start;
+    const root = try engine.requestLayout(1, row, rem, 2, &.{leaf});
+    try engine.computeLayout(root, max_space, 2, &counter);
+    try t.expect(counter.probes > 0 and counter.finals > 0 and counter.constrained);
+    try t.expectEqual(72, counter.last_width.?);
+    try t.expectEqual(size(80, 15), (try engine.layoutBounds(leaf, 2)).size);
+}
+
+test "fractional scale retains exact text width and constrains the final measurement" {
+    for ([_]f32{ 30, 22.5 }, [_]f32{ 36, 27 }) |logical, device| {
+        var engine = Measured.init(t.allocator);
+        defer engine.deinit();
+        var counter = Counter{};
+        const leaf = try engine.requestKeyedMeasure(1, .{}, rem, 1.2, Content{ .width = logical, .height = 40 }, Content.same, Content.measure);
+        var column = fixed(170, 80);
+        column.display = .flex;
+        column.flex_direction = .column;
+        column.align_items = .center;
+        const root = try engine.requestLayout(1, column, rem, 1.2, &.{leaf});
+        try engine.computeLayout(root, max_space, 1.2, &counter);
+        try t.expectEqual(size(device / 1.2, 40), (try engine.layoutBounds(leaf, 1.2)).size);
+        try t.expectEqual(logical, counter.last_width.?);
+    }
+}
+
+test "first baselines align through block wrappers, content padding and borders" {
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    var counter = Counter{};
+    const items = [_]Content{
+        .{ .width = 15, .height = 10, .baseline = 8 },
+        .{ .width = 20, .height = 32, .baseline = 25 },
+        .{ .width = 15, .height = 24, .baseline = 13 },
+    };
+    var children: [3]Id = undefined;
+    var leaves: [3]Id = undefined;
+    for (items, 0..) |item, i| {
+        var leaf_style = Style{};
+        if (i == 2) {
+            leaf_style.padding.top = .from(px(7));
+            leaf_style.border_widths.top = .from(px(0.4));
+        }
+        leaves[i] = try engine.requestKeyedMeasure(i, leaf_style, rem, 1, item, Content.same, Content.measure);
+        children[i] = if (i == 2) leaves[i] else try engine.requestLayout(i, .{ .padding = .{ .top = .from(px(3)) } }, rem, 1, &.{leaves[i]});
+    }
+    const row = try engine.requestLayout(5, .{ .display = .flex, .align_items = .baseline }, rem, 1, &children);
+    try engine.computeLayout(row, max_space, 1, &counter);
+    for (leaves, items, 0..) |leaf, item, i| {
+        const top = (try engine.layoutBounds(leaf, 1)).origin.y.value;
+        const inset: f32 = if (i == 2) 8 else 0;
+        try t.expectEqual(28, top + inset + item.baseline.?);
+    }
+}
+
+test "key state transfer, in-place closure replacement and prompt destruction" {
+    const OwnedKey = struct {
+        state: ?*u32 = null,
+        drops: *usize,
+
+        fn reuse(next: *@This(), previous: *@This()) bool {
+            next.state = previous.state;
+            previous.state = null;
+            return true;
+        }
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            self.drops.* += 1;
+            if (self.state) |state| allocator.destroy(state);
+        }
+    };
+    const Closure = struct {
+        drops: *usize,
+        serial: u32,
+
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+
+        pub fn measure(self: *@This(), key: *const OwnedKey, _: l.KnownDimensions, _: l.Constraints, _: bool, _: void) l.LeafMeasurement {
+            key.state.?.* = self.serial;
+            return .{ .size = size(8, 4) };
+        }
+    };
+    var keys: usize = 0;
+    var closures: usize = 0;
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const state = try t.allocator.create(u32);
+    state.* = 0;
+    var original: ?*anyopaque = null;
+    for (1..4) |i| {
+        const leaf = try engine.requestKeyedMeasure(0, .{}, rem, 1, OwnedKey{
+            .state = if (i == 1) state else null,
+            .drops = &keys,
+        }, OwnedKey.reuse, Closure{ .drops = &closures, .serial = @intCast(i) });
+        const ptr = engine.tree.get_node_context(leaf).?;
+        if (i == 1) original = ptr else try t.expect(ptr == original);
+        try t.expect(keys == i - 1 and closures == i - 1);
+        try engine.computeLayout(leaf, if (i != 3) max_space else available(100, 10), 1, {});
+        try t.expectEqual(@as(u32, if (i == 3) 3 else 1), state.*);
+        engine.clear();
+    }
+    engine.clearDropping(&.{});
+    try t.expect(keys == 2 and closures == 2);
+    engine.clearDropping(&.{0});
+    try t.expect(keys == 3 and closures == 3);
+    try t.expectEqual(1, engine.nodeCount());
+    engine.clear();
+    try t.expectEqual(0, engine.nodeCount());
+}
+
+test "switching between simple, keyed, different functions, ordinary layout and containers" {
+    const Callbacks = struct {
+        fn small(_: l.KnownDimensions, _: l.Constraints, count: *usize) Size {
+            count.* += 1;
+            return size(10, 20);
+        }
+        fn large(_: l.KnownDimensions, _: l.Constraints, count: *usize) Size {
+            count.* += 1;
+            return size(20, 40);
+        }
+    };
+    var engine = l.LayoutEngine(*usize).init(t.allocator);
+    defer engine.deinit();
+    var count: usize = 0;
+    var original: ?Id = null;
+    for (0..9) |frame| {
+        const id = switch (frame) {
+            0, 1 => try engine.requestMeasuredLayout(0, .{}, rem, 1, Callbacks.small),
+            2, 3 => try engine.requestKeyedMeasuredLayout(0, .{}, rem, 1, @as(u32, 22), Callbacks.small),
+            4 => try engine.requestKeyedMeasuredLayout(0, .{}, rem, 1, @as(u32, 22), Callbacks.large),
+            5 => try engine.requestKeyedMeasuredLayout(0, .{}, rem, 1, @as(u64, 22), Callbacks.large),
+            6 => try engine.requestLayout(0, .{}, rem, 1, &.{}),
+            7 => try engine.requestLayout(0, .{}, rem, 1, &.{try engine.requestLayout(1, fixed(18, 7), rem, 1, &.{})}),
+            else => try engine.requestMeasuredLayout(0, .{}, rem, 1, Callbacks.small),
+        };
+        if (original) |old| try t.expectEqual(old, id) else original = id;
+        count = 0;
+        try engine.computeLayout(id, max_space, 1, &count);
+        try t.expectEqual(frame != 3 and frame != 6 and frame != 7, count > 0);
+        const expected = switch (frame) {
+            4, 5 => size(20, 40),
+            6 => size(0, 0),
+            7 => size(18, 7),
+            else => size(10, 20),
+        };
+        try t.expectEqual(expected, (try engine.layoutBounds(id, 1)).size);
+        engine.clear();
+    }
+}
+
+test "measurement errors invalidate partial results and recursive layout requests fail safely" {
+    const Callback = struct {
+        engine: *Engine,
+        failed: bool = false,
+
+        pub fn measure(self: *@This(), _: l.KnownDimensions, _: l.Constraints, _: void) !Size {
+            try t.expectError(error.LayoutInProgress, self.engine.requestLayout(2, .{}, rem, 1, &.{}));
+            if (!self.failed) {
+                self.failed = true;
+                return error.MeasurementFailed;
+            }
+            return size(13, 14);
+        }
+    };
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const id = try engine.requestMeasuredLayout(0, .{}, rem, 1, Callback{ .engine = &engine });
+    try t.expectError(error.MeasurementFailed, engine.computeLayout(id, max_space, 1, {}));
+    try engine.computeLayout(id, max_space, 1, {});
+    try t.expectEqual(size(13, 14), (try engine.layoutBounds(id, 1)).size);
+}
+
+test "rejected child lists leave the ordinal, prior grid style, edges and pool intact" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const first = try engine.requestLayout(1, fixed(8, 4), rem, 1, &.{});
+    const grid = Style{ .display = .grid, .grid_cols = .{ .repeat = 1 } };
+    const root = try engine.requestLayout(2, grid, rem, 1, &.{first});
+    const unused = try engine.requestLayout(3, .{}, rem, 1, &.{});
+    engine.clear();
+    try t.expectError(error.Cycle, engine.requestLayout(1, .{}, rem, 1, &.{root}));
+    try t.expectEqual(0, engine.requestedScopeCount());
+    try t.expectEqual(first, try engine.requestLayout(1, fixed(8, 4), rem, 1, &.{}));
+    var changed = grid;
+    changed.grid_cols.?.repeat = 3;
+    try t.expectError(error.DuplicateChild, engine.requestLayout(2, changed, rem, 1, &.{ first, first }));
+    try t.expectEqual(1, engine.requestedScopeCount());
+    try t.expectEqual(1, (try engine.tree.style_of(root)).grid_template_columns[0].repeat.count.count);
+    try t.expectEqualSlices(Id, &.{first}, try engine.tree.children(root));
+    try t.expectEqual(root, try engine.requestLayout(2, grid, rem, 1, &.{first}));
+    engine.clear();
+    try t.expectError(error.InvalidChildNode, engine.requestLayout(4, changed, rem, 1, &.{unused}));
+    try t.expectError(error.InvalidChildNode, engine.requestLayout(4, changed, rem, 1, &.{std.math.maxInt(Id)}));
+    try t.expectEqual(unused, try engine.requestLayout(4, changed, rem, 1, &.{}));
+    try t.expectError(error.DuplicateChild, engine.requestLayout(5, changed, rem, 1, &.{ first, first }));
+    try t.expectEqual(3, engine.nodeCount());
+}
+
+fn allocationPath(allocator: std.mem.Allocator) !void {
+    var engine = Measured.init(allocator);
+    defer engine.deinit();
+    var children: [12]Id = undefined;
+    const content = Content{ .width = 9, .height = 4 };
+    for (&children) |*id| id.* = try engine.requestKeyedMeasure(0, .{}, rem, 1, content, Content.same, Content.measure);
+    const grid = Style{ .display = .grid, .grid_cols = .{ .repeat = 3 } };
+    const root = try engine.requestLayout(1, grid, rem, 1, children[0..2]);
+    for (2..15) |scope| _ = try engine.requestLayout(scope, fixed(1, 1), rem, 1, &.{});
+    engine.clear();
+    for (children) |id| try t.expectEqual(id, try engine.requestLayout(0, fixed(4, 5), rem, 1, &.{}));
+    var replacement = grid;
+    replacement.grid_cols.?.repeat = 2;
+    const updated = engine.requestLayout(1, replacement, rem, 1, &children) catch |err| {
+        try t.expectEqual(1, engine.requestedScopeCount());
+        try t.expectEqual(3, (try engine.tree.style_of(root)).grid_template_columns[0].repeat.count.count);
+        try t.expectEqualSlices(Id, children[0..2], try engine.tree.children(root));
+        return err;
+    };
+    try t.expectEqual(root, updated);
+    engine.clear();
+    _ = try engine.requestKeyedMeasure(99, .{}, rem, 1, content, Content.same, Content.measure);
+}
+
+test "every failed allocation in requests, grid replacement and recycling unwinds ownership" {
+    try t.checkAllAllocationFailures(t.allocator, allocationPath, .{});
+}
+
+test "same-type steady-state requests allocate nothing and a failed replacement can be retried" {
+    const Closure = struct {
+        drops: *u32,
+
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+        pub fn measure(_: *@This(), _: l.KnownDimensions, _: l.Constraints, _: *Counter) Size {
+            return size(32, 8);
+        }
+    };
+    var drops: u32 = 0;
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var engine = Measured.init(failing.allocator());
+    defer engine.deinit();
+    var counter = Counter{};
+    const key = Content{ .width = 23, .height = 12 };
+    const id = try engine.requestKeyedMeasure(1, .{}, rem, 1, key, Content.same, Content.measure);
+    try engine.computeLayout(id, max_space, 1, &counter);
+    engine.clear();
+    failing.fail_index = failing.alloc_index;
+    try t.expectEqual(id, try engine.requestKeyedMeasure(1, .{}, rem, 1, key, Content.same, Content.measure));
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expect(!failing.has_induced_failure);
+    engine.clear();
+    const closure = Closure{ .drops = &drops };
+    try t.expectError(error.OutOfMemory, engine.requestMeasuredLayout(1, .{}, rem, 1, closure));
+    try t.expectEqual(0, drops);
+    try t.expectEqual(0, engine.requestedScopeCount());
+    try t.expectEqual(bounds(0, 0, 23, 12), try engine.layoutBounds(id, 1));
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(id, try engine.requestMeasuredLayout(1, .{}, rem, 1, closure));
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expectEqual(bounds(0, 0, 32, 8), try engine.layoutBounds(id, 1));
+    engine.clearLayoutCache();
+    try t.expectEqual(1, drops);
+}
+
+test "explicitly dropping one retained child releases its parent edge before id reuse" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const child = try engine.requestLayout(1, fixed(4, 4), rem, 1, &.{});
+    const root = try engine.requestLayout(2, .{}, rem, 1, &.{child});
+    engine.clear();
+    engine.clearDropping(&.{1});
+    const new = try engine.requestLayout(3, fixed(6, 6), rem, 1, &.{});
+    try t.expectEqual(child, new);
+    try t.expectEqual(0, try engine.countAllChildren(root));
+    try t.expectEqual(null, try engine.tree.parent(new));
+}
+
+test "cached root becomes a child later in the same frame" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const leaf = try engine.requestLayout(0, fixed(12, 9), rem, 1, &.{});
+    try engine.computeLayout(leaf, max_space, 1, {});
+    try t.expectEqual(bounds(0, 0, 12, 9), try engine.layoutBounds(leaf, 1));
+    const parent = try engine.requestLayout(1, .{ .padding = .all(.from(px(5))) }, rem, 1, &.{leaf});
+    try engine.computeLayout(parent, max_space, 1, {});
+    try t.expectEqual(bounds(5, 5, 12, 9), try engine.layoutBounds(leaf, 1));
+}
+
+/// Deterministic content with a changing intrinsic width, line height, line
+/// clamp and font generation. This exercises wrap-sensitive measurements
+/// without depending on a platform text system.
+const Paragraph = struct {
+    advance: f32 = 8,
+    glyphs: u16 = 16,
+    line_height: f32 = 18,
+    line_clamp: ?u16 = null,
+    generation: u32 = 0,
+
+    fn reuse(next: *Paragraph, previous: *Paragraph) bool {
+        return std.meta.eql(next.*, previous.*);
+    }
+
+    fn measure(self: *const Paragraph, known: l.KnownDimensions, space: l.Constraints, _: bool, _: void) l.LeafMeasurement {
+        const full = self.advance * @as(f32, @floatFromInt(self.glyphs));
+        const width = if (known.width) |w| w.value else switch (space.width) {
+            .min_content => self.advance,
+            .max_content => full,
+            .definite => |w| w.value,
+        };
+        const per_line = @max(1, @floor(width / self.advance));
+        const clamp: f32 = @floatFromInt(self.line_clamp orelse self.glyphs);
+        const lines = @min(clamp, @ceil(@as(f32, @floatFromInt(self.glyphs)) / per_line));
+        return .{
+            .size = size(@min(full, self.advance * per_line), self.line_height * lines),
+            .first_baseline = px(self.line_height * 0.75),
+        };
+    }
+};
+
+const Frame = struct {
+    scale: f32 = 1.25,
+    em: f32 = 16,
+    viewport: Size = .init(px(211), px(133)),
+    display: l.Display = .flex,
+    direction: l.FlexDirection = .row,
+    wrap: l.FlexWrap = .wrap,
+    alignment: l.AlignItems = .baseline,
+    columns: u16 = 3,
+    template: l.GridTemplateMinSize = .zero,
+    gap: f32 = 3,
+    padding: f32 = 0,
+    hidden: ?usize = null,
+    reversed: bool = false,
+    split: usize = 3,
+    measured: [6]bool = .{ true, false, true, true, false, false },
+    paragraph: Paragraph = .{},
+    salt: u64 = 0,
+
+    fn mutate(self: *Frame, random: std.Random) void {
+        switch (random.uintLessThan(u8, 21)) {
+            0 => self.display = ([_]l.Display{ .block, .flex, .grid })[random.uintLessThan(usize, 3)],
+            1 => self.direction = random.enumValue(l.FlexDirection),
+            2 => self.wrap = random.enumValue(l.FlexWrap),
+            3 => self.gap = @floatFromInt(random.uintLessThan(u8, 8)),
+            4 => self.columns = random.intRangeLessThan(u16, 1, 5),
+            5 => self.template = random.enumValue(l.GridTemplateMinSize),
+            6 => self.scale = ([_]f32{ 1, 1.2, 1.25, 1.5, 2 })[random.uintLessThan(usize, 5)],
+            7 => self.hidden = if (self.hidden != null) null else random.uintLessThan(usize, 6),
+            8 => self.split = random.intRangeLessThan(usize, 1, 6),
+            9 => self.reversed = !self.reversed,
+            10 => self.salt +%= 10,
+            11 => self.padding = if (self.padding == 0) 7.5 else 0,
+            12 => self.viewport.width = px(@floatFromInt(random.intRangeLessThan(u16, 125, 400))),
+            13 => self.paragraph.advance = if (self.paragraph.advance == 8) 10.5 else 8,
+            14 => self.paragraph.glyphs = random.intRangeLessThan(u16, 4, 40),
+            15 => self.paragraph.line_height = if (self.paragraph.line_height == 18) 23.2 else 18,
+            16 => self.paragraph.line_clamp = if (self.paragraph.line_clamp == null) 2 else null,
+            17 => self.paragraph.generation += 1,
+            18 => self.alignment = random.enumValue(l.AlignItems),
+            19 => self.em = if (self.em == 16) 13 else 16,
+            20 => {
+                const i = random.uintLessThan(usize, 6);
+                self.measured[i] = !self.measured[i];
+            },
+            else => unreachable,
+        }
+    }
+
+    const Snapshot = struct {
+        boxes: [9]Bounds,
+        padding: [9]g.Edges(g.Pixels),
+    };
+
+    fn render(self: *const Frame, engine: *Engine) !Snapshot {
+        engine.clearIfScaleFactorChanged(self.scale);
+        const em = px(self.em);
+        var ids: [9]Id = undefined;
+        for (ids[0..6], 0..) |*id, i| {
+            var style = Style{};
+            if (i == self.hidden) style.display = .none;
+            style.padding.left = .from(g.relative(0.025));
+            style.flex_grow = if (i % 2 == 0) 1 else 0;
+            style.min_size.width = .ZERO;
+            const scope = self.salt + i + 10;
+            if (self.measured[i]) {
+                id.* = try engine.requestKeyedMeasure(scope, style, em, self.scale, self.paragraph, Paragraph.reuse, Paragraph.measure);
+            } else {
+                style.size = .init(.from(g.rems(1.25)), .from(px(5.5 + @as(f32, @floatFromInt(i)))));
+                id.* = try engine.requestLayout(scope, style, em, self.scale, &.{});
+            }
+        }
+        var ordered = ids[0..6].*;
+        if (self.reversed) std.mem.reverse(Id, &ordered);
+        const group = Style{
+            .display = self.display,
+            .align_items = self.alignment,
+            .flex_direction = self.direction,
+            .flex_wrap = self.wrap,
+            .grid_cols = if (self.display == .grid) .{ .repeat = self.columns, .min_size = self.template } else null,
+            .gap = .init(.from(px(self.gap)), .from(px(self.gap))),
+            .padding = .all(.from(px(self.padding))),
+        };
+        ids[6] = try engine.requestLayout(1, group, em, self.scale, ordered[0..self.split]);
+        ids[7] = try engine.requestLayout(1, group, em, self.scale, ordered[self.split..]);
+        ids[8] = try engine.requestLayout(1, .{ .padding = .all(.from(px(2.2))) }, em, self.scale, ids[6..8]);
+        try engine.stretchAutoSizeToFill(ids[8], self.viewport, self.scale);
+        try engine.computeLayout(ids[8], .init(.fromPixels(self.viewport.width), .fromPixels(self.viewport.height)), self.scale, {});
+        var snapshot: Snapshot = undefined;
+        for (ids, 0..) |id, i| {
+            snapshot.boxes[i] = try engine.layoutBounds(id, self.scale);
+            snapshot.padding[i] = try engine.snappedPadding(id, self.scale);
+        }
+        engine.clear();
+        return snapshot;
+    }
+};
+
+test "seeded retained layouts match fresh trees across resize, reparenting, style and measurement changes" {
+    var random = std.Random.DefaultPrng.init(0x8033604e6b36262f);
+    var retained = Engine.init(t.allocator);
+    defer retained.deinit();
+    var frame = Frame{};
+    for (0..256) |index| {
+        if (index % 11 != 0) frame.mutate(random.random());
+        if (index % 47 == 0) retained.clearLayoutCache();
+        var fresh = Engine.init(t.allocator);
+        defer fresh.deinit();
+        const actual = try frame.render(&retained);
+        const expected = try frame.render(&fresh);
+        errdefer std.debug.print("mismatch at frame {d}, inputs {any}\n", .{ index, frame });
+        try t.expectEqualDeep(expected, actual);
+    }
+}
+
+test "window and application pointers are borrowed per pass and content keys compare by value" {
+    const Context = struct { window: *u32, app: *u32 };
+    const Borrowed = struct {
+        drops: usize = 0,
+
+        pub fn deinit(self: *@This()) void {
+            self.drops += 1;
+        }
+
+        pub fn measure(_: *@This(), _: l.KnownDimensions, _: l.Constraints, cx: Context) Size {
+            cx.window.* += 1;
+            cx.app.* += 1;
+            return size(12, 8);
+        }
+    };
+    var callback = Borrowed{};
+    var app: u32 = 0;
+    var windows: [4]u32 = @splat(0);
+    var keys = [_][3]u8{ "one".*, "one".*, "two".*, "two".* };
+    {
+        var engine = l.LayoutEngine(Context).init(t.allocator);
+        defer engine.deinit();
+        for (&keys, &windows, 0..) |*key, *window, i| {
+            const id = try engine.requestKeyedMeasuredLayout(1, .{}, rem, 1, @as([]const u8, key), &callback);
+            try engine.computeLayout(id, if (i == 3) available(80, 10) else max_space, 1, .{ .window = window, .app = &app });
+            engine.clear();
+        }
+    }
+    try t.expectEqual(0, callback.drops);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 1, 1 }, &windows);
+    try t.expectEqual(3, app);
+}
+
+test "percentage top padding resolves against parent width before adding the snapped baseline" {
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    var counter = Counter{};
+    const scale = 1.5;
+    const left = try engine.requestKeyedMeasure(1, .{
+        .padding = .{ .top = .from(g.relative(0.1)) },
+        .border_widths = .{ .top = .from(px(0.4)) },
+    }, rem, scale, Content{ .width = 10, .height = 10, .baseline = 5 }, Content.same, Content.measure);
+    const right = try engine.requestKeyedMeasure(2, .{}, rem, scale, Content{ .width = 10, .height = 30, .baseline = 20 }, Content.same, Content.measure);
+    var row = fixed(100, 60);
+    row.display = .flex;
+    row.align_items = .baseline;
+    const root = try engine.requestLayout(3, row, rem, scale, &.{ left, right });
+    try engine.computeLayout(root, max_space, scale, &counter);
+    // 15 dp padding + 1 dp border + 7 dp baseline offset aligns to 30 dp.
+    try t.expectEqual(px(7.0 / scale), (try engine.layoutBounds(left, scale)).origin.y);
+    try t.expectEqual(px(0), (try engine.layoutBounds(right, scale)).origin.y);
+}
+
+test "deep ancestor lookup and diagnostics do not recurse" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const leaf = try engine.requestLayout(0, .{}, rem, 1, &.{});
+    var root = leaf;
+    for (0..2048) |_| {
+        root = try engine.requestLayout(0, .{}, rem, 1, &.{root});
+        try engine.tree.set_unrounded_layout(root, .{ .location = .{ .x = 0.25, .y = 0.5 } });
+    }
+    try t.expectEqual(bounds(512, 1024, 0, 0), try engine.layoutBounds(leaf, 1));
+    try t.expectEqual(2049, try engine.maxDepth(root));
+    try t.expectEqual(2048, try engine.countAllChildren(root));
+}
+
+test "fluent styles drive real grid tracks while paint-only edits preserve layout identity" {
+    const api = @import("../styled.zig");
+    const styles = @import("../style.zig");
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    var resolved = api.styled(styles.StyleRefinement{}).grid().gridCols(2).w(px(240)).h(px(80)).gap(px(8)).finish().resolve();
+    const projection = Style.fromStyle(&resolved);
+    try t.expectEqual(styles.Display.grid, projection.display);
+    try t.expectEqual(2, projection.grid_cols.?.repeat);
+    resolved.opacity = 0.25;
+    resolved.mouse_cursor = .pointing_hand;
+    try t.expect(projection.eql(&Style.fromStyle(&resolved)));
+    const left = try engine.requestLayout(0, .{}, rem, 1, &.{});
+    const right = try engine.requestLayout(0, .{}, rem, 1, &.{});
+    const root = try engine.requestLayout(1, projection, rem, 1, &.{ left, right });
+    try engine.computeLayout(root, max_space, 1, {});
+    try t.expectEqual(bounds(0, 0, 116, 80), try engine.layoutBounds(left, 1));
+    try t.expectEqual(bounds(124, 0, 116, 80), try engine.layoutBounds(right, 1));
+}
