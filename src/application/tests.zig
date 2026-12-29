@@ -722,3 +722,201 @@ test "ApplicationSession embedded host follows strong handles and supports launc
     try t.expectError(error.Released, weak.tryRead(Probe.read));
     try t.expectError(error.Released, weak.openWindow(.{}, Counter.make));
 }
+
+test "ApplicationSession public window geometry follows insets, visual viewport, native state and input" {
+    std.testing.refAllDecls(@import("../window/services.zig"));
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    const handle = try cx.openWindow(.{ .is_resizable = false, .window_bounds = .{ .windowed = .{ .size = .init(px(300), px(240)) } } }, Counter.make);
+    var native = host.expectWindow(handle.id);
+    defer native.deinit();
+    const w = (try handle.erase().resolve(cx)).window;
+    try t.expectEqual(handle.id, w.windowId().?);
+    try t.expect(!w.isResizable() and w.isMinimizable());
+    try t.expectEqualStrings("Counter", w.windowTitle());
+    try t.expectEqual(px(300), w.bounds().size.width);
+    try t.expect(!w.isMaximized() and !w.isFullscreen());
+    w.setRemSize(px(18));
+    try t.expectEqual(px(18), w.remSize());
+    native.simulateAppearanceChange(.dark);
+    try t.expectEqual(.dark, w.appearance());
+    native.simulateVisibilityChange(.hidden);
+    try t.expect(!w.isVisible());
+    native.simulateVisibilityChange(.visible);
+    try t.expect(w.isVisible());
+    native.simulateInsetsChange(.{ .safe_area = .{ .top = px(12), .left = px(-2), .bottom = px(16) }, .ime = .{ .bottom = px(80) } });
+    native.simulateVisualViewportChange(.init(.init(px(5), px(3)), .init(px(270), px(220))));
+    const area = w.fullyVisibleBounds();
+    try t.expectEqual(px(5), area.origin.x);
+    try t.expectEqual(px(12), area.origin.y);
+    try t.expectEqual(px(270), area.size.width);
+    try t.expectEqual(px(148), area.size.height);
+    native.simulateInsetsChange(.{ .ime = .{ .bottom = px(320), .left = px(401) } });
+    try t.expectEqual(px(0), w.fullyVisibleBounds().size.width);
+    try t.expectEqual(px(0), w.fullyVisibleBounds().size.height);
+    w.capturePointer(.FIRST);
+    try t.expectEqual(0, w.capturedHitbox().?.value);
+    w.releasePointer();
+    try t.expect(w.capturedHitbox() == null);
+    w.setModifiers(.{ .shift = true });
+    try t.expect(w.modifiers().shift);
+    w.setTouchPredictionEnabled(false);
+    try t.expect(!w.touchPredictionEnabled());
+    w.setTouchPredictionEnabled(true);
+    try t.expect(w.touchPredictionEnabled());
+    try host.simulateDisplayAdded(.init(57), .fromMilliseconds(16));
+    try native.simulateMoveToDisplay(.init(57));
+    try t.expectEqual(57, w.display().?.id().toU64());
+    try host.simulateDisplayRefreshIntervalChange(.init(57), .fromMilliseconds(8));
+    try t.expectEqual(std.Io.Duration.fromMilliseconds(8), w.refreshInterval().?);
+    try w.toggleFullscreen();
+    try timer.scheduler().run();
+    try t.expect(w.isFullscreen());
+    try w.toggleFullscreen();
+    try timer.scheduler().run();
+    try t.expect(!w.isFullscreen());
+    try application.check();
+}
+
+test "ApplicationSession keystroke interceptors precede dispatch and observers see the resolved action" {
+    const actions = @import("../action.zig");
+    const Binding = @import("../keymap.zig").KeyBinding;
+    const Event = @import("../window_keyboard.zig").KeystrokeEvent;
+    const Command = actions.UnitAction("example::Run");
+    const Listener = struct {
+        calls: usize = 0,
+        observed: usize = 0,
+        intercepted: usize = 0,
+        pub fn call(self: *@This(), _: *const Command, _: *App) void {
+            self.calls += 1;
+        }
+        fn observe(event: *const Event, w: *Window, cx: *App) !void {
+            const self = try cx.globalMut(@This());
+            try t.expect(w.app == cx and event.action != null);
+            try t.expectEqualStrings("example::Run", event.action.?.definition.name);
+            self.observed += 1;
+        }
+        fn intercept(event: *const Event, _: *Window, cx: *App) !void {
+            const self = try cx.globalMut(@This());
+            try t.expect(event.action == null);
+            self.intercepted += 1;
+            cx.stopPropagation();
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    try cx.setGlobal(Listener{});
+    var listener = Listener{};
+    try cx.onAction(Command, &listener);
+    const action = actions.Action.unit("example::Run");
+    var binding = try Binding.init(a, "ctrl-j", action, null);
+    defer binding.deinit(a);
+    try cx.bindKeys(&.{binding});
+    const handle = try cx.openWindow(.{}, Counter.make);
+    const w = (try handle.erase().resolve(cx)).window;
+    try host.setActiveWindow(handle.id);
+    try timer.scheduler().run();
+    var stroke = try @import("../keystroke.zig").Keystroke.parse(a, "ctrl-j");
+    defer stroke.deinit(a);
+    var intercept = try cx.interceptKeystrokes(Listener.intercept);
+    var observer = try cx.observeKeystrokes(Listener.observe);
+    defer observer.deinit();
+    try t.expect(try w.dispatchKeystroke(stroke));
+    try t.expectEqual(1, cx.global(Listener).intercepted);
+    try t.expectEqual(0, cx.global(Listener).observed);
+    try t.expectEqual(0, listener.calls);
+    intercept.deinit();
+    try t.expect(try w.dispatchKeystroke(stroke));
+    try t.expectEqual(1, cx.global(Listener).observed);
+    try t.expectEqual(1, listener.calls);
+    const bindings = try w.bindingsForAction(a, action);
+    defer a.free(bindings);
+    try t.expectEqual(1, bindings.len);
+    try t.expect(bindings[0] == try w.highestPrecedenceBindingForAction(action));
+    try application.check();
+}
+
+test "ApplicationSession window changes, subscription cancellation and replaceable close veto" {
+    const types = @import("../platform.zig").types;
+    const Listener = struct {
+        visibility: usize = 0,
+        appearance: usize = 0,
+        insets: usize = 0,
+        display: usize = 0,
+        fn visible(value: types.WindowVisibility, w: *Window, cx: *App) !void {
+            try t.expect(value == .hidden and !w.isVisible());
+            (try cx.globalMut(@This())).visibility += 1;
+        }
+        fn changed(_: *Window, cx: *App) !void {
+            (try cx.globalMut(@This())).appearance += 1;
+        }
+        fn safe(value: types.WindowInsets, _: *Window, cx: *App) !void {
+            try t.expectEqual(px(9), value.ime.bottom);
+            (try cx.globalMut(@This())).insets += 1;
+        }
+        fn moved(w: *Window, cx: *App) !void {
+            try t.expectEqual(78, w.display().?.id().toU64());
+            (try cx.globalMut(@This())).display += 1;
+        }
+        fn veto(w: *Window, _: *App) !bool {
+            try w.onWindowShouldClose(accept);
+            return error.SaveFailed;
+        }
+        fn accept(_: *Window, _: *App) bool {
+            return true;
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    try cx.setGlobal(Listener{});
+    const handle = try cx.openWindow(.{}, Counter.make);
+    var native = host.expectWindow(handle.id);
+    defer native.deinit();
+    const w = (try handle.erase().resolve(cx)).window;
+    var v = try w.observeWindowVisibility(Listener.visible);
+    var appearance = try w.observeWindowAppearance(Listener.changed);
+    defer appearance.deinit();
+    var button = try w.observeButtonLayoutChanged(Listener.changed);
+    defer button.deinit();
+    var insets = try w.observeInsets(Listener.safe);
+    defer insets.deinit();
+    var display = try w.observeWindowDisplay(Listener.moved);
+    defer display.deinit();
+    native.simulateVisibilityChange(.hidden);
+    native.simulateVisibilityChange(.hidden);
+    v.deinit();
+    native.simulateVisibilityChange(.visible);
+    native.simulateAppearanceChange(.dark);
+    native.simulateInsetsChange(.{ .ime = .{ .bottom = px(9) } });
+    try host.simulateDisplayAdded(.init(78), .fromMilliseconds(16));
+    try native.simulateMoveToDisplay(.init(78));
+    try host.simulateDisplayRefreshIntervalChange(.init(78), .fromMilliseconds(8));
+    try t.expectEqual(Listener{ .visibility = 1, .appearance = 1, .insets = 1, .display = 2 }, cx.global(Listener).*);
+    try application.check();
+    try w.onWindowShouldClose(Listener.veto);
+    try t.expect(!native.simulateShouldClose());
+    try t.expectError(error.SaveFailed, application.check());
+    try t.expect(native.simulateShouldClose());
+    try application.check();
+}

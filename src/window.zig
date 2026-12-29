@@ -69,6 +69,115 @@ pub const MeasureContext = struct { window: *Window, app: *App };
 /// An in-process surface uses the same frame, layout, dispatch and painting
 /// paths as a platform window. Reading the returned scene borrows the window.
 pub const Window = struct {
+    const observers = @import("window/observers.zig");
+    pub const observeWindowVisibility = observers.observeWindowVisibility;
+    pub const observeWindowAppearance = observers.observeWindowAppearance;
+    pub const observeButtonLayoutChanged = observers.observeButtonLayoutChanged;
+    pub const observeWindowDisplay = observers.observeWindowDisplay;
+    pub const observeInsets = observers.observeInsets;
+    pub const onWindowShouldClose = observers.onWindowShouldClose;
+    const services = @import("window/services.zig");
+    pub const windowId = services.windowId;
+    pub const toAsync = services.toAsync;
+    pub const bounds = services.bounds;
+    pub const windowBounds = services.windowBounds;
+    pub const innerWindowBounds = services.innerWindowBounds;
+    pub const setBounds = services.setBounds;
+    pub const setScaleFactor = services.setScaleFactor;
+    pub const setRemSize = services.setRemSize;
+    pub const displayId = services.displayId;
+    pub const display = services.display;
+    pub const refreshInterval = services.refreshInterval;
+    pub const visualViewportBounds = services.visualViewportBounds;
+    pub const insets = services.insets;
+    pub const fullyVisibleBounds = services.fullyVisibleBounds;
+    pub const isVisible = services.isVisible;
+    pub const isWindowHovered = services.isWindowHovered;
+    pub const isA11yEnabled = services.isA11yEnabled;
+    pub const isResizable = services.isResizable;
+    pub const isMinimizable = services.isMinimizable;
+    pub const startWindowResize = services.startWindowResize;
+    pub const titlebarDoubleClick = services.titlebarDoubleClick;
+    pub const setBackgroundAppearance = services.setBackgroundAppearance;
+    pub const gpuSpecs = services.gpuSpecs;
+    pub const previewFile = services.previewFile;
+    pub const renderToImage = services.renderToImage;
+    pub const captureScreenshot = services.captureScreenshot;
+    pub const invalidateCharacterCoordinates = services.invalidateCharacterCoordinates;
+    pub const modifiers = services.modifiers;
+    pub const capslock = services.capslock;
+    pub const setModifiers = services.setModifiers;
+    pub const defaultPrevented = services.defaultPrevented;
+    pub const zoomWindow = services.zoomWindow;
+    pub const toggleFullscreen = services.toggleFullscreen;
+    pub const requestAttention = services.requestAttention;
+    pub const setNativeTitlebarVisibility = services.setNativeTitlebarVisibility;
+    pub const minimizeWindow = services.minimizeWindow;
+    pub const showWindowMenu = services.showWindowMenu;
+    pub const startWindowMove = services.startWindowMove;
+    pub const playSystemBell = services.playSystemBell;
+    pub const restoreNativeWindowState = services.restoreNativeWindowState;
+    pub const setAppId = services.setAppId;
+    pub const setInputRegion = services.setInputRegion;
+    pub const requestVirtualKeyboard = services.requestVirtualKeyboard;
+    pub const dismissVirtualKeyboard = services.dismissVirtualKeyboard;
+    pub const setWindowEdited = services.setWindowEdited;
+    pub const setDocumentPath = services.setDocumentPath;
+    pub const toggleSimpleFullscreen = services.toggleSimpleFullscreen;
+    pub const setTrafficLightPosition = services.setTrafficLightPosition;
+    pub const showCharacterPalette = services.showCharacterPalette;
+    pub const mergeAllWindows = services.mergeAllWindows;
+    pub const moveTabToNewWindow = services.moveTabToNewWindow;
+    pub const toggleWindowTabOverview = services.toggleWindowTabOverview;
+    pub const setTabbingIdentifier = services.setTabbingIdentifier;
+    pub const requestDecorations = services.requestDecorations;
+    pub const setExclusiveZone = services.setExclusiveZone;
+    pub const setExclusiveEdge = services.setExclusiveEdge;
+    pub const setClientCornerRadii = services.setClientCornerRadii;
+    pub const windowTitle = services.windowTitle;
+    pub const isMaximized = services.isMaximized;
+    pub const isFullscreen = services.isFullscreen;
+    pub const isSimpleFullscreen = services.isSimpleFullscreen;
+    pub const appearance = services.appearance;
+    pub const visibility = services.visibility;
+    pub const nativeWindowState = services.nativeWindowState;
+    pub const windowDecorations = services.windowDecorations;
+    pub const windowControls = services.windowControls;
+    pub const canPreviewFiles = services.canPreviewFiles;
+    pub const tabbedWindows = services.tabbedWindows;
+    pub const tabBarVisible = services.tabBarVisible;
+    pub const dispatchAction = services.dispatchAction;
+    pub const dispatchKeystroke = services.dispatchKeystroke;
+    pub const contextStack = services.contextStack;
+    pub const isActionAvailable = services.isActionAvailable;
+    pub const isActionAvailableIn = services.isActionAvailableIn;
+    pub const availableActions = services.availableActions;
+    pub const bindingsForAction = services.bindingsForAction;
+    pub const highestPrecedenceBindingForAction = services.highestPrecedenceBindingForAction;
+    pub const bindingsForActionInContext = services.bindingsForActionInContext;
+    pub const highestPrecedenceBindingForActionInContext = services.highestPrecedenceBindingForActionInContext;
+    pub const bindingsForActionIn = services.bindingsForActionIn;
+    pub const highestPrecedenceBindingForActionIn = services.highestPrecedenceBindingForActionIn;
+    pub const possibleBindingsForInput = services.possibleBindingsForInput;
+    pub const keystrokeTextFor = services.keystrokeTextFor;
+    pub const pendingInput = services.pendingInput;
+    pub const pendingInputKeystrokes = services.pendingInputKeystrokes;
+    pub const setPendingInputTimeoutPaused = services.setPendingInputTimeoutPaused;
+    pub const observePendingInput = services.observePendingInput;
+    pub const capturePointer = services.capturePointer;
+    pub const releasePointer = services.releasePointer;
+    pub const capturedHitbox = services.capturedHitbox;
+    pub const captureLongPress = services.captureLongPress;
+    pub const hasLongPressCapture = services.hasLongPressCapture;
+    pub const preventDefault = services.preventDefault;
+    pub const insertWindowControlHitbox = services.insertWindowControlHitbox;
+    pub const setCursorStyle = services.setCursorStyle;
+    pub const setWindowCursorStyle = services.setWindowCursorStyle;
+    pub const dispatchMouseMove = services.dispatchMouseMove;
+    pub const touchPredictionEnabled = services.touchPredictionEnabled;
+    pub const setTouchPredictionEnabled = services.setTouchPredictionEnabled;
+    pub const freeContextStack = Keyboard.freeContextStack;
+    pub const renderedScene = scene;
     pub const ImageCache = image_caches.AnyImageCache;
     pub const pushImageCache = image_caches.pushImageCache;
     pub const popImageCache = image_caches.popImageCache;
@@ -292,6 +401,7 @@ pub const Window = struct {
     pub fn setWindowTitle(self: *Window, title: []const u8) !void {
         const host = self.host orelse return error.NoPlatformWindow;
         try host.native.setTitle(title);
+        try self.a11y.setWindowTitle(title);
     }
     pub fn isWindowActive(self: *const Window) bool {
         return self.pointer.active;
@@ -588,8 +698,8 @@ pub const Window = struct {
     pub fn lastInputWasTouch(self: *const Window) bool {
         return self.pointer.lastInputWasTouch();
     }
-    pub fn insertHitbox(self: *Window, bounds: Bounds, behavior: HitboxBehavior) !Hitbox {
-        return self.pointer.insertHitbox(bounds, behavior);
+    pub fn insertHitbox(self: *Window, rect: Bounds, behavior: HitboxBehavior) !Hitbox {
+        return self.pointer.insertHitbox(rect, behavior);
     }
     pub fn dispatchEvent(self: *Window, event: *const @import("interactive.zig").PlatformInput) !@import("window_keyboard.zig").DispatchEventResult {
         if (self.invalid_frame or self.phase != .idle) return error.FrameUnavailable;
@@ -634,23 +744,23 @@ pub const Window = struct {
     pub fn paintEmojiWithState(self: *Window, state: *const sprites.GlyphPaintState, origin: Point, font_id: f.FontId, glyph_id: f.GlyphId, font_size: P) !void {
         return self.spritePainter().paintEmojiWithState(state, origin, font_id, glyph_id, font_size);
     }
-    pub fn paintSvg(self: *Window, bounds: Bounds, path: []const u8, data: ?[]const u8, transformation: tf.TransformationMatrix, color: c.Hsla, renderer: anytype) !void {
-        return self.spritePainter().paintSvg(bounds, path, data, transformation, color, renderer);
+    pub fn paintSvg(self: *Window, rect: Bounds, path: []const u8, data: ?[]const u8, transformation: tf.TransformationMatrix, color: c.Hsla, renderer: anytype) !void {
+        return self.spritePainter().paintSvg(rect, path, data, transformation, color, renderer);
     }
-    pub fn paintAnimatedSvg(self: *Window, bounds: Bounds, path: []const u8, content: sprites.SvgContent, transformation: tf.TransformationMatrix, motion: ?@import("scene.zig").SpriteAnimation, color: c.Hsla, renderer: anytype) !void {
-        return self.spritePainter().paintAnimatedSvg(bounds, path, content, transformation, motion, color, renderer);
+    pub fn paintAnimatedSvg(self: *Window, rect: Bounds, path: []const u8, content: sprites.SvgContent, transformation: tf.TransformationMatrix, motion: ?@import("scene.zig").SpriteAnimation, color: c.Hsla, renderer: anytype) !void {
+        return self.spritePainter().paintAnimatedSvg(rect, path, content, transformation, motion, color, renderer);
     }
-    pub fn paintTimedSvg(self: *Window, bounds: Bounds, path: []const u8, content: sprites.SvgContent, timed: tf.TimedTransformation, reduce_motion: bool, color: c.Hsla, renderer: anytype) !void {
-        return self.spritePainter().paintTimedSvg(bounds, path, content, timed, reduce_motion, color, renderer);
+    pub fn paintTimedSvg(self: *Window, rect: Bounds, path: []const u8, content: sprites.SvgContent, timed: tf.TimedTransformation, reduce_motion: bool, color: c.Hsla, renderer: anytype) !void {
+        return self.spritePainter().paintTimedSvg(rect, path, content, timed, reduce_motion, color, renderer);
     }
-    pub fn paintImage(self: *Window, bounds: Bounds, image_bounds: Bounds, corner_radii: g.Corners(P), data: *const @import("assets.zig").RenderImage, frame_index: usize, grayscale: bool) !void {
-        return self.spritePainter().paintImage(bounds, image_bounds, corner_radii, data, frame_index, grayscale);
+    pub fn paintImage(self: *Window, rect: Bounds, image_bounds: Bounds, corner_radii: g.Corners(P), data: *const @import("assets.zig").RenderImage, frame_index: usize, grayscale: bool) !void {
+        return self.spritePainter().paintImage(rect, image_bounds, corner_radii, data, frame_index, grayscale);
     }
-    pub fn paintImageSource(self: *Window, bounds: Bounds, image_bounds: Bounds, corner_radii: g.Corners(P), source: atlas.ImageSource, frame_index: usize, grayscale: bool) !void {
-        return self.spritePainter().paintImageSource(bounds, image_bounds, corner_radii, source, frame_index, grayscale);
+    pub fn paintImageSource(self: *Window, rect: Bounds, image_bounds: Bounds, corner_radii: g.Corners(P), source: atlas.ImageSource, frame_index: usize, grayscale: bool) !void {
+        return self.spritePainter().paintImageSource(rect, image_bounds, corner_radii, source, frame_index, grayscale);
     }
-    pub fn paintSurface(self: *Window, bounds: Bounds, image_buffer: @import("scene.zig").ImageBuffer) !void {
-        return self.spritePainter().paintSurface(bounds, image_buffer);
+    pub fn paintSurface(self: *Window, rect: Bounds, image_buffer: @import("scene.zig").ImageBuffer) !void {
+        return self.spritePainter().paintSurface(rect, image_buffer);
     }
     pub fn paintQuad(self: *Window, q: PaintQuad) !void {
         try self.painter().paintQuad(q);
@@ -658,11 +768,11 @@ pub const Window = struct {
     pub fn paintPath(self: *Window, path: @import("path.zig").Path, color: anytype) !void {
         try self.painter().paintPath(path, color);
     }
-    pub fn paintDropShadows(self: *Window, bounds: Bounds, radii: g.Corners(P), shadows: []const s.BoxShadow) !void {
-        try self.painter().paintDropShadows(bounds, radii, shadows);
+    pub fn paintDropShadows(self: *Window, rect: Bounds, radii: g.Corners(P), shadows: []const s.BoxShadow) !void {
+        try self.painter().paintDropShadows(rect, radii, shadows);
     }
-    pub fn paintInsetShadows(self: *Window, bounds: Bounds, radii: g.Corners(P), shadows: []const s.BoxShadow) !void {
-        try self.painter().paintInsetShadows(bounds, radii, shadows);
+    pub fn paintInsetShadows(self: *Window, rect: Bounds, radii: g.Corners(P), shadows: []const s.BoxShadow) !void {
+        try self.painter().paintInsetShadows(rect, radii, shadows);
     }
     pub fn underlineBounds(self: *Window, origin: Point, width: P, line: f.UnderlineStyle) g.Bounds(g.ScaledPixels) {
         return self.painter().underlineBounds(origin, width, line);
@@ -682,8 +792,8 @@ pub const Window = struct {
     pub fn endTextLayer(self: *Window) void {
         self.rendered_frame.popLayer() catch |err| self.report(err);
     }
-    pub fn paintTextBackground(self: *Window, bounds: Bounds, color: c.Hsla) !void {
-        try self.paintQuad(fill(bounds, color));
+    pub fn paintTextBackground(self: *Window, rect: Bounds, color: c.Hsla) !void {
+        try self.paintQuad(fill(rect, color));
     }
 
     pub const PrepaintIndex = struct {
@@ -717,8 +827,8 @@ pub const Window = struct {
         if (index.accessibility != null) self.a11y.endTransaction();
         self.transaction_depth -= 1;
     }
-    pub fn requestAutoscroll(self: *Window, bounds: Bounds) void {
-        self.autoscroll = bounds;
+    pub fn requestAutoscroll(self: *Window, rect: Bounds) void {
+        self.autoscroll = rect;
     }
     pub fn takeAutoscroll(self: *Window) ?Bounds {
         defer self.autoscroll = null;

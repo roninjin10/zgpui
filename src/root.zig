@@ -1159,6 +1159,25 @@ pub const WaylandClient = wayland.WaylandClient;
 pub const WaylandWindow = wayland.WaylandWindow;
 pub const WaylandDisplay = wayland.WaylandDisplay;
 
+pub const seeds = @import("seeds.zig");
+pub const Seeds = seeds.Seeds;
+pub const envSeed = seeds.envSeed;
+
+pub const randomized_element_tree = @import("randomized_element_tree.zig");
+pub const RandomizedElementTree = randomized_element_tree.RandomizedElementTree;
+pub const RandomizedElementTreeConfig = randomized_element_tree.RandomizedElementTreeConfig;
+pub const RandomizedElementTreeBounds = randomized_element_tree.RandomizedElementTreeBounds;
+pub const RandomizedElementTreeTopology = randomized_element_tree.RandomizedElementTreeTopology;
+pub const RandomizedElementTreeSnapshot = randomized_element_tree.RandomizedElementTreeSnapshot;
+pub const RandomizedElementTreeMutationKind = randomized_element_tree.RandomizedElementTreeMutationKind;
+pub const RandomizedElementTreeMutation = randomized_element_tree.RandomizedElementTreeMutation;
+pub const RandomizedElementTreeWorkCounters = randomized_element_tree.RandomizedElementTreeWorkCounters;
+pub const RandomizedElementTreeAction = randomized_element_tree.RandomizedElementTreeAction;
+pub const SceneSnapshot = randomized_element_tree.SceneSnapshot;
+pub const ChangeLocality = randomized_element_tree.ChangeLocality;
+pub const RecoloredChildren = randomized_element_tree.RecoloredChildren;
+pub const reportSceneStats = randomized_element_tree.reportSceneStats;
+
 test {
     _ = linux_text;
     _ = windows_services;
@@ -1259,8 +1278,13 @@ test {
     _ = windows_platform;
     _ = ios;
     _ = web;
-    _ = linux_platform;
-    _ = linux_native;
-    _ = x11;
-    _ = wayland;
+    // The Linux dispatch loop requires POSIX poll and a Unix dynamic loader.
+    if (host_os == .linux or host_os == .macos) {
+        _ = linux_platform;
+        _ = linux_native;
+        _ = x11;
+        _ = wayland;
+    }
+    _ = seeds;
+    _ = randomized_element_tree;
 }

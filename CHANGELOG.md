@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Expose window services, display and appearance observers, close vetoes and keystroke dispatch. Fix stale hover styles after layout changes and add seeded render comparisons. Avoid Linux debug relocations for dynamically loaded WebGPU and isolate POSIX test code on Windows.
 - Run X11, Wayland and browser hosts, wire application lifecycle, embedded handles, display and restart events, bound quit futures and release macOS idle observers on teardown.
 - Connect Win32, UIKit, WebGPU, portable raster codecs and App platform services. Add Vulkan CI coverage and a pinned backend ownership test.
 - Added a native macOS application factory, headless event-loop example, window-aware actions, shortcut timeouts, menu validation, Apple credential storage and Windows desktop services.

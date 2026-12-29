@@ -415,6 +415,59 @@ test "div grouped styles and explicit hover dominate base style" {
     }
 }
 
+const HoverCase = struct {
+    keyed: bool,
+    grouped: bool,
+
+    fn render(self: HoverCase, w: *Window, width: f32, over: bool) !void {
+        var scope = try w.begin();
+        defer scope.deinit();
+        var child = (try div()).w(px(if (self.grouped) 5 else width)).h(px(30)).opacity(0.9);
+        if (self.keyed) child = child.id("resized");
+        if (self.grouped) {
+            try w.render((try div()).w(px(width)).h(px(30)).group("row").child(child.groupHover("row", whenOver)));
+        } else {
+            try w.render(child.hover(whenOver));
+        }
+        try t.expectEqual(@as(f32, if (over) 0.75 else 0.9), w.paints[@intFromBool(self.grouped)].opacity.?);
+    }
+
+    fn move(w: *Window, x: f32, changed: bool) !void {
+        try w.pointer.dispatchMouseMove(.init(px(x), px(10)));
+        try t.expectEqual(changed, w.cx.notifications.contains(w.currentView()));
+        try w.cx.flush();
+    }
+};
+
+test "div hover style compares pointer moves to the last painted hit after a resize" {
+    for ([_]bool{ true, false }) |keyed| for ([_]bool{ false, true }) |grouped| {
+        const case = HoverCase{ .keyed = keyed, .grouped = grouped };
+        errdefer std.debug.print("hover case {any}\n", .{case});
+        var cx = try App.init(allocator, t.io);
+        defer cx.deinit();
+        var w: Window = undefined;
+        try w.init(&cx);
+        defer w.deinit();
+        try HoverCase.move(&w, 100, false);
+        try case.render(&w, 80, false);
+        try HoverCase.move(&w, 60, true);
+        try case.render(&w, 80, true);
+        // The pointer stays still while the edge moves to its left. A
+        // second move inside must now invalidate the owning view again.
+        try case.render(&w, 40, false);
+        try HoverCase.move(&w, 20, true);
+        try HoverCase.move(&w, 21, false);
+        try case.render(&w, 40, true);
+        // Exercise the inverse when the edge moves under the pointer.
+        try HoverCase.move(&w, 60, true);
+        try case.render(&w, 40, false);
+        try case.render(&w, 80, true);
+        try HoverCase.move(&w, 100, true);
+        try HoverCase.move(&w, 101, false);
+        try case.render(&w, 80, false);
+    };
+}
+
 const Action = @import("../action.zig").Action;
 const Activate = struct {
     pub const action_name = "test::Activate";

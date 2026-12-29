@@ -685,6 +685,16 @@ pub const App = struct {
         return null;
     }
 
+    /// Observe the resolved binding and context of a keystroke. The event
+    /// and window are borrowed for the callback.
+    pub fn observeKeystrokes(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .observe_key, callback);
+    }
+    /// Called before key matching. stopPropagation prevents action dispatch.
+    pub fn interceptKeystrokes(self: *App, callback: anytype) !Subscription {
+        return lifecycle.listen(self, .intercept_key, callback);
+    }
+
     pub fn onKeyboardLayoutChange(self: *App, callback: anytype) !Subscription {
         return lifecycle.listen(self, .keyboard, callback);
     }

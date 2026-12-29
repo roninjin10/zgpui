@@ -14,7 +14,13 @@ const s = @import("../scheduler.zig");
 
 pub const SHUTDOWN_TIMEOUT: std.Io.Duration = .fromMilliseconds(200);
 
+const Key = struct {
+    event: *const @import("../window_keyboard.zig").KeystrokeEvent,
+    window: *@import("../window.zig").Window,
+};
 const Signal = union(enum) {
+    observe_key: Key,
+    intercept_key: Key,
     keyboard,
     text_scale,
     thermal,
@@ -58,6 +64,10 @@ const Listener = struct {
                 const self: *@This() = @ptrCast(@alignCast(raw));
                 const cb = if (@typeInfo(C) == .pointer) self.value else &self.value;
                 switch (kind) {
+                    .observe_key, .intercept_key => {
+                        const payload = @field(event, @tagName(kind));
+                        try common.unwrap(invoke(cb, .{ payload.event, payload.window, cx }));
+                    },
                     .urls => try common.unwrap(invoke(cb, .{event.urls})),
                     .display => try common.unwrap(invoke(cb, .{ event.display, cx })),
                     .lifecycle => try common.unwrap(invoke(cb, .{ event.lifecycle, cx })),
@@ -329,14 +339,18 @@ pub const Events = struct {
             } else changes[count] = .{ .added = info.id };
             count += 1;
         }
+        // Observers can close windows or insert new ones. Snapshot the IDs
+        // before publishing any change and resolve each at delivery time.
+        const handles = if (count != 0) try cx.windows(a) else &.{};
+        defer a.free(handles);
         self.displays = current;
         a.free(old);
         for (changes[0..count]) |event| {
             if (event != .changed) continue;
-            for (cx.runtime.?.windows.values()) |host| {
-                if (host.closing) continue;
+            for (handles) |handle| {
+                const host = handle.resolve(cx) catch continue;
                 const display = host.native.display() orelse continue;
-                if (display.id() == event.changed.id) host.window.refresh();
+                if (display.id() == event.changed.id) host.displayChanged();
             }
         }
         for (changes[0..count]) |event| self.emit(cx, .{ .display = event });

@@ -198,7 +198,7 @@ pub fn Bindings(comptime W: type) type {
         focus_handle: ?focus.FocusHandle = null,
         hover_group: ?context.GroupHitbox = null,
         active_group: ?context.GroupHitbox = null,
-        group_was_hovered: bool = false,
+        style_hover: ElementHoverState = .{},
         hover_style: bool = false,
         cursor: ?styles.CursorStyle = null,
         active: ?*Persistent = null,
@@ -464,15 +464,34 @@ pub fn Bindings(comptime W: type) type {
             try self.cx.deferCallback(update);
         }
 
+        // Layout remembers the most recent pointer event. A later layout
+        // can move a sibling underneath a stationary pointer, so paint may
+        // have observed a different hit. Track that observation on the
+        // frame's listener, including for elements without persistent state.
+        fn updateStyleHover(self: *Self, hovered: bool, pointer: *Pointer) void {
+            const group_hovered = if (self.hover_group) |group| group.isHovered(pointer) else false;
+            var changed = (self.hover_style and self.style_hover.element != hovered) or
+                (self.hover_group != null and self.style_hover.group != group_hovered);
+            self.style_hover = .{ .element = hovered, .group = group_hovered };
+            if (self.active) |state| {
+                if (self.hover_style and state.hover.element != hovered) {
+                    state.hover.element = hovered;
+                    changed = true;
+                }
+                if (self.hover_group != null and state.hover.group != group_hovered) {
+                    state.hover.group = group_hovered;
+                    changed = true;
+                }
+            }
+            if (changed) self.cx.notify(self.current_view);
+        }
+
         fn mouseEvent(raw: ?*anyopaque, event: input.MouseEvent, phase: Phase, box: ?p.Hitbox, pointer: *Pointer) void {
             const self = cast(raw);
-            const group_hovered = if (self.hover_group) |group| group.isHovered(pointer) else false;
-            if (self.active == null and phase == .capture and event == .mouse_move and group_hovered != self.group_was_hovered) {
-                self.group_was_hovered = group_hovered;
-                self.cx.notify(self.current_view);
-            }
+            const hovered = if (box) |hit| hit.isHovered(pointer) else false;
+            if (phase == .capture and event == .mouse_move and (self.hover_style or self.hover_group != null))
+                self.updateStyleHover(hovered, pointer);
             const hit = box orelse return;
-            const hovered = hit.isHovered(pointer);
             if (phase == .bubble and event == .scroll and hit.shouldHandleScroll(pointer)) {
                 if (self.scroll_handle) |handle| {
                     const now = std.Io.Timestamp{ .nanoseconds = pointer.hooks.now_ns(pointer.hooks.context) };
@@ -484,16 +503,6 @@ pub fn Bindings(comptime W: type) type {
                 }
             }
             if (self.active) |state| {
-                if (phase == .capture and event == .mouse_move) {
-                    if (self.hover_style and state.hover.element != hovered) {
-                        state.hover.element = hovered;
-                        self.cx.notify(self.current_view);
-                    }
-                    if (self.hover_group != null and state.hover.group != group_hovered) {
-                        state.hover.group = group_hovered;
-                        self.cx.notify(self.current_view);
-                    }
-                }
                 if (phase == .bubble and event == .mouse_down and !pointer.defaultPrevented()) {
                     const group = if (self.active_group) |active_group| active_group.isHovered(pointer) else false;
                     if (hovered or group) {
@@ -584,7 +593,10 @@ pub fn Bindings(comptime W: type) type {
             self.hitbox = hitbox;
             const pointer = &window.pointer;
             self.focused = if (self.focus_handle) |handle| window.focusedId() == handle.id else false;
-            if (self.hover_group) |group| self.group_was_hovered = group.isHovered(pointer);
+            self.style_hover = .{
+                .element = self.hover_style and hitbox != null and hitbox.?.isHovered(pointer),
+                .group = if (self.hover_group) |group| group.isHovered(pointer) else false,
+            };
             const mouse_listener = p.MouseListener{ .context = self, .call = mouseEvent, .release = releaseCallback };
             if (hitbox) |box| {
                 try self.hoverAtPaint(box);

@@ -107,6 +107,9 @@ pub const Host = struct {
     native: p.PlatformWindow,
     input_backend: ime.Backend,
     editor: ime.Bridge,
+    observers: @import("../window/observers.zig").Observers = .{},
+    last_display: ?t.DisplayId = null,
+    last_visibility: t.WindowVisibility = .visible,
     key_timer: ?commands.TimeoutTask = null,
     keyboard_scheduled: bool = false,
     link: *Link,
@@ -153,6 +156,8 @@ pub const Host = struct {
             .link = link,
         };
         w.host = self;
+        self.last_display = w.displayId();
+        self.last_visibility = native.visibility();
         commands.connect(w);
         w.keyboard.cursor_hide_mode = cx.cursorHideMode();
         self.editor.connect(&w.keyboard);
@@ -174,8 +179,10 @@ pub const Host = struct {
         native.onVisibilityChange(link.bind(p.VisibilityCallback, visibility, {}));
         native.onMoved(link.bind(p.VoidCallback, moved, {}));
         native.onDisplayChanged(link.bind(p.VoidCallback, moved, {}));
-        native.onAppearanceChanged(link.bind(p.VoidCallback, refresh, {}));
-        native.onButtonLayoutChanged(link.bind(p.VoidCallback, refresh, {}));
+        native.onAppearanceChanged(link.bind(p.VoidCallback, appearance, {}));
+        native.onShouldClose(link.bind(p.PredicateCallback, shouldClose, true));
+        native.onInsetsChanged(link.bind(p.InsetsCallback, insets, {}));
+        native.onButtonLayoutChanged(link.bind(p.VoidCallback, buttonLayout, {}));
         native.onVisualViewportChanged(link.bind(p.VoidCallback, refresh, {}));
         native.onHitTestWindowControl(link.bind(p.ControlCallback, control, null));
         native.onClose(link.bind(p.VoidCallback, close, {}));
@@ -187,6 +194,7 @@ pub const Host = struct {
         Link.release(self.link);
         if (self.waker) |*waker| waker.deinit();
         if (self.key_timer) |*task| task.deinit();
+        self.observers.deinit();
         self.window.host = null;
         self.window.destroy();
         if (self.root) |*root| root.deinit();
@@ -229,12 +237,41 @@ pub const Host = struct {
     fn syncCursor(self: *Host) void {
         if (self.window.pointer.hovered) self.rt.platform.setCursorStyle(self.window.pointer.cursorStyle() orelse .arrow);
     }
+    fn shouldClose(self: *Host) bool {
+        return self.observers.close.invoke(.{self.window}) orelse true;
+    }
+    fn insets(self: *Host, value: t.WindowInsets) void {
+        self.refresh();
+        self.observers.send(self.window, .{ .insets = value });
+    }
+    fn buttonLayout(self: *Host) void {
+        self.refresh();
+        self.observers.send(self.window, .button_layout);
+    }
+    fn appearance(self: *Host) void {
+        self.refresh();
+        self.observers.send(self.window, .appearance);
+    }
+    pub fn displayChanged(self: *Host) void {
+        const already_busy = self.busy;
+        self.busy = true;
+        defer if (!already_busy) self.leave();
+        self.refresh();
+        self.observers.send(self.window, .display);
+    }
     fn moved(self: *Host) void {
         self.native.a11yUpdateWindowBounds();
         self.resized(self.native.contentSize(), self.native.scaleFactor());
-        self.refresh();
+        const current = self.window.displayId();
+        if (self.last_display != current) {
+            self.last_display = current;
+            self.displayChanged();
+        } else self.refresh();
     }
     fn visibility(self: *Host, value: t.WindowVisibility) void {
+        if (self.last_visibility == value) return;
+        self.last_visibility = value;
+        self.observers.send(self.window, .{ .visibility = value });
         if (value.isVisible()) {
             self.refresh();
             self.scheduleFrame();

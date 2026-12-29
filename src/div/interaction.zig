@@ -470,7 +470,7 @@ pub fn Interactivity(comptime W: type) type {
                 if (self.window_control) |area| try w.pointer.insertWindowControlHitbox(area, hit.id);
             }
             const stateful = state != null and box != null;
-            if (self.bindings != null or stateful or self.tracked_focus_handle != null or self.tracked_scroll_handle != null or self.group_hover_style != null) {
+            if (self.bindings != null or stateful or self.hover_style != null or self.tracked_focus_handle != null or self.tracked_scroll_handle != null or self.group_hover_style != null) {
                 const handlers = try self.listeners();
                 handlers.cursor = self.base_style.mouse_cursor;
                 handlers.hover_mode = self.hover_listener_mode;

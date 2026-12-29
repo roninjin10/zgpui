@@ -177,8 +177,8 @@ const Files = struct {
     pub fn read(self: *Files, allocator: std.mem.Allocator, path: []const u8, limit: fs.ReadLimit) ![]u8 {
         self.count += 1;
         if (std.mem.eql(u8, path, "virtual/icon.svg") and limit == .unlimited) return allocator.dupe(u8, linked);
-        if (std.mem.eql(u8, path, "virtual/tile.svg") and limit.bytes == 128 * 1024 * 1024) return allocator.dupe(u8, child);
-        if (std.mem.eql(u8, path, "virtual/missing.png") and limit.bytes == 128 * 1024 * 1024 - child.len) return error.FileNotFound;
+        if (std.mem.eql(u8, path, "virtual" ++ std.fs.path.sep_str ++ "tile.svg") and limit.bytes == 128 * 1024 * 1024) return allocator.dupe(u8, child);
+        if (std.mem.eql(u8, path, "virtual" ++ std.fs.path.sep_str ++ "missing.png") and limit.bytes == 128 * 1024 * 1024 - child.len) return error.FileNotFound;
         self.denied += 1;
         return error.AccessDenied;
     }

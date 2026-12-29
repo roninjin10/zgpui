@@ -226,8 +226,28 @@ fn timerChanged(ptr: ?*anyopaque, ticket: ?keyboard.TimerTicket) void {
     }
 }
 
+const Propagation = @import("../key_dispatch.zig").Propagation;
+
+fn keyEvent(comptime before: bool, ptr: ?*anyopaque, event: keyboard.KeystrokeEvent, propagation: *Propagation) void {
+    const w = window(ptr);
+    const cx = w.app;
+    const rt = cx.runtime orelse return;
+    const saved = cx.global_actions.propagation;
+    defer cx.global_actions.propagation = saved;
+    cx.global_actions.propagation = propagation.*;
+    if (before) rt.events.emit(cx, .{ .intercept_key = .{ .event = &event, .window = w } }) else rt.events.emit(cx, .{ .observe_key = .{ .event = &event, .window = w } });
+    propagation.* = cx.global_actions.propagation;
+}
+fn intercept(ptr: ?*anyopaque, event: keyboard.KeystrokeEvent, propagation: *Propagation) void {
+    keyEvent(true, ptr, event, propagation);
+}
+fn observe(ptr: ?*anyopaque, event: keyboard.KeystrokeEvent, propagation: *Propagation) void {
+    keyEvent(false, ptr, event, propagation);
+}
 pub fn connect(w: *Window) void {
     const hooks = &w.keyboard.hooks;
+    hooks.observe = observe;
+    hooks.intercept = intercept;
     hooks.now_ns = now;
     hooks.hide_cursor_until_mouse_moves = hideCursor;
     hooks.has_global_listener = hasGlobal;
