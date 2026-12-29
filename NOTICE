@@ -1,0 +1,6 @@
+zgpui
+A Zig rewrite of GPUI by Zed Industries and the GPUI contributors.
+https://github.com/zed-industries/gpui
+
+The GPUI implementation and tests have been adapted from Rust into Zig.
+The reference revision and differences are documented in this repository.

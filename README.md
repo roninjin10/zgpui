@@ -1,0 +1,35 @@
+# zgpui
+
+A Zig rewrite of [GPUI](https://gpui.rs/), the GPU-accelerated UI framework from Zed Industries.
+
+**Under development.** The target is the whole framework. The current library has no stable release and cannot yet run a GPUI application. Each change includes checks for the behavior it implements. See [the changelog](CHANGELOG.md) for available modules.
+
+## Run the checks
+
+Use [Zig 0.17.1](https://ziglang.org/download/). From a clean checkout, run the following commands.
+
+```sh
+zig build check test --summary all
+zig build test -Doptimize=ReleaseSafe --summary all
+zig build actions
+```
+
+The [actions example](examples/actions.zig) imports the library as a consumer, registers an action with a typed parameter, decodes JSON, and prints `editor::SelectNext replace_newest=true`. It exits with an error if the type or value is wrong. No window or system permissions are needed for this example.
+
+Run `zig version` if a compiler or build API error occurs. Use the pinned version and a clean project cache. Build products in `.zig-cache` and `zig-out` are disposable. No release precedes this version. Pin a Git commit in clients, run both test modes when updating, and restore the previous pin if a change breaks a consumer.
+
+## Parity target
+
+The reference is [zed-industries/gpui at 8033604](https://github.com/zed-industries/gpui/tree/8033604e6b36262fd4548998ff5d0091d824ff37). The source inventory includes all directories in the upstream crates tree, its main public exports across conditional builds, the runnable examples, and visual scenes.
+
+```sh
+python3 tools/reference.py --missing
+# To verify the inventory with a checkout at the exact revision
+python3 tools/reference.py --checkout ../gpui
+```
+
+The inventory checks names only. A complete port requires behavioral comparisons against the reference, including errors and lifecycle, layout and text metrics, keyboard and pointer routing, accessibility, rendered frames and cache invalidation, and performance under load. Each supported backend must run real-window tests on its platform. macOS, Linux, FreeBSD, Windows, the browser, and experimental iOS are in scope. A successful package build alone establishes none of these guarantees.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
