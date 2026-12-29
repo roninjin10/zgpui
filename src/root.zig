@@ -734,6 +734,53 @@ pub const ImageFrame = assets.ImageFrame;
 pub const SvgDocument = assets.SvgDocument;
 pub const RenderImage = assets.RenderImage;
 
+pub const text_system = @import("text_system.zig");
+pub const PlatformTextSystem = text_system.PlatformTextSystem;
+pub const NoopTextSystem = text_system.NoopTextSystem;
+pub const GenericFontFamily = text_system.GenericFontFamily;
+pub const FontData = text_system.FontData;
+pub const RasterizedGlyph = text_system.RasterizedGlyph;
+pub const getGammaCorrectionRatios = text_system.getGammaCorrectionRatios;
+pub const freeFontNames = text_system.freeFontNames;
+pub const MissingGlyphReceiver = text_system.MissingGlyphReceiver;
+pub const MAX_RASTER_BOUNDS = text_system.MAX_RASTER_BOUNDS;
+pub const MAX_IDLE_WRAPPERS = text_system.MAX_IDLE_WRAPPERS;
+pub const MAX_DENSE_FONT_METRICS = text_system.MAX_DENSE_FONT_METRICS;
+pub const fallback_font_stack = text_system.fallback_font_stack;
+pub const TextSystem = text_system.TextSystem;
+pub const LineWrapperHandle = text_system.LineWrapperHandle;
+pub const ShapedLine = text_system.ShapedLine;
+pub const WrappedLine = text_system.WrappedLine;
+pub const ShapedLineCursor = text_system.ShapedLineCursor;
+pub const GlyphRasterData = text_system.GlyphRasterData;
+pub const DecorationRun = text_system.DecorationRun;
+pub const DecorationRange = text_system.DecorationRange;
+pub const paintLayout = text_system.paintLayout;
+pub const paintLayoutBackground = text_system.paintLayoutBackground;
+pub const WindowTextSystem = text_system.WindowTextSystem;
+
+pub const http_client = @import("http_client.zig");
+pub const HttpClient = http_client.HttpClient;
+pub const HttpClientWithProxy = http_client.HttpClientWithProxy;
+pub const HttpClientWithUrl = http_client.HttpClientWithUrl;
+pub const AsyncBody = http_client.AsyncBody;
+pub const BlockedHttpClient = http_client.BlockedHttpClient;
+pub const FakeHttpClient = http_client.FakeHttpClient;
+pub const RedirectPolicy = http_client.RedirectPolicy;
+pub const RequestTimeout = http_client.RequestTimeout;
+
+pub const file_system = @import("file_system.zig");
+pub const FileSystem = file_system.FileSystem;
+pub const LocalFileSystem = file_system.LocalFileSystem;
+pub const ReadLimit = file_system.ReadLimit;
+
+pub const window = @import("window.zig");
+pub const PaintQuad = window.PaintQuad;
+pub const Painter = window.Painter;
+pub const quad = window.quad;
+pub const fill = window.fill;
+pub const outline = window.outline;
+
 test {
     _ = @import("element/integration.zig");
     _ = action;
@@ -780,4 +827,8 @@ test {
     _ = element;
     _ = a11y;
     _ = assets;
+    _ = text_system;
+    _ = http_client;
+    _ = file_system;
+    _ = window;
 }

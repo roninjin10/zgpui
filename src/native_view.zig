@@ -577,30 +577,8 @@ const HitIterator = struct {
     }
 };
 
-fn roundToDevicePixel(logical: geo.Pixels, scale: f32) f32 {
-    const value = logical.value * scale;
-    return std.math.copysign(@ceil(@abs(value) - 0.5), value);
-}
-
-/// Round each edge independently, breaking half-pixel ties toward zero.
-pub fn snapBounds(bounds: Bounds, scale: f32) ScaledBounds {
-    const left = roundToDevicePixel(bounds.left(), scale);
-    const top = roundToDevicePixel(bounds.top(), scale);
-    const right = @max(left, roundToDevicePixel(bounds.right(), scale));
-    const bottom = @max(top, roundToDevicePixel(bounds.bottom(), scale));
-    return .fromCorners(.init(.init(left), .init(top)), .init(.init(right), .init(bottom)));
-}
-
-/// Masks round outward, unless empty, in which case they stay empty.
-pub fn coverBounds(bounds: Bounds, scale: f32) ScaledBounds {
-    const left = @floor(bounds.left().value * scale);
-    const top = @floor(bounds.top().value * scale);
-    const origin: geo.Point(geo.ScaledPixels) = .init(.init(left), .init(top));
-    if (bounds.isEmpty()) return .init(origin, .{});
-    const right = @max(left, @ceil(bounds.right().value * scale));
-    const bottom = @max(top, @ceil(bounds.bottom().value * scale));
-    return .fromCorners(origin, .init(.init(right), .init(bottom)));
-}
+pub const snapBounds = @import("window/paint.zig").snapBounds;
+pub const coverBounds = @import("window/paint.zig").coverBounds;
 
 /// A flat traversal of the window's prepaint records plus the native portion
 /// of its scene. Cache Hitbox and PaintNativeView by value, never a pointer
