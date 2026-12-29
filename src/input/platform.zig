@@ -12,7 +12,11 @@ const Bounds = input.Bounds;
 const Point = input.Point;
 
 fn hideCursorForTextInput(text: []const u8, app: anytype) void {
-    if (text.len != 0 and app.cursor_hide_mode.hidesOnTyping()) {
+    if (comptime @hasField(@TypeOf(app.*), "runtime")) {
+        if (text.len != 0 and app.cursor_hide_mode.hidesOnTyping()) {
+            if (app.runtime) |rt| rt.platform.hideCursorUntilMouseMoves();
+        }
+    } else if (text.len != 0 and app.cursor_hide_mode.hidesOnTyping()) {
         app.platform.hideCursorUntilMouseMoves();
     }
 }
@@ -236,7 +240,10 @@ pub fn PlatformInputHandler(comptime Handler: type, comptime AsyncWindowContext:
             if (self.focus_id) |id| if (!window.isFocused(id)) return false;
             // On lookup failure leave the key for ordinary dispatch.
             const allocator = self.handler.allocator;
-            const matches = app.keymap.bindingsForInput(allocator, key[0..1], window.contextStack()) catch return false;
+            const concrete = comptime @hasField(Window, "keyboard");
+            const contexts = if (concrete) window.keyboard.contextStack(allocator) catch return false else window.contextStack();
+            defer if (concrete) @TypeOf(window.keyboard).freeContextStack(allocator, contexts);
+            const matches = app.keymap.bindingsForInput(allocator, key[0..1], contexts) catch return false;
             defer matches.deinit(allocator);
             return matches.bindings.len == 0;
         }

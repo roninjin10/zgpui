@@ -224,6 +224,7 @@ pub const App = struct {
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
     runtime: ?*application.Runtime = null,
+    cursor_hide_mode: @import("window_keyboard.zig").CursorHideMode = .default,
     window_dependencies: invalidations.Dependencies = .{},
     image_windows: @import("image_cache.zig").Windows = .{},
     actions: ActionRegistry,

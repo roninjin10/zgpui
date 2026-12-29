@@ -103,7 +103,7 @@ pub fn TextInputState(comptime Handler: type) type {
                 var handler = value;
                 const accepts = handler.acceptsTextInput(window, app);
                 backend.setInputHandler(handler);
-                if (accepts) focused = window.focus;
+                if (accepts) focused = if (comptime std.meta.hasFn(Window, "focusedId")) window.focusedId() else window.focus;
             }
             const platform = TextInputWindow(@TypeOf(backend.*)).init(backend);
             const configuration = if (backend.takeInputHandler()) |value| config: {

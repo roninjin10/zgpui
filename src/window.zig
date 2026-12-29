@@ -79,7 +79,8 @@ pub const Window = struct {
     pub const E = elements.Elements(Window);
     pub const AnyElement = E.AnyElement;
     pub const InputHandler = @import("input.zig").InputHandler(Window, App, @import("clipboard.zig").ClipboardItem);
-    pub const Payloads = frames.PointerPayloads(input, InputHandler, AnyElement);
+    pub const PlatformInputHandler = @import("application/text_input.zig").Handler;
+    pub const Payloads = frames.PointerPayloads(input, @import("platform.zig").AnyInputHandler, AnyElement);
     pub const Frame = frames.Frame(Payloads);
     pub const DrawPhase = enum { idle, layout, prepaint, paint, publishing };
     pub const Hitbox = input.Hitbox;
@@ -519,6 +520,26 @@ pub const Window = struct {
     pub fn focus(self: *Window, handle: *const FocusHandle, _: *App) !void {
         if (handle.state != self.app.focus_registry.state) return error.ForeignFocusHandle;
         self.focus_state.focus(handle.*);
+    }
+    pub fn isFocused(self: *const Window, id: FocusId) bool {
+        return id.isFocused(&self.focus_state);
+    }
+    pub fn hasPendingKeystrokes(self: *const Window) bool {
+        return self.keyboard.hasPendingKeystrokes();
+    }
+    /// Transfer the handler during paint. Unfocused registrations release
+    /// their captured state immediately.
+    pub fn handleInput(self: *Window, handle: *const FocusHandle, handler: InputHandler) !void {
+        try @import("application/text_input.zig").register(self, handle, handler);
+    }
+    pub fn notifyTextInputChanged(self: *Window, handle: *const FocusHandle) void {
+        if (self.host) |host| host.editor.notifyTextInputChanged(handle.id);
+    }
+    pub fn notifyTextSelectionChanged(self: *Window, handle: *const FocusHandle) void {
+        if (self.host) |host| host.editor.notifyTextSelectionChanged(handle.id);
+    }
+    pub fn updateImePosition(self: *Window) void {
+        if (self.host) |host| host.editor.updateImePosition();
     }
     pub fn focusedId(self: *const Window) ?FocusId {
         return self.focus_state.current;

@@ -32,6 +32,15 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+    if (target.result.os.tag == .linux) {
+        gpui.link_libc = true;
+        gpui.linkSystemLibrary("dl", .{});
+    }
+    if (target.result.os.tag == .windows) {
+        for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32" }) |lib| {
+            gpui.linkSystemLibrary(lib, .{});
+        }
+    }
     const unit_tests = b.addTest(.{ .root_module = gpui });
     const run_tests = b.addRunArtifact(unit_tests);
     const tests = b.step("test", "Run library and consumer tests");

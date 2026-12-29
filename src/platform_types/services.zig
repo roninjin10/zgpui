@@ -79,6 +79,9 @@ pub const TimerResolutionGuard = ActivityGuard;
 pub fn A11yCallbacks(comptime TreeUpdate: type, comptime ActionRequest: type) type {
     return struct {
         context: *anyopaque,
+        /// The GPUI queue, when provided, lives as long as this capture.
+        /// Direct host integrations may supply only the callback interface.
+        queue: ?*const @import("../a11y.zig").A11yCallbacks = null,
         activation: *const fn (*anyopaque) ?TreeUpdate,
         action: *const fn (*anyopaque, ActionRequest) void,
         deactivation: *const fn (*anyopaque) void,

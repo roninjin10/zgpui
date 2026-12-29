@@ -8,3 +8,5 @@
 
 # Preserve upstream Zafi blobs verbatim for source-tree verification.
 vendor/zafi/src/** whitespace=-blank-at-eol
+# Keep the upstream OFL notices with the corresponding font fixtures.
+src/linux_text/fixtures/**/*.txt whitespace=-blank-at-eol

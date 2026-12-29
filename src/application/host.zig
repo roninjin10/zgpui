@@ -8,6 +8,7 @@ const gp = @import("../application.zig");
 const Window = @import("../window.zig").Window;
 const sprites = @import("../window_sprites.zig");
 const Input = @import("../interactive.zig").PlatformInput;
+const ime = @import("text_input.zig");
 const ax = @import("../a11y.zig");
 
 /// A backend can keep an event slot alive after a window closes. No slot
@@ -90,7 +91,7 @@ const Accessibility = struct {
         };
         errdefer callbacks.deinit();
         self.* = .{ .a = a, .callbacks = callbacks, .waker = try host.native.frameWaker() };
-        host.native.a11yInit(.{ .context = self, .activation = activate, .deactivation = deactivate, .action = request, .destroy = release });
+        host.native.a11yInit(.{ .context = self, .queue = &self.callbacks, .activation = activate, .deactivation = deactivate, .action = request, .destroy = release });
     }
 };
 
@@ -101,6 +102,8 @@ pub const Host = struct {
     window: *Window,
     root: ?Window.Views.AnyView = null,
     native: p.PlatformWindow,
+    input_backend: ime.Backend,
+    editor: ime.Bridge,
     link: *Link,
     waker: ?p.FrameWaker,
     pacer: sprites.FramePacer = .{},
@@ -136,11 +139,14 @@ pub const Host = struct {
             .id = id,
             .options = options.clone(),
             .native = native,
+            .input_backend = .{ .native = native },
+            .editor = .init(w, cx, &self.input_backend),
             .waker = waker,
             .window = w,
             .link = link,
         };
         w.host = self;
+        self.editor.connect(&w.keyboard);
         w.pointer.boundsChanged(w.viewportSize(), native.mousePosition());
         w.pointer.setHovered(native.isHovered());
         self.active(native.isActive());
@@ -323,9 +329,12 @@ pub const Host = struct {
         self.rendering = true;
         defer self.rendering = false;
         const w = self.window;
-        if (self.native.prepareFrame()) w.deviceLost();
+        self.input_backend.beginFrame(w);
+        if (self.native.prepareFrame()) w.refreshing = true;
+        w.sprite_options.subpixel_supported = self.native.isSubpixelRenderingSupported();
         if (force) w.refreshing = true;
         _ = try w.draw(try self.root.?.clone());
+        self.input_backend.publish(&self.editor);
         if (w.tree_update) |update| {
             w.tree_update = null;
             self.native.a11yTreeUpdate(update);

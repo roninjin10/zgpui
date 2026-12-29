@@ -784,6 +784,13 @@ pub const quad = window.quad;
 pub const fill = window.fill;
 pub const outline = window.outline;
 
+const host_os = @import("builtin").os.tag;
+pub const linux_text = if (host_os == .linux) @import("linux_text.zig") else void;
+pub const windows_text = if (host_os == .windows) @import("windows_text.zig") else void;
+pub const d3d11 = if (host_os == .windows) @import("d3d11.zig") else void;
+pub const macos_window = if (host_os == .macos) @import("macos_window.zig") else void;
+pub const macos_platform = if (host_os == .macos) @import("macos_platform.zig") else void;
+pub const MacPlatform = if (host_os == .macos) macos_platform.MacPlatform(platform, macos_window, apple_dispatcher) else void;
 const is_apple = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios;
 pub const apple_dispatcher = if (is_apple) @import("apple_dispatcher.zig") else void;
 pub const apple_image = if (is_apple) @import("apple_image.zig") else void;
@@ -1065,6 +1072,10 @@ pub const claimAsset = image_source.claimAsset;
 pub const releaseAsset = image_source.releaseAsset;
 
 test {
+    _ = linux_text;
+    _ = windows_text;
+    _ = d3d11;
+    if (host_os == .macos) _ = macos_platform.IntegrationTests(platform, macos_window, apple_dispatcher);
     _ = apple_accessibility;
     _ = macos_services;
     _ = apple_dispatcher;

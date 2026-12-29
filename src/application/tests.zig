@@ -153,3 +153,121 @@ test "ApplicationSession failed creation and first draw leave no dangling platfo
     try t.checkAllAllocationFailures(a, exerciseLifecycle, .{&host});
     try t.expectEqual(0, host.state.registered.items.len);
 }
+
+test "ApplicationSession transfers focused text input through frame checkout, composition and blur" {
+    const ime = @import("../input.zig");
+    const canvas = @import("../canvas.zig");
+    const focus = @import("../focus.zig");
+    const Range = ime.UTF16Range;
+    const Editor = struct {
+        const Model = @This();
+        focus_handle: focus.FocusHandle,
+        marked: ?Range = null,
+        text: [8]u8 = @splat(0),
+        len: usize = 0,
+        releases: usize = 0,
+
+        const View = struct {
+            model: *Model,
+            pub fn render(self: *@This(), _: *Window, cx: *app.Context(@This())) !canvas.Canvas(Window, void) {
+                return canvas.canvas(Window, cx.app.allocator, prepare, self.model);
+            }
+            fn prepare(_: ime.Bounds, _: *Window, _: *App) void {}
+        };
+
+        const Field = struct {
+            model: *Model,
+            pub fn selectedTextRange(self: *@This(), _: bool, _: *Window, _: *App) ?ime.UTF16Selection {
+                return .{ .range = .caret(self.model.len) };
+            }
+            pub fn markedTextRange(self: *@This(), _: *Window, _: *App) ?Range {
+                return self.model.marked;
+            }
+            pub fn textForRange(self: *@This(), alloc: std.mem.Allocator, range: Range, _: *?Range, _: *Window, _: *App) std.mem.Allocator.Error!?[]u8 {
+                return try alloc.dupe(u8, self.model.text[range.start..range.end]);
+            }
+            pub fn replaceTextInRange(self: *@This(), _: ?Range, value: []const u8, w: *Window, _: *App) std.mem.Allocator.Error!void {
+                @memcpy(self.model.text[0..value.len], value);
+                self.model.len = value.len;
+                self.model.marked = null;
+                w.notifyTextInputChanged(&self.model.focus_handle);
+            }
+            pub fn replaceAndMarkTextInRange(self: *@This(), r: ?Range, value: []const u8, _: ?Range, w: *Window, cx: *App) std.mem.Allocator.Error!void {
+                try self.replaceTextInRange(r, value, w, cx);
+                self.model.marked = .init(0, value.len);
+            }
+            pub fn unmarkText(self: *@This(), _: *Window, _: *App) void {
+                self.model.marked = null;
+            }
+            pub fn boundsForRange(_: *@This(), _: Range, _: *Window, _: *App) ?ime.Bounds {
+                return .{ .size = .init(px(3), px(12)) };
+            }
+            pub fn characterIndexForPoint(_: *@This(), _: ime.Point, _: *Window, _: *App) ?usize {
+                return 0;
+            }
+            pub fn prefersImeForPrintableKeys(_: *@This(), _: *Window, _: *App) bool {
+                return true;
+            }
+            pub fn deinit(self: *@This()) void {
+                self.model.releases += 1;
+            }
+        };
+        pub fn call(self: *@This(), _: ime.Bounds, _: void, w: *Window, cx: *App) !void {
+            try w.handleInput(&self.focus_handle, try .init(cx.allocator, Field{ .model = self }));
+        }
+        fn blur(_: *View, w: *Window, _: *app.Context(View)) void {
+            w.blur();
+        }
+        const Builder = struct {
+            model: *Model,
+            pub fn call(self: *@This(), w: *Window, cx: *App) !e.Entity(View) {
+                try w.focus(&self.model.focus_handle, cx);
+                return cx.create(View{ .model = self.model });
+            }
+        };
+    };
+
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+    var editor = Editor{ .focus_handle = try cx.focusHandle() };
+    defer editor.focus_handle.deinit();
+    var builder = Editor.Builder{ .model = &editor };
+    const handle = try cx.openWindow(.{}, &builder);
+    var native = host.expectWindow(handle.id);
+    defer native.deinit();
+    try t.expectEqual(ime.TextInputStateChange.focus_gained, native.textInputStateChanges()[0]);
+    const owned = native.takeInputHandler().?;
+    const field = owned.get(Window.PlatformInputHandler).?;
+    try t.expect(field.queryAcceptsFocusedTextInput());
+    try t.expect(field.queryPrefersImeForPrintableKeys());
+    var key = try @import("../keystroke.zig").Keystroke.parse(a, "x");
+    defer key.deinit(a);
+    try t.expect(field.queryPrefersImeForKeystroke(&key));
+    if (comptime @import("builtin").os.tag == .macos) {
+        const Input = @import("../macos_window.zig").InputHandler;
+        var bridged = Input.fromBox(owned.allocator, field);
+        try t.expect(bridged.releaseBox(u8) == null);
+        try t.expect(bridged.releaseBox(Window.PlatformInputHandler) == field);
+    }
+    try field.replaceAndMarkTextInRange(null, "test", .caret(4));
+    try t.expectEqual(Range.init(0, 4), field.markedTextRange().?);
+    try t.expectEqual(Range.caret(4), field.selectedTextRange(false).?.range);
+    field.unmarkText();
+    try t.expect(field.markedTextRange() == null);
+    try t.expectEqualStrings("test", editor.text[0..editor.len]);
+    try t.expectEqual(ime.TextInputStateChange.content_changed, native.textInputStateChanges()[1]);
+    native.setInputHandler(owned);
+    try handle.update(cx, Editor.blur);
+    native.forceFrame();
+    try t.expect(native.takeInputHandler() == null);
+    try t.expectEqual(ime.TextInputStateChange.focus_lost, native.textInputStateChanges()[2]);
+    try t.expectEqual(2, editor.releases);
+    try application.check();
+}

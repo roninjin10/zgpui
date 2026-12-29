@@ -45,6 +45,11 @@ jobs:
               print(dest / base, file=output)
           PY
       - run: zig version
+      - name: Install native text libraries and test fonts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y libfontconfig1 libfreetype6 libharfbuzz0b libfribidi0 fonts-dejavu-core
       - run: zig run tools/style/generate.zig -- check
         if: runner.os == 'Linux'
       - run: zig build check test --summary all

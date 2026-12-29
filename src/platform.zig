@@ -101,6 +101,13 @@ pub const AnyInputHandler = struct {
         const T = @TypeOf(value);
         const ptr = try allocator.create(T);
         ptr.* = value;
+        return fromBox(allocator, ptr);
+    }
+
+    /// Takes ownership of storage allocated by allocator.create. A native
+    /// service can change the vtable while keeping the handler address stable.
+    pub fn fromBox(allocator: Allocator, ptr: anytype) AnyInputHandler {
+        const T = @TypeOf(ptr.*);
         return .{
             .allocator = allocator,
             .context = ptr,
