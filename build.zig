@@ -17,6 +17,20 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.os.tag == .macos) {
+        gpui.link_libc = true;
+        gpui.linkSystemLibrary("objc", .{});
+        for ([_][]const u8{ "AppKit", "Foundation", "Carbon", "CoreFoundation", "CoreGraphics", "ColorSync", "QuartzCore", "CoreVideo", "Metal" }) |framework| {
+            gpui.linkFramework(framework, .{});
+        }
+    }
+    if (target.result.os.tag == .ios) {
+        gpui.link_libc = true;
+        gpui.linkSystemLibrary("objc", .{});
+        for ([_][]const u8{ "Foundation", "CoreFoundation", "QuartzCore" }) |framework| {
+            gpui.linkFramework(framework, .{});
+        }
+    }
     const unit_tests = b.addTest(.{ .root_module = gpui });
     const run_tests = b.addRunArtifact(unit_tests);
     const tests = b.step("test", "Run library and consumer tests");

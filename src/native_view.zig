@@ -499,66 +499,10 @@ pub const NativeViews = struct {
     }
 };
 
-pub const HitboxBehavior = enum {
-    normal,
-    block_mouse,
-    block_mouse_except_scroll,
-};
-
-pub const Hitbox = struct {
-    id: HitboxId,
-    bounds: Bounds,
-    content_mask: ContentMask(geo.Pixels),
-    behavior: HitboxBehavior = .normal,
-    /// Present only for logically visible native occurrences. Keeping the
-    /// association on the record makes replay independent of its new index.
-    native_id: ?NativeViewId = null,
-
-    pub fn contains(self: Hitbox, position: Point) bool {
-        return self.bounds.intersect(self.content_mask.bounds).contains(position);
-    }
-
-    pub fn isHoveredAt(self: Hitbox, frame: *const Frame, position: Point) bool {
-        var hits = frame.hits(position);
-        while (hits.next()) |box| {
-            if (box.id.eql(self.id)) return true;
-            if (box.behavior == .block_mouse_except_scroll) break;
-        }
-        return false;
-    }
-};
-
-/// Front-to-back IDs. Hover stops at the first scroll-through blocker, while
-/// scrolling continues as far as the first fully blocking hitbox, inclusive.
-pub const HitTest = struct {
-    ids: []const HitboxId = &.{},
-    hover_hitbox_count: usize = 0,
-
-    pub fn isHoveredIgnoringLastInput(self: HitTest, id: HitboxId, captured: ?HitboxId) bool {
-        if (captured) |hit| if (hit.eql(id)) return true;
-        for (self.ids[0..self.hover_hitbox_count]) |hit| if (hit.eql(id)) return true;
-        return false;
-    }
-
-    pub fn isHovered(self: HitTest, id: HitboxId, captured: ?HitboxId, last_input_was_keyboard: bool) bool {
-        if (captured) |hit| if (hit.eql(id)) return true;
-        return !last_input_was_keyboard and self.isHoveredIgnoringLastInput(id, null);
-    }
-
-    pub fn shouldHandleScroll(self: HitTest, id: HitboxId) bool {
-        for (self.ids) |hit| if (hit.eql(id)) return true;
-        return false;
-    }
-
-    /// For integration with a scene owned by the window renderer.
-    pub fn nativeView(self: HitTest, scene: []const PaintNativeView) ?NativeViewId {
-        if (self.hover_hitbox_count > self.ids.len) return null;
-        for (scene) |primitive| {
-            if (self.isHoveredIgnoringLastInput(primitive.hitbox_id, null)) return primitive.id;
-        }
-        return null;
-    }
-};
+const pointer = @import("window_pointer.zig");
+pub const HitboxBehavior = pointer.HitboxBehavior;
+pub const Hitbox = pointer.Hitbox;
+pub const HitTest = pointer.HitTest;
 
 const HitIterator = struct {
     remaining: []const Hitbox,
@@ -1476,8 +1420,8 @@ test "native view occlusion, scroll-through, capture, watcher and outside presse
     try testing.expectEqual(native.id(), host.hit(at(50, 0)));
     try testing.expectEqual(null, host.hit(at(100, 0)));
     try testing.expectEqual(null, host.hit(at(0, 100)));
-    try testing.expect(!box.isHoveredAt(rendered, at(90, 90)));
-    try testing.expect(box.isHoveredAt(rendered, at(50, 0)));
+    try testing.expect(!box.isHoveredAt(at(90, 90), rendered));
+    try testing.expect(box.isHoveredAt(at(50, 0), rendered));
     rendered.updatePointer(at(90, 90));
     try testing.expectEqualSlices(HitboxId, &.{ scroll.id, box.id }, rendered.mouse_hit_test.ids);
     try testing.expectEqual(1, rendered.mouse_hit_test.hover_hitbox_count);
@@ -1570,8 +1514,8 @@ test "native view cached prepaint and paint reselect the first occurrence across
         const rendered = &host.views.rendered;
         try testing.expectEqual(1, host.shown);
         try testing.expectEqual(if (show_early) @as(f32, 0) else 200, rendered.native_views.items[0].bounds.left().value);
-        try testing.expectEqual(show_early, root.isHoveredAt(rendered, later));
-        try testing.expectEqual(!show_early, root.isHoveredAt(rendered, earlier));
+        try testing.expectEqual(show_early, root.isHoveredAt(later, rendered));
+        try testing.expectEqual(!show_early, root.isHoveredAt(earlier, rendered));
         try testing.expectEqual(show_early, std.meta.eql(host.hit(earlier), @as(?NativeViewId, native.id())));
         try testing.expectEqual(!show_early, std.meta.eql(host.hit(later), @as(?NativeViewId, native.id())));
         // Reuse the actual post-reconciliation record, including its old flag.

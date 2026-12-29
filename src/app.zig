@@ -11,6 +11,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const e = @import("entity.zig");
 const sub = @import("subscription.zig");
+const focus = @import("focus.zig");
 const Arena = @import("arena.zig").Arena;
 const Action = @import("action.zig").Action;
 const cell_types = @import("app/cell.zig");
@@ -218,6 +219,7 @@ pub const App = struct {
     io: std.Io,
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
+    focus_registry: focus.FocusRegistry,
     actions: ActionRegistry,
     global_actions: GlobalActions = .{},
     keymap: Keymap,
@@ -239,6 +241,8 @@ pub const App = struct {
     }
 
     pub fn initWithOptions(a: Allocator, io: std.Io, options: e.Options) !App {
+        var registry = try focus.FocusRegistry.init(a, io);
+        errdefer registry.deinit();
         var entities = try e.EntityMap.initWithOptions(a, io, options);
         errdefer entities.deinit();
         var actions = try ActionRegistry.init(a);
@@ -257,6 +261,7 @@ pub const App = struct {
             .allocator = a,
             .io = io,
             .entities = entities,
+            .focus_registry = registry,
             .actions = actions,
             .keymap = Keymap.init(a),
             .event_arena = events,
@@ -266,6 +271,11 @@ pub const App = struct {
             .new_observers = news,
             .global_observers = try TypeListeners.init(a),
         };
+    }
+
+    /// Handles share one generational registry across all app windows.
+    pub fn focusHandle(self: *App) !focus.FocusHandle {
+        return self.focus_registry.allocate();
     }
 
     pub fn deinit(self: *App) void {
@@ -292,6 +302,7 @@ pub const App = struct {
         self.global_actions.deinit(a);
         self.actions.deinit();
         self.entities.deinit();
+        self.focus_registry.deinit();
         self.* = undefined;
     }
 
@@ -728,4 +739,18 @@ pub fn Context(comptime T: type) type {
 test {
     _ = cell_types;
     _ = @import("app/tests.zig");
+}
+
+test "application focus handles share identity and survive registry teardown" {
+    var app = try App.init(std.testing.allocator, std.testing.io);
+    var first = app.focusHandle() catch |err| {
+        app.deinit();
+        return err;
+    };
+    defer first.deinit();
+    var duplicate = app.focus_registry.get(first.id).?;
+    defer duplicate.deinit();
+    try std.testing.expect(first.eql(duplicate));
+    app.deinit();
+    try std.testing.expect(first.eql(duplicate));
 }

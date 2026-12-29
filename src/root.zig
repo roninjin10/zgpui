@@ -781,7 +781,50 @@ pub const quad = window.quad;
 pub const fill = window.fill;
 pub const outline = window.outline;
 
+pub const macos_events = if (@import("builtin").os.tag == .macos) @import("macos_events.zig") else void;
+pub const apple_display = if (@import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios) @import("apple_display.zig") else void;
+
+pub const window_pointer = @import("window_pointer.zig");
+pub const PointerRecord = window_pointer.PointerRecord;
+pub const MouseListener = window_pointer.MouseListener;
+pub const CursorStyleRequest = window_pointer.CursorStyleRequest;
+pub const WindowControlHitbox = window_pointer.WindowControlHitbox;
+pub const WindowControlArea = window_pointer.WindowControlArea;
+pub const TooltipId = window_pointer.TooltipId;
+pub const TooltipBounds = window_pointer.TooltipBounds;
+pub const TooltipRequest = window_pointer.TooltipRequest;
+pub const AnyTooltip = window_pointer.AnyTooltip;
+pub const DragState = window_pointer.DragState;
+pub const DragValue = window_pointer.DragValue;
+pub const AnyDrag = window_pointer.AnyDrag;
+pub const DragPreview = window_pointer.DragPreview;
+pub const ExternalDragPayloadSource = window_pointer.ExternalDragPayloadSource;
+pub const DropListener = window_pointer.DropListener;
+pub const ClickState = window_pointer.ClickState;
+pub const BackGestureListener = window_pointer.BackGestureListener;
+pub const Pointer = window_pointer.Pointer;
+pub const LongPressTicket = window_pointer.LongPressTicket;
+pub const WindowPointer = window_pointer.WindowPointer;
+
+pub const platform_scheduler = @import("platform_scheduler.zig");
+pub const PlatformScheduler = platform_scheduler.PlatformScheduler;
+pub const PlatformDispatcher = platform_scheduler.PlatformDispatcher;
+
+pub const threaded_dispatcher = @import("threaded_dispatcher.zig");
+pub const ThreadedDispatcher = threaded_dispatcher.ThreadedDispatcher;
+
+pub const executor = @import("executor.zig");
+pub const SendForegroundExecutor = executor.SendForegroundExecutor;
+pub const ForegroundExecutor = executor.ForegroundExecutor;
+pub const BackgroundExecutor = executor.BackgroundExecutor;
+pub const TaskErrorLogger = executor.TaskErrorLogger;
+pub const TaskExt = executor.TaskExt;
+pub const detachAndLogErr = executor.detachAndLogErr;
+pub const detachAndLogErrWithBacktrace = executor.detachAndLogErrWithBacktrace;
+
 test {
+    _ = macos_events;
+    _ = apple_display;
     _ = @import("element/integration.zig");
     _ = action;
     _ = geometry;
@@ -831,4 +874,8 @@ test {
     _ = http_client;
     _ = file_system;
     _ = window;
+    _ = window_pointer;
+    _ = platform_scheduler;
+    _ = threaded_dispatcher;
+    _ = executor;
 }
