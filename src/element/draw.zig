@@ -80,6 +80,8 @@ pub fn Drawable(comptime Family: type, comptime E: type) type {
         }
 
         fn localId(self: *const Self) ?ElementId {
+            // Interactive builders reserve id(value) for assigning an ID.
+            if (comptime std.meta.hasFn(E, "elementId")) return self.element.elementId();
             return if (comptime std.meta.hasFn(E, "id")) self.element.id() else null;
         }
 
@@ -201,8 +203,11 @@ pub fn Drawable(comptime Family: type, comptime E: type) type {
             }
             self.prepared = try self.prepare(window, cx);
             if (scope) |*builder| {
-                if (comptime std.meta.hasFn(E, "a11ySyntheticChildren"))
+                if (comptime std.meta.hasFn(E, "writeA11ySyntheticChildren")) {
+                    try unwrap(self.element.writeA11ySyntheticChildren(&self.prepared.?, builder));
+                } else if (comptime std.meta.hasFn(E, "a11ySyntheticChildren")) {
                     try unwrap(self.element.a11ySyntheticChildren(&self.prepared.?, builder));
+                }
             }
             try a11y.endElement(scope);
         }

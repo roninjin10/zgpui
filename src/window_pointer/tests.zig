@@ -1225,3 +1225,46 @@ test "inspector picking bypasses ordinary listeners while external drop restores
     try expect(!w.hasActiveDrag());
     try h.trace("zZzZzZ");
 }
+
+test "retained drag layer can paint after gesture end and survives a reentrant frame reset" {
+    const Owner = struct {
+        refs: usize = 0,
+        observed: usize = 0,
+        view_drops: usize = 0,
+        fn cast(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn retain(raw: *anyopaque) void {
+            cast(raw).refs += 1;
+        }
+        fn release(raw: *anyopaque) void {
+            cast(raw).refs -= 1;
+        }
+        fn releaseView(raw: *anyopaque) void {
+            cast(raw).view_drops += 1;
+        }
+        fn prepaint(raw: *anyopaque, _: Point, _: *Window) ?p.DragLayer {
+            retain(raw);
+            return .{ .context = raw, .retain = retain, .release = release, .paint = paint };
+        }
+        fn paint(raw: *anyopaque, w: *Window) void {
+            w.beginFrame();
+            cast(raw).observed = cast(raw).refs;
+        }
+    };
+    var owner = Owner{};
+    var host = Host{};
+    var w = host.window(a);
+    defer w.deinit();
+    var drag = try p.AnyDrag.init(a, @as(u32, 13));
+    drag.view = .{ .context = &owner, .prepaint = Owner.prepaint, .release = Owner.releaseView };
+    w.startLocalDrag(drag);
+    w.prepaintOverlay();
+    try eq(1, owner.refs);
+    try expect(w.stopActiveDrag());
+    try eq(1, owner.view_drops);
+    w.paintOverlay();
+    try eq(1, owner.observed);
+    try eq(0, owner.refs);
+    try eq(null, w.drag_preview);
+}

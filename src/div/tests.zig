@@ -1,0 +1,951 @@
+//! Test the Div protocol across real Zafi layouts, dispatch records,
+//! pointer input, focus handles, shared state and short-lived draw arenas.
+const std = @import("std");
+const t = std.testing;
+const d = @import("../div.zig");
+const e = @import("../element.zig");
+const layout = @import("../layout.zig");
+const g = @import("../geometry.zig");
+const styles = @import("../style.zig");
+const input = @import("../interactive.zig");
+const p = @import("../window_pointer.zig");
+const keys = @import("../window_keyboard.zig");
+const dispatch = @import("../key_dispatch.zig");
+const focus_types = @import("../focus.zig");
+const entity = @import("../entity.zig");
+const App = @import("../app.zig").App;
+const a = @import("../a11y.zig");
+const css = @import("../styled.zig").styled;
+const Point = g.Point(g.Pixels);
+const Size = g.Size(g.Pixels);
+const Bounds = g.Bounds(g.Pixels);
+const Mask = styles.ContentMask(g.Pixels);
+const px = g.px;
+const allocator = t.allocator;
+const E = e.Elements(Window);
+const Div = d.Div(Window);
+const viewport = Size.init(px(300), px(300));
+
+fn div() !Div {
+    return .initAt(allocator, @src());
+}
+
+const Window = struct {
+    pub const LayoutId = layout.LayoutId;
+    pub const AvailableSpace = layout.AvailableSpace;
+    pub const A11y = a;
+    pub const ImageCache = usize;
+    pointer: p.WindowPointer,
+    keyboard: keys.WindowKeyboard,
+    focus_state: focus_types.WindowFocus,
+    tree: dispatch.DispatchTree,
+    interactions: d.InteractionContext(Window) = .init(allocator),
+    element_id_stack: e.ElementIdStack = .init(allocator),
+    element_states: e.ElementStates = .init(allocator),
+    a11y: a.A11y,
+    engine: layout.LayoutEngine(void) = .init(allocator),
+    arena: e.ElementArena,
+    cx: *App,
+    time: u64 = 1,
+    layout_stack: [32]LayoutId = undefined,
+    depth: usize = 0,
+    offsets: [32]Point = @splat(.{}),
+    offset_depth: usize = 0,
+    masks: [32]Mask = undefined,
+    mask_depth: usize = 0,
+    text_depth: usize = 0,
+    opacity_depth: usize = 0,
+    cache_depth: usize = 0,
+    caches: usize = 0,
+    paint_count: usize = 0,
+    paints: [32]styles.Style = undefined,
+    callbacks: usize = 0,
+    hover: bool = false,
+    clicks: usize = 0,
+    aux: usize = 0,
+    drops: usize = 0,
+    row_bounds: [3]Bounds = undefined,
+    trace: [64]u8 = undefined,
+    len: usize = 0,
+
+    // A deterministic glyph adapter for the optional debug label.
+    const DebugLine = struct {
+        pub fn deinit(_: *@This()) void {}
+        pub fn width(_: *const @This()) g.Pixels {
+            return px(24);
+        }
+        pub fn paintBackground(_: *const @This(), _: Point, _: g.Pixels, _: @import("../font.zig").TextAlign, _: ?g.Pixels, _: *Window) !void {}
+        pub fn paint(_: *const @This(), _: Point, _: g.Pixels, _: @import("../font.zig").TextAlign, _: ?g.Pixels, w: *Window) !void {
+            w.push('T');
+        }
+    };
+    pub fn textStyle(_: *Window) styles.TextStyle {
+        return .{};
+    }
+    pub fn textSystem(self: *Window) *Window {
+        return self;
+    }
+    pub fn glyphPaintState(_: *Window) void {}
+    pub fn shapeLine(_: *Window, label: []const u8, _: g.Pixels, _: []const @import("../font.zig").TextRun, _: ?g.Pixels) !DebugLine {
+        if (label.len == 0) return error.EmptyLabel;
+        return .{};
+    }
+    pub fn paintQuad(self: *Window, _: @import("../window/paint.zig").PaintQuad) !void {
+        self.push('Q');
+    }
+    pub fn onNextFrame(self: *Window, callback: anytype) !void {
+        var task = callback;
+        defer task.deinit();
+        task.call(self, self.cx);
+    }
+
+    fn now(raw: ?*anyopaque) u64 {
+        const self: *Window = @ptrCast(@alignCast(raw.?));
+        return self.time;
+    }
+    fn init(self: *Window, cx: *App) !void {
+        self.* = .{ .cx = cx, .pointer = .init(allocator, viewport, .{ .context = self, .now_ns = now, .initial_position = .init(px(1), px(1)) }), .keyboard = undefined, .tree = .init(allocator, &cx.keymap, &cx.actions), .focus_state = try .init(allocator, &cx.focus_registry, .{}), .a11y = try .init(allocator, t.io, .{}), .arena = try .init(allocator, 65536) };
+        self.keyboard = try .init(allocator, &self.tree, &self.focus_state, .{ .context = self, .os = .mac, .now_ns = now });
+        self.pointer.keyboard = &self.keyboard;
+    }
+    fn deinit(self: *Window) void {
+        self.pointer.deinit();
+        self.keyboard.deinit();
+        self.focus_state.deinit();
+        self.tree.deinit();
+        self.interactions.deinit();
+        self.element_states.deinit();
+        self.element_id_stack.deinit();
+        self.a11y.deinit();
+        self.engine.deinit();
+        self.arena.deinit();
+    }
+
+    fn begin(self: *Window) !e.ElementArenaScope {
+        self.paint_count = 0;
+        self.tree.deinit();
+        self.tree = .init(allocator, &self.cx.keymap, &self.cx.actions);
+        self.pointer.beginFrame();
+        self.engine.clear();
+        try self.element_states.beginFrame();
+        return .enter(&self.arena);
+    }
+    fn render(self: *Window, value: anytype) !void {
+        var root = try E.intoAnyElement(value);
+        defer root.deinit();
+        defer self.element_states.endFrame() catch unreachable;
+        _ = try root.layoutAsRoot(AvailableSpace.fromSize(viewport), self, self.cx);
+        var focused = try root.prepaint(self, self.cx);
+        defer if (focused) |*handle| handle.deinit();
+        self.pointer.prepaintOverlay();
+        try self.pointer.finishPrepaint();
+        try root.paint(self, self.cx);
+        self.pointer.paintOverlay();
+        try self.tree.publish(@fromBackingInt(0));
+        try self.pointer.finishFrame();
+        try self.interactions.checkCallbacks();
+        try t.expectEqual(0, self.mask_depth + self.offset_depth + self.text_depth + self.opacity_depth + self.cache_depth + self.depth);
+    }
+    fn push(self: *Window, char: u8) void {
+        self.trace[self.len] = char;
+        self.len += 1;
+    }
+    fn send(self: *Window, event: input.PlatformInput) !void {
+        _ = try self.pointer.dispatchEvent(&event);
+        try self.interactions.checkCallbacks();
+    }
+
+    pub fn requestLayout(self: *Window, s: styles.Style, children: []const LayoutId, _: *App) !LayoutId {
+        return self.engine.requestLayout(self.element_id_stack.hash().value, .fromStyle(&s), px(16), 1, children);
+    }
+    pub fn computeLayout(self: *Window, id: LayoutId, space: layout.Constraints, _: *App) !void {
+        try self.engine.computeLayout(id, space, 1, {});
+    }
+    pub fn layoutBounds(self: *Window, id: LayoutId) !Bounds {
+        return (try self.engine.layoutBounds(id, 1)).add(self.elementOffset());
+    }
+    pub fn elementPadding(self: *Window) !g.Edges(g.Pixels) {
+        return self.engine.snappedPadding(self.layout_stack[self.depth - 1], 1);
+    }
+    pub fn pushDispatchNode(self: *Window, id: LayoutId) !dispatch.DispatchNodeId {
+        const node = try self.tree.pushNode();
+        self.layout_stack[self.depth] = id;
+        self.depth += 1;
+        return node;
+    }
+    pub fn popDispatchNode(self: *Window) void {
+        self.depth -= 1;
+        self.tree.popNode();
+    }
+    pub fn setActiveDispatchNode(self: *Window, id: dispatch.DispatchNodeId) !void {
+        try self.tree.setActiveNode(id);
+    }
+    pub fn pushTextStyle(self: *Window, _: ?*const styles.TextStyleRefinement) void {
+        self.text_depth += 1;
+    }
+    pub fn popTextStyle(self: *Window) void {
+        self.text_depth -= 1;
+    }
+    pub fn pushContentMask(self: *Window, mask: ?Mask) void {
+        self.masks[self.mask_depth] = self.pointer.content_mask;
+        self.mask_depth += 1;
+        if (mask) |clip| self.pointer.content_mask = self.pointer.content_mask.intersect(clip);
+    }
+    pub fn popContentMask(self: *Window) void {
+        self.mask_depth -= 1;
+        self.pointer.content_mask = self.masks[self.mask_depth];
+    }
+    pub fn pushAbsoluteElementOffset(self: *Window, offset: Point) void {
+        self.offsets[self.offset_depth + 1] = offset;
+        self.offset_depth += 1;
+    }
+    pub const popAbsoluteElementOffset = popElementOffset;
+    pub fn pushElementOffset(self: *Window, offset: Point) void {
+        self.offsets[self.offset_depth + 1] = self.elementOffset().add(offset);
+        self.offset_depth += 1;
+    }
+    pub fn popElementOffset(self: *Window) void {
+        self.offset_depth -= 1;
+    }
+    pub fn elementOffset(self: *Window) Point {
+        return self.offsets[self.offset_depth];
+    }
+    pub fn pixelSnapPoint(_: *Window, point: Point) Point {
+        return point.map(g.Pixels.round);
+    }
+    pub fn pushElementOpacity(self: *Window, _: ?f32) void {
+        self.opacity_depth += 1;
+    }
+    pub fn popElementOpacity(self: *Window) void {
+        self.opacity_depth -= 1;
+    }
+    pub fn remSize(_: *Window) g.Pixels {
+        return px(16);
+    }
+    pub fn lineHeight(_: *Window) g.Pixels {
+        return px(20);
+    }
+    pub fn scaleFactor(_: *Window) f32 {
+        return 1;
+    }
+    pub fn currentView(_: *Window) entity.EntityId {
+        return .fromU64(1);
+    }
+    pub fn focusHandle(_: *Window, cx: *App) !focus_types.FocusHandle {
+        return cx.focusHandle();
+    }
+    pub fn setFocusHandle(self: *Window, handle: *const focus_types.FocusHandle, _: *App) !void {
+        try self.tree.setFocusId(handle.id);
+    }
+    pub fn focus(self: *Window, handle: *const focus_types.FocusHandle, _: *App) void {
+        self.focus_state.focus(handle.*);
+    }
+    pub fn focusedId(self: *Window) ?focus_types.FocusId {
+        return self.focus_state.current;
+    }
+    pub fn pushElementTabGroup(_: *Window, _: ?isize, _: ?*const focus_types.FocusHandle) void {}
+    pub fn popElementTabGroup(_: *Window) void {}
+    pub fn paintStyle(self: *Window, _: Bounds, resolved: *const styles.Style, _: *App) void {
+        self.paints[self.paint_count] = resolved.*;
+        self.paint_count += 1;
+    }
+    pub fn finishStyle(_: *Window, _: Bounds, _: *const styles.Style, _: *App) void {}
+    pub fn pushImageCache(self: *Window, cache: ImageCache) void {
+        self.cache_depth += 1;
+        self.caches += cache;
+    }
+    pub fn popImageCache(self: *Window) void {
+        self.cache_depth -= 1;
+    }
+};
+
+fn report(bounds: []const Bounds, w: *Window, _: *App) void {
+    @memcpy(&w.row_bounds, bounds);
+    w.callbacks += 1;
+}
+
+test "div children prepainted in tracked and untracked scroll containers" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var handle = try d.ScrollHandle.init(allocator);
+    defer handle.deinit();
+    for ([_]bool{ false, true }) |tracked| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        var container = (try div()).onChildrenPrepainted(report).id("container").w(px(100)).h(px(30)).overflowYScroll();
+        if (tracked) container = container.trackScroll(handle);
+        for (0..3) |_| container = container.child((try div()).w(px(10)).h(px(20)));
+        try w.render(container);
+        for (w.row_bounds, 0..) |rect, index| {
+            try t.expectEqual(Point.init(px(0), px(@floatFromInt(index * 20))), rect.origin);
+            try t.expectEqual(Size.init(px(10), px(20)), rect.size);
+        }
+        if (tracked) {
+            try t.expectEqual(w.row_bounds[2], handle.boundsForItem(2).?);
+            try t.expectEqual(px(30), handle.maxOffset().y);
+        }
+    }
+    try t.expectEqual(2, w.callbacks);
+}
+
+const Mark = struct {
+    c: u8,
+    pub fn call(self: *@This(), _: []const Bounds, w: *Window, _: *App) void {
+        w.push(self.c);
+    }
+};
+fn order(_: *Window, _: *App) []const usize {
+    return &.{ 2, 0, 1 };
+}
+fn badOrder(_: *Window, _: *App) []const usize {
+    return &.{ 2, 1, 1 };
+}
+fn provide(_: *Window, _: *App) usize {
+    return 1;
+}
+
+test "div dynamic order affects prepaint only, reports layout order and restores context on failure" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    inline for ([_]bool{ false, true }) |invalid| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        var container = (try div()).imageCache(provide).onChildrenPrepainted(report).withDynamicPrepaintOrder(if (invalid) badOrder else order);
+        for ("abc", 1..) |c, n| container = container.child((try div()).h(px(@floatFromInt(n))).opacity(@as(f32, @floatFromInt(n)) / 4).onChildrenPrepainted(Mark{ .c = c }));
+        if (invalid) {
+            try t.expectError(error.InvalidPrepaintOrder, w.render(container));
+            try t.expectEqual(0, w.mask_depth + w.offset_depth + w.text_depth + w.opacity_depth + w.cache_depth + w.depth);
+        } else {
+            try w.render(container);
+            try t.expectEqualStrings("cab", w.trace[0..w.len]);
+            try t.expectEqual(3, w.caches);
+            for (w.row_bounds, 1..) |rect, n| {
+                try t.expectEqual(px(@floatFromInt(n)), rect.size.height);
+                try t.expectEqual(@as(f32, @floatFromInt(n)) / 4, w.paints[n].opacity.?);
+            }
+        }
+    }
+}
+
+const inside = Point.init(px(10), px(10));
+const outside = Point.init(px(200), px(200));
+fn clicked(event: *const input.ClickEvent, w: *Window, _: *App) void {
+    w.clicks += 1;
+    w.push(if (event.isKeyboard()) 'K' else 'L');
+}
+fn auxiliary(_: *const input.ClickEvent, w: *Window, _: *App) void {
+    w.aux += 1;
+}
+fn hoverChanged(over: bool, w: *Window, _: *App) void {
+    w.hover = over;
+}
+fn capture(_: *const input.MouseDownEvent, w: *Window, _: *App) void {
+    w.push('C');
+}
+fn bubble(_: *const input.MouseDownEvent, w: *Window, _: *App) void {
+    w.push('B');
+}
+fn away(_: *const input.MouseDownEvent, w: *Window, _: *App) void {
+    w.push('O');
+}
+fn whenOver(style: styles.StyleRefinement) styles.StyleRefinement {
+    return css(style).opacity(0.75).finish();
+}
+fn button() !Div {
+    return (try div()).w(px(40)).h(px(40)).id("button").hover(whenOver).active(styles.StyleRefinement{ .opacity = 0.5 })
+        .captureAnyMouseDown(capture).onMouseDown(.left, bubble).onMouseDownOut(away).onClick(clicked).onAuxClick(auxiliary).onHover(hoverChanged);
+}
+test "div active click state survives redraw, mouse filters exclude prompts and handlers outlive their arena" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render(try button());
+    }
+    try cx.flush();
+    try w.pointer.dispatchMouseMove(inside);
+    try t.expect(w.hover);
+    try w.send(.{ .mouse_down = .{ .position = inside } });
+    try t.expectEqualStrings("CB", w.trace[0..w.len]);
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render(try button());
+        try t.expectEqual(0.5, w.paints[0].opacity.?);
+    }
+    try w.send(.{ .mouse_up = .{ .position = inside } });
+    try t.expectEqualStrings("CBL", w.trace[0..w.len]);
+    try w.send(.{ .mouse_down = .{ .button = .right, .position = inside } });
+    try w.send(.{ .mouse_up = .{ .button = .right, .position = inside } });
+    try t.expectEqual(1, w.aux);
+    try t.expectEqual(1, w.clicks);
+    try w.pointer.dispatchMouseMove(outside);
+    try t.expect(!w.hover);
+    w.len = 0;
+    w.pointer.prompt_active = true;
+    try w.send(.{ .mouse_down = .{ .position = outside } });
+    try t.expectEqual(0, w.len);
+    w.pointer.prompt_active = false;
+    try w.send(.{ .mouse_down = .{ .position = outside } });
+    try t.expectEqualStrings("O", w.trace[0..w.len]);
+}
+
+test "div grouped styles and explicit hover dominate base style" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    for ([_]f32{ 0.75, 0.5 }) |expected| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).w(px(80)).h(px(80)).group("buttons").child((try div()).w(px(20)).h(px(20)).opacity(0.9).id("child").groupHover("buttons", whenOver).groupActive("buttons", styles.StyleRefinement{ .opacity = 0.5 })));
+        try t.expectEqual(expected, w.paints[1].opacity.?);
+        try w.send(.{ .mouse_down = .{ .position = inside } });
+    }
+}
+
+const Action = @import("../action.zig").Action;
+const Activate = struct {
+    pub const action_name = "test::Activate";
+};
+const Other = struct {
+    pub const action_name = "test::Other";
+};
+fn keyCapture(_: *const input.KeyDownEvent, w: *Window, _: *App) void {
+    w.push('C');
+}
+fn keyBubble(_: *const input.KeyDownEvent, w: *Window, _: *App) void {
+    w.push('B');
+}
+fn keyUp(_: *const input.KeyUpEvent, w: *Window, _: *App) void {
+    w.push('U');
+}
+fn mods(_: *const input.ModifiersChangedEvent, w: *Window, _: *App) void {
+    w.push('M');
+}
+fn actionCapture(_: *const Activate, w: *Window, _: *App) void {
+    w.push('A');
+}
+fn actionBubble(_: *const Activate, w: *Window, _: *App) void {
+    w.push('Z');
+}
+fn actionBoxed(value: *const Action, w: *Window, _: *App) !void {
+    try t.expect(value.cast(Other) != null);
+    w.push('X');
+}
+
+test "div key phases, typed and boxed actions and keyboard activation respect focus generation" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var handle = try cx.focusHandle();
+    defer handle.deinit();
+    w.focus_state.focus(handle);
+    const command = try Action.init(allocator, Activate{});
+    defer command.deinit(allocator);
+    const other = try Action.init(allocator, Other{});
+    defer other.deinit(allocator);
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).id("row").size(px(50)).trackFocus(&handle).tabGroup().tabIndex(3).tabStop(true)
+            .inFocus(whenOver).focus(styles.StyleRefinement{ .opacity = 0.5 }).focusVisible(styles.StyleRefinement{ .opacity = 0.25 })
+            .keyContext("Foo bar=baz").onClick(clicked).captureKeyDown(keyCapture).onKeyDown(keyBubble).onKeyUp(keyUp).onModifiersChanged(mods)
+            .captureAction(Activate, actionCapture).onAction(Activate, actionBubble).onBoxedAction(other, actionBoxed));
+    }
+    try t.expectEqual(0.5, w.paints[0].opacity.?);
+    const node: dispatch.DispatchNodeId = @fromBackingInt(0);
+    const down = input.KeyEvent{ .key_down = &.{ .keystroke = .{ .key = "enter" } } };
+    const up = input.KeyEvent{ .key_up = &.{ .keystroke = .{ .key = "enter" } } };
+    _ = try w.tree.dispatchKeyEvent(node, down);
+    _ = try w.tree.dispatchKeyEvent(node, up);
+    _ = try w.tree.dispatchKeyEvent(node, .{ .modifiers_changed = &.{} });
+    try t.expectEqualStrings("CBKUM", w.trace[0..w.len]);
+    _ = try w.tree.dispatchKeyEvent(node, down);
+    w.focus_state.blur();
+    w.focus_state.focus(handle);
+    _ = try w.tree.dispatchKeyEvent(node, up);
+    try t.expectEqual(1, w.clicks);
+    w.len = 0;
+    _ = try w.tree.dispatchAction(node, command);
+    _ = try w.tree.dispatchAction(node, other);
+    try w.interactions.checkCallbacks();
+    try t.expectEqualStrings("AZX", w.trace[0..w.len]);
+}
+
+fn synthetic(builder: *a.A11ySubtreeBuilder) !void {
+    try t.expect(try builder.pushChild(builder.syntheticNodeId("label"), .text("details")));
+}
+fn actionA11y(_: ?*const a.ActionData, w: *Window, _: *App) void {
+    w.callbacks += 1;
+}
+
+test "div accessibility metadata, synthetic children and action listeners survive a frame" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var callbacks = w.a11y.callbacks(null).?;
+    defer callbacks.deinit();
+    var initial = try callbacks.activation();
+    initial.deinit();
+    try w.a11y.startFrame(viewport, 1);
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).id("row").w(px(100)).h(px(30)).role(.button).accessibilityId("control")
+            .ariaLabel("new").ariaDescription("details").ariaKeyshortcuts("F1").ariaSelected(true).ariaDisabled(false)
+            .ariaExpanded(true).ariaToggled(.mixed).ariaNumericValue(5).ariaNumericValueStep(1).ariaMinNumericValue(0)
+            .ariaMaxNumericValue(10).ariaValue("five").ariaPlaceholder("value").ariaOrientation(.horizontal)
+            .ariaLevel(1).ariaPositionInSet(2).ariaSizeOfSet(3).ariaRowIndex(1).ariaColumnIndex(2).ariaRowCount(4).ariaColumnCount(5)
+            .a11ySyntheticChildren(synthetic).onA11yAction(.focus, actionA11y));
+    }
+    var frame = (try w.a11y.finishFrame(.{})).?;
+    defer frame.deinit();
+    const id = e.ElementId.from("row").hash();
+    const node = frame.get(id).?;
+    try t.expectEqual(.button, node.role);
+    try t.expectEqual(1, node.position_in_set.?);
+    try t.expectEqual(5, node.numeric_value.?);
+    try t.expectEqualStrings("new", node.label.?);
+    try t.expectEqualStrings("details", frame.get(node.children[0]).?.value.?);
+    try t.expect(w.a11y.handleA11yAction(.{ .action = .focus, .target_node = id }, .{ .window = &w, .app = &cx }));
+    try t.expectEqual(1, w.callbacks);
+}
+
+fn visible(_: ?*anyopaque, _: Bounds, _: *p.WindowPointer) bool {
+    return true;
+}
+fn releaseTip(raw: ?*anyopaque) void {
+    const w: *Window = @ptrCast(@alignCast(raw.?));
+    w.push('R');
+}
+fn buildTip(w: *Window, _: *App) p.AnyTooltip {
+    w.callbacks += 1;
+    return .{ .context = w, .mouse_position = .{}, .size = .init(px(20), px(10)), .check_visible_and_update = visible, .release = releaseTip };
+}
+fn renderTip(w: *Window, hoverable: bool) !void {
+    var scope = try w.begin();
+    defer scope.deinit();
+    const source = (try div()).id("help").w(px(40)).h(px(40)).tooltipShowDelay(100);
+    try w.render(if (hoverable) source.hoverableTooltip(buildTip) else source.tooltip(buildTip));
+}
+
+test "div tooltip deadlines, cancellation and frame overlay lifetime" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    try renderTip(&w, false);
+    try w.pointer.dispatchMouseMove(inside);
+    try t.expectEqual(101, w.interactions.nextTooltipDeadline().?.nanoseconds);
+    try w.send(.{ .scroll = .{ .position = inside } });
+    try t.expectEqual(null, w.interactions.nextTooltipDeadline());
+    try w.pointer.dispatchMouseMove(.init(px(12), px(13)));
+    w.time = 100;
+    try w.interactions.pollTooltips(&w, &cx, .{ .nanoseconds = w.time });
+    try t.expectEqual(0, w.callbacks);
+    w.time += 1;
+    try w.interactions.pollTooltips(&w, &cx, .{ .nanoseconds = w.time });
+    try t.expectEqual(1, w.callbacks);
+    try renderTip(&w, false);
+    try t.expect(w.pointer.tooltip_bounds != null);
+    try w.send(.{ .mouse_down = .{ .position = inside } });
+    try renderTip(&w, false);
+    try t.expectEqual(null, w.pointer.tooltip_bounds);
+    try t.expectEqualStrings("R", w.trace[0..w.len]);
+}
+
+fn makeDrag(value: *const u32, _: Point, w: *Window, _: *App) !d.DragVisual {
+    try t.expectEqual(42, value.*);
+    w.push('D');
+    return .{};
+}
+fn moved(event: *const d.DragMoveEvent(u32), w: *Window, cx: *App) !void {
+    try t.expectEqual(42, event.drag(cx).*);
+    try t.expect(event.draggedItem().is(u32));
+    w.push('M');
+}
+fn dropped(value: *const u32, w: *Window, _: *App) void {
+    w.drops += value.*;
+}
+fn accepted(value: p.DragValue, w: *Window, _: *App) bool {
+    return value.is(u32) and !w.pointer.hasActiveDrag();
+}
+fn dragStyle(base: styles.StyleRefinement, value: *const u32, _: *Window, _: *App) !styles.StyleRefinement {
+    try t.expectEqual(42, value.*);
+    return css(base).opacity(0.375).finish();
+}
+fn resolvePayload(value: *const u32, w: *Window, _: *App) !?input.ExternalDragPayload {
+    try t.expectEqual(42, value.*);
+    w.push('E');
+    return null;
+}
+fn decline(_: ?*anyopaque, _: *const input.ExternalDragPayload) bool {
+    return false;
+}
+fn target() !Div {
+    return (try div()).size(px(70)).id("target").groupDragOver(u32, "parent", whenOver)
+        .onDragMove(u32, moved).canDrop(accepted).dragOver(u32, dragStyle).onDrop(u32, dropped);
+}
+
+test "div drag retains external builder, reports movement, refines style and consumes drop" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).size(px(60)).id("source").onDrag(@as(u32, 42), makeDrag).externalDragPayload(u32, resolvePayload));
+    }
+    try w.send(.{ .mouse_down = .{ .position = inside } });
+    try w.send(.{ .mouse_move = .{ .position = .init(px(30), px(20)), .pressed_button = .left } });
+    try t.expect(w.pointer.hasActiveDrag());
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).size(px(70)).group("parent").child(try target()));
+        try t.expectEqual(0.375, w.paints[1].opacity.?);
+    }
+    w.pointer.hooks.start_external_drag = decline;
+    try w.pointer.dragState().promoteActiveDrag(&w.pointer);
+    try w.pointer.dragState().promoteActiveDrag(&w.pointer);
+    try w.send(.{ .mouse_move = .{ .position = inside, .pressed_button = .left } });
+    try w.send(.{ .mouse_up = .{ .position = inside } });
+    try t.expectEqualStrings("DEM", w.trace[0..w.len]);
+    try t.expectEqual(42, w.drops);
+    try t.expect(!w.pointer.hasActiveDrag());
+}
+
+test "div rejects ambiguous or missing drag configurations before layout" {
+    var no_drag = (try div()).externalDragPayload(u32, resolvePayload);
+    defer no_drag.deinit();
+    try t.expectError(error.MissingDrag, no_drag.check());
+    var wrong_type = (try div()).onDrag(@as(u32, 42), makeDrag).externalDragPayload(i32, struct {
+        fn resolve(_: *const i32, _: *Window, _: *App) ?input.ExternalDragPayload {
+            return null;
+        }
+    }.resolve);
+    defer wrong_type.deinit();
+    try t.expectError(error.DragTypeMismatch, wrong_type.check());
+    var duplicate = (try div()).onDrag(@as(u32, 42), makeDrag).onDrag(@as(u32, 42), makeDrag);
+    defer duplicate.deinit();
+    try t.expectError(error.DuplicateDrag, duplicate.check());
+}
+
+fn countScroll(_: *const input.ScrollEvent, w: *Window, _: *App) void {
+    w.callbacks += 1;
+}
+test "div wheel updates clamp immediately, parent receives boundary events, anchor compensates scroll" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var handle = try d.ScrollHandle.init(allocator);
+    defer handle.deinit();
+    var anchor = try d.ScrollAnchor.forHandle(handle);
+    defer anchor.deinit();
+    for (0..2) |_| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).size(px(60)).onScroll(countScroll).child((try div()).id("tracked").size(px(40)).overflowYScroll().trackScroll(handle)
+            .child((try div()).size(px(40))).child((try div()).size(px(40)).anchorScroll(anchor))));
+        try w.send(.{ .scroll = .{ .position = inside, .delta = .{ .lines = .init(0, -10) } } });
+        try t.expectEqual(px(-40), handle.offset().y);
+    }
+    try t.expectEqual(1, w.callbacks);
+    handle.setOffset(.{});
+    try anchor.scrollTo(&w, &cx);
+    try t.expectEqual(px(-40), handle.offset().y);
+}
+
+const OwnedClick = struct {
+    releases: *usize,
+    pub fn call(_: *@This(), _: *const input.ClickEvent, _: *Window, _: *App) void {}
+    pub fn deinit(self: *@This()) void {
+        self.releases.* += 1;
+    }
+};
+fn construct(a1: std.mem.Allocator) !void {
+    var released: usize = 0;
+    {
+        var item = (try d.div(Window, a1)).id("owned").onClick(OwnedClick{ .releases = &released })
+            .active(whenOver).keyContext("Item state=active").groupHover("name", whenOver).onDrag(@as(u32, 42), makeDrag)
+            .onMouseDown(.left, bubble).onKeyDown(keyBubble).captureAction(Activate, actionCapture)
+            .onA11yAction(.focus, actionA11y).ariaLabel("name").onDrop(u32, dropped).tooltip(buildTip);
+        defer item.deinit();
+        try item.check();
+    }
+    try t.expectEqual(1, released);
+}
+test "div allocation failure releases owned callbacks and all partial builder state" {
+    try t.checkAllAllocationFailures(allocator, construct, .{});
+}
+
+test "div imperative interactivity registrations return the same owner" {
+    var item = d.Interactivity(Window).init(allocator);
+    defer item.deinit();
+    try t.expect(item.onMouseDown(.left, bubble).onClick(clicked).onKeyUp(keyUp).tooltip(buildTip).occludeMouse() == &item);
+    try item.check();
+}
+
+test "div prebuilt children retain independent lifetimes outside frame storage" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    const first = (try div()).child((try div()).id("before").ariaLabel("ok").size(px(5)));
+    var second = (try div()).child((try div()).id("later").hover(whenOver));
+    defer second.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render(first);
+    }
+    try t.expect(second.items.items[0].isValid());
+    try t.expect(second.interaction_box == .heap);
+    const left = try second.items.items[0].downcastMut(Div);
+    try t.expect(left.?.interactivity().hover_style.? == .heap);
+    var scope = try w.begin();
+    defer scope.deinit();
+    var built = (try div()).id("now").ariaLabel("ready").hover(whenOver).groupActive("row", whenOver);
+    defer built.deinit();
+    const i = built.interactivity();
+    try t.expect(i.bindings == null);
+    try t.expect(i.aria.? == .arena and i.hover_style.? == .arena and i.group_active_style.?.patch == .arena);
+}
+
+test "div debug labels inherit debug below and underline a source link" {
+    if (@import("builtin").mode != .debug) return;
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    w.pointer.modifiers = .command();
+    var scope = try w.begin();
+    defer scope.deinit();
+    try w.render((try div()).debugBelow().size(px(90)).child((try div()).id("test").size(px(40)).cursorPointer()));
+    try t.expectEqualStrings("TQ", w.trace[0..w.len]);
+    try t.expectEqual(0, w.interactions.debug_depth);
+}
+
+test "div hoverable tooltip delayed hide, owner removal and long press" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    try renderTip(&w, true);
+    try w.pointer.dispatchMouseMove(inside);
+    w.time = 101;
+    try w.interactions.pollTooltips(&w, &cx, .{ .nanoseconds = w.time });
+    try renderTip(&w, true);
+    try t.expect(w.pointer.tooltip_bounds != null);
+    try w.pointer.dispatchMouseMove(outside);
+    try renderTip(&w, true);
+    try t.expect(w.pointer.tooltip_bounds != null);
+    const deadline = w.interactions.nextTooltipDeadline().?;
+    try t.expectEqual(w.time + 500 * std.time.ns_per_ms, deadline.nanoseconds);
+    try w.pointer.dispatchMouseMove(inside);
+    try renderTip(&w, true);
+    try t.expectEqual(null, w.interactions.nextTooltipDeadline());
+    try w.pointer.dispatchMouseMove(outside);
+    try renderTip(&w, true);
+    w.time = @intCast(deadline.nanoseconds);
+    try w.interactions.pollTooltips(&w, &cx, deadline);
+    try renderTip(&w, true);
+    try t.expectEqual(null, w.pointer.tooltip_bounds);
+    try w.send(.{ .long_press = .{ .phase = .started, .start_position = inside, .position = inside } });
+    try renderTip(&w, true);
+    try t.expect(w.pointer.tooltip_bounds != null);
+    try w.send(.{ .long_press = .{ .phase = .ended, .start_position = inside, .position = outside } });
+    try renderTip(&w, true);
+    try t.expectEqual(null, w.pointer.tooltip_bounds);
+    try w.pointer.dispatchMouseMove(inside);
+    try t.expect(w.interactions.nextTooltipDeadline() != null);
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render(try div());
+    }
+    try t.expectEqual(null, w.interactions.nextTooltipDeadline());
+    try t.expectEqualStrings("RR", w.trace[0..w.len]);
+}
+fn failing(_: *const input.MouseDownEvent, _: *Window, _: *App) !void {
+    return error.Intentional;
+}
+test "div callback errors are reported once and do not poison the next event" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).size(px(60)).onAnyMouseDown(failing));
+    }
+    try t.expectError(error.Intentional, w.send(.{ .mouse_down = .{ .position = inside } }));
+    try w.send(.{ .mouse_up = .{ .position = inside } });
+}
+
+fn mark(comptime T: type, comptime letter: u8) *const fn (*const T, *Window, *App) void {
+    return &struct {
+        fn send(_: *const T, w: *Window, _: *App) void {
+            w.push(letter);
+        }
+    }.send;
+}
+test "div gesture, pressure, file-exit, and mouse filters dispatch with capture before bubble" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).size(px(60)).windowControlArea(.drag).blockMouseExceptScroll()
+            .onMousePressure(mark(input.MousePressureEvent, 'p')).captureMousePressure(mark(input.MousePressureEvent, 'P'))
+            .onPinch(mark(input.PinchEvent, 'z')).capturePinch(mark(input.PinchEvent, 'Z'))
+            .onMouseMove(mark(input.MouseMoveEvent, 'm')).onMouseExit(mark(input.MouseExitEvent, 'x'))
+            .onFileDropExit(mark(input.FileDropEvent, 'f')).onBackGesture(mark(input.BackGestureEvent, 'b'))
+            .captureAnyMouseUp(mark(input.MouseUpEvent, 'U')).onMouseUp(.left, mark(input.MouseUpEvent, 'u'))
+            .onAnyMouseUp(mark(input.MouseUpEvent, 'a')).onMouseUpOut(.left, mark(input.MouseUpEvent, 'O'))
+            .onScrollWheel(mark(input.ScrollEvent, 's')));
+    }
+    try w.pointer.dispatchMouseMove(inside);
+    try w.send(.{ .mouse_pressure = .{ .position = inside } });
+    try w.send(.{ .pinch = .{ .position = inside } });
+    try w.send(.{ .mouse_up = .{ .position = inside } });
+    try w.send(.{ .scroll = .{ .position = inside } });
+    try w.send(.{ .back_gesture = .{ .start_position = inside } });
+    try t.expect(w.pointer.defaultPrevented());
+    try t.expect(!w.pointer.isPropagating());
+    try w.send(.{ .file_drop = .exited });
+    try w.pointer.dispatchMouseMove(inside);
+    try w.send(.{ .mouse_exited = .{ .position = inside } });
+    try w.send(.{ .pinch = .{ .position = outside } });
+    try w.send(.{ .mouse_up = .{ .position = outside } });
+    try t.expectEqualStrings("mPpZzUausbfmxZO", w.trace[0..w.len]);
+}
+
+test "div keyboard and pointer hover policies reconcile against a stationary pointer" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    for ([_]d.HoverListenerMode{ .input_modality_aware, .input_modality_aware, .input_modality_independent }, 0..) |mode, n| {
+        if (n == 1) try w.send(.{ .key_down = .{ .keystroke = .{ .key = "a" } } });
+        {
+            var scope = try w.begin();
+            defer scope.deinit();
+            try w.render((try div()).id("hover").size(px(60)).onHover(hoverChanged).hoverListenerMode(mode));
+        }
+        try cx.flush();
+        try t.expectEqual(n != 1, w.hover);
+    }
+}
+
+test "div display none skips child prepaint and invisible skips child paint" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var scope = try w.begin();
+    defer scope.deinit();
+    try w.render((try div()).children(.{
+        (try div()).hidden().child((try div()).onChildrenPrepainted(Mark{ .c = 'H' })),
+        (try div()).invisible().child((try div()).onChildrenPrepainted(Mark{ .c = 'I' })),
+        (try div()).child((try div()).onChildrenPrepainted(Mark{ .c = 'V' })),
+    }));
+    try t.expectEqualStrings("IV", w.trace[0..w.len]);
+    try t.expectEqual(4, w.paint_count);
+}
+
+const Overlay = struct {
+    renders: usize = 0,
+    pub fn render(self: *@This(), w: *Window, _: *@import("../app.zig").Context(@This())) !Div {
+        self.renders += 1;
+        w.callbacks = self.renders;
+        return (try div()).w(px(30)).h(px(20)).opacity(0.375).onChildrenPrepainted(Mark{ .c = 'V' });
+    }
+};
+fn viewTip(_: *Window, cx: *App) !?@import("../view.zig").AnyView(Window) {
+    return @import("../view.zig").AnyView(Window).from(try cx.create(Overlay{}));
+}
+fn viewDrag(_: *const u32, _: Point, _: *Window, cx: *App) !entity.Entity(Overlay) {
+    return cx.create(Overlay{});
+}
+
+test "div retained tooltip renders the same erased view at measured minimum size on every frame" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    for (0..3) |n| {
+        if (n == 1) {
+            try w.pointer.dispatchMouseMove(inside);
+            w.time += 100;
+            try w.interactions.pollTooltips(&w, &cx, .{ .nanoseconds = w.time });
+        }
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).id("retained").size(px(60)).tooltip(viewTip).tooltipShowDelay(100));
+        try t.expectEqual(n, w.callbacks);
+        if (n != 0) {
+            try t.expectEqual(Bounds.init(.init(px(11), px(11)), .init(px(30), px(20))), w.pointer.tooltip_bounds.?.bounds);
+            try t.expectEqual(0.375, w.paints[1].opacity.?);
+        }
+    }
+    try t.expectEqualStrings("VV", w.trace[0..w.len]);
+}
+
+test "div retained drag entity renders after source removal and frame layers expire independently" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).id("start").size(px(70)).onDrag(@as(u32, 43), viewDrag));
+    }
+    try w.send(.{ .mouse_down = .{ .position = inside } });
+    try w.send(.{ .mouse_move = .{ .position = .init(px(15), px(20)), .pressed_button = .left } });
+    try t.expectEqual(43, w.pointer.activeDragValue().?.get(u32).?.*);
+    for (1..3) |n| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).size(px(60)));
+        try t.expectEqual(n, w.callbacks);
+        try t.expectEqual(0.375, w.paints[1].opacity.?);
+    }
+    try w.send(.{ .mouse_up = .{ .position = outside } });
+    try t.expect(!w.pointer.hasActiveDrag());
+    try t.expectEqualStrings("VV", w.trace[0..w.len]);
+}

@@ -12,6 +12,8 @@ const Allocator = std.mem.Allocator;
 const e = @import("entity.zig");
 const sub = @import("subscription.zig");
 const focus = @import("focus.zig");
+const invalidations = @import("app/invalidations.zig");
+pub const WindowInvalidator = invalidations.WindowInvalidator;
 const Arena = @import("arena.zig").Arena;
 const Action = @import("action.zig").Action;
 const cell_types = @import("app/cell.zig");
@@ -220,6 +222,7 @@ pub const App = struct {
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
+    window_dependencies: invalidations.Dependencies = .{},
     actions: ActionRegistry,
     global_actions: GlobalActions = .{},
     keymap: Keymap,
@@ -303,6 +306,7 @@ pub const App = struct {
         self.actions.deinit();
         self.entities.deinit();
         self.focus_registry.deinit();
+        self.window_dependencies.deinit(a);
         self.* = undefined;
     }
 
@@ -520,6 +524,7 @@ pub const App = struct {
 
     pub fn tryNotify(self: *App, id: EntityId) !void {
         try self.schedule(&self.notifications, id, .{ .notify = id });
+        self.window_dependencies.notify(id);
     }
 
     pub fn notify(self: *App, id: EntityId) void {

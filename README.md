@@ -2,7 +2,7 @@
 
 A Zig rewrite of [GPUI](https://gpui.rs/), the GPU-accelerated UI framework from Zed Industries.
 
-**Under development.** The target is the whole framework. The current library has no stable release and cannot yet run a GPUI application. Each change includes checks for the behavior it implements. See [the changelog](CHANGELOG.md) for available modules.
+**Under development.** The target is the whole framework. Offscreen windows render real element trees. Native application hosting and cross-platform backends are still in progress. There is no stable release. Each change includes checks for the behavior it implements. See [the changelog](CHANGELOG.md) for available modules.
 
 ## Run the checks
 
@@ -14,6 +14,7 @@ zig build test -Doptimize=ReleaseSafe --summary all
 zig build actions
 zig build keymap
 zig build entities
+zig build hello_world
 zig run tools/style/generate.zig -- check
 ```
 
@@ -22,6 +23,14 @@ The [actions example](examples/actions.zig) imports the library as a consumer, r
 The [keymap example](examples/keymap.zig) checks that a two-stroke shortcut stays pending until the second key arrives and prints `editor::Comment` when it matches the active editor context.
 
 The [entities example](examples/entities.zig) updates a counter twice inside one transaction. Its observer runs after both writes and prints `count=2 notifications=1`.
+
+## Render a view
+
+The [Hello World example](examples/hello_world.zig) uses an entity that returns a styled column containing text and six blocks. Run `zig build hello_world` to draw it offscreen and check the scene. On a Mac with a Metal device, run `zig build hello_world -- hello.png` to write a 1000 × 1000 PNG using Core Text, Metal and ImageIO. The portable test path uses the no-op text backend on non-Apple hosts, so it checks layout and geometry only.
+
+Create a window with `try Window.create(&app, &text_system, config)`. Both objects and any borrowed atlas must outlive the window and keep stable addresses. Call `window.destroy()` before tearing them down. A root built outside a draw can be transferred to `window.draw(root)`. A function passed to `window.render(builder)` builds the root inside the frame arena. Both calls return a borrowed scene. Read it before the next draw, or use `window.scene()` to recover the last published scene after an error.
+
+Fluent builders consume their receiver. Passing an element or an entity to a parent or window transfers ownership. Clone a handle to keep a separate reference. Use `.id(...)` for containers with persistent interaction state. Borrowed text slices must stay valid through layout. Use `SharedString` for text made in a temporary buffer. Methods that can fail during fluent construction store the failure for `check()` or layout.
 
 ## Application lifetime
 

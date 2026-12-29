@@ -1,0 +1,575 @@
+//! Common interaction state machine. The closures supplied by each element
+//! perform its layout, prepaint or paint inside the appropriate style scopes.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const App = @import("../app.zig").App;
+const e = @import("../element.zig");
+const common = @import("../element/common.zig");
+const unwrap = common.unwrap;
+const entity = @import("../entity.zig");
+const focus = @import("../focus.zig");
+const styles = @import("../style.zig");
+const g = @import("../geometry.zig");
+const a = @import("../a11y.zig");
+const p = @import("../window_pointer.zig");
+const events = @import("events.zig");
+const cb = @import("callback.zig");
+const tips = @import("tooltip.zig");
+const scroll = @import("scroll.zig");
+const Patch = styles.StyleRefinement;
+const Style = styles.Style;
+const Point = g.Point(g.Pixels);
+const Bounds = g.Bounds(g.Pixels);
+const Size = g.Size(g.Pixels);
+const Id = ?*const e.GlobalElementId;
+const Box = e.ElementBox;
+
+pub const DivInspectorState = struct {
+    base_style: Patch,
+    bounds: Bounds = .{},
+    content_size: Size = .{},
+};
+
+pub fn InteractiveElementState(comptime W: type) type {
+    return struct {
+        focus_handle: ?focus.FocusHandle = null,
+        scroll_handle: ?scroll.ScrollHandle = null,
+        events: ?*events.Persistent = null,
+        active_tooltip: ?tips.Tooltip(W) = null,
+
+        pub fn deinit(self: *@This()) void {
+            if (self.focus_handle) |*handle| handle.deinit();
+            if (self.scroll_handle) |*handle| handle.deinit();
+            if (self.events) |state| state.release();
+            if (self.active_tooltip) |*tip| tip.deinit();
+        }
+    };
+}
+
+const GroupStyle = struct {
+    name: []const u8,
+    patch: Box(Patch),
+    pub fn deinit(self: *GroupStyle) void {
+        self.patch.deinit();
+    }
+};
+const DragStyle = struct {
+    token: entity.TypeId,
+    group: GroupStyle,
+    pub fn deinit(self: *DragStyle) void {
+        self.group.deinit();
+    }
+};
+
+fn condition(allocator: Allocator, builder: anytype) !Box(Patch) {
+    // Run user code before borrowing the draw arena. The builder may itself
+    // construct elements and use the same allocator.
+    const patch: Patch = if (@TypeOf(builder) == Patch) builder else try unwrap(entity.invoke(builder, .{Patch{}}));
+    return .init(allocator, patch);
+}
+
+pub fn Interactivity(comptime W: type) type {
+    const UI = e.Elements(W);
+    const Inspector = ?*const UI.InspectorElementId;
+    const Bindings = events.Bindings(W);
+    const State = InteractiveElementState(W);
+    const Methods = e.WindowMethods(W);
+    return struct {
+        const Self = @This();
+        const TooltipBuild = cb.Callback(struct { *W, *App }, ?tips.TooltipContent);
+        const Synthetic = cb.Callback(struct { *a.A11ySubtreeBuilder }, void);
+        allocator: Allocator,
+        element_id: ?e.ElementId = null,
+        source_location: ?std.lang.SourceLocation = null,
+        debug_selector: ?[]const u8 = null,
+        base_style: Patch = .{},
+        active: ?bool = null,
+        hovered: ?bool = null,
+        group_name: ?[]const u8 = null,
+        hover_style: ?Box(Patch) = null,
+        focus_style: ?Box(Patch) = null,
+        in_focus_style: ?Box(Patch) = null,
+        focus_visible_style: ?Box(Patch) = null,
+        active_style: ?Box(Patch) = null,
+        group_hover_style: ?GroupStyle = null,
+        group_active_style: ?GroupStyle = null,
+        group_drag_styles: std.ArrayList(DragStyle) = .empty,
+        focusable: bool = false,
+        tracked_focus_handle: ?focus.FocusHandle = null,
+        tab_index: ?isize = null,
+        tab_group: bool = false,
+        tab_stop: bool = false,
+        tracked_scroll_handle: ?scroll.ScrollHandle = null,
+        implicit_scroll_handle: bool = false,
+        scroll_anchor: ?scroll.ScrollAnchor = null,
+        uniform_scroll_max_y: ?g.PrecisePixels = null,
+        scroll_max: g.Point(g.PrecisePixels) = .{},
+        hover_listener_mode: events.HoverListenerMode = .default,
+        window_control: ?p.WindowControlArea = null,
+        hitbox_behavior: p.HitboxBehavior = .normal,
+        bindings: ?*Bindings = null,
+        tooltip_builder: ?TooltipBuild = null,
+        tooltip_options: tips.TooltipOptions = .{},
+        tooltip_id: ?p.TooltipId = null,
+        override_role: ?a.Role = null,
+        aria: ?Box(a.AriaProperties) = null,
+        report_active_descendant_focus: bool = false,
+        synthetic: ?Synthetic = null,
+        a11y_listeners: std.ArrayList(a.Registration) = .empty,
+        builder_error: ?anyerror = null,
+
+        /// Imperative registrations use the same dispatcher and deferred
+        /// errors as Div. Each method mutates and returns this pointer.
+        pub fn interactivity(self: *Self) *Self {
+            return self;
+        }
+        const Register = @import("builders.zig").InteractiveElement(W, *Self);
+        pub const onMouseDown = Register.onMouseDown;
+        pub const captureAnyMouseDown = Register.captureAnyMouseDown;
+        pub const onAnyMouseDown = Register.onAnyMouseDown;
+        pub const onMousePressure = Register.onMousePressure;
+        pub const captureMousePressure = Register.captureMousePressure;
+        pub const onMouseUp = Register.onMouseUp;
+        pub const captureAnyMouseUp = Register.captureAnyMouseUp;
+        pub const onAnyMouseUp = Register.onAnyMouseUp;
+        pub const onMouseDownOut = Register.onMouseDownOut;
+        pub const onMouseUpOut = Register.onMouseUpOut;
+        pub const onMouseMove = Register.onMouseMove;
+        pub const onMouseExit = Register.onMouseExit;
+        pub const onFileDropExit = Register.onFileDropExit;
+        pub const onScroll = Register.onScroll;
+        pub const onPinch = Register.onPinch;
+        pub const onBackGesture = Register.onBackGesture;
+        pub const capturePinch = Register.capturePinch;
+        pub const onScrollWheel = Register.onScrollWheel;
+        pub const onKeyDown = Register.onKeyDown;
+        pub const captureKeyDown = Register.captureKeyDown;
+        pub const onKeyUp = Register.onKeyUp;
+        pub const captureKeyUp = Register.captureKeyUp;
+        pub const onModifiersChanged = Register.onModifiersChanged;
+        pub const onAction = Register.onAction;
+        pub const captureAction = Register.captureAction;
+        pub const onDragMove = Register.onDragMove;
+        pub const onDrop = Register.onDrop;
+        pub const dragOver = Register.dragOver;
+        pub const externalDragPayload = Register.externalDragPayload;
+        pub const onBoxedAction = Register.onBoxedAction;
+        pub const onDrag = Register.onDrag;
+        pub const groupDragOver = Register.groupDragOver;
+        pub const onClick = Register.onClick;
+        pub const onAuxClick = Register.onAuxClick;
+        pub const onHover = Register.onHover;
+        pub const canDrop = Register.canDrop;
+        pub const hoverListenerMode = Register.hoverListenerMode;
+        pub const occludeMouse = Register.occlude;
+        pub const blockMouseExceptScroll = Register.blockMouseExceptScroll;
+        pub const windowControlArea = Register.windowControlArea;
+        pub const tooltip = Register.tooltip;
+        pub const hoverableTooltip = Register.hoverableTooltip;
+        pub const tooltipShowDelay = Register.tooltipShowDelay;
+
+        pub fn init(allocator: Allocator) Self {
+            return .{ .allocator = allocator };
+        }
+        pub fn boxed(allocator: Allocator) !Box(Self) {
+            return .init(allocator, init(allocator));
+        }
+        pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
+            return self.source_location;
+        }
+        pub fn deinit(self: *Self) void {
+            inline for (.{ "hover_style", "focus_style", "in_focus_style", "focus_visible_style", "active_style", "group_hover_style", "group_active_style", "tracked_focus_handle", "tracked_scroll_handle", "scroll_anchor", "tooltip_builder", "aria", "synthetic" }) |name|
+                common.drop(self.allocator, &@field(self, name));
+            cb.clear(self.allocator, &self.group_drag_styles);
+            if (self.bindings) |bindings| bindings.release();
+            for (self.a11y_listeners.items) |*item| item.listener.deinit();
+            self.a11y_listeners.deinit(self.allocator);
+            self.* = undefined;
+        }
+
+        pub fn fail(self: *Self, err: anyerror) void {
+            if (self.builder_error == null) self.builder_error = err;
+        }
+        pub fn check(self: *const Self) !void {
+            if (self.builder_error) |err| return err;
+        }
+        pub fn listeners(self: *Self) !*Bindings {
+            if (self.bindings == null) self.bindings = try .init(self.allocator);
+            return self.bindings.?;
+        }
+        pub fn setAria(self: *Self, comptime field: []const u8, value: @FieldType(a.AriaProperties, field)) !void {
+            if (self.aria == null) self.aria = try .init(self.allocator, .{});
+            @field(self.aria.?.getMut(), field) = value;
+        }
+        pub fn setConditional(self: *Self, comptime name: []const u8, builder: anytype) !void {
+            cb.replace(self.allocator, &@field(self, name), try condition(self.allocator, builder));
+        }
+        pub fn setGroupStyle(self: *Self, comptime name: []const u8, group: []const u8, builder: anytype) !void {
+            cb.replace(self.allocator, &@field(self, name), GroupStyle{ .name = group, .patch = try condition(self.allocator, builder) });
+        }
+        pub fn setGroupDragStyle(self: *Self, comptime T: type, group: []const u8, builder: anytype) !void {
+            try cb.append(self.allocator, &self.group_drag_styles, .{ .token = .of(T), .group = .{ .name = group, .patch = try condition(self.allocator, builder) } });
+        }
+        pub fn setSynthetic(self: *Self, listener: anytype) !void {
+            cb.replace(self.allocator, &self.synthetic, try Synthetic.init(self.allocator, listener));
+        }
+        pub fn setTooltip(self: *Self, comptime hoverable: bool, listener: anytype) !void {
+            const Map = struct {
+                fn run(f: anytype, args: anytype) anyerror!?tips.TooltipContent {
+                    const result = try unwrap(entity.invoke(f, args));
+                    return tips.contentFor(W, result, args[1], hoverable);
+                }
+            };
+            cb.replace(self.allocator, &self.tooltip_builder, try TooltipBuild.initMapped(self.allocator, listener, Map.run));
+        }
+        pub fn addA11yAction(self: *Self, kind: a.Action, listener: anytype) !void {
+            const Boxed = struct {
+                allocator: Allocator,
+                callback: cb.Callback(struct { ?*const a.ActionData, *W, *App }, void),
+                fn call(raw: ?*anyopaque, data: ?*const a.ActionData, w: *anyopaque, cx: *anyopaque) void {
+                    const handler: *@This() = @ptrCast(@alignCast(raw.?));
+                    const window: *W = @ptrCast(@alignCast(w));
+                    handler.callback.call(.{ data, window, @ptrCast(@alignCast(cx)) }) catch |err| window.interactions.report(err);
+                }
+                fn release(raw: ?*anyopaque) void {
+                    const handler: *@This() = @ptrCast(@alignCast(raw.?));
+                    handler.callback.deinit();
+                    handler.allocator.destroy(handler);
+                }
+            };
+            var callback = try @FieldType(Boxed, "callback").init(self.allocator, listener);
+            errdefer callback.deinit();
+            const box = try self.allocator.create(Boxed);
+            errdefer self.allocator.destroy(box);
+            box.* = .{ .allocator = self.allocator, .callback = callback };
+            try self.a11y_listeners.append(self.allocator, .{ .action = kind, .listener = .{ .context = box, .call = Boxed.call, .release = Boxed.release } });
+        }
+        pub fn writeA11yInfo(self: *const Self, node: *a.Node) void {
+            a.writeInteractiveInfo(node, if (self.aria) |*aria| aria.get().* else null, self.bindings != null and self.bindings.?.clicks.items.len != 0, self.focusable, self.tracked_focus_handle != null, self.a11y_listeners.items);
+        }
+        pub fn a11ySyntheticChildren(self: *Self, builder: *a.A11ySubtreeBuilder) !void {
+            var callback = self.synthetic orelse return;
+            self.synthetic = null;
+            defer callback.deinit();
+            try callback.call(.{builder});
+        }
+        pub fn updateScrollAnchor(self: *const Self, origin: Point, window: *W) void {
+            if (self.scroll_anchor) |anchor| anchor.update(origin, window);
+        }
+
+        fn needsHitbox(self: *const Self, style: *const Style, window: *W, cx: *App) bool {
+            return self.hitbox_behavior != .normal or self.window_control != null or style.mouse_cursor != null or self.group_name != null or
+                self.tracked_scroll_handle != null or self.tracked_focus_handle != null or self.hover_style != null or self.group_hover_style != null or
+                self.active_style != null or self.group_active_style != null or self.group_drag_styles.items.len != 0 or self.tooltip_builder != null or
+                (self.bindings != null and self.bindings.?.hasMouse()) or
+                (std.meta.hasFn(W, "isInspectorPicking") and window.isInspectorPicking(cx));
+        }
+
+        fn initializeState(self: *Self, state: *State, window: *W, cx: *App) !void {
+            if (window.pointer.hasActiveDrag()) if (state.events) |persistent| persistent.cancelMouse();
+            if (self.focusable and self.tracked_focus_handle == null) {
+                if (state.focus_handle == null) state.focus_handle = try unwrap(window.focusHandle(cx));
+                var handle = state.focus_handle.?.clone();
+                handle.setTabStop(self.tab_stop);
+                if (self.tab_index) |index| handle.setTabIndex(index);
+                self.tracked_focus_handle = handle;
+            }
+            if (self.tracked_scroll_handle == null and (self.base_style.overflow.x == .scroll or self.base_style.overflow.y == .scroll)) {
+                if (state.scroll_handle == null) state.scroll_handle = try .init(cx.allocator);
+                self.tracked_scroll_handle = state.scroll_handle.?.clone();
+                self.implicit_scroll_handle = true;
+            }
+        }
+
+        fn refineDrag(self: *Self, style: *Style, box: p.Hitbox, window: *W, cx: *App) !void {
+            const Apply = struct {
+                item: *Self,
+                patch: *Style,
+                win: *W,
+                app: *App,
+                hit: p.Hitbox,
+                failure: ?anyerror = null,
+                fn run(context: *@This(), value: p.DragValue, pointer: *p.WindowPointer) !void {
+                    const bindings = context.item.bindings;
+                    if (bindings) |b| {
+                        if (b.can_drop) |predicate| if (!try predicate.call(.{ value, context.win, context.app })) return;
+                    }
+                    for (context.item.group_drag_styles.items) |*entry| {
+                        if (!entry.token.eql(value.header.type_id)) continue;
+                        const group = try context.win.interactions.groupHitbox(entry.group.name, context.win) orelse continue;
+                        if (group.isHovered(pointer)) context.patch.refine(entry.group.patch.get().*);
+                    }
+                    if (bindings) |b| {
+                        for (b.drag_styles.items) |entry| {
+                            if (entry.token.eql(value.header.type_id) and context.hit.isHovered(pointer))
+                                context.patch.refine(try entry.build.call(.{ value, context.win, context.app }));
+                        }
+                    }
+                }
+                pub fn call(context: *@This(), value: p.DragValue, pointer: *p.WindowPointer) void {
+                    context.run(value, pointer) catch |err| {
+                        context.failure = err;
+                    };
+                }
+            };
+            var apply = Apply{ .item = self, .patch = style, .win = window, .app = cx, .hit = box };
+            if (window.pointer.dragState().styleDragOver(&window.pointer, &apply)) |cursor| style.mouse_cursor = cursor;
+            if (apply.failure) |err| return err;
+        }
+
+        fn resolve(self: *Self, state: ?*State, hitbox: ?p.Hitbox, window: *W, cx: *App) !Style {
+            var style = self.base_style.resolve();
+            const pointer = &window.pointer;
+            const persistent = if (state) |s| s.events else null;
+            if (self.tracked_focus_handle) |handle| {
+                const focused = window.focusedId() == handle.id;
+                if (self.in_focus_style) |*patch| {
+                    const within = if (pointer.keyboard) |keyboard| handle.withinFocused(keyboard.focus, keyboard.tree) else focused;
+                    if (within) style.refine(patch.get().*);
+                }
+                if (focused) {
+                    if (self.focus_style) |*patch| style.refine(patch.get().*);
+                    if (pointer.lastInputWasKeyboard()) if (self.focus_visible_style) |*patch| style.refine(patch.get().*);
+                }
+            }
+            if (!pointer.hasActiveDrag() and !pointer.lastInputWasTouch()) {
+                const remembered: events.ElementHoverState = if (persistent != null and !pointer.lastInputWasKeyboard()) persistent.?.hover else .{};
+                if (self.group_hover_style) |*group| {
+                    const hit = if (hitbox != null) try window.interactions.groupHitbox(group.name, window) else null;
+                    if (if (hit) |ref| ref.isHovered(pointer) else remembered.group) style.refine(group.patch.get().*);
+                }
+                if (self.hover_style) |*hover| {
+                    if (if (hitbox) |box| box.isHovered(pointer) else remembered.element) style.refine(hover.get().*);
+                }
+            }
+            if (hitbox) |box| try self.refineDrag(&style, box, window, cx);
+            if (persistent) |data| {
+                if (data.clicked.group) if (self.group_active_style) |*group| style.refine(group.patch.get().*);
+                if (data.clicked.element) if (self.active_style) |*patch| style.refine(patch.get().*);
+            }
+            return style;
+        }
+
+        pub fn computeStyle(self: *Self, global_id: Id, hitbox: ?p.Hitbox, window: *W, cx: *App) !Style {
+            const Compute = struct {
+                item: *Self,
+                box: ?p.Hitbox,
+                app: *App,
+                pub fn call(context: *@This(), state: ?*State, w: *W) !Style {
+                    return context.item.resolve(state, context.box, w, context.app);
+                }
+            };
+            var compute = Compute{ .item = self, .box = hitbox, .app = cx };
+            return Methods.withOptionalStateMut(window, State, global_id, &compute);
+        }
+
+        pub fn requestLayout(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+            try self.check();
+            if (comptime std.meta.hasFn(W, "divInspectorState")) {
+                if (try window.divInspectorState(inspector_id, self.base_style)) |state| self.base_style = state.base_style;
+            }
+            const F = @TypeOf(callback);
+            const function = @typeInfo(F) == .@"fn";
+            const Request = struct {
+                item: *Self,
+                app: *App,
+                body: if (function) void else F,
+                pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!W.LayoutId {
+                    const item = context.item;
+                    if (state) |s| try item.initializeState(s, w, context.app);
+                    const style = try item.resolve(state, null, w, context.app);
+                    return entity.invoke(if (function) callback else context.body, .{ style, w, context.app });
+                }
+            };
+            var request = Request{ .item = self, .app = cx, .body = if (function) {} else callback };
+            return Methods.withOptionalStateMut(window, State, global_id, &request);
+        }
+
+        pub fn prepaint(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!common.Payload(@TypeOf(entity.invoke(callback, .{ @as(*const Style, undefined), Point{}, @as(?p.Hitbox, null), window, cx }))) {
+            const R = common.Payload(@TypeOf(entity.invoke(callback, .{ @as(*const Style, undefined), Point{}, @as(?p.Hitbox, null), window, cx })));
+            if (comptime std.meta.hasFn(W, "divInspectorState")) {
+                if (try window.divInspectorState(inspector_id, self.base_style)) |state| {
+                    state.bounds = bounds;
+                    state.content_size = content_size;
+                }
+            }
+            if (self.tracked_focus_handle) |*handle| try unwrap(window.setFocusHandle(handle, cx));
+            if (@hasDecl(W, "A11y")) try window.a11y.trackFocus(if (global_id) |id| id.hash() else null, if (self.tracked_focus_handle) |handle| handle.id else null, window.focusedId(), self.report_active_descendant_focus);
+            const F = @TypeOf(callback);
+            const function = @typeInfo(F) == .@"fn";
+            const Prepaint = struct {
+                item: *Self,
+                app: *App,
+                body: if (function) void else F,
+                rect: Bounds,
+                size: Size,
+                pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!R {
+                    const item = context.item;
+                    const style = try item.resolve(state, null, w, context.app);
+                    if (state) |s| {
+                        item.active = if (s.events) |data| data.clicked.element else false;
+                        if (item.tooltip_builder == null) {
+                            if (s.active_tooltip) |*tip| tip.deinit();
+                            s.active_tooltip = null;
+                        }
+                    }
+                    try unwrap(w.pushTextStyle(style.textStyle()));
+                    defer w.popTextStyle();
+                    try unwrap(w.pushContentMask(style.overflowMask(context.rect, w.remSize())));
+                    defer w.popContentMask();
+                    const box: ?p.Hitbox = if (item.needsHitbox(&style, w, context.app))
+                        try w.pointer.insertHitbox(context.rect, item.hitbox_behavior)
+                    else
+                        null;
+                    if (box) |hit| {
+                        if (state) |s| {
+                            if (s.events == null) s.events = try events.Persistent.init(context.app.allocator);
+                            if (item.tooltip_builder != null) {
+                                if (s.active_tooltip == null) s.active_tooltip = try .init(context.app.allocator);
+                                item.tooltip_id = try s.active_tooltip.?.prepaint(w, hit.bounds.intersect(hit.content_mask.bounds));
+                            }
+                        }
+                    }
+                    var offset = Point{};
+                    if (item.tracked_scroll_handle) |handle| {
+                        offset = handle.clamp(context.rect, context.size, try unwrap(w.elementPadding()), style.overflow, item.uniform_scroll_max_y);
+                        item.scroll_max = handle.preciseMaxOffset();
+                    }
+                    const group = item.group_name != null and box != null;
+                    if (group) try w.interactions.pushGroup(w, item.group_name.?, box.?, true);
+                    defer if (group) w.interactions.popGroup();
+                    try unwrap(w.pushElementOpacity(style.opacity));
+                    defer w.popElementOpacity();
+                    return entity.invoke(if (function) callback else context.body, .{ &style, offset, box, w, context.app });
+                }
+            };
+            var prepare = Prepaint{ .item = self, .app = cx, .body = if (function) {} else callback, .rect = bounds, .size = content_size };
+            return Methods.withOptionalStateMut(window, State, global_id, &prepare);
+        }
+
+        const TipBuilder = struct {
+            build: TooltipBuild,
+            data: *events.Persistent,
+            pub fn call(self: *@This(), w: *W, cx: *App) !?tips.TooltipContent {
+                return self.build.call(.{ w, cx });
+            }
+            pub fn isHovered(self: *@This(), _: *W, _: Point) bool {
+                return self.data.clicks.pending_mouse_down == null;
+            }
+            pub fn deinit(self: *@This()) void {
+                self.build.deinit();
+                self.data.release();
+            }
+        };
+
+        fn install(self: *Self, global_id: Id, state: ?*State, style: *const Style, box: ?p.Hitbox, w: *W, cx: *App) !void {
+            if (box) |hit| {
+                if (w.pointer.hasActiveDrag()) {
+                    if (w.pointer.dragState().activeDragCursorStyle()) |cursor| try w.pointer.setWindowCursorStyle(cursor);
+                } else if (style.mouse_cursor) |cursor| try w.pointer.setCursorStyle(cursor, hit);
+                if (self.window_control) |area| try w.pointer.insertWindowControlHitbox(area, hit.id);
+            }
+            const stateful = state != null and box != null;
+            if (self.bindings != null or stateful or self.tracked_focus_handle != null or self.tracked_scroll_handle != null or self.group_hover_style != null) {
+                const handlers = try self.listeners();
+                handlers.cursor = self.base_style.mouse_cursor;
+                handlers.hover_mode = self.hover_listener_mode;
+                handlers.hover_style = self.hover_style != null;
+                if (self.tracked_focus_handle) |handle| handlers.focus_handle = handle.clone();
+                if (self.group_hover_style) |group| {
+                    if (try w.interactions.groupHitbox(group.name, w)) |bound| handlers.hover_group = bound.clone();
+                }
+                if (self.group_active_style) |group| {
+                    if (try w.interactions.groupHitbox(group.name, w)) |bound| handlers.active_group = bound.clone();
+                }
+                if (stateful) {
+                    const active = state.?.events.?;
+                    handlers.active = active.retain();
+                    if (self.tooltip_builder) |builder| {
+                        var provider = TipBuilder{ .build = builder.clone(), .data = active.retain() };
+                        errdefer provider.deinit();
+                        try state.?.active_tooltip.?.register(w, cx, box.?, provider, self.tooltip_options);
+                    }
+                }
+                if (self.tracked_scroll_handle) |handle| {
+                    if (box) |hit| {
+                        handlers.scroll_handle = handle.clone();
+                        handlers.settings = .{ .overflow = style.overflow, .viewport_size = hit.bounds.size, .line_height = w.lineHeight(), .allow_concurrent_scroll = style.allow_concurrent_scroll, .restrict_scroll_to_axis = style.restrict_scroll_to_axis, .maximum = self.scroll_max };
+                    }
+                }
+                try handlers.install(w, cx, box);
+            }
+            if (@hasDecl(W, "A11y") and w.a11y.isActive() and global_id != null) {
+                for (self.a11y_listeners.items) |*item| {
+                    try w.a11y.addActionListener(global_id.?.hash(), item.action, item.listener);
+                    item.listener.release = null;
+                }
+                self.a11y_listeners.clearRetainingCapacity();
+            }
+        }
+
+        pub fn paint(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            self.hovered = if (hitbox) |hit| hit.isHovered(&window.pointer) else null;
+            const F = @TypeOf(callback);
+            const function = @typeInfo(F) == .@"fn";
+            const Paint = struct {
+                item: *Self,
+                app: *App,
+                id: Id,
+                inspector: Inspector,
+                rect: Bounds,
+                box: ?p.Hitbox,
+                body: if (function) void else F,
+                pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!void {
+                    const item = context.item;
+                    const style = try item.resolve(state, context.box, w, context.app);
+                    if (comptime std.meta.hasFn(W, "recordDebugBounds")) {
+                        if (item.debug_selector) |selector| try unwrap(w.recordDebugBounds(selector, context.rect));
+                    }
+                    if (style.visibility == .hidden) {
+                        if (item.group_hover_style) |group| {
+                            if (try w.interactions.groupHitbox(group.name, w)) |ref| {
+                                const transient = try Bindings.init(item.allocator);
+                                defer transient.release();
+                                transient.hover_group = ref.clone();
+                                try transient.install(w, context.app, null);
+                            }
+                        }
+                        return;
+                    }
+                    try unwrap(w.pushElementOpacity(style.opacity));
+                    defer w.popElementOpacity();
+                    try unwrap(w.paintStyle(context.rect, &style, context.app));
+                    {
+                        // Finish even if a child fails so debug depth, clipping
+                        // and inherited paint state cannot leak to its siblings.
+                        errdefer unwrap(w.finishStyle(context.rect, &style, context.app)) catch {};
+                        try unwrap(w.pushTextStyle(style.textStyle()));
+                        defer w.popTextStyle();
+                        try unwrap(w.pushContentMask(style.overflowMask(context.rect, w.remSize())));
+                        defer w.popContentMask();
+                        try unwrap(w.pushElementTabGroup(if (item.tab_group) item.tab_index else null, if (item.tracked_focus_handle) |*handle| handle else null));
+                        defer w.popElementTabGroup();
+                        const debug = @import("builtin").mode == .debug and style.debug_below;
+                        if (debug) w.interactions.debug_depth += 1;
+                        defer if (debug) {
+                            w.interactions.debug_depth -= 1;
+                        };
+                        if (context.box) |hit| try @import("debug.zig").paint(W, item, context.id, hit, &style, w, context.app);
+                        const group = item.group_name != null and context.box != null;
+                        if (group) try w.interactions.pushGroup(w, item.group_name.?, context.box.?, false);
+                        defer if (group) w.interactions.popGroup();
+                        try item.install(context.id, state, &style, context.box, w, context.app);
+                        try unwrap(entity.invoke(if (function) callback else context.body, .{ &style, w, context.app }));
+                        if (comptime std.meta.hasFn(W, "insertInspectorHitbox")) {
+                            if (context.box) |hit| try unwrap(w.insertInspectorHitbox(hit.id, context.inspector, context.app));
+                        }
+                    }
+                    try unwrap(w.finishStyle(context.rect, &style, context.app));
+                }
+            };
+            var render = Paint{ .item = self, .app = cx, .id = global_id, .inspector = inspector_id, .rect = bounds, .box = hitbox, .body = if (function) {} else callback };
+            try Methods.withOptionalStateMut(window, State, global_id, &render);
+        }
+    };
+}

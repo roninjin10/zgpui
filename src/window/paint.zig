@@ -132,174 +132,181 @@ pub const Exclusion = struct {
 
 /// A borrowed snapshot of the window's paint state. On failure the owner
 /// discards the uncommitted frame, including any prior strips of a quad.
-pub const Painter = struct {
-    scene: *scene.Scene,
-    scale_factor: f32,
-    content_mask: Mask,
-    opacity: f32 = 1,
+pub const Painter = PaintTarget(scene.Scene);
 
-    fn mask(self: Painter) style.ContentMask(S) {
-        return .{ .bounds = coverBounds(self.content_mask.bounds, self.scale_factor) };
-    }
+/// Target may be a Scene or a frame record store. Recording goes through the
+/// same device conversion and clipping as direct drawing.
+pub fn PaintTarget(comptime Target: type) type {
+    return struct {
+        const Self = @This();
+        scene: *Target,
+        scale_factor: f32,
+        content_mask: Mask,
+        opacity: f32 = 1,
 
-    fn stroke(self: Painter, x: P) S {
-        return .init(grid.roundStrokeToDevicePixel(x.value, self.scale_factor));
-    }
-
-    pub fn paintQuad(self: Painter, logical: PaintQuad) !void {
-        const bounds = snapBounds(logical.bounds, self.scale_factor);
-        const size = logical.bounds.size;
-        const max = @min(size.width.value, size.height.value) / 2;
-        const snapped_max = @min(bounds.size.width.value, bounds.size.height.value) / 2;
-        var q: scene.Quad = .{
-            .bounds = bounds,
-            .content_mask = self.mask(),
-            .background = logical.background.opacity(self.opacity),
-            .border_color = logical.border_color.opacity(self.opacity),
-            .border_style = logical.border_style,
-        };
-        inline for (@typeInfo(g.Edges(P)).@"struct".field_names) |field|
-            @field(q.border_widths, field) = self.stroke(@field(logical.border_widths, field));
-        inline for (@typeInfo(g.Corners(P)).@"struct".field_names) |field| {
-            const radius = @field(logical.corner_radii, field).value;
-            const scaled = radius * self.scale_factor;
-            @field(q.corner_radii, field) = .init(if (radius <= max) @min(scaled, snapped_max) else scaled);
+        fn mask(self: Self) style.ContentMask(S) {
+            return .{ .bounds = coverBounds(self.content_mask.bounds, self.scale_factor) };
         }
-        try self.insertQuad(q);
-    }
 
-    fn insertQuad(self: Painter, q: scene.Quad) !void {
-        const bg = !q.background.isTransparent();
-        const no_width = std.meta.eql(q.border_widths, g.Edges(S){});
-        if (!bg and (no_width or q.border_color.isTransparent())) return;
-        const square = std.meta.eql(q.corner_radii, g.Corners(S){});
-        if (square and no_width) return self.scene.insertPrimitive(q);
-        const plain = square and q.border_style == .solid and (!bg or q.border_color.isOpaque());
-        const outer = q.bounds;
-        const inner = if (plain) outer.extend(q.border_widths.mul(-1.0)) else largestBorderInterior(q);
-        var strip = q;
-        if (plain) {
-            strip.background = .from(q.border_color);
-            strip.border_widths = .{};
+        fn stroke(self: Self, x: P) S {
+            return .init(grid.roundStrokeToDevicePixel(x.value, self.scale_factor));
         }
-        if (inner.isEmpty()) return self.scene.insertPrimitive(strip);
-        if (bg) {
-            var center = q;
-            center.content_mask.bounds = q.content_mask.bounds.intersect(inner);
-            center.border_widths = .{};
-            center.corner_radii = .{};
-            try self.scene.insertPrimitive(center);
-        }
-        // Keep original quad bounds for gradients, corner geometry and dashes.
-        const strips = [_]Rect{
-            .fromCorners(outer.origin, .init(outer.right(), inner.top())),
-            .fromCorners(.init(outer.left(), inner.bottom()), outer.bottomRight()),
-            .fromCorners(.init(outer.left(), inner.top()), inner.bottomLeft()),
-            .fromCorners(inner.topRight(), .init(outer.right(), inner.bottom())),
-        };
-        for (strips) |clip| {
-            strip.content_mask.bounds = q.content_mask.bounds.intersect(clip);
-            try self.scene.insertPrimitive(strip);
-        }
-    }
 
-    pub fn paintPath(self: Painter, shape: path.Path, color: anytype) !void {
-        var painted = try scene.PaintedPath.init(self.scene.allocator, shape, self.scale_factor, self.content_mask, c.Background.from(color).opacity(self.opacity));
-        defer painted.deinit();
-        try self.scene.insertPrimitive(painted);
-    }
-
-    pub fn paintDropShadows(self: Painter, bounds: Bounds, radii: g.Corners(P), shadows: []const style.BoxShadow) !void {
-        try self.paintShadows(bounds, radii, shadows, false);
-    }
-    pub fn paintInsetShadows(self: Painter, bounds: Bounds, radii: g.Corners(P), shadows: []const style.BoxShadow) !void {
-        try self.paintShadows(bounds, radii, shadows, true);
-    }
-
-    fn paintShadows(self: Painter, bounds: Bounds, radii: g.Corners(P), shadows: []const style.BoxShadow, comptime inset: bool) !void {
-        const scale = self.scale_factor;
-        const clip = self.mask();
-        for (shadows) |shadow| {
-            if (shadow.inset != inset) continue;
-            const spread = if (inset) shadow.spread_radius.neg() else shadow.spread_radius;
-            const shape = coverBounds(bounds.add(shadow.offset).dilate(spread), scale);
-            if (!inset and shape.isEmpty()) continue;
-            const blur = shadow.blur_radius.scale(scale);
-            try self.scene.insertPrimitive(scene.Shadow{
-                .blur_radius = blur,
-                .color = shadow.color.opacity(self.opacity),
-                .bounds = if (inset) coverBounds(bounds, scale) else shape.dilate(blur.mul(3)),
-                .content_mask = clip,
-                .corner_radii = if (inset) radii.scale(scale) else .{},
-                .shape_bounds = shape,
-                .shape_corner_radii = spreadRadii(radii, spread, scale),
-                .inset = .from(inset),
-            });
-        }
-    }
-
-    pub fn underlineBounds(self: Painter, origin: Point, width: P, line: f.UnderlineStyle) Rect {
-        const scale = self.scale_factor;
-        const height = if (line.wavy) S.init(@max(line.thickness.value, 0) * scale * 3) else self.stroke(line.thickness);
-        return .init(point(grid.roundToDevicePixel(origin.x.value, scale), grid.roundToDevicePixel(origin.y.value, scale)), .init(self.stroke(width), height));
-    }
-
-    fn underline(self: Painter, origin: Point, width: P, line: f.UnderlineStyle) scene.Underline {
-        return .{
-            .wave_thickness = .init(@max(line.thickness.value, 0) * self.scale_factor),
-            .bounds = self.underlineBounds(origin, width, line),
-            .content_mask = self.mask(),
-            .color = (line.color orelse c.Hsla{}).opacity(self.opacity),
-            .thickness = self.stroke(line.thickness),
-            .wavy = .from(line.wavy),
-        };
-    }
-
-    pub fn paintUnderline(self: Painter, origin: Point, width: P, line: f.UnderlineStyle) !void {
-        try self.scene.insertPrimitive(self.underline(origin, width, line));
-    }
-
-    pub fn paintStrikethrough(self: Painter, origin: Point, width: P, line: f.StrikethroughStyle) !void {
-        try self.paintUnderline(origin, width, .{ .thickness = line.thickness, .color = line.color });
-    }
-
-    /// Clip the stroke instead of restarting its wave after each exclusion.
-    pub fn paintUnderlineWithExclusions(self: Painter, origin: Point, width: P, line: f.UnderlineStyle, exclusions: []const Exclusion) !void {
-        var u = self.underline(origin, width, line);
-        if (exclusions.len == 0) return self.scene.insertPrimitive(u);
-        const visible = u.bounds.intersect(u.content_mask.bounds);
-        if (visible.isEmpty()) return;
-        var local: [4]Exclusion = undefined;
-        var spans = std.ArrayList(Exclusion).initBuffer(&local);
-        const allocator = self.scene.allocator;
-        defer if (spans.capacity > local.len) spans.deinit(allocator);
-        for (exclusions) |excluded| {
-            const start = @max(visible.left().value, excluded.start.value);
-            const end = @min(visible.right().value, excluded.end.value);
-            if (start >= end) continue;
-            if (spans.items.len == local.len) {
-                var heap = try std.ArrayList(Exclusion).initCapacity(allocator, exclusions.len);
-                heap.appendSliceAssumeCapacity(spans.items);
-                spans = heap;
+        pub fn paintQuad(self: Self, logical: PaintQuad) !void {
+            const bounds = snapBounds(logical.bounds, self.scale_factor);
+            const size = logical.bounds.size;
+            const max = @min(size.width.value, size.height.value) / 2;
+            const snapped_max = @min(bounds.size.width.value, bounds.size.height.value) / 2;
+            var q: scene.Quad = .{
+                .bounds = bounds,
+                .content_mask = self.mask(),
+                .background = logical.background.opacity(self.opacity),
+                .border_color = logical.border_color.opacity(self.opacity),
+                .border_style = logical.border_style,
+            };
+            inline for (@typeInfo(g.Edges(P)).@"struct".field_names) |field|
+                @field(q.border_widths, field) = self.stroke(@field(logical.border_widths, field));
+            inline for (@typeInfo(g.Corners(P)).@"struct".field_names) |field| {
+                const radius = @field(logical.corner_radii, field).value;
+                const scaled = radius * self.scale_factor;
+                @field(q.corner_radii, field) = .init(if (radius <= max) @min(scaled, snapped_max) else scaled);
             }
-            spans.appendAssumeCapacity(.{ .start = .init(start), .end = .init(end) });
+            try self.insertQuad(q);
         }
-        if (spans.items.len == 0) return self.scene.insertPrimitive(u);
-        std.mem.sortUnstable(Exclusion, spans.items, {}, Exclusion.before);
-        var start = visible.left();
-        for (spans.items) |gap| {
-            if (start.value < gap.start.value) {
-                u.content_mask.bounds = .fromCorners(.init(start, visible.top()), .init(gap.start, visible.bottom()));
+
+        fn insertQuad(self: Self, q: scene.Quad) !void {
+            const bg = !q.background.isTransparent();
+            const no_width = std.meta.eql(q.border_widths, g.Edges(S){});
+            if (!bg and (no_width or q.border_color.isTransparent())) return;
+            const square = std.meta.eql(q.corner_radii, g.Corners(S){});
+            if (square and no_width) return self.scene.insertPrimitive(q);
+            const plain = square and q.border_style == .solid and (!bg or q.border_color.isOpaque());
+            const outer = q.bounds;
+            const inner = if (plain) outer.extend(q.border_widths.mul(-1.0)) else largestBorderInterior(q);
+            var strip = q;
+            if (plain) {
+                strip.background = .from(q.border_color);
+                strip.border_widths = .{};
+            }
+            if (inner.isEmpty()) return self.scene.insertPrimitive(strip);
+            if (bg) {
+                var center = q;
+                center.content_mask.bounds = q.content_mask.bounds.intersect(inner);
+                center.border_widths = .{};
+                center.corner_radii = .{};
+                try self.scene.insertPrimitive(center);
+            }
+            // Keep original quad bounds for gradients, corner geometry and dashes.
+            const strips = [_]Rect{
+                .fromCorners(outer.origin, .init(outer.right(), inner.top())),
+                .fromCorners(.init(outer.left(), inner.bottom()), outer.bottomRight()),
+                .fromCorners(.init(outer.left(), inner.top()), inner.bottomLeft()),
+                .fromCorners(inner.topRight(), .init(outer.right(), inner.bottom())),
+            };
+            for (strips) |clip| {
+                strip.content_mask.bounds = q.content_mask.bounds.intersect(clip);
+                try self.scene.insertPrimitive(strip);
+            }
+        }
+
+        pub fn paintPath(self: Self, shape: path.Path, color: anytype) !void {
+            var painted = try scene.PaintedPath.init(self.scene.allocator, shape, self.scale_factor, self.content_mask, c.Background.from(color).opacity(self.opacity));
+            defer painted.deinit();
+            try self.scene.insertPrimitive(painted);
+        }
+
+        pub fn paintDropShadows(self: Self, bounds: Bounds, radii: g.Corners(P), shadows: []const style.BoxShadow) !void {
+            try self.paintShadows(bounds, radii, shadows, false);
+        }
+        pub fn paintInsetShadows(self: Self, bounds: Bounds, radii: g.Corners(P), shadows: []const style.BoxShadow) !void {
+            try self.paintShadows(bounds, radii, shadows, true);
+        }
+
+        fn paintShadows(self: Self, bounds: Bounds, radii: g.Corners(P), shadows: []const style.BoxShadow, comptime inset: bool) !void {
+            const scale = self.scale_factor;
+            const clip = self.mask();
+            for (shadows) |shadow| {
+                if (shadow.inset != inset) continue;
+                const spread = if (inset) shadow.spread_radius.neg() else shadow.spread_radius;
+                const shape = coverBounds(bounds.add(shadow.offset).dilate(spread), scale);
+                if (!inset and shape.isEmpty()) continue;
+                const blur = shadow.blur_radius.scale(scale);
+                try self.scene.insertPrimitive(scene.Shadow{
+                    .blur_radius = blur,
+                    .color = shadow.color.opacity(self.opacity),
+                    .bounds = if (inset) coverBounds(bounds, scale) else shape.dilate(blur.mul(3)),
+                    .content_mask = clip,
+                    .corner_radii = if (inset) radii.scale(scale) else .{},
+                    .shape_bounds = shape,
+                    .shape_corner_radii = spreadRadii(radii, spread, scale),
+                    .inset = .from(inset),
+                });
+            }
+        }
+
+        pub fn underlineBounds(self: Self, origin: Point, width: P, line: f.UnderlineStyle) Rect {
+            const scale = self.scale_factor;
+            const height = if (line.wavy) S.init(@max(line.thickness.value, 0) * scale * 3) else self.stroke(line.thickness);
+            return .init(point(grid.roundToDevicePixel(origin.x.value, scale), grid.roundToDevicePixel(origin.y.value, scale)), .init(self.stroke(width), height));
+        }
+
+        fn underline(self: Self, origin: Point, width: P, line: f.UnderlineStyle) scene.Underline {
+            return .{
+                .wave_thickness = .init(@max(line.thickness.value, 0) * self.scale_factor),
+                .bounds = self.underlineBounds(origin, width, line),
+                .content_mask = self.mask(),
+                .color = (line.color orelse c.Hsla{}).opacity(self.opacity),
+                .thickness = self.stroke(line.thickness),
+                .wavy = .from(line.wavy),
+            };
+        }
+
+        pub fn paintUnderline(self: Self, origin: Point, width: P, line: f.UnderlineStyle) !void {
+            try self.scene.insertPrimitive(self.underline(origin, width, line));
+        }
+
+        pub fn paintStrikethrough(self: Self, origin: Point, width: P, line: f.StrikethroughStyle) !void {
+            try self.paintUnderline(origin, width, .{ .thickness = line.thickness, .color = line.color });
+        }
+
+        /// Clip the stroke instead of restarting its wave after each exclusion.
+        pub fn paintUnderlineWithExclusions(self: Self, origin: Point, width: P, line: f.UnderlineStyle, exclusions: []const Exclusion) !void {
+            var u = self.underline(origin, width, line);
+            if (exclusions.len == 0) return self.scene.insertPrimitive(u);
+            const visible = u.bounds.intersect(u.content_mask.bounds);
+            if (visible.isEmpty()) return;
+            var local: [4]Exclusion = undefined;
+            var spans = std.ArrayList(Exclusion).initBuffer(&local);
+            const allocator = self.scene.allocator;
+            defer if (spans.capacity > local.len) spans.deinit(allocator);
+            for (exclusions) |excluded| {
+                const start = @max(visible.left().value, excluded.start.value);
+                const end = @min(visible.right().value, excluded.end.value);
+                if (start >= end) continue;
+                if (spans.items.len == local.len) {
+                    var heap = try std.ArrayList(Exclusion).initCapacity(allocator, exclusions.len);
+                    heap.appendSliceAssumeCapacity(spans.items);
+                    spans = heap;
+                }
+                spans.appendAssumeCapacity(.{ .start = .init(start), .end = .init(end) });
+            }
+            if (spans.items.len == 0) return self.scene.insertPrimitive(u);
+            std.mem.sortUnstable(Exclusion, spans.items, {}, Exclusion.before);
+            var start = visible.left();
+            for (spans.items) |gap| {
+                if (start.value < gap.start.value) {
+                    u.content_mask.bounds = .fromCorners(.init(start, visible.top()), .init(gap.start, visible.bottom()));
+                    try self.scene.insertPrimitive(u);
+                }
+                start = .init(@max(start.value, gap.end.value));
+            }
+            if (start.value < visible.right().value) {
+                u.content_mask.bounds = .fromCorners(.init(start, visible.top()), visible.bottomRight());
                 try self.scene.insertPrimitive(u);
             }
-            start = .init(@max(start.value, gap.end.value));
         }
-        if (start.value < visible.right().value) {
-            u.content_mask.bounds = .fromCorners(.init(start, visible.top()), visible.bottomRight());
-            try self.scene.insertPrimitive(u);
-        }
-    }
-};
+    };
+}
 
 const t = std.testing;
 fn box(x: f32, y: f32, w: f32, h: f32) Bounds {

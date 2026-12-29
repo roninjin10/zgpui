@@ -700,6 +700,7 @@ pub fn Edges(comptime T: type) type {
         }
 
         pub fn from(value: anytype) Self {
+            if (@TypeOf(value) == Self) return value;
             if (@TypeOf(value) == T) return all(value);
             return all(T.from(value));
         }
@@ -859,6 +860,7 @@ pub fn Corners(comptime T: type) type {
         }
 
         pub fn from(value: anytype) Self {
+            if (@TypeOf(value) == Self) return value;
             if (@TypeOf(value) == T) return all(value);
             return all(T.from(value));
         }

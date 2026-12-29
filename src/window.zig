@@ -1,5 +1,45 @@
 //! Window rendering and input. Zig rewrite of crates/gpui/src/window.rs
 //! at zed-industries/gpui 8033604e6b36, Apache-2.0.
+//!
+//! Window.create pins all UI-thread components for their callback lifetime.
+//! The app and text system must stay at stable addresses until destroy.
+//! Use draw to consume a root element or render to build it in the frame arena.
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const g = @import("geometry.zig");
+const P = g.Pixels;
+const Bounds = g.Bounds(P);
+const Point = g.Point(P);
+const Size = g.Size(P);
+const c = @import("color.zig");
+const s = @import("style.zig");
+const f = @import("font.zig");
+const text = @import("text_system.zig");
+const atlas = @import("atlas.zig");
+const sprites = @import("window_sprites.zig");
+const views = @import("view.zig");
+const SharedString = @import("shared_string.zig").SharedString;
+const tf = @import("transformation.zig");
+const App = @import("app.zig").App;
+const entity = @import("entity.zig");
+const EntityId = entity.EntityId;
+const layout = @import("layout.zig");
+const elements = @import("element.zig");
+const dispatch = @import("key_dispatch.zig");
+const keys = @import("keystroke.zig");
+const focus_types = @import("focus.zig");
+const FocusHandle = focus_types.FocusHandle;
+const FocusId = focus_types.FocusId;
+const Keyboard = @import("window_keyboard.zig").WindowKeyboard;
+const input = @import("window_pointer.zig");
+const accessibility = @import("a11y.zig");
+const frames = @import("frame_records.zig");
+const Scene = @import("scene.zig").Scene;
+const ui = @import("window/state.zig");
+const common = @import("element/common.zig");
+const div = @import("div.zig");
+
 pub const paint = @import("window/paint.zig");
 pub const PaintQuad = paint.PaintQuad;
 pub const Painter = paint.Painter;
@@ -7,6 +47,752 @@ pub const quad = paint.quad;
 pub const fill = paint.fill;
 pub const outline = paint.outline;
 
+pub const WindowConfig = struct {
+    viewport: Size,
+    scale_factor: f32 = 1,
+    rem_size: P = g.px(16),
+    text_style: s.TextStyle = .{},
+    /// Borrowed for the window lifetime. Omit for CPU-only layout and tests.
+    sprite_atlas: ?atlas.PlatformAtlas = null,
+    subpixel_supported: bool = false,
+    background_appearance: @import("platform_types.zig").WindowBackgroundAppearance = .@"opaque",
+    text_rendering_mode: f.TextRenderingMode = .platform_default,
+    accessibility: accessibility.Options = .{},
+    pointer_hooks: ?input.WindowPointer.Hooks = null,
+    keyboard_hooks: ?Keyboard.Hooks = null,
+    root_view: EntityId = .fromU64(1),
+};
+
+pub const MeasureContext = struct { window: *Window, app: *App };
+
+/// An in-process surface uses the same frame, layout, dispatch and painting
+/// paths as a platform window. Reading the returned scene borrows the window.
+pub const Window = struct {
+    pub const LayoutId = layout.LayoutId;
+    pub const AvailableSpace = layout.AvailableSpace;
+    pub const A11y = accessibility;
+    pub const E = elements.Elements(Window);
+    pub const AnyElement = E.AnyElement;
+    pub const InputHandler = @import("input.zig").InputHandler(Window, App, @import("clipboard.zig").ClipboardItem);
+    pub const Payloads = frames.PointerPayloads(input, InputHandler, AnyElement);
+    pub const Frame = frames.Frame(Payloads);
+    pub const DrawPhase = enum { idle, layout, prepaint, paint, publishing };
+    pub const Hitbox = input.Hitbox;
+    pub const HitboxBehavior = input.HitboxBehavior;
+
+    allocator: Allocator,
+    app: *App,
+    state: ui.State,
+    root_view: EntityId,
+    element_id_stack: elements.ElementIdStack,
+    element_states: elements.ElementStates,
+    arena: elements.ElementArena,
+    engine: layout.LayoutEngine(MeasureContext),
+    layouts: text.WindowTextSystem,
+    a11y: A11y.A11y,
+    tree_update: ?A11y.TreeUpdate = null,
+    rendered_frame: Frame,
+    previous_scene: Scene,
+    focus_state: focus_types.WindowFocus,
+    keyboard: Keyboard,
+    pointer: input.WindowPointer,
+    interactions: div.InteractionContext(Window),
+    text_style_stack: std.ArrayList(s.TextStyleRefinement) = .empty,
+    layout_stack: std.ArrayList(LayoutId) = .empty,
+    tab_groups: std.ArrayList(bool) = .empty,
+    next_frame: std.ArrayList(Callback) = .empty,
+    owned_atlas: ?atlas.HeadlessAtlas,
+    sprite_painter: sprites.SpritePainter,
+    sprite_options: sprites.FrameOptions,
+    inspector_picking: bool = false,
+    invalidator: @import("app.zig").WindowInvalidator,
+    refreshing: bool = true,
+    refresh_pending: bool = false,
+    dirty: bool = true,
+    autoscroll: ?Bounds = null,
+    transaction_depth: usize = 0,
+    invalid_frame: bool = false,
+    phase: DrawPhase = .idle,
+    draw_error: ?anyerror = null,
+    generation: u64 = 0,
+    update_count: u64 = 0,
+
+    const Callback = struct {
+        ptr: *anyopaque,
+        invoke: *const fn (*anyopaque, *Window, *App) anyerror!void,
+        drop: *const fn (*anyopaque, Allocator) void,
+        fn deinit(self: Callback, a: Allocator) void {
+            self.drop(self.ptr, a);
+        }
+    };
+
+    pub fn create(cx: *App, system: *text.TextSystem, config: WindowConfig) !*Window {
+        try validateSize(config.viewport, config.scale_factor);
+        if (!std.math.isFinite(config.rem_size.value) or config.rem_size.value <= 0) return error.InvalidRemSize;
+        const a = cx.allocator;
+        const self = try a.create(Window);
+        errdefer a.destroy(self);
+        var arena = try elements.ElementArena.init(a, 64 * 1024);
+        errdefer arena.deinit();
+        var a11y = try A11y.A11y.init(a, cx.io, config.accessibility);
+        errdefer a11y.deinit();
+        var focus_state = try focus_types.WindowFocus.init(a, &cx.focus_registry, .{ .context = self, .refresh = handleRefresh });
+        errdefer focus_state.deinit();
+        var frame = try Frame.init(a, .init(a, &cx.keymap, &cx.actions), &self.element_states);
+        errdefer frame.deinit();
+        var headless: ?atlas.HeadlessAtlas = if (config.sprite_atlas == null) try atlas.HeadlessAtlas.init(a) else null;
+        errdefer if (headless) |*owned| owned.deinit();
+        const keyboard = try Keyboard.init(a, &self.rendered_frame.dispatch_tree, &self.focus_state, config.keyboard_hooks orelse .{
+            .context = self,
+            .os = operatingSystem(),
+            .now_ns = now,
+            .refresh = handleRefresh,
+        });
+        self.* = .{
+            .allocator = a,
+            .app = cx,
+            .root_view = config.root_view,
+            .invalidator = .{ .context = self, .invalidate = invalidateView },
+            .state = .{ .allocator = a, .scale = config.scale_factor, .viewport = config.viewport, .base_text = config.text_style, .root_rem = config.rem_size },
+            .element_id_stack = .init(a),
+            .element_states = .init(a),
+            .arena = arena,
+            .engine = .init(a),
+            .layouts = .init(a, system),
+            .a11y = a11y,
+            .rendered_frame = frame,
+            .previous_scene = .init(a),
+            .owned_atlas = headless,
+            .sprite_painter = undefined,
+            .sprite_options = .{ .scale_factor = config.scale_factor, .full_refresh = true, .subpixel_supported = config.subpixel_supported, .background_appearance = config.background_appearance, .text_rendering_mode = config.text_rendering_mode },
+            .focus_state = focus_state,
+            .keyboard = keyboard,
+            .pointer = .init(a, config.viewport, config.pointer_hooks orelse .{
+                .context = self,
+                .now_ns = now,
+                .refresh = handleRefresh,
+                .request_next_frame = handleRequestFrame,
+            }),
+            .interactions = .init(a),
+        };
+        self.sprite_painter = .init(a, &self.rendered_frame.scene, &self.layouts, config.sprite_atlas orelse self.owned_atlas.?.platform(), config.scale_factor, self.contentMask());
+        self.sprite_painter.records = .init(&self.rendered_frame.records);
+        self.keyboard.connectFocus();
+        self.pointer.keyboard = &self.keyboard;
+        self.rendered_frame.bindPointer(&self.pointer.frame);
+        return self;
+    }
+
+    pub fn destroy(self: *Window) void {
+        std.debug.assert(self.phase == .idle);
+        const a = self.allocator;
+        self.app.window_dependencies.detach(a, &self.invalidator);
+        for (self.next_frame.items) |job| job.deinit(a);
+        self.next_frame.deinit(a);
+        self.sprite_painter.deinit();
+        if (self.owned_atlas) |*owned| owned.deinit();
+        self.layout_stack.deinit(a);
+        self.text_style_stack.deinit(a);
+        self.tab_groups.deinit(a);
+        if (self.tree_update) |*update| update.deinit();
+        self.keyboard.deinit();
+        self.pointer.deinit();
+        self.interactions.deinit();
+        self.focus_state.deinit();
+        self.rendered_frame.deinit();
+        self.previous_scene.deinit();
+        self.element_states.deinit();
+        self.element_id_stack.deinit();
+        self.arena.deinit();
+        self.engine.deinit();
+        self.layouts.deinit();
+        self.a11y.deinit();
+        self.state.deinit();
+        a.destroy(self);
+    }
+
+    fn operatingSystem() keys.OperatingSystem {
+        return switch (builtin.os.tag) {
+            .macos => .mac,
+            .ios => .ios,
+            .linux => .linux,
+            .windows => .windows,
+            .freebsd => .freebsd,
+            .illumos => .illumos,
+            else => .unknown,
+        };
+    }
+
+    fn fromContext(ctx: ?*anyopaque) *Window {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+    fn now(ctx: ?*anyopaque) u64 {
+        const time = std.Io.Timestamp.now(fromContext(ctx).app.io, .awake);
+        return @intCast(@max(0, time.nanoseconds));
+    }
+    fn handleRefresh(ctx: ?*anyopaque) void {
+        fromContext(ctx).refresh();
+    }
+    fn handleRequestFrame(ctx: ?*anyopaque) void {
+        fromContext(ctx).requestAnimationFrame();
+    }
+    fn validateSize(size: Size, scale: f32) !void {
+        if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScaleFactor;
+        for ([_]P{ size.width, size.height }) |length|
+            if (length.value < 0 or !std.math.isFinite(length.value * scale)) return error.InvalidViewport;
+    }
+    pub fn resize(self: *Window, size: Size, scale: f32) !void {
+        if (self.phase != .idle) return error.FrameInProgress;
+        try validateSize(size, scale);
+        if (self.scaleFactor() == scale and std.meta.eql(self.viewportSize(), size)) return;
+        self.state.viewport = size;
+        self.state.scale = scale;
+        self.pointer.viewport_size = size;
+        self.pointer.content_mask = self.contentMask();
+        self.engine.clearIfScaleFactorChanged(scale);
+        self.refresh();
+    }
+    pub fn refresh(self: *Window) void {
+        self.refreshing = true;
+        if (self.phase != .idle) self.refresh_pending = true;
+        self.requestAnimationFrame();
+    }
+    pub fn requestAnimationFrame(self: *Window) void {
+        self.dirty = true;
+        self.update_count +%= 1;
+    }
+    fn invalidateView(ctx: *anyopaque, id: EntityId) void {
+        const self = fromContext(ctx);
+        if (self.phase != .idle or !self.wasViewRendered(id)) return self.refresh();
+        self.markViewDirty(id) catch self.refresh();
+    }
+    pub fn markViewDirty(self: *Window, id: EntityId) !void {
+        try self.rendered_frame.markViewDirty(id);
+        self.requestAnimationFrame();
+    }
+    pub fn isViewDirty(self: *const Window, id: EntityId) bool {
+        return self.rendered_frame.dirty_views.contains(id);
+    }
+    pub fn isA11yActive(self: *const Window) bool {
+        return self.a11y.isActive();
+    }
+    /// The window takes ownership on success. Functions and pointers are
+    /// borrowed. Scheduling from a callback targets the following frame.
+    pub fn onNextFrame(self: *Window, callback: anytype) !void {
+        const Raw = @TypeOf(callback);
+        const C = if (@typeInfo(Raw) == .@"fn") *const Raw else Raw;
+        const Owned = struct {
+            fn cast(ptr: *anyopaque) *C {
+                return @ptrCast(@alignCast(ptr));
+            }
+            fn invoke(ptr: *anyopaque, window: *Window, cx: *App) anyerror!void {
+                const job = cast(ptr);
+                const target = if (@typeInfo(C) == .pointer) job.* else job;
+                try common.unwrap(entity.invoke(target, .{ window, cx }));
+            }
+            fn drop(ptr: *anyopaque, a: Allocator) void {
+                const job = cast(ptr);
+                common.drop(a, job);
+                a.destroy(job);
+            }
+        };
+        try self.next_frame.ensureUnusedCapacity(self.allocator, 1);
+        const ptr = try self.allocator.create(C);
+        ptr.* = callback;
+        self.next_frame.appendAssumeCapacity(.{ .ptr = @ptrCast(ptr), .invoke = Owned.invoke, .drop = Owned.drop });
+        self.requestAnimationFrame();
+    }
+
+    fn runCallbacks(self: *Window) !void {
+        if (self.next_frame.items.len == 0) return;
+        var jobs = self.next_frame;
+        self.next_frame = .empty;
+        defer {
+            for (jobs.items) |job| job.deinit(self.allocator);
+            jobs.deinit(self.allocator);
+        }
+        var failure: ?anyerror = null;
+        for (jobs.items) |job| {
+            job.invoke(job.ptr, self, self.app) catch |err| {
+                if (failure == null) failure = err;
+            };
+        }
+        if (failure) |err| return err;
+    }
+
+    pub const Views = views.Views(Window);
+    pub const viewElement = Views.viewElement;
+    pub const wasViewRendered = views.WindowMethods(Window).wasViewRendered;
+    const Replay = frames.WindowMethods(Window);
+    pub const prepaintView = Replay.prepaintView;
+    pub const paintView = Replay.paintView;
+    pub const transact = Replay.transact;
+
+    pub fn withRenderedView(self: *Window, id: EntityId, callback: anytype) anyerror!common.Payload(@TypeOf(entity.invoke(callback, .{self}))) {
+        try self.pushRenderedView(id);
+        defer self.popRenderedView();
+        return entity.invoke(callback, .{self});
+    }
+
+    pub fn isInspectorPicking(self: *const Window, _: *App) bool {
+        return self.inspector_picking;
+    }
+    pub fn recordDepth(self: *Window) usize {
+        return self.rendered_frame.records.depth();
+    }
+    pub fn lookupGroup(self: *Window, name: SharedString) ?frames.GroupState {
+        const group = self.interactions.currentGroup(name.asStr(), true) orelse return null;
+        return .{ .depth = @intCast(group.depth), .contains_mouse = group.contains_mouse };
+    }
+    pub fn currentGroupHitbox(self: *Window, name: SharedString) ?input.HitboxId {
+        const group = self.interactions.currentGroup(name.asStr(), false) orelse return null;
+        return group.hitbox.idValue();
+    }
+    pub fn recordMissingOuterGroup(self: *Window, name: []const u8) !void {
+        if (self.recordDepth() == 0) return;
+        var key = try SharedString.init(self.allocator, name);
+        defer key.deinit();
+        try self.rendered_frame.records.recordMissingOuterGroup(key);
+    }
+    /// Borrow the cached binding. It remains alive until the recording is released.
+    pub fn bindOuterGroup(self: *Window, group: div.Group) !div.GroupHitbox {
+        var key = try SharedString.init(self.allocator, group.name);
+        defer key.deinit();
+        const hit = group.hitbox.idValue();
+        return .{ .link = try self.rendered_frame.records.borrowOuterGroup(key, hit, group.depth, group.contains_mouse, self.isHovered(hit)) };
+    }
+
+    const ElementMethods = elements.WindowMethods(Window);
+    pub const withId = ElementMethods.withId;
+    pub const withElementNamespace = ElementMethods.withElementNamespace;
+    pub const withGlobalId = ElementMethods.withGlobalId;
+    pub const withElementStateMut = ElementMethods.withElementStateMut;
+    pub const withElementState = ElementMethods.withElementState;
+    pub const withOptionalStateMut = ElementMethods.withOptionalStateMut;
+    pub const withOptionalElementState = ElementMethods.withOptionalElementState;
+    pub const useKeyedState = ElementMethods.useKeyedState;
+    pub const useState = ElementMethods.useState;
+    const State = ui.Methods(Window);
+    pub const scaleFactor = State.scaleFactor;
+    pub const viewportSize = State.viewportSize;
+    pub const remSize = State.remSize;
+    pub const pushRemSize = State.pushRemSize;
+    pub const popRemSize = State.popRemSize;
+    pub const pixelSnap = State.pixelSnap;
+    pub const pixelSnapF64 = State.pixelSnapF64;
+    pub const pixelSnapPoint = State.pixelSnapPoint;
+    pub const pixelSnapBounds = State.pixelSnapBounds;
+    pub const textStyle = State.textStyle;
+    pub const lineHeight = State.lineHeight;
+    pub const pushTextStyle = State.pushTextStyle;
+    pub const popTextStyle = State.popTextStyle;
+    pub const elementOffset = State.elementOffset;
+    pub const pushAbsoluteElementOffset = State.pushAbsoluteElementOffset;
+    pub const pushElementOffset = State.pushElementOffset;
+    pub const popElementOffset = State.popElementOffset;
+    pub const elementOpacity = State.elementOpacity;
+    pub const pushElementOpacity = State.pushElementOpacity;
+    pub const popElementOpacity = State.popElementOpacity;
+    pub const contentMask = State.contentMask;
+    pub const pushContentMask = State.pushContentMask;
+    pub const popContentMask = State.popContentMask;
+    pub const currentView = State.currentView;
+    pub const pushRenderedView = State.pushRenderedView;
+    pub const popRenderedView = State.popRenderedView;
+    pub const paintStyle = State.paintStyle;
+    pub const finishStyle = State.finishStyle;
+    pub const popAbsoluteElementOffset = State.popElementOffset;
+
+    pub fn textSystem(self: *Window) *text.WindowTextSystem {
+        return &self.layouts;
+    }
+    pub fn requestLayout(self: *Window, style: s.Style, children: []const LayoutId, _: *App) !LayoutId {
+        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
+        return self.engine.requestLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), children);
+    }
+    pub fn requestKeyedMeasure(self: *Window, style: s.Style, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
+        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
+        return self.engine.requestKeyedMeasure(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), key, reuse, measure);
+    }
+    pub fn requestMeasuredLayout(self: *Window, style: s.Style, measure: anytype) !LayoutId {
+        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
+        return self.engine.requestMeasuredLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), measure);
+    }
+    pub fn computeLayout(self: *Window, id: LayoutId, available: layout.Constraints, cx: *App) !void {
+        try self.engine.computeLayout(id, available, self.scaleFactor(), .{ .window = self, .app = cx });
+    }
+    pub fn layoutBounds(self: *Window, id: LayoutId) !Bounds {
+        const b = try self.engine.layoutBounds(id, self.scaleFactor());
+        return b.add(self.pixelSnapPoint(self.elementOffset()));
+    }
+    pub fn elementPadding(self: *Window) g.Edges(P) {
+        const id = self.layout_stack.getLastOrNull() orelse return .{};
+        return self.engine.snappedPadding(id, self.scaleFactor()) catch |err| {
+            self.report(err);
+            return .{};
+        };
+    }
+    fn report(self: *Window, err: anyerror) void {
+        if (self.draw_error == null) self.draw_error = err;
+    }
+    pub fn pushDispatchNode(self: *Window, id: LayoutId) !dispatch.DispatchNodeId {
+        try self.layout_stack.ensureUnusedCapacity(self.allocator, 1);
+        const node = try self.rendered_frame.pushDispatchNode();
+        self.layout_stack.appendAssumeCapacity(id);
+        return node;
+    }
+    pub fn popDispatchNode(self: *Window) void {
+        self.rendered_frame.popDispatchNode();
+        _ = self.layout_stack.pop().?;
+    }
+    pub fn setActiveDispatchNode(self: *Window, id: dispatch.DispatchNodeId) !void {
+        try self.rendered_frame.setActiveDispatchNode(id);
+    }
+
+    pub fn setViewId(self: *Window, id: EntityId) !void {
+        try self.rendered_frame.dispatch_tree.setViewId(id);
+    }
+    pub fn focusHandle(_: *Window, cx: *App) !FocusHandle {
+        return cx.focusHandle();
+    }
+    pub fn setFocusHandle(self: *Window, handle: *const FocusHandle, _: *App) !void {
+        if (handle.state != self.app.focus_registry.state) return error.ForeignFocusHandle;
+        if (handle.isFocused(&self.focus_state)) self.rendered_frame.focus = handle.id;
+        try self.rendered_frame.dispatch_tree.setFocusId(handle.id);
+    }
+    pub fn focus(self: *Window, handle: *const FocusHandle, _: *App) !void {
+        if (handle.state != self.app.focus_registry.state) return error.ForeignFocusHandle;
+        self.focus_state.focus(handle.*);
+    }
+    pub fn focusedId(self: *const Window) ?FocusId {
+        return self.focus_state.current;
+    }
+    pub fn hasFocus(self: *const Window) bool {
+        return self.rendered_frame.focus != null;
+    }
+    pub fn focusedHandle(self: *const Window) ?FocusHandle {
+        return self.app.focus_registry.get(self.rendered_frame.focus orelse return null);
+    }
+    pub fn focusGeneration(self: *const Window) focus_types.FocusGeneration {
+        return self.focus_state.focusGeneration();
+    }
+    pub fn focusNext(self: *Window) void {
+        self.focus_state.focusNext(&self.rendered_frame.tab_stops);
+    }
+    pub fn focusPrev(self: *Window) void {
+        self.focus_state.focusPrev(&self.rendered_frame.tab_stops);
+    }
+    pub fn blur(self: *Window) void {
+        self.focus_state.blur();
+    }
+    pub fn pushElementTabGroup(self: *Window, index: ?isize, handle: ?*const FocusHandle) !void {
+        try self.tab_groups.ensureUnusedCapacity(self.allocator, 1);
+        const records = &self.rendered_frame.records;
+        if (index) |group| try records.pushTabStop(.{ .group = group });
+        if (handle) |h| try records.pushTabStop(.{ .insert = h.* });
+        self.tab_groups.appendAssumeCapacity(index != null);
+    }
+    pub fn popElementTabGroup(self: *Window) void {
+        if (self.tab_groups.pop().?) self.rendered_frame.records.pushTabStop(.group_end) catch |err| self.report(err);
+    }
+    pub fn mousePosition(self: *const Window) Point {
+        return self.pointer.mousePosition();
+    }
+    pub fn isHovered(self: *const Window, id: input.HitboxId) bool {
+        return id.isHovered(&self.pointer);
+    }
+    pub fn isHoveredAt(self: *const Window, id: input.HitboxId, position: Point) bool {
+        return self.pointer.isHoveredAt(id, position);
+    }
+    pub fn lastInputWasKeyboard(self: *const Window) bool {
+        return self.pointer.lastInputWasKeyboard();
+    }
+    pub fn lastInputWasTouch(self: *const Window) bool {
+        return self.pointer.lastInputWasTouch();
+    }
+    pub fn insertHitbox(self: *Window, bounds: Bounds, behavior: HitboxBehavior) !Hitbox {
+        return self.pointer.insertHitbox(bounds, behavior);
+    }
+    pub fn dispatchEvent(self: *Window, event: *const @import("interactive.zig").PlatformInput) !@import("window_keyboard.zig").DispatchEventResult {
+        if (self.invalid_frame or self.phase != .idle) return error.FrameUnavailable;
+        const result = try self.pointer.dispatchEvent(event);
+        try self.interactions.checkCallbacks();
+        return result;
+    }
+
+    pub fn spritePainter(self: *Window) *sprites.SpritePainter {
+        std.debug.assert(self.phase == .paint);
+        self.sprite_painter.content_mask = self.contentMask();
+        self.sprite_painter.opacity = self.elementOpacity();
+        return &self.sprite_painter;
+    }
+    pub fn deviceLost(self: *Window) void {
+        self.sprite_painter.handleDeviceLost();
+        self.refresh();
+    }
+    pub fn advanceSceneAnimations(self: *Window, time: std.Io.Timestamp, synced_epoch: std.Io.Timestamp) void {
+        self.sprite_painter.advanceSceneAnimations(time, synced_epoch);
+    }
+
+    pub fn painter(self: *Window) paint.PaintTarget(Frame) {
+        std.debug.assert(self.phase == .paint);
+        return .{ .scene = &self.rendered_frame, .content_mask = self.contentMask(), .scale_factor = self.scaleFactor(), .opacity = self.elementOpacity() };
+    }
+    pub fn glyphPaintState(self: *Window) sprites.GlyphPaintState {
+        return self.spritePainter().glyphPaintState();
+    }
+    pub fn prepareGlyphRun(self: *Window, state: *sprites.GlyphPaintState, font_id: f.FontId, font_size: P, color: c.Hsla) !sprites.PreparedGlyphRun {
+        return self.spritePainter().prepareGlyphRun(state, font_id, font_size, color);
+    }
+    pub fn paintGlyph(self: *Window, origin: Point, font_id: f.FontId, glyph_id: f.GlyphId, font_size: P, color: c.Hsla) !void {
+        return self.spritePainter().paintGlyph(origin, font_id, glyph_id, font_size, color);
+    }
+    pub fn paintGlyphWithState(self: *Window, run: *const sprites.PreparedGlyphRun, origin: Point, glyph_id: f.GlyphId) !void {
+        return self.spritePainter().paintGlyphWithState(run, origin, glyph_id);
+    }
+    pub fn paintEmoji(self: *Window, origin: Point, font_id: f.FontId, glyph_id: f.GlyphId, font_size: P) !void {
+        return self.spritePainter().paintEmoji(origin, font_id, glyph_id, font_size);
+    }
+    pub fn paintEmojiWithState(self: *Window, state: *const sprites.GlyphPaintState, origin: Point, font_id: f.FontId, glyph_id: f.GlyphId, font_size: P) !void {
+        return self.spritePainter().paintEmojiWithState(state, origin, font_id, glyph_id, font_size);
+    }
+    pub fn paintSvg(self: *Window, bounds: Bounds, path: []const u8, data: ?[]const u8, transformation: tf.TransformationMatrix, color: c.Hsla, renderer: anytype) !void {
+        return self.spritePainter().paintSvg(bounds, path, data, transformation, color, renderer);
+    }
+    pub fn paintAnimatedSvg(self: *Window, bounds: Bounds, path: []const u8, content: sprites.SvgContent, transformation: tf.TransformationMatrix, motion: ?@import("scene.zig").SpriteAnimation, color: c.Hsla, renderer: anytype) !void {
+        return self.spritePainter().paintAnimatedSvg(bounds, path, content, transformation, motion, color, renderer);
+    }
+    pub fn paintTimedSvg(self: *Window, bounds: Bounds, path: []const u8, content: sprites.SvgContent, timed: tf.TimedTransformation, reduce_motion: bool, color: c.Hsla, renderer: anytype) !void {
+        return self.spritePainter().paintTimedSvg(bounds, path, content, timed, reduce_motion, color, renderer);
+    }
+    pub fn paintImage(self: *Window, bounds: Bounds, image_bounds: Bounds, corner_radii: g.Corners(P), data: *const @import("assets.zig").RenderImage, frame_index: usize, grayscale: bool) !void {
+        return self.spritePainter().paintImage(bounds, image_bounds, corner_radii, data, frame_index, grayscale);
+    }
+    pub fn paintImageSource(self: *Window, bounds: Bounds, image_bounds: Bounds, corner_radii: g.Corners(P), source: atlas.ImageSource, frame_index: usize, grayscale: bool) !void {
+        return self.spritePainter().paintImageSource(bounds, image_bounds, corner_radii, source, frame_index, grayscale);
+    }
+    pub fn paintSurface(self: *Window, bounds: Bounds, image_buffer: @import("scene.zig").ImageBuffer) !void {
+        return self.spritePainter().paintSurface(bounds, image_buffer);
+    }
+    pub fn paintQuad(self: *Window, q: PaintQuad) !void {
+        try self.painter().paintQuad(q);
+    }
+    pub fn paintPath(self: *Window, path: @import("path.zig").Path, color: anytype) !void {
+        try self.painter().paintPath(path, color);
+    }
+    pub fn paintDropShadows(self: *Window, bounds: Bounds, radii: g.Corners(P), shadows: []const s.BoxShadow) !void {
+        try self.painter().paintDropShadows(bounds, radii, shadows);
+    }
+    pub fn paintInsetShadows(self: *Window, bounds: Bounds, radii: g.Corners(P), shadows: []const s.BoxShadow) !void {
+        try self.painter().paintInsetShadows(bounds, radii, shadows);
+    }
+    pub fn underlineBounds(self: *Window, origin: Point, width: P, line: f.UnderlineStyle) g.Bounds(g.ScaledPixels) {
+        return self.painter().underlineBounds(origin, width, line);
+    }
+    pub fn paintUnderline(self: *Window, origin: Point, width: P, line: f.UnderlineStyle) !void {
+        try self.painter().paintUnderline(origin, width, line);
+    }
+    pub fn paintUnderlineWithExclusions(self: *Window, origin: Point, width: P, line: f.UnderlineStyle, exclusions: []const paint.Exclusion) !void {
+        try self.painter().paintUnderlineWithExclusions(origin, width, line, exclusions);
+    }
+    pub fn paintStrikethrough(self: *Window, origin: Point, width: P, line: f.StrikethroughStyle) !void {
+        try self.painter().paintStrikethrough(origin, width, line);
+    }
+    pub fn beginTextLayer(self: *Window) !void {
+        try self.rendered_frame.pushLayer();
+    }
+    pub fn endTextLayer(self: *Window) void {
+        self.rendered_frame.popLayer() catch |err| self.report(err);
+    }
+    pub fn paintTextBackground(self: *Window, bounds: Bounds, color: c.Hsla) !void {
+        try self.paintQuad(fill(bounds, color));
+    }
+
+    pub const PrepaintIndex = struct {
+        frame: Frame.Checkpoint,
+        accessibility: ?A11y.A11yCheckpoint,
+        autoscroll: ?Bounds,
+        depth: usize,
+    };
+    pub fn prepaintIndex(self: *Window) !PrepaintIndex {
+        if (self.phase != .prepaint) return error.NotPrepainting;
+        const checkpoint = try self.rendered_frame.checkpoint(&self.layouts);
+        self.transaction_depth += 1;
+        return .{ .frame = checkpoint, .accessibility = if (self.a11y.isActive()) self.a11y.beginTransaction() else null, .autoscroll = self.autoscroll, .depth = self.transaction_depth };
+    }
+    pub fn truncatePrepaint(self: *Window, index: PrepaintIndex) !void {
+        if (index.depth != self.transaction_depth or index.depth == 0) return error.InvalidCheckpoint;
+        defer self.transaction_depth -= 1;
+        if (index.accessibility) |point| {
+            self.a11y.rollback(point);
+            self.a11y.endTransaction();
+        }
+        self.autoscroll = index.autoscroll;
+        self.rendered_frame.rollbackCheckpoint(index.frame, &self.layouts) catch |err| {
+            self.report(err);
+            return err;
+        };
+    }
+    pub fn commitPrepaint(self: *Window, index: PrepaintIndex) void {
+        std.debug.assert(index.depth == self.transaction_depth and index.depth != 0);
+        self.rendered_frame.commitCheckpoint();
+        if (index.accessibility != null) self.a11y.endTransaction();
+        self.transaction_depth -= 1;
+    }
+    pub fn requestAutoscroll(self: *Window, bounds: Bounds) void {
+        self.autoscroll = bounds;
+    }
+    pub fn takeAutoscroll(self: *Window) ?Bounds {
+        defer self.autoscroll = null;
+        return self.autoscroll;
+    }
+    pub fn deferDraw(self: *Window, body: AnyElement, offset: Point, priority: usize) !void {
+        _ = try self.rendered_frame.deferDraw(self, body, offset, priority, self.contentMask());
+    }
+
+    /// The scene stays readable after a failed render. A retry rebuilds the
+    /// dispatch, layout and recording caches before accepting new events.
+    pub fn scene(self: *const Window) *const Scene {
+        return if (self.phase != .idle and self.rendered_frame.previous != null) &self.previous_scene else &self.rendered_frame.scene;
+    }
+
+    fn discardFailedFrame(self: *Window) void {
+        self.dirty = true;
+        self.invalid_frame = true;
+        self.refreshing = true;
+        if (self.element_states.phase == .drawing)
+            self.element_states.abortFrame() catch unreachable;
+        std.mem.swap(Scene, &self.previous_scene, &self.rendered_frame.scene);
+        while (self.transaction_depth != 0) : (self.transaction_depth -= 1) {
+            if (self.a11y.isActive()) self.a11y.endTransaction();
+        }
+        self.layout_stack.clearRetainingCapacity();
+        self.tab_groups.clearRetainingCapacity();
+        self.text_style_stack.clearRetainingCapacity();
+        self.state.clear();
+        self.element_id_stack.clear();
+        self.engine.clearLayoutCache();
+        self.pointer.beginFrame();
+        self.autoscroll = null;
+        self.layouts.finishFrame();
+    }
+
+    fn recoverFrame(self: *Window) !void {
+        var next = try Frame.init(self.allocator, .init(self.allocator, &self.app.keymap, &self.app.actions), &self.element_states);
+        std.mem.swap(Scene, &next.scene, &self.rendered_frame.scene);
+        self.rendered_frame.deinit();
+        self.rendered_frame = next;
+        self.rendered_frame.bindPointer(&self.pointer.frame);
+        self.invalid_frame = false;
+    }
+
+    pub fn draw(self: *Window, root: anytype) anyerror!*const Scene {
+        const T = @TypeOf(root);
+        const Root = struct {
+            value: ?T,
+            fn take(self_: *@This(), _: *Window, _: *App) T {
+                defer self_.value = null;
+                return self_.value.?;
+            }
+        };
+        var owned = Root{ .value = root };
+        defer if (owned.value) |*v| common.drop(self.allocator, v);
+        return self.renderImpl(&owned, Root.take);
+    }
+
+    /// Builder.call(*Window, *App) runs inside the element arena. It may
+    /// return a concrete element, a component or an erased element.
+    pub fn render(self: *Window, builder: anytype) anyerror!*const Scene {
+        const B = @TypeOf(builder);
+        const Adapter = struct {
+            fn build(ptr: B, w: *Window, cx: *App) anyerror!AnyElement {
+                const value = try common.unwrap(entity.invoke(ptr, .{ w, cx }));
+                return E.intoAnyElement(value);
+            }
+        };
+        return self.renderImpl(builder, Adapter.build);
+    }
+
+    fn renderImpl(self: *Window, ctx: anytype, comptime make: anytype) anyerror!*const Scene {
+        if (self.phase != .idle) return error.FrameInProgress;
+        const cx = self.app;
+        if (self.invalid_frame) try self.recoverFrame();
+        cx.startUpdate();
+        defer cx.finishUpdate();
+        self.phase = .layout;
+        defer self.phase = .idle;
+        self.dirty = false;
+        errdefer self.dirty = true;
+        self.draw_error = null;
+        self.refresh_pending = false;
+        try self.runCallbacks();
+        try self.interactions.pollTooltips(self, cx, .{ .nanoseconds = self.pointer.hooks.now_ns(self.pointer.hooks.context) });
+        if (self.interactions.nextTooltipDeadline() != null) self.requestAnimationFrame();
+        const frame = &self.rendered_frame;
+        const previous_focus = try frame.focusPath();
+        defer self.allocator.free(previous_focus);
+        const was_active = frame.window_active;
+        var scope = elements.ElementArenaScope.enter(&self.arena);
+        defer scope.deinit();
+        try frame.beginFrame();
+        std.mem.swap(Scene, &self.previous_scene, &frame.scene);
+        var published = false;
+        errdefer if (!published) self.discardFailedFrame();
+        self.pointer.beginFrame();
+        self.autoscroll = null;
+        try self.a11y.startFrame(self.viewportSize(), self.scaleFactor());
+        var access = try @import("frame_records/replay.zig").AccessScope.begin(&cx.entities);
+        defer access.deinit();
+        var root = try E.intoAnyElement(try common.unwrap(make(ctx, self, cx)));
+        defer root.deinit();
+        _ = try root.layoutAsRoot(AvailableSpace.fromSize(self.viewportSize()), self, cx);
+        self.phase = .prepaint;
+        if (try root.prepaint(self, cx)) |handle| {
+            var owned = handle;
+            owned.deinit();
+        }
+        try frame.prepaintDeferredDraws(0, self, cx);
+        self.pointer.prepaintOverlay();
+        try self.pointer.finishPrepaint();
+        try frame.preparePaint();
+        self.sprite_options.scale_factor = self.scaleFactor();
+        self.sprite_options.full_refresh = self.refreshing;
+        self.sprite_painter.beginFrame(self.sprite_options);
+        self.phase = .paint;
+        try root.paint(self, cx);
+        try frame.paintDeferredDraws(0, frame.active_deferred_draws.items.len, self, cx);
+        self.pointer.paintOverlay();
+        try self.interactions.checkCallbacks();
+        if (self.draw_error) |err| return err;
+        if (!self.state.balanced() or self.text_style_stack.items.len != 0 or self.tab_groups.items.len != 0 or
+            self.layout_stack.items.len != 0 or self.transaction_depth != 0 or self.element_id_stack.ids.items.len != 0)
+            return error.UnbalancedFrame;
+        var deps = try access.finish();
+        defer deps.deinit(self.allocator);
+        self.phase = .publishing;
+        var update = try self.a11y.finishFrame(.{});
+        errdefer if (update) |*tree| tree.deinit();
+        _ = try frame.finishFrame(self.pointer.active);
+        try self.sprite_painter.finishRecordedFrame(frame.painted_images.items);
+        try self.pointer.finishFrame();
+        try cx.window_dependencies.replace(self.allocator, &self.invalidator, &deps);
+        self.engine.clearDropping(frame.freed.layout_scopes.items);
+        self.layouts.finishFrame();
+        if (self.tree_update) |*old| old.deinit();
+        self.tree_update = update;
+        update = null;
+        self.generation +%= 1;
+        self.refreshing = self.refresh_pending;
+        published = true;
+        self.previous_scene.clear();
+        const current = try frame.focusPath();
+        defer self.allocator.free(current);
+        _ = try self.focus_state.dispatchFocusEvents(previous_focus, was_active, current, frame.window_active);
+        return &frame.scene;
+    }
+};
+
 test {
     _ = paint;
+    _ = @import("window/tests.zig");
 }

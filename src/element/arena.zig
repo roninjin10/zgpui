@@ -14,6 +14,10 @@ pub fn drawInProgress() bool {
     return current != null;
 }
 
+pub fn activeAllocator() ?Allocator {
+    return if (current) |arena| arena.allocator else null;
+}
+
 pub fn elementArena() !*ElementArena {
     if (current) |arena| return arena;
     if (fallback == null) fallback = try .init(std.heap.page_allocator, 1024 * 1024);
@@ -118,6 +122,13 @@ pub fn ElementBox(comptime T: type) type {
             };
             self.* = undefined;
             return result;
+        }
+
+        pub fn isValid(self: *const Self) bool {
+            return switch (self.*) {
+                .arena => |*box| box.isValid(),
+                .heap => true,
+            };
         }
 
         pub fn tryGet(self: *const Self) !*const T {

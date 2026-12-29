@@ -405,7 +405,9 @@ test "view abandoned arena handles, small chunks, wrong context and duplicate le
         defer small.deinit();
         var scope = elem.ElementArenaScope.enter(&small);
         defer scope.deinit();
-        try t.expectError(error.ChunkTooSmall, V.AnyView.from(try handle.clone()).intoAnyElement());
+        var owned = try V.AnyView.from(try handle.clone()).intoAnyElement();
+        defer owned.deinit();
+        try t.expect(owned.box == .heap);
     }
     try w.draw(try handle.clone(), &cx);
     try t.expectEqual(style.Display.none, w.last_style.display);

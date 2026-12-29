@@ -302,6 +302,7 @@ test "bounds intersection and localization respect exclusive right and bottom ed
 test "all eight anchors, opposites and midpoint radii" {
     const rect = bounds(point(-4, 7), size(11, 5));
     const corners: Corners(i32) = .{ .top_left = 2, .top_right = 4, .bottom_left = 8, .bottom_right = 16 };
+    try eq(corners, Corners(i32).from(corners));
     const cases = [_]struct { g.Anchor, Point(i32), i32, g.Anchor, bool, bool }{
         .{ .top_left, point(-4, 7), 2, .bottom_right, false, false },
         .{ .top_right, point(7, 7), 4, .bottom_left, false, false },
@@ -362,6 +363,7 @@ test "bounds translations, expansion, transforms and device rounding" {
 
 test "edge axes and mixed length resolution" {
     const edges: Edges(i32) = .{ .top = 1, .right = 2, .bottom = 3, .left = 4 };
+    try eq(edges, Edges(i32).from(edges));
     try eq(6, edges.along(.horizontal));
     try eq(4, edges.along(.vertical));
     try eq(Edges(i32){ .top = 1, .right = 3, .bottom = 3, .left = 5 }, edges.applyAlong(.horizontal, increment));

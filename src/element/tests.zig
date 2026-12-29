@@ -183,7 +183,12 @@ const Probe = struct {
     pub fn deinit(self: *Probe) void {
         self.drops.* += 1;
     }
-    pub fn id(self: *const Probe) ?ElementId {
+    pub fn id(self: Probe, value: anytype) Probe {
+        var result = self;
+        result.name = .from(value);
+        return result;
+    }
+    pub fn elementId(self: *const Probe) ?ElementId {
         return self.name;
     }
     pub fn sourceLocation(_: *const Probe) ?std.lang.SourceLocation {
@@ -245,7 +250,7 @@ test "element drawable transitions, layout cache, namespace identity, inspector,
     var w = Window.init(&cx);
     defer w.deinit();
     var drops: usize = 0;
-    var d = E.Drawable(Probe).init(.{ .drops = &drops });
+    var d = E.Drawable(Probe).init((Probe{ .name = null, .drops = &drops }).id("button"));
     d.element.reenter = &d;
     try t.expectError(error.InvalidPaintPhase, d.paint(&w, &cx));
     try t.expectError(error.InvalidPrepaintPhase, d.prepaint(&w, &cx));
@@ -490,14 +495,20 @@ test "element parent failure disposes every consumed handle including remaining 
 
 test "element arena allocation failure drops concrete input, and erased Element protocol forwards state" {
     var drops: usize = 0;
-    var small = try elements.ElementArena.init(t.allocator, 4);
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var small = try elements.ElementArena.init(failing.allocator(), 4);
     defer small.deinit();
     {
         var scope = elements.ElementArenaScope.enter(&small);
         defer scope.deinit();
-        try t.expectError(error.ChunkTooSmall, E.intoAny(Probe{ .drops = &drops }));
+        var prebuilt = try E.intoAny(Probe{ .drops = &drops });
+        defer prebuilt.deinit();
+        try t.expect(prebuilt.box == .heap);
+        failing.fail_index = failing.alloc_index;
+        try t.expectError(error.OutOfMemory, E.intoAny(Probe{ .drops = &drops }));
         try t.expectEqual(1, drops);
     }
+    try t.expectEqual(2, drops);
     var cx = try App.init(t.allocator, t.io);
     defer cx.deinit();
     var w = Window.init(&cx);

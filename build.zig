@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&unit_tests.step);
     b.default_step.dependOn(check);
 
-    for ([_][]const u8{ "actions", "keymap", "entities" }) |name| {
+    for ([_][]const u8{ "actions", "keymap", "entities", "hello_world" }) |name| {
         const example = b.addExecutable(.{
             .name = name,
             .root_module = b.createModule(.{
@@ -55,6 +55,13 @@ pub fn build(b: *std.Build) void {
         });
         check.dependOn(&example.step);
         const run = b.addRunArtifact(example);
+        if (std.mem.eql(u8, name, "hello_world")) {
+            const capture = b.addRunArtifact(example);
+            capture.addPassthruArgs();
+            b.step(name, "Render the hello_world view, optionally saving a PNG on macOS").dependOn(&capture.step);
+            tests.dependOn(&run.step);
+            continue;
+        }
         b.step(name, b.fmt("Run the {s} example", .{name})).dependOn(&run.step);
         tests.dependOn(&run.step);
     }

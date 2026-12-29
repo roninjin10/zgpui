@@ -107,6 +107,14 @@ pub const ElementStates = struct {
         self.record = .root;
     }
 
+    /// Cancel a draw before publication. Restore prior owners and destroy only
+    /// newly allocated entries. Existing values keep user-authored mutations.
+    pub fn abortFrame(self: *ElementStates) !void {
+        try self.rollback(.{ .frame = self.frame, .index = 0, .record = .root, .borrows = 0 });
+        self.retained.clearRetainingCapacity();
+        self.phase = .idle;
+    }
+
     pub fn endFrame(self: *ElementStates) !void {
         if (self.phase != .drawing) return error.NoFrame;
         if (self.borrows != 0) return error.StateInUse;

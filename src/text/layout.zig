@@ -1,0 +1,461 @@
+//! Keyed measurement and retained placement of GPUI text elements.
+//! TextLayout is local to one UI thread. Its clones share placement, but the
+//! next frame receives a distinct placement even if its measured lines match.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const g = @import("../geometry.zig");
+const lay = @import("../layout.zig");
+const ts = @import("../text_system.zig");
+const l = @import("../line_layout.zig");
+const w = @import("../line_wrapper.zig");
+const f = @import("../font.zig");
+const style = @import("../style.zig");
+const SharedString = @import("../shared_string.zig").SharedString;
+const Pixels = g.Pixels;
+const Bounds = g.Bounds(Pixels);
+const Point = g.Point(Pixels);
+const px = g.px;
+
+const Measurement = struct {
+    refs: usize = 1,
+    allocator: Allocator,
+    lines: []ts.WrappedLine,
+    len: usize,
+    line_height: Pixels,
+    wrap_width: ?Pixels,
+    truncate_width: ?Pixels,
+    result: lay.LeafMeasurement,
+
+    fn release(self: *Measurement) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        ts.WrappedLine.deinitMany(self.allocator, self.lines);
+        self.allocator.destroy(self);
+    }
+};
+
+const Placement = struct { bounds: Bounds, alignment: f.TextAlign };
+const State = struct {
+    allocator: Allocator,
+    refs: usize = 1,
+    next_key: u64 = 0,
+    measured_key: u64 = 0,
+    measured: ?*Measurement = null,
+    placement: ?Placement = null,
+
+    fn replace(self: *State, key: u64, measured: *Measurement) void {
+        if (self.measured) |old| old.release();
+        self.measured_key = key;
+        self.measured = measured;
+        self.placement = null;
+    }
+};
+
+/// Shared handle to the result of text layout. Keep a clone to query it
+/// after moving a StyledText into an erased element. Release every handle
+/// once. All byte indices address the visible text, after any truncation.
+pub const TextLayout = struct {
+    state: *State,
+
+    pub fn init(allocator: Allocator) !TextLayout {
+        const state = try allocator.create(State);
+        state.* = .{ .allocator = allocator };
+        return .{ .state = state };
+    }
+
+    pub fn clone(self: TextLayout) TextLayout {
+        self.state.refs += 1;
+        return self;
+    }
+
+    pub fn deinit(self: *TextLayout) void {
+        const state = self.state;
+        self.* = undefined;
+        state.refs -= 1;
+        if (state.refs != 0) return;
+        if (state.measured) |m| m.release();
+        state.allocator.destroy(state);
+    }
+
+    /// Snapshot all layout inputs, including inherited styles and fallbacks.
+    pub fn measurement(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !TextMeasure {
+        const inherited: style.TextStyle = window.textStyle();
+        const rem = window.remSize();
+        const size = inherited.font_size.toPixels(rem);
+        const height = window.pixelSnap(inherited.line_height.toPixels(.from(size), rem));
+        return TextMeasure.init(self, input, runs, inherited, size, height, window.scaleFactor(), window.textSystem().fontGeneration());
+    }
+
+    pub fn request(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !lay.LayoutId {
+        var key = try self.measurement(input, runs, window);
+        errdefer key.deinit();
+        return window.requestKeyedMeasure(style.Style{}, key, TextMeasure.reuseMeasurement, Callback{ .system = window.textSystem() });
+    }
+
+    pub fn prepaint(self: TextLayout, rect: Bounds, alignment: f.TextAlign) !void {
+        if (self.state.measured == null) return error.NotMeasured;
+        self.state.placement = .{ .bounds = rect, .alignment = alignment };
+    }
+
+    pub fn isMeasured(self: TextLayout) bool {
+        return self.state.measured != null;
+    }
+    pub fn isPlaced(self: TextLayout) bool {
+        return self.state.placement != null;
+    }
+
+    pub fn paint(self: TextLayout, window: anytype) !void {
+        return self.paintLines(.all, window);
+    }
+    pub fn paintBackground(self: TextLayout, window: anytype) !void {
+        return self.paintLines(.background, window);
+    }
+    pub fn paintForeground(self: TextLayout, window: anytype) !void {
+        return self.paintLines(.foreground, window);
+    }
+
+    fn paintLines(self: TextLayout, pass: enum { all, background, foreground }, window: anytype) !void {
+        const m = self.state.measured orelse return error.NotMeasured;
+        const placement = self.state.placement orelse return error.NotPrepainted;
+        var origin = placement.bounds.origin;
+        for (m.lines) |*line| {
+            if (pass != .foreground) try line.paintBackground(origin, m.line_height, placement.alignment, placement.bounds, window);
+            if (pass != .background) try line.paint(origin, m.line_height, placement.alignment, placement.bounds, window);
+            origin.y.value += line.layout.size(m.line_height).height.value;
+        }
+    }
+
+    /// Return an inside hit or the nearest outside row edge. An unplaced
+    /// layout has no interactive area. Hard newlines occupy one source byte.
+    pub fn indexForPosition(self: TextLayout, position: Point) l.Hit {
+        return self.hit(position, false);
+    }
+
+    pub fn closestIndexForPosition(self: TextLayout, position: Point) l.Hit {
+        return self.hit(position, true);
+    }
+
+    fn hit(self: TextLayout, position: Point, closest: bool) l.Hit {
+        const m = self.state.measured orelse return .{ .outside = 0 };
+        const placement = self.state.placement orelse return .{ .outside = 0 };
+        var origin = placement.bounds.origin;
+        if (position.y.value < origin.y.value) return .{ .outside = 0 };
+        var base: usize = 0;
+        for (m.lines) |*line| {
+            const bottom = origin.y.value + line.layout.size(m.line_height).height.value;
+            if (position.y.value < bottom) {
+                const row = line.placement(origin, m.line_height, placement.alignment, placement.bounds);
+                const result = if (closest) row.closestIndexForPosition(position) else row.indexForPosition(position);
+                return switch (result) {
+                    .inside => |ix| .{ .inside = base + ix },
+                    .outside => |ix| .{ .outside = base + ix },
+                };
+            }
+            origin.y = px(bottom);
+            base += line.len() + 1;
+        }
+        return .{ .outside = m.len };
+    }
+
+    /// Upstream affinity keeps the caret at the end of the preceding visual
+    /// row when the index falls at a soft wrap.
+    pub fn positionForIndex(self: TextLayout, index: usize) ?Point {
+        return self.positionForIndexWithAffinity(index, .upstream);
+    }
+
+    pub fn positionForIndexWithAffinity(self: TextLayout, index: usize, affinity: l.WrapAffinity) ?Point {
+        const m = self.state.measured orelse return null;
+        const placement = self.state.placement orelse return null;
+        var origin = placement.bounds.origin;
+        var base: usize = 0;
+        for (m.lines) |*line| {
+            if (index <= base + line.len()) return line.placement(origin, m.line_height, placement.alignment, placement.bounds).positionForIndex(index - base, affinity);
+            origin.y.value += line.layout.size(m.line_height).height.value;
+            base += line.len() + 1;
+        }
+        return null;
+    }
+
+    /// Returns a retained layout. Release it independently of this handle.
+    pub fn lineLayoutForIndex(self: TextLayout, index: usize) ?*l.WrappedRef {
+        const m = self.state.measured orelse return null;
+        var base: usize = 0;
+        for (m.lines) |*line| {
+            if (index <= base + line.len()) return line.owner.retain();
+            base += line.len() + 1;
+        }
+        return null;
+    }
+
+    pub fn lineLayouts(self: TextLayout, a: Allocator) ![]*l.WrappedRef {
+        const m = self.state.measured orelse return error.NotMeasured;
+        const result = try a.alloc(*l.WrappedRef, m.lines.len);
+        for (m.lines, result) |line, *out| out.* = line.owner.retain();
+        return result;
+    }
+
+    pub fn freeLineLayouts(a: Allocator, refs: []*l.WrappedRef) void {
+        for (refs) |ref| ref.release();
+        a.free(refs);
+    }
+
+    pub fn bounds(self: TextLayout) ?Bounds {
+        return if (self.state.placement) |p| p.bounds else null;
+    }
+    pub fn lineHeight(self: TextLayout) ?Pixels {
+        return if (self.state.measured) |m| m.line_height else null;
+    }
+    pub fn len(self: TextLayout) usize {
+        return if (self.state.measured) |m| m.len else 0;
+    }
+
+    /// Borrow the measured lines until the next measurement or release.
+    pub fn lines(self: TextLayout) []const ts.WrappedLine {
+        return if (self.state.measured) |m| m.lines else &.{};
+    }
+
+    pub fn text(self: TextLayout, a: Allocator) ![]u8 {
+        return self.join(a, false);
+    }
+    pub fn wrappedText(self: TextLayout, a: Allocator) ![]u8 {
+        return self.join(a, true);
+    }
+
+    fn join(self: TextLayout, a: Allocator, soft: bool) ![]u8 {
+        const m = self.state.measured orelse return error.NotMeasured;
+        var output: std.ArrayList(u8) = try .initCapacity(a, m.len);
+        defer output.deinit(a);
+        for (m.lines, 0..) |line, i| {
+            if (i > 0) try output.append(a, '\n');
+            var seen: usize = 0;
+            if (soft) {
+                const breaks = try line.layout.sourceBreaks(a);
+                defer a.free(breaks);
+                for (breaks) |index| {
+                    if (index < seen or index > line.text.len) return error.InvalidWrapBoundary;
+                    try output.appendSlice(a, line.text[seen..index]);
+                    try output.append(a, '\n');
+                    seen = index;
+                }
+            }
+            try output.appendSlice(a, line.text[seen..]);
+        }
+        return output.toOwnedSlice(a);
+    }
+};
+
+/// Retained key for LayoutEngine.requestKeyedMeasure. The key owns every
+/// borrowed descriptor and affix so frame-local styles can be discarded.
+pub const TextMeasure = struct {
+    text: SharedString,
+    runs: []f.TextRun,
+    text_style: style.TextStyle,
+    font_size: Pixels,
+    line_height: Pixels,
+    scale_factor: f32,
+    font_generation: usize,
+    element_state: TextLayout,
+    key: u64,
+
+    pub fn init(layout: TextLayout, input: *const SharedString, input_runs: ?[]const f.TextRun, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
+        const a = layout.state.allocator;
+        var owned_style = inherited;
+        var descriptor = try inherited.font().clone(a);
+        errdefer descriptor.deinit(a);
+        owned_style.font_family = descriptor.family;
+        owned_style.font_features = descriptor.features;
+        owned_style.font_fallbacks = descriptor.fallbacks;
+        if (inherited.text_overflow) |overflow| {
+            owned_style.text_overflow = switch (overflow) {
+                inline else => |s, tag| @unionInit(style.TextOverflow, @tagName(tag), try a.dupe(u8, s)),
+            };
+        }
+        errdefer freeOverflow(a, owned_style);
+        const default_runs = [_]f.TextRun{inherited.toRun(input.asStr().len)};
+        const runs = try cloneRuns(a, input_runs orelse &default_runs);
+        layout.state.next_key +%= 1;
+        return .{
+            .text = input.clone(),
+            .runs = runs,
+            .text_style = owned_style,
+            .font_size = size,
+            .line_height = height,
+            .scale_factor = scale,
+            .font_generation = generation,
+            .element_state = layout.clone(),
+            .key = layout.state.next_key,
+        };
+    }
+
+    fn freeOverflow(a: Allocator, s: style.TextStyle) void {
+        if (s.text_overflow) |overflow| switch (overflow) {
+            inline else => |text_bytes| a.free(text_bytes),
+        };
+    }
+
+    pub fn deinit(self: *TextMeasure) void {
+        const a = self.element_state.state.allocator;
+        self.element_state.deinit();
+        self.text.deinit();
+        freeRuns(a, self.runs);
+        var descriptor = self.text_style.font();
+        descriptor.deinit(a);
+        freeOverflow(a, self.text_style);
+        self.* = undefined;
+    }
+
+    pub fn reuseMeasurement(self: *TextMeasure, previous: *TextMeasure) bool {
+        if (!self.text.eql(previous.text) or !self.font_size.eql(previous.font_size) or !self.line_height.eql(previous.line_height) or
+            self.scale_factor != previous.scale_factor or self.font_generation != previous.font_generation or
+            self.runs.len != previous.runs.len or !self.text_style.eql(previous.text_style)) return false;
+        for (self.runs, previous.runs) |next, old| if (!next.eql(old)) return false;
+        const previous_state = previous.element_state.state;
+        const m = previous_state.measured orelse return false;
+        // Immutable measured lines are safe to share when the previous
+        // frame is retained by an event handler. Placement belongs to each
+        // layout independently. Moving the last reference needs no increment.
+        if (previous_state.measured_key != previous.key) return false;
+        if (previous_state.refs == 1) {
+            previous_state.measured = null;
+            previous_state.placement = null;
+        } else m.refs += 1;
+        self.element_state.state.replace(self.key, m);
+        return true;
+    }
+
+    pub fn measure(self: *const TextMeasure, known: lay.KnownDimensions, space: lay.Constraints, final: bool, system: *ts.WindowTextSystem) !lay.LeafMeasurement {
+        const available: ?Pixels = switch (space.width) {
+            .definite => |width| width,
+            else => null,
+        };
+        const width = known.width orelse available;
+        const s = self.text_style;
+        const wrap_width = if (s.white_space == .normal) width else null;
+        const hard_break = self.hardLineEnd();
+        const trunc_width = if (s.text_overflow == null) null else if (known.width == null and s.line_clamp != null and hard_break == null)
+            if (available) |w_px| px(w_px.value * @as(f32, @floatFromInt(s.line_clamp.?))) else null
+        else
+            width;
+        const state = self.element_state.state;
+        // Callers can request another measurement for the same retained
+        // layout with different text or style but identical width constraints.
+        const current = if (state.measured_key == self.key) state.measured else null;
+        if (current) |existing| {
+            if (equalWidth(wrap_width, existing.wrap_width) and equalWidth(trunc_width, existing.truncate_width)) return existing.result;
+        }
+        var clipped = try self.truncated(system, hard_break, wrap_width, trunc_width);
+        defer clipped.deinit(system.text_system.allocator);
+        const shaped = system.shapeText(clipped.text, self.font_size, clipped.runs, wrap_width, s.line_clamp) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // A backend that cannot shape the text contributes no size.
+            else => @as([]ts.WrappedLine, &.{}),
+        };
+        var retained = false;
+        defer if (!retained) ts.WrappedLine.deinitMany(system.allocator, shaped);
+        var result: lay.LeafMeasurement = .{ .size = .{} };
+        var length = shaped.len -| 1;
+        for (shaped) |*line| {
+            length += line.len();
+            const size = line.layout.size(self.line_height);
+            result.size.width = result.size.width.max(size.width);
+            result.size.height.value += size.height.value;
+        }
+        if (shaped.len > 0) result.first_baseline = shaped[0].layout.unwrapped_layout.baselineOffset(self.line_height);
+        // A sizing probe must never replace the final lines used by paint.
+        if (final or current == null) {
+            const m = try system.allocator.create(Measurement);
+            m.* = .{
+                .allocator = system.allocator,
+                .lines = shaped,
+                .len = length,
+                .line_height = self.line_height,
+                .wrap_width = wrap_width,
+                .truncate_width = trunc_width,
+                .result = result,
+            };
+            state.replace(self.key, m);
+            retained = true;
+        }
+        return result;
+    }
+
+    fn equalWidth(a: ?Pixels, b: ?Pixels) bool {
+        return if (a) |x| b != null and x.eql(b.?) else b == null;
+    }
+
+    fn hardLineEnd(self: *const TextMeasure) ?usize {
+        const s = self.text_style;
+        const limit = s.line_clamp orelse return null;
+        const overflow = s.text_overflow orelse return null;
+        if (limit == 0 or s.white_space != .nowrap or overflow != .truncate) return null;
+        const bytes = self.text.asStr();
+        var count: usize = 0;
+        for (bytes, 0..) |byte, i| {
+            if (byte != '\n') continue;
+            count += 1;
+            if (count == limit) return i;
+        }
+        return null;
+    }
+
+    fn truncated(self: *const TextMeasure, system: *ts.WindowTextSystem, hard_break: ?usize, wrap_width: ?Pixels, trunc_width: ?Pixels) !w.TruncatedLine {
+        const s = self.text_style;
+        if (s.line_clamp == 0) return .{ .text = "", .runs = &.{} };
+        const bytes = self.text.asStr();
+        const original = w.TruncatedLine{ .text = bytes, .runs = self.runs };
+        const overflow = s.text_overflow orelse return original;
+        if (hard_break == null and trunc_width == null) return original;
+        const affix = switch (overflow) {
+            inline else => |v| v,
+        };
+        const direction: w.TruncateFrom = switch (overflow) {
+            .truncate => .end,
+            .truncate_start => .start,
+            .truncate_middle => .middle,
+        };
+        var handle = try system.text_system.lineWrapper(s.font(), self.font_size);
+        defer handle.deinit();
+        const wrapper = &handle.wrapper;
+        if (hard_break) |index| return wrapper.truncateAtHardBreak(bytes, index, trunc_width, affix, self.runs);
+        if (s.line_clamp) |limit| {
+            if (wrap_width) |wrap| return wrapper.truncateWrappedLine(bytes, wrap, limit, affix, self.runs, direction);
+        }
+        const limit = trunc_width.?;
+        // Summed scalar advances can overestimate shaped width due to kerning.
+        if (system.shapeText(bytes, self.font_size, self.runs, null, null)) |unclipped| {
+            defer ts.WrappedLine.deinitMany(system.allocator, unclipped);
+            for (unclipped) |line| {
+                if (line.layout.size(self.line_height).width.value > limit.value) break;
+            } else return original;
+        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        return wrapper.truncateLine(bytes, limit, affix, self.runs, direction);
+    }
+};
+
+/// The engine stores this callback while the window and text system remain
+/// stable. Its layout context can carry other application state.
+const Callback = struct {
+    system: *ts.WindowTextSystem,
+    pub fn measure(self: *const Callback, key: *const TextMeasure, known: lay.KnownDimensions, space: lay.Constraints, final: bool, _: anytype) !lay.LeafMeasurement {
+        return key.measure(known, space, final, self.system);
+    }
+};
+
+pub fn cloneRuns(a: Allocator, runs: []const f.TextRun) ![]f.TextRun {
+    const owned = try a.alloc(f.TextRun, runs.len);
+    var count: usize = 0;
+    errdefer {
+        for (owned[0..count]) |*run| run.deinit(a);
+        a.free(owned);
+    }
+    for (runs, owned) |run, *copy| {
+        copy.* = try run.clone(a);
+        count += 1;
+    }
+    return owned;
+}
+
+pub fn freeRuns(a: Allocator, runs: []f.TextRun) void {
+    for (runs) |*run| run.deinit(a);
+    a.free(runs);
+}

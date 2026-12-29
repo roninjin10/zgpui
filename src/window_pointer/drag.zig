@@ -84,6 +84,24 @@ pub const DragValue = struct {
 pub const ExternalDragPayloadSource = *const fn (DragValue, *WindowPointer) anyerror!?input.ExternalDragPayload;
 const PreviewCallback = *const fn (DragValue, Point, *WindowPointer) void;
 
+/// A retained view factory, independent of the drag data. Each window
+/// receives a fresh, frame-local element in prepaint. A layer may outlive
+/// the gesture if the drag finishes between prepaint and paint.
+pub const DragView = struct {
+    context: *anyopaque,
+    prepaint: *const fn (*anyopaque, Point, *WindowPointer) ?DragLayer,
+    release: *const fn (*anyopaque) void,
+};
+
+/// Owns the prepared element. Retain during paint in case a callback
+/// starts a new frame and clears the current overlay.
+pub const DragLayer = struct {
+    context: *anyopaque,
+    retain: *const fn (*anyopaque) void,
+    release: *const fn (*anyopaque) void,
+    paint: *const fn (*anyopaque, *WindowPointer) void,
+};
+
 pub const AnyDrag = struct {
     value: DragValue,
     cursor_offset: Point = .{},
@@ -95,6 +113,7 @@ pub const AnyDrag = struct {
     external_payload_context: ?*anyopaque = null,
     external_payload_release: ?*const fn (?*anyopaque) void = null,
     external_payload_with_context: ?*const fn (?*anyopaque, DragValue, *WindowPointer) anyerror!?input.ExternalDragPayload = null,
+    view: ?DragView = null,
     prepaint: ?PreviewCallback = null,
     paint: ?PreviewCallback = null,
 
@@ -104,6 +123,7 @@ pub const AnyDrag = struct {
 
     pub fn deinit(self: *AnyDrag) void {
         if (self.external_payload_release) |release| release(self.external_payload_context);
+        if (self.view) |view| view.release(view.context);
         self.value.deinit();
         self.* = undefined;
     }
@@ -113,12 +133,20 @@ pub const DragPreview = struct {
     value: DragValue,
     offset: Point,
     paint_callback: ?PreviewCallback,
+    layer: ?DragLayer = null,
 
     pub fn deinit(self: *DragPreview) void {
+        if (self.layer) |layer| layer.release(layer.context);
         self.value.deinit();
     }
 
     pub fn paint(self: DragPreview, window: *WindowPointer) void {
+        if (self.layer) |layer| {
+            layer.retain(layer.context);
+            defer layer.release(layer.context);
+            layer.paint(layer.context, window);
+            return;
+        }
         if (self.paint_callback) |call| call(self.value, self.offset, window);
     }
 };
@@ -198,6 +226,10 @@ pub const DragState = struct {
         const drag = self.takeActive() orelse return null;
         defer self.startLocalDrag(drag);
         const offset = window.mousePosition().sub(drag.cursor_offset);
+        if (drag.view) |view| {
+            const layer = view.prepaint(view.context, offset, window);
+            return .{ .value = drag.value.clone(), .offset = offset, .paint_callback = null, .layer = layer };
+        }
         if (drag.prepaint) |call| call(drag.value, offset, window);
         return .{ .value = drag.value.clone(), .offset = offset, .paint_callback = drag.paint };
     }

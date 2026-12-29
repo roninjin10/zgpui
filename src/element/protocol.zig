@@ -6,12 +6,12 @@ const App = app.App;
 const FocusHandle = @import("../focus.zig").FocusHandle;
 const g = @import("../geometry.zig");
 const Style = @import("../style.zig").Style;
-const ArenaBox = @import("../arena.zig").ArenaBox;
 const ElementId = @import("id.zig").ElementId;
 const GlobalElementId = @import("id.zig").GlobalElementId;
 const storage = @import("arena.zig");
 const common = @import("common.zig");
 const draw = @import("draw.zig");
+const text = @import("../text.zig");
 const Payload = common.Payload;
 const invoke = entity.invoke;
 const unwrap = common.unwrap;
@@ -82,6 +82,7 @@ pub fn Elements(comptime W: type) type {
         /// Resolve a user conversion, a concrete element, or a renderable
         /// component. Windows with full view caching provide viewElement().
         pub fn IntoElement(comptime T: type) type {
+            if (comptime text.isTextInput(T)) return text.Text;
             if (comptime std.meta.hasFn(T, "intoElement"))
                 return Payload(@TypeOf(@as(T, undefined).intoElement()));
             if (comptime std.meta.hasFn(T, "requestLayout")) return Element(T);
@@ -97,6 +98,7 @@ pub fn Elements(comptime W: type) type {
         /// intoElement method should obey this same convention.
         pub fn intoElement(value: anytype) anyerror!IntoElement(@TypeOf(value)) {
             const T = @TypeOf(value);
+            if (comptime text.isTextInput(T)) return text.Text.newInaccessible(value);
             if (comptime std.meta.hasFn(T, "intoElement")) return value.intoElement();
             if (comptime std.meta.hasFn(T, "requestLayout")) return value;
             if (comptime std.meta.hasFn(W, "viewElement")) return W.viewElement(value);
@@ -113,12 +115,9 @@ pub fn Elements(comptime W: type) type {
             const E = @TypeOf(value);
             if (E == AnyElement) return value;
             var drawable = Drawable(E).init(value);
-            const arena = storage.elementArena() catch |err| {
-                drawable.deinit(std.heap.page_allocator);
-                return err;
-            };
-            errdefer drawable.deinit(arena.allocator);
-            var boxed = try arena.alloc(drawable);
+            const allocator = storage.activeAllocator() orelse std.heap.page_allocator;
+            errdefer drawable.deinit(allocator);
+            var boxed = try storage.ElementBox(Drawable(E)).init(allocator, drawable);
             const Ops = Erased(E);
             return .{ .box = boxed.map(anyopaque, Ops.erase), .vtable = &Ops.table };
         }
@@ -300,14 +299,15 @@ pub fn Elements(comptime W: type) type {
             };
         }
 
-        /// Move-only reference. The arena destroys the element at frame end.
-        /// deinit releases the handle whether or not the frame is still live.
+        /// Move-only handle. Small elements built in a draw belong to that
+        /// frame. Outside a draw, the handle owns its allocation and releases
+        /// it on deinit, independently of other prebuilt element trees.
         pub const AnyElement = struct {
             const Self = @This();
             pub const RequestLayoutState = void;
             pub const PrepaintState = void;
 
-            box: ArenaBox(anyopaque),
+            box: storage.ElementBox(anyopaque),
             vtable: *const VTable,
 
             pub fn deinit(self: *Self) void {
