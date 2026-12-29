@@ -35,6 +35,15 @@ pub const Dependencies = struct {
         unreachable;
     }
 
+    /// Retire both sides of the many-to-many association before an entity
+    /// release observer can issue another notification or close a window.
+    pub fn release(self: *Dependencies, a: Allocator, id: Id) void {
+        const entry = self.entries.fetchRemove(id) orelse return;
+        var list = entry.value;
+        defer list.deinit(a);
+        for (list.items) |window| _ = window.tracked.remove(id);
+    }
+
     pub fn detach(self: *Dependencies, a: Allocator, target: *WindowInvalidator) void {
         var it = target.tracked.keyIterator();
         while (it.next()) |id| self.remove(a, target, id.*);

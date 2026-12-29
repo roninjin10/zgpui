@@ -40,7 +40,18 @@ const Signal = union(enum) {
 };
 const Kind = std.meta.Tag(Signal);
 
+// Native URL, reopen and notification-response APIs each hold one callback.
+// Keep an identity even for zero-sized capture types, including while a
+// delivery is checked out of the subscriber set.
+const Replacement = struct {
+    revision: u64 = 0,
+    fn current(self: *const Replacement, listener: *Listener) bool {
+        return listener.revision == self.revision;
+    }
+};
+
 const Listener = struct {
+    revision: u64 = 0,
     ptr: *anyopaque,
     allocator: Allocator,
     call: *const fn (*anyopaque, *App, Signal) anyerror!void,
@@ -92,6 +103,8 @@ const Delivery = struct {
     event: Signal,
     fn visit(self: Delivery, listener: *Listener) bool {
         listener.call(listener.ptr, self.cx, self.event) catch |err| self.cx.recordEffectError(err);
+        if (self.cx.runtime.?.events.replacement(std.meta.activeTag(self.event))) |slot|
+            return slot.current(listener);
         return self.event != .quit;
     }
 };
@@ -292,6 +305,18 @@ pub const Events = struct {
     pending: Pending = .{},
     next: Restart = .{},
     restarting: bool = false,
+    urls: Replacement = .{},
+    notification: Replacement = .{},
+    reopen: Replacement = .{},
+
+    fn replacement(self: *Events, kind: Kind) ?*Replacement {
+        return switch (kind) {
+            .urls => &self.urls,
+            .notification => &self.notification,
+            .reopen => &self.reopen,
+            else => null,
+        };
+    }
 
     pub fn init(a: Allocator, owner: app.ApplicationHandle, platform: p.Platform) !Events {
         var listeners = try Listeners.init(a);
@@ -399,9 +424,17 @@ pub const Events = struct {
 pub fn listen(cx: *App, comptime kind: Kind, callback: anytype) !sub.Subscription {
     const rt = cx.runtime orelse return error.NoApplication;
     if (rt.shutting_down) return error.Quitting;
-    const l = try Listener.init(cx.allocator, kind, callback);
+    var l = try Listener.init(cx.allocator, kind, callback);
+    const replacement = rt.events.replacement(kind);
+    if (replacement) |slot| l.revision = slot.revision +% 1;
     errdefer l.destroy(cx.allocator, l.ptr, false);
     const result = try rt.events.listeners.insert(kind, l);
+    if (replacement) |slot| {
+        slot.revision = l.revision;
+        // Publish before dropping the replaced capture. Its destructor may
+        // install another handler or cancel a subscription.
+        rt.events.listeners.retain(kind, slot, Replacement.current) catch unreachable;
+    }
     inline for (Routes.lazy) |lazy| if (kind == lazy) rt.events.routes.route(rt.platform, lazy, true);
     return result;
 }

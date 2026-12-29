@@ -2,6 +2,7 @@
 const std = @import("std");
 const f = @import("../font.zig");
 const Allocator = std.mem.Allocator;
+const Waker = @import("../scheduler.zig").Waker;
 const Glyph = f.MissingGlyph;
 const limit = f.MAX_REPORTED_MISSING_GLYPHS;
 const Queued = struct { generation: usize, glyph: Glyph };
@@ -15,6 +16,22 @@ pub const Channel = struct {
     refs: std.atomic.Value(usize) = .init(1),
     taken: std.atomic.Value(bool) = .init(false),
     generation: std.atomic.Value(usize) = .init(0),
+    waiter_lock: std.Io.Mutex = .init,
+    waiter: ?Waker = null,
+
+    fn exchangeWaiter(self: *Channel, next: ?Waker) ?Waker {
+        self.waiter_lock.lockUncancelable(self.io);
+        defer self.waiter_lock.unlock(self.io);
+        const old = self.waiter;
+        self.waiter = next;
+        return old;
+    }
+
+    fn signal(self: *Channel) void {
+        // Scheduling may run cleanup. Never invoke a waker or release its
+        // last reference with the channel or queue mutex held.
+        if (self.exchangeWaiter(null)) |w| w.wake();
+    }
 
     pub fn create(a: Allocator, io: std.Io) !*Channel {
         const self = try a.create(Channel);
@@ -30,6 +47,7 @@ pub const Channel = struct {
 
     pub fn closeSender(self: *Channel) void {
         self.queue.close(self.io);
+        self.signal();
         self.release();
     }
 
@@ -60,6 +78,8 @@ pub const Channel = struct {
         const self: *Channel = @ptrCast(@alignCast(context));
         defer Glyph.deinitMany(source, reports);
         const generation = self.generation.load(.acquire);
+        var published = false;
+        defer if (published) self.signal();
         var seen: std.HashMapUnmanaged(Glyph, void, Glyph.Context, 80) = .empty;
         defer seen.deinit(self.allocator);
         for (reports) |glyph| {
@@ -69,6 +89,7 @@ pub const Channel = struct {
                 queued.glyph.deinit(self.allocator);
                 break;
             }
+            published = true;
         }
     }
 };
@@ -82,6 +103,7 @@ pub const MissingGlyphReceiver = struct {
 
     pub fn deinit(self: *MissingGlyphReceiver) void {
         const c = self.channel;
+        self.cancelWait();
         c.queue.close(c.io);
         c.drain();
         self.state.deinit(c.allocator);
@@ -106,6 +128,21 @@ pub const MissingGlyphReceiver = struct {
     /// Consume up to one queue's worth of reports without waiting.
     pub fn tryRecv(self: *MissingGlyphReceiver) !?[]Glyph {
         return self.poll(false);
+    }
+
+    /// Single-consumer async receive. Arm before inspecting the queue:
+    /// a racing producer either finds the waker or has already enqueued.
+    /// Null means pending. Close, failure and successful reads disarm it.
+    pub fn pollRecv(self: *MissingGlyphReceiver, waker: Waker) !?[]Glyph {
+        if (self.channel.exchangeWaiter(waker.clone())) |old| old.deinit();
+        errdefer self.cancelWait();
+        const result = try self.tryRecv() orelse return null;
+        self.cancelWait();
+        return result;
+    }
+
+    pub fn cancelWait(self: *MissingGlyphReceiver) void {
+        if (self.channel.exchangeWaiter(null)) |old| old.deinit();
     }
 
     fn poll(self: *MissingGlyphReceiver, wait: bool) !?[]Glyph {

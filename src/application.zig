@@ -38,6 +38,8 @@ pub const ApplicationOptions = struct {
     file_system: ?fs.FileSystem = null,
     image_decoder: ?assets.ImageDecoder = null,
     http_client: ?http.HttpClient = null,
+    /// Arguments are copied, and consumed by the next restart.
+    restart_arguments: []const []const u8 = &.{},
     clipboard_image_preferences: ?[]const assets.ImageFormat = null,
     quit_mode: QuitMode = .platform_default,
     windowing: ?t.WindowingRequest = null,
@@ -86,6 +88,7 @@ pub const Application = struct {
         defer if (prefs) |*value| value.deinit();
         cx.runtime = runtime;
         errdefer cx.runtime = null;
+        if (options.restart_arguments.len != 0) try signals.setRestartArguments(cx, options.restart_arguments);
         try commands.install(cx, platform);
         runtime.events.install(platform);
         if (prefs) |value| platform.setClipboardImagePreferences(value);
@@ -103,6 +106,7 @@ pub const Application = struct {
         rt.windows.deinit(a);
         commands.uninstall(rt);
         rt.events.deinit(a, rt.platform);
+        rt.glyphs.deinit(&rt.text_system);
         rt.menus.deinit(a);
         cx.runtime = null;
         if (cx.tryGlobal(SvgServices)) |services| services.shutdown();
@@ -136,6 +140,10 @@ pub const Application = struct {
     }
     pub fn textSystem(self: *const Application) *text.TextSystem {
         return &self.runtime.text_system;
+    }
+
+    pub fn pathForAuxiliaryExecutable(self: *const Application, name: []const u8) anyerror!p.Path {
+        return self.runtime.appContext().pathForAuxiliaryExecutable(name);
     }
 
     pub fn handle(self: *const Application) app.ApplicationHandle {
@@ -239,6 +247,7 @@ pub const Runtime = struct {
     started: bool = false,
     shutting_down: bool = false,
     events: signals.Events,
+    glyphs: @import("application/glyphs.zig").Registrations = .{},
     menus: commands.Menus = .{},
     windows: std.AutoArrayHashMapUnmanaged(t.WindowId, *Host) = .empty,
 

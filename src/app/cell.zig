@@ -71,7 +71,10 @@ pub const Cell = struct {
 
     fn end(self: *Cell) void {
         if (self.origin.?.kind == .shared) self.readers -= 1;
-        if (self.readers == 0) self.origin = null;
+        if (self.readers == 0) {
+            self.origin = null;
+            if (self.app.runtime) |rt| rt.glyphs.resumeAfterBorrow();
+        }
         self.release();
     }
 };
@@ -215,6 +218,42 @@ fn Handle(comptime weak: bool) type {
             const cell = try self.borrow(.{ .kind = .mutable, .location = @src() });
             defer cell.end();
             return cell.app.updateGlobal(T, callback);
+        }
+
+        pub fn refresh(self: *const Self) !void {
+            return self.tryUpdate(App.refreshWindows);
+        }
+
+        pub fn isTest(self: *const Self) bool {
+            const bg = self.backgroundExecutor() catch return false;
+            defer bg.deinit();
+            return bg.isTest();
+        }
+
+        pub fn hasGlobal(self: *const Self, comptime T: type) !bool {
+            const cell = try self.borrow(.{ .kind = .shared, .location = @src() });
+            defer cell.end();
+            return cell.app.hasGlobal(T);
+        }
+
+        pub fn readDefaultGlobal(self: *const Self, comptime T: type, callback: anytype) anyerror!@import("../element/common.zig").Payload(@TypeOf(invoke(callback, .{ @as(*const T, undefined), @as(*const App, undefined) }))) {
+            if (!try self.hasGlobal(T)) {
+                try self.tryUpdate(struct {
+                    fn create(cx: *App) !void {
+                        try cx.setGlobal(T{});
+                    }
+                }.create);
+            }
+            return self.readGlobal(T, callback);
+        }
+
+        /// Activate the listener before releasing this outer borrow.
+        pub fn subscribe(self: *const Self, entity: anytype, comptime E: type, callback: anytype) !@import("../subscription.zig").Subscription {
+            const cell = try self.borrow(.{ .kind = .mutable, .location = @src() });
+            defer cell.end();
+            cell.app.startUpdate();
+            defer cell.app.finishUpdate();
+            return cell.app.subscribe(entity, E, callback);
         }
 
         /// Subsequent external reads and updates report Quitting. The caller

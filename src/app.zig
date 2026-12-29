@@ -35,6 +35,7 @@ pub const SystemWindowTabController = @import("application/tabs.zig").SystemWind
 pub const BorrowConflict = cell_types.BorrowConflict;
 const dispatch = @import("key_dispatch.zig");
 const GlobalActions = @import("app/actions.zig").Listeners;
+const registry_api = @import("action_registry.zig");
 const ActionRegistry = @import("action.zig").ActionRegistry;
 const Keymap = @import("keymap.zig").Keymap;
 const EntityId = e.EntityId;
@@ -80,6 +81,7 @@ const Signal = union(Kind) {
     deferred,
 };
 const Effect = union(enum) {
+    refresh,
     notify: EntityId,
     emit: Event,
     global: Token,
@@ -337,6 +339,22 @@ pub const App = struct {
         return self.focus_registry.allocate();
     }
 
+    pub fn focusHandleForId(self: *const App, id: focus.FocusId) ?focus.FocusHandle {
+        return self.focus_registry.get(id);
+    }
+    pub fn weakFocusHandle(self: *const App, id: focus.FocusId) focus.WeakFocusHandle {
+        return self.focus_registry.weak(id);
+    }
+    pub fn refCountsDropHandle(self: *const App) e.RefCountsDropHandle {
+        return self.entities.refCountsDropHandle();
+    }
+    pub fn leakDetectorSnapshot(self: *const App) !e.LeakDetectorSnapshot {
+        return self.entities.leakDetectorSnapshot();
+    }
+    pub fn assertNoNewLeaks(self: *const App, snapshot: *const e.LeakDetectorSnapshot) void {
+        self.entities.assertNoNewLeaks(snapshot);
+    }
+
     pub fn deinit(self: *App) void {
         std.debug.assert(self.depth == 0);
         if (profiler.enabled) {
@@ -445,6 +463,7 @@ pub const App = struct {
         return self.platform().graphicalEnvironment();
     }
     pub fn requestWindowing(self: *const App, request: t.WindowingRequest) p.ResultTask {
+        if (self.runtime) |rt| if (rt.windows.count() != 0) return .ready(error.WindowsOpen);
         return self.platform().requestWindowing(request);
     }
     pub fn setActivationPolicy(self: *const App, policy: t.ActivationPolicy) void {
@@ -519,6 +538,36 @@ pub const App = struct {
         return self.platform().writeClipboard(kind, item);
     }
 
+    // Compatibility methods select the same target-specific clipboard kinds
+    // as the deprecated app.rs entry points.
+    pub fn readFromClipboard(self: *const App) ?clip.ClipboardItem {
+        return self.readClipboard(.standard);
+    }
+    pub fn readFromClipboardAsync(self: *const App) p.ClipboardTask {
+        return self.readClipboardAsync(.standard);
+    }
+    pub fn writeToClipboard(self: *const App, item: clip.ClipboardItem) void {
+        self.writeClipboard(.standard, item);
+    }
+    pub const readFromPrimary = if (@hasField(clip.ClipboardKind, "primary")) Compat.readPrimary else {};
+    pub const writeToPrimary = if (@hasField(clip.ClipboardKind, "primary")) Compat.writePrimary else {};
+    pub const readFromFindPasteboard = if (@hasField(clip.ClipboardKind, "find")) Compat.readFind else {};
+    pub const writeToFindPasteboard = if (@hasField(clip.ClipboardKind, "find")) Compat.writeFind else {};
+    const Compat = struct {
+        fn readPrimary(self: *const App) ?clip.ClipboardItem {
+            return self.readClipboard(.primary);
+        }
+        fn writePrimary(self: *const App, item: clip.ClipboardItem) void {
+            self.writeClipboard(.primary, item);
+        }
+        fn readFind(self: *const App) ?clip.ClipboardItem {
+            return self.readClipboard(.find);
+        }
+        fn writeFind(self: *const App, item: clip.ClipboardItem) void {
+            self.writeClipboard(.find, item);
+        }
+    };
+
     /// Arguments are borrowed for submission. Results belong to the caller.
     pub fn writeCredentials(self: *const App, key: []const u8, username: []const u8, password: []const u8) p.ResultTask {
         return self.platform().writeCredentials(key, username, password);
@@ -583,6 +632,10 @@ pub const App = struct {
     pub fn dismissSystemNotification(self: *const App, tag: []const u8) executor.Task(void) {
         return self.platform().dismissSystemNotification(tag);
     }
+
+    /// The current subscription owns the callback. A later registration
+    /// replaces it. Reports borrow the graphemes until the callback returns.
+    pub const onMissingGlyphs = @import("application/glyphs.zig").listen;
 
     /// Borrowed from the application's pinned runtime.
     pub fn foregroundExecutor(self: *const App) executor.ForegroundExecutor {
@@ -719,9 +772,43 @@ pub const App = struct {
         if (self.runtime) |rt| rt.platform.setDockMenu(items, &self.keymap);
     }
 
+    /// Preserve FIFO ordering with entity, global and deferred callbacks.
+    /// Direct callers outside a hosted update still get a complete transaction.
     pub fn refreshWindows(self: *App) void {
-        const runtime = self.runtime orelse return;
-        for (runtime.windows.values()) |host| if (!host.closing) host.window.refresh();
+        if (self.runtime == null) return;
+        self.startUpdate();
+        defer self.finishUpdate();
+        self.pending.pushBack(self.allocator, .refresh) catch |err| self.recordEffectError(err);
+    }
+
+    fn applyRefresh(self: *App) void {
+        const rt = self.runtime orelse return;
+        var cursor: usize = 0;
+        while (cursor < rt.windows.count()) {
+            const host = rt.windows.values()[cursor];
+            cursor += 1;
+            if (host.closing) continue;
+            const id = host.id;
+            const busy = host.busy;
+            host.busy = true;
+            host.window.refresh();
+            if (!busy) host.leave();
+            // Native scheduling can close windows or grow the registry.
+            cursor = if (rt.windows.getIndex(id)) |i| i + 1 else 0;
+        }
+    }
+
+    /// A window under a mutable update is unavailable for a view lookup.
+    pub fn isReadWithoutView(self: *const App, id: EntityId) bool {
+        const readers = self.window_dependencies.entries.get(id) orelse return false;
+        const rt = self.runtime orelse return readers.items.len != 0;
+        var found: usize = 0;
+        for (rt.windows.values()) |host| {
+            if (!host.window.invalidator.tracked.contains(id)) continue;
+            if (host.busy or !host.window.wasViewRendered(id)) return true;
+            found += 1;
+        }
+        return found != readers.items.len;
     }
 
     pub fn activate(self: *App, ignoring_other_apps: bool) void {
@@ -838,6 +925,16 @@ pub const App = struct {
             const batch = try self.entities.takeDroppedInto(&storage);
             if (batch.len == 0) break;
             for (batch) |*item| {
+                self.window_dependencies.release(self.allocator, item.id);
+                // A release callback can allocate a new entity in this slot.
+                // Clear the association before delivery and check generation.
+                const index = @as(u32, @truncate(item.id.asU64())) -% 1;
+                if (index < self.window_routes.table.items.len) {
+                    const slot = &self.window_routes.table.items[index];
+                    if (slot.*) |route| if (route.entity.eql(item.id)) {
+                        slot.* = null;
+                    };
+                }
                 var observers = self.observers.remove(item.id);
                 observers.deinit();
                 var listeners = self.event_listeners.remove(item.id);
@@ -904,6 +1001,7 @@ pub const App = struct {
                 var item = self.pending.popFront() orelse if (blurred) continue else break;
                 defer item.deinit();
                 switch (item) {
+                    .refresh => self.applyRefresh(),
                     .notify => |id| {
                         std.debug.assert(self.notifications.remove(id));
                         try self.observers.retain(id, Delivery{ .app = self, .signal = .observe }, Delivery.visit);
@@ -1007,11 +1105,45 @@ pub const App = struct {
     }
 
     pub fn bindKeys(self: *App, bindings: []const @import("keymap.zig").KeyBinding) !void {
+        // Reserve before mutating so an OOM cannot commit half the change.
+        if (self.runtime != null) try self.pending.ensureUnusedCapacity(self.allocator, 1);
         try self.keymap.addBindings(bindings);
+        self.refreshWindows();
     }
 
     pub fn clearKeyBindings(self: *App) void {
+        if (self.runtime != null) self.pending.ensureUnusedCapacity(self.allocator, 1) catch |err| return self.recordEffectError(err);
         self.keymap.clear();
+        self.refreshWindows();
+    }
+
+    /// Borrowed until app teardown. Mutate with bindKeys/clearKeyBindings
+    /// when an application-wide refresh is needed.
+    pub fn keyBindings(self: *const App) *const Keymap {
+        return &self.keymap;
+    }
+    pub fn allActionNames(self: *const App) []const []const u8 {
+        return self.actions.allActionNames();
+    }
+    /// Caller owns the pointer slice. Entries borrow the current keymap.
+    pub fn allBindingsForInput(self: *const App, a: Allocator, input: []const keys.Keystroke) ![]*const @import("keymap.zig").KeyBinding {
+        return self.keymap.allBindingsForInput(a, input);
+    }
+    pub fn actionSchemas(self: *const App, a: Allocator) !registry_api.ActionSchemas {
+        return registry_api.inspect(self).actionSchemas(a);
+    }
+    /// Unknown names return NotFound. Free non-null results with App.allocator.
+    pub fn actionSchemaByName(self: *const App, name: []const u8) !?[]u8 {
+        return self.actions.actionSchemaByName(name);
+    }
+    pub fn deprecatedActionsToPreferredActions(self: *const App) registry_api.Metadata {
+        return registry_api.inspect(self).deprecatedAliases();
+    }
+    pub fn actionDeprecationMessages(self: *const App) registry_api.Metadata {
+        return registry_api.inspect(self).deprecationMessages();
+    }
+    pub fn actionDocumentation(self: *const App) registry_api.Metadata {
+        return registry_api.inspect(self).documentation();
     }
 
     pub fn reserveEntity(self: *App, comptime T: type) !e.Reservation(T) {
@@ -1325,6 +1457,7 @@ test {
     _ = cell_types;
     _ = @import("app/tests.zig");
     _ = @import("app/focus_tests.zig");
+    _ = @import("app/parity_tests.zig");
 }
 
 test "application focus handles share identity and survive registry teardown" {
