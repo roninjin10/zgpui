@@ -356,16 +356,19 @@ pub fn Interpolate(comptime T: type) type {
     };
 }
 
-/// Spring coordinate adapter. To animate a custom path, define Output,
+/// Spring coordinate adapter. To animate a custom path, define
 /// target(self) f32 and resolve(self, coordinate: f32) Output on the type.
+/// The optional Output declaration otherwise defaults to the result type.
 pub fn SpringTarget(comptime T: type) type {
     return struct {
         pub const Output = if (T == bool)
             AnimationPhase
         else if (T == f32 or T == units.Pixels or T == units.Rems or T == AnimationPhase)
             T
+        else if (@hasDecl(T, "Output"))
+            T.Output
         else
-            T.Output;
+            @TypeOf(@as(T, undefined).resolve(@as(f32, undefined)));
 
         pub fn target(value: T) f32 {
             if (T == f32) return value;
@@ -440,6 +443,11 @@ pub fn SpringAnimation(comptime T: type) type {
             var result = self;
             result.initial = SpringTarget(T).target(initial);
             return result;
+        }
+
+        /// Releases an owned custom target after the final sample.
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            @import("element/common.zig").drop(allocator, &self.target);
         }
 
         pub fn scalarTarget(self: Self) f32 {

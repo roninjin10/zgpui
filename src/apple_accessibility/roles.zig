@@ -1,0 +1,228 @@
+//! Role and semantic filters for the Apache-2.0 Zig rewrite of
+//! crates/gpui_platform_macos/src/window.rs, AccessKit macOS node.rs and
+//! consumer node.rs. A window is represented by a group inside NSWindow.
+const a = @import("../a11y.zig");
+const ns = @import("native.zig");
+const Id = ns.Id;
+
+pub fn constant(comptime name: []const u8) Id {
+    return @extern(*const Id, .{ .name = "NSAccessibility" ++ name }).*;
+}
+
+fn role(comptime name: []const u8) Id {
+    return constant(name ++ "Role");
+}
+
+pub fn nativeRole(n: *const a.Node) ?Id {
+    return switch (n.role) {
+        .unknown, .text_run, .generic_container, .pane, .caret, .feed, .ime_candidate, .keyboard, .ruby_annotation, .scroll_view, .web_view, .list_grid => role("Unknown"),
+        .cell, .grid_cell, .row_header, .column_header => role("Cell"),
+        .label, .list_box_option, .title_bar => role("StaticText"),
+        .image, .canvas, .graphics_symbol, .doc_cover => role("Image"),
+        .link, .doc_back_link, .doc_gloss_ref, .doc_note_ref => role("Link"),
+        .row, .tree_item => role("Row"),
+        .list_marker => ns.string("AXListMarker"),
+        .menu_item, .menu_list_option, .menu_item_check_box, .menu_item_radio => role("MenuItem"),
+        .check_box, .@"switch" => role("CheckBox"),
+        .radio_button, .tab => role("RadioButton"),
+        .text_input, .search_input, .email_input, .number_input, .password_input, .phone_number_input, .url_input => role("TextField"),
+        .button => if (n.toggled != null) role("CheckBox") else role("Button"),
+        .default_button, .disclosure_triangle, .pdf_actionable_highlight => role("Button"),
+        .description_list, .list, .list_box => role("List"),
+        .table, .grid, .tree_grid => role("Table"),
+        .menu, .menu_list_popup => role("Menu"),
+        .multiline_text_input, .terminal => role("TextArea"),
+        .date_input, .date_time_input, .week_input, .month_input => ns.string("AXDateField"),
+        .time_input => ns.string("AXTimeField"),
+        .alert_dialog, .dialog => role("Window"),
+        .color_well => role("ColorWell"),
+        .combo_box => role("PopUpButton"),
+        .editable_combo_box => role("ComboBox"),
+        .heading, .doc_subtitle => ns.string("AXHeading"),
+        .menu_bar => role("MenuBar"),
+        .meter => role("LevelIndicator"),
+        .progress_indicator => role("ProgressIndicator"),
+        .radio_group => role("RadioGroup"),
+        .root_web_area => ns.string("AXWebArea"),
+        .scroll_bar => role("ScrollBar"),
+        .slider => role("Slider"),
+        .spin_button => role("Incrementor"),
+        .splitter, .doc_page_break => role("Splitter"),
+        .tab_list => role("TabGroup"),
+        .toolbar => role("Toolbar"),
+        .tree => role("Outline"),
+        .list_item,
+        .paragraph,
+        .row_group,
+        .layout_table_cell,
+        .layout_table_row,
+        .layout_table,
+        .abbr,
+        .alert,
+        .application,
+        .article,
+        .audio,
+        .banner,
+        .blockquote,
+        .caption,
+        .code,
+        .complementary,
+        .comment,
+        .content_deletion,
+        .content_insertion,
+        .content_info,
+        .definition,
+        .details,
+        .document,
+        .embedded_object,
+        .emphasis,
+        .figure_caption,
+        .figure,
+        .footer,
+        .form,
+        .group,
+        .header,
+        .iframe,
+        .iframe_presentational,
+        .legend,
+        .line_break,
+        .log,
+        .main,
+        .mark,
+        .marquee,
+        .math,
+        .navigation,
+        .note,
+        .plugin_object,
+        .region,
+        .ruby,
+        .search,
+        .section,
+        .section_footer,
+        .section_header,
+        .status,
+        .strong,
+        .suggestion,
+        .svg_root,
+        .tab_panel,
+        .term,
+        .time,
+        .timer,
+        .tooltip,
+        .video,
+        .window,
+        .pdf_root,
+        .graphics_document,
+        .graphics_object,
+        .doc_abstract,
+        .doc_acknowledgements,
+        .doc_afterword,
+        .doc_appendix,
+        .doc_biblio_entry,
+        .doc_bibliography,
+        .doc_biblio_ref,
+        .doc_chapter,
+        .doc_colophon,
+        .doc_conclusion,
+        .doc_credit,
+        .doc_credits,
+        .doc_dedication,
+        .doc_endnote,
+        .doc_endnotes,
+        .doc_epigraph,
+        .doc_epilogue,
+        .doc_errata,
+        .doc_example,
+        .doc_footnote,
+        .doc_foreword,
+        .doc_glossary,
+        .doc_index,
+        .doc_introduction,
+        .doc_notice,
+        .doc_page_footer,
+        .doc_page_header,
+        .doc_page_list,
+        .doc_part,
+        .doc_preface,
+        .doc_prologue,
+        .doc_pullquote,
+        .doc_qna,
+        .doc_tip,
+        .doc_toc,
+        => role("Group"),
+    };
+}
+
+pub fn subrole(n: *const a.Node) ?Id {
+    return switch (n.role) {
+        .alert => ns.string("AXApplicationAlert"),
+        .dialog, .alert_dialog => constant("DialogSubrole"),
+        .article => ns.string("AXDocumentArticle"),
+        .banner, .header => ns.string("AXLandmarkBanner"),
+        .button => if (n.toggled != null) constant("ToggleSubrole") else constant("UnknownSubrole"),
+        .code => ns.string("AXCodeStyleGroup"),
+        .complementary => ns.string("AXLandmarkComplementary"),
+        .content_deletion => ns.string("AXDeleteStyleGroup"),
+        .content_insertion => ns.string("AXInsertStyleGroup"),
+        .content_info, .footer => ns.string("AXLandmarkContentInfo"),
+        .definition => ns.string("AXDefinition"),
+        .document, .graphics_document => ns.string("AXDocument"),
+        .emphasis => ns.string("AXEmphasisStyleGroup"),
+        .feed, .group => ns.string("AXApplicationGroup"),
+        .form => ns.string("AXLandmarkForm"),
+        .layout_table_cell => role("Group"),
+        .layout_table_row => constant("TableRowSubrole"),
+        .log => ns.string("AXApplicationLog"),
+        .main => ns.string("AXLandmarkMain"),
+        .marquee => ns.string("AXApplicationMarquee"),
+        .math => ns.string("AXDocumentMath"),
+        .meter => ns.string("AXMeter"),
+        .navigation => ns.string("AXLandmarkNavigation"),
+        .note => ns.string("AXDocumentNote"),
+        .password_input => constant("SecureTextFieldSubrole"),
+        .region => ns.string("AXLandmarkRegion"),
+        .search => ns.string("AXLandmarkSearch"),
+        .search_input => constant("SearchFieldSubrole"),
+        .section_footer => ns.string("AXSectionFooter"),
+        .section_header => ns.string("AXSectionHeader"),
+        .status => ns.string("AXApplicationStatus"),
+        .strong => ns.string("AXStrongStyleGroup"),
+        .@"switch" => constant("SwitchSubrole"),
+        .tab => constant("TabButtonSubrole"),
+        .tab_panel => ns.string("AXTabPanel"),
+        .term => ns.string("AXTerm"),
+        .time => ns.string("AXTimeGroup"),
+        .timer => ns.string("AXApplicationTimer"),
+        .tree_item => constant("OutlineRowSubrole"),
+        .tooltip => ns.string("AXUserInterfaceTooltip"),
+        else => constant("UnknownSubrole"),
+    };
+}
+
+pub fn isInput(r: a.Role) bool {
+    return switch (r) {
+        .text_input, .multiline_text_input, .search_input, .date_input, .date_time_input, .week_input, .month_input, .time_input, .email_input, .number_input, .password_input, .phone_number_input, .url_input, .editable_combo_box, .spin_button => true,
+        else => false,
+    };
+}
+
+pub fn takesLabel(r: a.Role) bool {
+    return switch (r) {
+        .button, .check_box, .default_button, .link, .menu_item, .menu_item_check_box, .menu_item_radio, .radio_button => true,
+        else => false,
+    };
+}
+
+pub fn item(r: a.Role) bool {
+    return switch (r) {
+        .article, .comment, .list_item, .menu_item, .menu_item_radio, .menu_item_check_box, .tree_item, .list_box_option, .menu_list_option, .radio_button, .term, .row => true,
+        else => false,
+    };
+}
+
+pub fn rows(r: a.Role) bool {
+    return switch (r) {
+        .combo_box, .editable_combo_box, .grid, .list_box, .list_grid, .menu, .menu_bar, .menu_list_popup, .radio_group, .toolbar, .tree, .tree_grid, .table, .list => true,
+        else => false,
+    };
+}

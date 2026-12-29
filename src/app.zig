@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const e = @import("entity.zig");
 const sub = @import("subscription.zig");
 const focus = @import("focus.zig");
+const application = @import("application.zig");
 const invalidations = @import("app/invalidations.zig");
 pub const WindowInvalidator = invalidations.WindowInvalidator;
 const Arena = @import("arena.zig").Arena;
@@ -222,7 +223,9 @@ pub const App = struct {
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
+    runtime: ?*application.Runtime = null,
     window_dependencies: invalidations.Dependencies = .{},
+    image_windows: @import("image_cache.zig").Windows = .{},
     actions: ActionRegistry,
     global_actions: GlobalActions = .{},
     keymap: Keymap,
@@ -307,6 +310,7 @@ pub const App = struct {
         self.entities.deinit();
         self.focus_registry.deinit();
         self.window_dependencies.deinit(a);
+        self.image_windows.deinit(a);
         self.* = undefined;
     }
 
@@ -325,6 +329,55 @@ pub const App = struct {
     /// has no stable address and cannot be retained by asynchronous code.
     pub fn toAsync(self: *const App) AsyncApp {
         return (self.cell orelse @panic("use ApplicationHandle for asynchronous access")).toAsync();
+    }
+
+    pub fn openWindow(self: *App, options: @import("platform_types.zig").WindowOptions, builder: anytype) anyerror!application.WindowHandle(application.RootType(@TypeOf(builder))) {
+        const runtime = self.runtime orelse return error.NoApplication;
+        return runtime.open(options, builder);
+    }
+
+    pub fn windows(self: *const App, allocator: Allocator) ![]application.AnyWindowHandle {
+        const runtime = self.runtime orelse return allocator.alloc(application.AnyWindowHandle, 0);
+        var count: usize = 0;
+        for (runtime.windows.values()) |host| {
+            if (!host.closing) count += 1;
+        }
+        const result = try allocator.alloc(application.AnyWindowHandle, count);
+        var i: usize = 0;
+        for (runtime.windows.values()) |host| {
+            if (host.closing) continue;
+            result[i] = host.handle();
+            i += 1;
+        }
+        return result;
+    }
+
+    pub fn activeWindow(self: *const App) ?application.AnyWindowHandle {
+        const runtime = self.runtime orelse return null;
+        return (runtime.active() orelse return null).handle();
+    }
+
+    pub fn refreshWindows(self: *App) void {
+        const runtime = self.runtime orelse return;
+        for (runtime.windows.values()) |host| if (!host.closing) host.window.refresh();
+    }
+
+    pub fn activate(self: *App, ignoring_other_apps: bool) void {
+        if (self.runtime) |runtime| runtime.platform.activate(ignoring_other_apps);
+    }
+
+    pub fn quit(self: *App) void {
+        if (self.runtime) |runtime| runtime.platform.quit();
+    }
+
+    pub fn reduceMotion(self: *const App) bool {
+        return @import("animation.zig").reduceMotion(self);
+    }
+
+    pub fn setReduceMotion(self: *App, enabled: bool) !void {
+        if (self.reduceMotion() == enabled) return;
+        try @import("animation.zig").setReduceMotion(self, enabled);
+        self.refreshWindows();
     }
 
     pub fn startUpdate(self: *App) void {

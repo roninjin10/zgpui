@@ -1,0 +1,339 @@
+//! Pinned window host and platform callbacks ported from app.rs and
+//! window.rs of GPUI at 8033604e6b36, Apache-2.0.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const p = @import("../platform.zig");
+const t = p.types;
+const gp = @import("../application.zig");
+const Window = @import("../window.zig").Window;
+const sprites = @import("../window_sprites.zig");
+const Input = @import("../interactive.zig").PlatformInput;
+const ax = @import("../a11y.zig");
+
+/// A backend can keep an event slot alive after a window closes. No slot
+/// owns the window. All ordinary callbacks are UI-thread callbacks.
+const Link = struct {
+    a: Allocator,
+    refs: usize = 1,
+    owner: ?*Host,
+
+    fn release(ctx: ?*anyopaque) void {
+        const self: *Link = @ptrCast(@alignCast(ctx.?));
+        self.refs -= 1;
+        if (self.refs == 0) self.a.destroy(self);
+    }
+
+    fn bind(self: *Link, comptime C: type, comptime method: anytype, comptime fallback: C.Result) C {
+        self.refs += 1;
+        return .{
+            .context = self,
+            .release = release,
+            .call = struct {
+                fn run(ctx: ?*anyopaque, args: C.Args) C.Result {
+                    const link: *Link = @ptrCast(@alignCast(ctx.?));
+                    const host = link.owner orelse return fallback;
+                    if (host.closing) return fallback;
+                    const cx = host.window.app;
+                    cx.startUpdate();
+                    defer cx.finishUpdate();
+                    const was_busy = host.busy;
+                    host.busy = true;
+                    defer if (!was_busy) host.leave();
+                    return @call(.auto, method, .{host} ++ args);
+                }
+            }.run,
+        };
+    }
+};
+
+/// Accessibility adapters can enqueue work off the UI thread. Keep only
+/// the thread-safe event queue and platform wake callback in this capture.
+const Accessibility = struct {
+    a: Allocator,
+    callbacks: ax.A11yCallbacks,
+    waker: ?p.FrameWaker,
+
+    fn get(ctx: *anyopaque) *Accessibility {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn wake(ctx: ?*anyopaque) void {
+        if (get(ctx.?).waker) |waker| waker.invoke(.{}) catch |err| {
+            if (err != error.WindowClosed) std.log.err("failed to wake window for accessibility ({t})", .{err});
+        };
+    }
+    fn activate(ctx: *anyopaque) ?ax.TreeUpdate {
+        return get(ctx).callbacks.activation() catch null;
+    }
+    fn request(ctx: *anyopaque, action: ax.ActionRequest) void {
+        get(ctx).callbacks.action(action) catch |err| {
+            if (err != error.WindowClosed) std.log.err("accessibility action failed ({t})", .{err});
+        };
+    }
+    fn deactivate(ctx: *anyopaque) void {
+        get(ctx).callbacks.deactivation() catch |err| {
+            if (err != error.WindowClosed) std.log.err("accessibility deactivation failed ({t})", .{err});
+        };
+    }
+    fn release(ctx: *anyopaque) void {
+        const self = get(ctx);
+        self.callbacks.deinit();
+        if (self.waker) |*waker| waker.deinit();
+        self.a.destroy(self);
+    }
+    fn attach(host: *Host) !void {
+        const a = host.window.allocator;
+        const self = try a.create(Accessibility);
+        errdefer a.destroy(self);
+        var callbacks = host.window.a11y.callbacks(.{ .context = self, .call = wake }) orelse {
+            a.destroy(self);
+            return;
+        };
+        errdefer callbacks.deinit();
+        self.* = .{ .a = a, .callbacks = callbacks, .waker = try host.native.frameWaker() };
+        host.native.a11yInit(.{ .context = self, .activation = activate, .deactivation = deactivate, .action = request, .destroy = release });
+    }
+};
+
+pub const Host = struct {
+    rt: *gp.Runtime,
+    id: t.WindowId,
+    options: t.WindowOptions,
+    window: *Window,
+    root: ?Window.Views.AnyView = null,
+    native: p.PlatformWindow,
+    link: *Link,
+    waker: ?p.FrameWaker,
+    pacer: sprites.FramePacer = .{},
+    busy: bool = true,
+    closing: bool = false,
+    rendering: bool = false,
+    scheduled: bool = false,
+    pending_resize: ?struct { size: p.Size, scale: f32 } = null,
+
+    pub fn create(rt: *gp.Runtime, id: t.WindowId, options: t.WindowOptions, params: t.WindowParams) !*Host {
+        const cx = rt.appContext();
+        const a = cx.allocator;
+        const self = try a.create(Host);
+        errdefer a.destroy(self);
+        var native = try rt.platform.openWindow(id, params);
+        errdefer native.deinit();
+        native.setBackgroundAppearance(options.window_background);
+        if (options.window_decorations) |decorations| native.requestDecorations(decorations);
+        const w = try Window.create(cx, &rt.text_system, .{
+            .viewport = native.contentSize(),
+            .scale_factor = native.scaleFactor(),
+            .sprite_atlas = native.spriteAtlas(),
+            .subpixel_supported = native.isSubpixelRenderingSupported(),
+            .background_appearance = options.window_background,
+        });
+        errdefer w.destroy();
+        const link = try a.create(Link);
+        errdefer a.destroy(link);
+        link.* = .{ .a = a, .owner = self };
+        const waker = try native.frameWaker();
+        self.* = .{
+            .rt = rt,
+            .id = id,
+            .options = options.clone(),
+            .native = native,
+            .waker = waker,
+            .window = w,
+            .link = link,
+        };
+        w.host = self;
+        w.pointer.boundsChanged(w.viewportSize(), native.mousePosition());
+        w.pointer.setHovered(native.isHovered());
+        self.active(native.isActive());
+        return self;
+    }
+
+    pub fn attach(self: *Host) !void {
+        const native = self.native;
+        const link = self.link;
+        try Accessibility.attach(self);
+        native.onRequestFrame(link.bind(p.FrameCallback, requested, {}));
+        native.onInput(link.bind(p.InputCallback, input, .{}));
+        native.onResize(link.bind(p.ResizeCallback, resized, {}));
+        native.onActiveStatusChange(link.bind(p.BoolCallback, active, {}));
+        native.onHoverStatusChange(link.bind(p.BoolCallback, hover, {}));
+        native.onVisibilityChange(link.bind(p.VisibilityCallback, visibility, {}));
+        native.onMoved(link.bind(p.VoidCallback, moved, {}));
+        native.onDisplayChanged(link.bind(p.VoidCallback, moved, {}));
+        native.onAppearanceChanged(link.bind(p.VoidCallback, refresh, {}));
+        native.onButtonLayoutChanged(link.bind(p.VoidCallback, refresh, {}));
+        native.onVisualViewportChanged(link.bind(p.VoidCallback, refresh, {}));
+        native.onHitTestWindowControl(link.bind(p.ControlCallback, control, null));
+        native.onClose(link.bind(p.VoidCallback, close, {}));
+    }
+
+    pub fn destroy(self: *Host) void {
+        const a = self.window.allocator;
+        self.link.owner = null;
+        Link.release(self.link);
+        if (self.waker) |*waker| waker.deinit();
+        self.window.host = null;
+        self.window.destroy();
+        if (self.root) |*root| root.deinit();
+        self.native.deinit();
+        self.options.deinit();
+        a.destroy(self);
+    }
+
+    pub fn handle(self: *const Host) gp.AnyWindowHandle {
+        return .{ .id = self.id, .root_type = self.root.?.entityType() };
+    }
+    pub fn close(self: *Host) void {
+        self.closing = true;
+        if (!self.busy) self.rt.unregister(self);
+    }
+    pub fn leave(self: *Host) void {
+        self.busy = false;
+        if (self.closing) self.rt.unregister(self);
+    }
+
+    fn input(self: *Host, event: *const Input) p.DispatchEventResult {
+        const result = self.window.dispatchEvent(event) catch |err| {
+            self.window.app.recordEffectError(err);
+            return .{};
+        };
+        self.syncCursor();
+        return result;
+    }
+    fn active(self: *Host, value: bool) void {
+        self.window.pointer.active = value;
+        self.window.keyboard.setActive(value, self.native.modifiers(), self.native.capslock());
+    }
+    fn refresh(self: *Host) void {
+        self.window.refresh();
+    }
+    fn hover(self: *Host, value: bool) void {
+        self.window.pointer.setHovered(value);
+        self.syncCursor();
+    }
+    fn syncCursor(self: *Host) void {
+        if (self.window.pointer.hovered) self.rt.platform.setCursorStyle(self.window.pointer.cursorStyle() orelse .arrow);
+    }
+    fn moved(self: *Host) void {
+        self.native.a11yUpdateWindowBounds();
+        self.resized(self.native.contentSize(), self.native.scaleFactor());
+        self.refresh();
+    }
+    fn visibility(self: *Host, value: t.WindowVisibility) void {
+        if (value.isVisible()) {
+            self.refresh();
+            self.scheduleFrame();
+        }
+    }
+    fn resized(self: *Host, size: p.Size, scale: f32) void {
+        if (self.window.phase != .idle) {
+            self.pending_resize = .{ .size = size, .scale = scale };
+            self.refresh();
+            return;
+        }
+        self.window.resize(size, scale) catch |err| {
+            self.window.app.recordEffectError(err);
+            return;
+        };
+        self.window.pointer.boundsChanged(size, self.native.mousePosition());
+        self.native.a11yUpdateWindowBounds();
+    }
+    fn control(self: *Host, position: p.Point) ?p.WindowControlArea {
+        return self.window.pointer.hitTestWindowControl(position) catch |err| {
+            self.window.app.recordEffectError(err);
+            return null;
+        };
+    }
+    fn axRefresh(raw: *anyopaque, _: *anyopaque) void {
+        const w: *Window = @ptrCast(@alignCast(raw));
+        w.refresh();
+    }
+    fn axEvent(raw: *anyopaque, event: Input, _: *anyopaque) void {
+        const w: *Window = @ptrCast(@alignCast(raw));
+        _ = w.dispatchEvent(&event) catch |err| w.app.recordEffectError(err);
+    }
+    fn requested(self: *Host, request: t.RequestFrameOptions) void {
+        self.scheduled = false;
+        if (self.drawInProgress()) {
+            self.pacer.deferred_force_render = self.pacer.deferred_force_render or request.force_render;
+            self.pacer.needs_present = self.pacer.needs_present or request.require_presentation;
+            self.wakePlatform();
+            return;
+        }
+        const w = self.window;
+        _ = w.a11y.drainCallbacks(.{
+            .window = w,
+            .app = w.app,
+            .window_focus = &w.focus_state,
+            .dispatch_event = axEvent,
+            .refresh = axRefresh,
+        });
+        if (self.pending_resize) |size| {
+            self.pending_resize = null;
+            self.resized(size.size, size.scale);
+        }
+        if (self.closing) return;
+        _ = self.pacer.onRequestFrame(&w.sprite_painter, request, self) catch |err| w.app.recordEffectError(err);
+    }
+
+    pub fn scheduleFrame(self: *Host) void {
+        if (self.scheduled or self.closing) return;
+        self.scheduled = true;
+        self.native.scheduleFrame() catch |err| {
+            self.scheduled = false;
+            self.window.app.recordEffectError(err);
+        };
+    }
+    pub fn wakePlatform(self: *Host) void {
+        if (self.waker) |wake| {
+            wake.invoke(.{}) catch |err| self.window.app.recordEffectError(err);
+        } else self.scheduleFrame();
+    }
+    pub fn drawInProgress(self: *const Host) bool {
+        return self.rendering or self.window.phase != .idle;
+    }
+    pub fn now(self: *const Host) std.Io.Timestamp {
+        return self.rt.foreground.inner.now();
+    }
+    pub fn syncedAnimationEpoch(self: *const Host) std.Io.Timestamp {
+        return self.rt.epoch;
+    }
+    pub fn windowOptions(self: *const Host) *const t.WindowOptions {
+        return &self.options;
+    }
+    pub fn isDirty(self: *const Host) bool {
+        return self.window.dirty;
+    }
+    pub fn hasNextFrameCallbacks(self: *const Host) bool {
+        return self.window.next_frame.items.len > 0;
+    }
+    pub fn frameDemand(self: *const Host, _: std.Io.Timestamp) sprites.FrameDemand {
+        return .{
+            .dirty = self.isDirty(),
+            .active = self.window.isWindowActive(),
+            .has_next_frame_callbacks = self.hasNextFrameCallbacks(),
+            .thermal_state = self.rt.platform.thermalState(),
+            .power_mode = self.rt.platform.powerMode(),
+        };
+    }
+    pub fn runNextFrameCallbacks(self: *Host) !void {
+        try self.window.runHostedCallbacks();
+    }
+    pub fn draw(self: *Host, force: bool) !void {
+        if (self.closing) return;
+        self.rendering = true;
+        defer self.rendering = false;
+        const w = self.window;
+        if (self.native.prepareFrame()) w.deviceLost();
+        if (force) w.refreshing = true;
+        _ = try w.draw(try self.root.?.clone());
+        if (w.tree_update) |update| {
+            w.tree_update = null;
+            self.native.a11yTreeUpdate(update);
+        }
+        self.syncCursor();
+    }
+    pub fn present(self: *Host) !t.DrawOutcome {
+        if (self.closing) return .presented;
+        return self.native.draw(self.window.scene());
+    }
+};

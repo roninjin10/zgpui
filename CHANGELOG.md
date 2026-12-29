@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Host entity-backed windows on a Platform, deliver frames and asynchronous accessibility requests, and integrate animation, drawing elements, asset caching and deterministic platform tests.
 - Connect the window lifecycle to layout, entity reads, view caches, input, accessibility and paint. Add Div, text, both virtual lists, Apple dispatch and a rendered Hello World example.
 - Add native ImageIO decoding, platform and headless interfaces, retained frame replay, view caching, and sprite painting.
 - Add the native Metal renderer, Core Text and OpenType backend, macOS pasteboard, Quick Look, and system notification services.

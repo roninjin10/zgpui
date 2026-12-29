@@ -789,6 +789,7 @@ pub const apple_dispatcher = if (is_apple) @import("apple_dispatcher.zig") else 
 pub const apple_image = if (is_apple) @import("apple_image.zig") else void;
 pub const apple_text = if (is_apple) @import("apple_text.zig") else void;
 pub const metal = if (is_apple) @import("metal.zig") else void;
+pub const apple_accessibility = if (@import("builtin").os.tag == .macos) @import("apple_accessibility.zig") else void;
 pub const macos_services = if (@import("builtin").os.tag == .macos) @import("macos_services.zig") else void;
 pub const macos_events = if (@import("builtin").os.tag == .macos) @import("macos_events.zig") else void;
 pub const apple_display = if (is_apple) @import("apple_display.zig") else void;
@@ -951,7 +952,120 @@ pub const UniformListDecoration = uniform_lists.UniformListDecoration;
 pub const uniformList = uniform_lists.uniformList;
 pub const UniformList = uniform_lists.UniformList;
 
+pub const application = @import("application.zig");
+pub const AnyWindowHandle = application.AnyWindowHandle;
+pub const WindowHandle = application.WindowHandle;
+pub const AsyncWindowContext = application.AsyncWindowContext;
+pub const QuitMode = application.QuitMode;
+pub const Application = application.Application;
+
+pub const animations = @import("animation.zig");
+pub const Animation = animations.Animation;
+pub const NextFrame = animations.NextFrame;
+pub const syncedAnimationEpoch = animations.syncedAnimationEpoch;
+pub const setReduceMotion = animations.setReduceMotion;
+pub const reduceMotion = animations.reduceMotion;
+pub const AnimationElement = animations.AnimationElement;
+pub const AnimationsElement = animations.AnimationsElement;
+pub const SpringAnimationElement = animations.SpringAnimationElement;
+pub const AnimationExt = animations.AnimationExt;
+pub const withAnimation = animations.withAnimation;
+pub const withAnimations = animations.withAnimations;
+pub const withSpring = animations.withSpring;
+
+pub const anchors = @import("anchored.zig");
+pub const AnchoredFitMode = anchors.AnchoredFitMode;
+pub const AnchoredPositionMode = anchors.AnchoredPositionMode;
+pub const AnchoredState = anchors.AnchoredState;
+pub const anchored = anchors.anchored;
+pub const Anchored = anchors.Anchored;
+
+pub const canvases = @import("canvas.zig");
+pub const canvas = canvases.canvas;
+pub const Canvas = canvases.Canvas;
+
+pub const container_queries = @import("container_query.zig");
+pub const containerQuery = container_queries.containerQuery;
+pub const ContainerQuery = container_queries.ContainerQuery;
+
+pub const deferred_elements = @import("deferred.zig");
+pub const deferred = deferred_elements.deferred;
+pub const deferDraw = deferred_elements.deferDraw;
+pub const Deferred = deferred_elements.Deferred;
+
+pub const surfaces = @import("surface.zig");
+pub const SurfaceSource = surfaces.SurfaceSource;
+pub const surface = surfaces.surface;
+pub const paintSurface = surfaces.paintSurface;
+pub const Surface = surfaces.Surface;
+
+pub const test_platform = @import("test_platform.zig");
+pub const TestWindowFor = test_platform.TestWindowFor;
+pub const TestPlatformFor = test_platform.TestPlatformFor;
+pub const TestDisplay = test_platform.TestDisplay;
+pub const TestWindow = test_platform.TestWindow;
+pub const TestPlatform = test_platform.TestPlatform;
+
+pub const testing = @import("testing.zig");
+pub const TestBackgroundExecutorExt = testing.TestBackgroundExecutorExt;
+pub const TestForegroundExecutorExt = testing.TestForegroundExecutorExt;
+pub const waitFor = testing.waitFor;
+pub const Observation = testing.Observation;
+pub const observe = testing.observe;
+pub const TestEntityExt = testing.TestEntityExt;
+pub const nextEvent = testing.nextEvent;
+pub const nextNotification = testing.nextNotification;
+pub const condition = testing.condition;
+pub const SeedStrategy = testing.SeedStrategy;
+pub const calculateSeeds = testing.calculateSeeds;
+pub const runTestOnce = testing.runTestOnce;
+pub const runTest = testing.runTest;
+
+pub const asset_cache = @import("asset_cache.zig");
+pub const Resource = asset_cache.Resource;
+pub const Asset = asset_cache.Asset;
+pub const CachedLoad = asset_cache.CachedLoad;
+pub const AssetCache = asset_cache.AssetCache;
+pub const assetEntry = asset_cache.assetEntry;
+pub const fetchAsset = asset_cache.fetchAsset;
+pub const getAsset = asset_cache.getAsset;
+pub const useAsset = asset_cache.useAsset;
+pub const hasAsset = asset_cache.hasAsset;
+pub const removeAsset = asset_cache.removeAsset;
+
+pub const image_cache = @import("image_cache.zig");
+pub const ImageResult = image_cache.ImageResult;
+pub const ImageCacheError = image_cache.ImageCacheError;
+pub const ImageCache = image_cache.ImageCache;
+pub const AnyImageCache = image_cache.AnyImageCache;
+pub const ImageDrop = image_cache.ImageDrop;
+pub const dropImage = image_cache.dropImage;
+pub const withImageCache = image_cache.withImageCache;
+pub const resolveImageCache = image_cache.resolveImageCache;
+pub const ImageCacheItem = image_cache.ImageCacheItem;
+pub const RetainAllImageCache = image_cache.RetainAllImageCache;
+pub const retainAll = image_cache.retainAll;
+pub const RetainAllImageCacheProvider = image_cache.RetainAllImageCacheProvider;
+pub const ImageCacheProvider = image_cache.ImageCacheProvider;
+pub const imageCache = image_cache.imageCache;
+pub const ImageCacheElement = image_cache.ImageCacheElement;
+
+pub const image_loader = @import("image_loader.zig");
+pub const ImgResourceLoader = image_loader.ImgResourceLoader;
+pub const LoggedMemoryImageLoader = image_loader.LoggedMemoryImageLoader;
+pub const ImageAssetLoader = image_loader.ImageAssetLoader;
+pub const MemoryImageLoader = image_loader.MemoryImageLoader;
+
+pub const image_source = @import("image_source.zig");
+pub const ImageSource = image_source.ImageSource;
+pub const useRenderImage = image_source.useRenderImage;
+pub const getRenderImage = image_source.getRenderImage;
+pub const isAssetCached = image_source.isAssetCached;
+pub const claimAsset = image_source.claimAsset;
+pub const releaseAsset = image_source.releaseAsset;
+
 test {
+    _ = apple_accessibility;
     _ = macos_services;
     _ = apple_dispatcher;
     _ = apple_image;
@@ -1021,4 +1135,17 @@ test {
     _ = text_elements;
     _ = lists;
     _ = uniform_lists;
+    _ = application;
+    _ = animations;
+    _ = anchors;
+    _ = canvases;
+    _ = container_queries;
+    _ = deferred_elements;
+    _ = surfaces;
+    _ = test_platform;
+    _ = testing;
+    _ = asset_cache;
+    _ = image_cache;
+    _ = image_loader;
+    _ = image_source;
 }

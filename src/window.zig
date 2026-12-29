@@ -17,6 +17,7 @@ const s = @import("style.zig");
 const f = @import("font.zig");
 const text = @import("text_system.zig");
 const atlas = @import("atlas.zig");
+const image_caches = @import("image_cache.zig");
 const sprites = @import("window_sprites.zig");
 const views = @import("view.zig");
 const SharedString = @import("shared_string.zig").SharedString;
@@ -68,6 +69,10 @@ pub const MeasureContext = struct { window: *Window, app: *App };
 /// An in-process surface uses the same frame, layout, dispatch and painting
 /// paths as a platform window. Reading the returned scene borrows the window.
 pub const Window = struct {
+    pub const ImageCache = image_caches.AnyImageCache;
+    pub const pushImageCache = image_caches.pushImageCache;
+    pub const popImageCache = image_caches.popImageCache;
+    pub const resolveImageCache = image_caches.resolveImageCache;
     pub const LayoutId = layout.LayoutId;
     pub const AvailableSpace = layout.AvailableSpace;
     pub const A11y = accessibility;
@@ -82,6 +87,9 @@ pub const Window = struct {
 
     allocator: Allocator,
     app: *App,
+    host: ?*@import("application/host.zig").Host = null,
+    host_delivered_callbacks: bool = false,
+    client_inset: ?P = null,
     state: ui.State,
     root_view: EntityId,
     element_id_stack: elements.ElementIdStack,
@@ -127,6 +135,13 @@ pub const Window = struct {
     };
 
     pub fn create(cx: *App, system: *text.TextSystem, config: WindowConfig) !*Window {
+        const self = try allocate(cx, system, config);
+        errdefer self.destroy();
+        try image_caches.registerWindow(self, &self.sprite_painter.image_atlas_cache, self.sprite_painter.sprite_atlas);
+        return self;
+    }
+
+    fn allocate(cx: *App, system: *text.TextSystem, config: WindowConfig) !*Window {
         try validateSize(config.viewport, config.scale_factor);
         if (!std.math.isFinite(config.rem_size.value) or config.rem_size.value <= 0) return error.InvalidRemSize;
         const a = cx.allocator;
@@ -187,6 +202,7 @@ pub const Window = struct {
         std.debug.assert(self.phase == .idle);
         const a = self.allocator;
         self.app.window_dependencies.detach(a, &self.invalidator);
+        image_caches.unregisterWindow(self);
         for (self.next_frame.items) |job| job.deinit(a);
         self.next_frame.deinit(a);
         self.sprite_painter.deinit();
@@ -252,22 +268,56 @@ pub const Window = struct {
         self.engine.clearIfScaleFactorChanged(scale);
         self.refresh();
     }
+    pub fn clientInset(self: *const Window) ?P {
+        return self.client_inset;
+    }
+    pub fn setClientInset(self: *Window, inset: P) void {
+        self.client_inset = inset;
+        if (self.host) |host| host.native.setClientInset(inset);
+        self.refresh();
+    }
+    pub fn windowHandle(self: *const Window) ?@import("application.zig").AnyWindowHandle {
+        const host = self.host orelse return null;
+        if (host.root == null) return null;
+        return host.handle();
+    }
+    pub fn removeWindow(self: *Window) void {
+        if (self.host) |host| host.close();
+    }
+    pub fn activateWindow(self: *Window) void {
+        if (self.host) |host| host.native.activate();
+    }
+    pub fn setWindowTitle(self: *Window, title: []const u8) !void {
+        const host = self.host orelse return error.NoPlatformWindow;
+        try host.native.setTitle(title);
+    }
+    pub fn isWindowActive(self: *const Window) bool {
+        return self.pointer.active;
+    }
     pub fn refresh(self: *Window) void {
         self.refreshing = true;
         if (self.phase != .idle) self.refresh_pending = true;
         self.requestAnimationFrame();
     }
     pub fn requestAnimationFrame(self: *Window) void {
+        const newly_dirty = !self.dirty;
         self.dirty = true;
         self.update_count +%= 1;
+        if (newly_dirty) if (self.host) |host| host.scheduleFrame();
     }
     fn invalidateView(ctx: *anyopaque, id: EntityId) void {
         const self = fromContext(ctx);
         if (self.phase != .idle or !self.wasViewRendered(id)) return self.refresh();
         self.markViewDirty(id) catch self.refresh();
     }
-    pub fn markViewDirty(self: *Window, id: EntityId) !void {
+    pub fn invalidateCachedView(self: *Window, id: EntityId) !void {
+        // Bare root elements have no view dispatch node. Their asynchronous
+        // assets still depend on the window's root identity.
+        if (self.root_view.eql(id)) try self.rendered_frame.dirty_views.put(self.allocator, id, {});
         try self.rendered_frame.markViewDirty(id);
+    }
+    pub fn markViewDirty(self: *Window, id: EntityId) !void {
+        try self.invalidateCachedView(id);
         self.requestAnimationFrame();
     }
     pub fn isViewDirty(self: *const Window, id: EntityId) bool {
@@ -301,6 +351,12 @@ pub const Window = struct {
         ptr.* = callback;
         self.next_frame.appendAssumeCapacity(.{ .ptr = @ptrCast(ptr), .invoke = Owned.invoke, .drop = Owned.drop });
         self.requestAnimationFrame();
+    }
+
+    pub fn runHostedCallbacks(self: *Window) !void {
+        if (self.phase != .idle) return error.FrameInProgress;
+        try self.runCallbacks();
+        self.host_delivered_callbacks = true;
     }
 
     fn runCallbacks(self: *Window) !void {
@@ -725,7 +781,10 @@ pub const Window = struct {
         errdefer self.dirty = true;
         self.draw_error = null;
         self.refresh_pending = false;
-        try self.runCallbacks();
+        if (self.host_delivered_callbacks) {
+            self.host_delivered_callbacks = false;
+            if (self.next_frame.items.len > 0) self.requestAnimationFrame();
+        } else try self.runCallbacks();
         try self.interactions.pollTooltips(self, cx, .{ .nanoseconds = self.pointer.hooks.now_ns(self.pointer.hooks.context) });
         if (self.interactions.nextTooltipDeadline() != null) self.requestAnimationFrame();
         const frame = &self.rendered_frame;
@@ -773,7 +832,7 @@ pub const Window = struct {
         var update = try self.a11y.finishFrame(.{});
         errdefer if (update) |*tree| tree.deinit();
         _ = try frame.finishFrame(self.pointer.active);
-        try self.sprite_painter.finishRecordedFrame(frame.painted_images.items);
+        try image_caches.finishFrame(self);
         try self.pointer.finishFrame();
         try cx.window_dependencies.replace(self.allocator, &self.invalidator, &deps);
         self.engine.clearDropping(frame.freed.layout_scopes.items);
