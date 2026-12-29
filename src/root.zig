@@ -657,7 +657,85 @@ pub const FrameSignal = platform_types.FrameSignal;
 pub const PlatformFrameSignal = platform_types.PlatformFrameSignal;
 pub const BackendFeatures = platform_types.BackendFeatures;
 
+pub const scene = @import("scene.zig");
+pub const DrawOrder = scene.DrawOrder;
+pub const PaddedBool32 = scene.PaddedBool32;
+pub const Quad = scene.Quad;
+pub const Shadow = scene.Shadow;
+pub const Underline = scene.Underline;
+pub const SpriteAnimationId = scene.SpriteAnimationId;
+pub const SpriteAnimation = scene.SpriteAnimation;
+pub const MonochromeSprite = scene.MonochromeSprite;
+pub const SubpixelSprite = scene.SubpixelSprite;
+pub const PolychromeSprite = scene.PolychromeSprite;
+pub const ImageBuffer = scene.ImageBuffer;
+pub const PaintSurface = scene.PaintSurface;
+pub const HitboxId = scene.HitboxId;
+pub const NativeViewId = scene.NativeViewId;
+pub const PaintNativeView = scene.PaintNativeView;
+pub const PaintedPath = scene.PaintedPath;
+pub const Primitive = scene.Primitive;
+pub const Scene = scene.Scene;
+pub const SpriteBatch = scene.SpriteBatch;
+pub const PrimitiveBatch = scene.PrimitiveBatch;
+pub const BatchIterator = scene.BatchIterator;
+
+pub const native_view = @import("native_view.zig");
+pub const NativeView = native_view.NativeView;
+pub const NativeViewElement = native_view.NativeViewElement;
+pub const NativeViews = native_view.NativeViews;
+pub const HitboxBehavior = native_view.HitboxBehavior;
+pub const Hitbox = native_view.Hitbox;
+pub const HitTest = native_view.HitTest;
+
+pub const element = @import("element.zig");
+pub const ElementId = element.ElementId;
+pub const GlobalElementId = element.GlobalElementId;
+pub const PathHash = element.PathHash;
+pub const ElementIdStack = element.ElementIdStack;
+pub const ElementArena = element.ElementArena;
+pub const ElementArenaScope = element.ElementArenaScope;
+pub const ElementBox = element.ElementBox;
+pub const elementArena = element.elementArena;
+pub const withElementArena = element.withElementArena;
+pub const deinitThreadElementArena = element.deinitThreadElementArena;
+pub const drawInProgress = element.drawInProgress;
+pub const ElementStates = element.ElementStates;
+pub const FrameRecordId = element.FrameRecordId;
+pub const WindowMethods = element.WindowMethods;
+pub const Elements = element.Elements;
+pub const FluentBuilder = element.FluentBuilder;
+pub const Phase = element.Phase;
+pub const InspectorElementPath = element.InspectorElementPath;
+pub const AnyElement = element.AnyElement;
+pub const intoAnyElement = element.intoAnyElement;
+pub const Drawable = element.Drawable;
+pub const Empty = element.Empty;
+
+pub const a11y = @import("a11y.zig");
+pub const A11y = a11y.A11y;
+pub const A11yNodeBuilder = a11y.A11yNodeBuilder;
+pub const A11ySubtreeBuilder = a11y.A11ySubtreeBuilder;
+pub const A11yActionListener = a11y.A11yActionListener;
+pub const AccessibleAction = a11y.AccessibleAction;
+pub const AriaProperties = a11y.AriaProperties;
+pub const syntheticNodeId = a11y.syntheticNodeId;
+pub const TreeUpdate = a11y.TreeUpdate;
+
+pub const assets = @import("assets.zig");
+pub const AssetBytes = assets.AssetBytes;
+pub const AssetList = assets.AssetList;
+pub const AssetSource = assets.AssetSource;
+pub const ImageDecodeLimits = assets.ImageDecodeLimits;
+pub const ImageDecoder = assets.ImageDecoder;
+pub const DefaultImageDecoder = assets.DefaultImageDecoder;
+pub const BgraImage = assets.BgraImage;
+pub const ImageFrame = assets.ImageFrame;
+pub const SvgDocument = assets.SvgDocument;
+pub const RenderImage = assets.RenderImage;
+
 test {
+    _ = @import("element/integration.zig");
     _ = action;
     _ = geometry;
     _ = easing;
@@ -697,4 +775,9 @@ test {
     _ = input;
     _ = window_keyboard;
     _ = platform_types;
+    _ = scene;
+    _ = native_view;
+    _ = element;
+    _ = a11y;
+    _ = assets;
 }

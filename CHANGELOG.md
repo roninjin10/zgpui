@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Port element lifecycles, accessibility updates, scene batching, native view routing, and owned asset and image buffers.
 - Added flex, grid, and block layout with retained measurements, pixel snapping and the scene bounds tree.
 - Added window options, display and menu models, clipboard items, text input adapters, chord timers and keyboard dispatch.
 - Added application transactions, typed events, entity and global observers, main-thread handles, action routing, and task and frame profiling.
