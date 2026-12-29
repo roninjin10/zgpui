@@ -1,0 +1,164 @@
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/window.rs (glyph state,
+//! WindowGlyphCache and baseline quantization) from zed-industries/gpui
+//! 8033604e6b36262fd4548998ff5d0091d824ff37.
+const std = @import("std");
+const g = @import("../geometry.zig");
+const f = @import("../font.zig");
+const a = @import("../atlas.zig");
+const text = @import("../text_system.zig");
+const grid = @import("../layout/rounding.zig");
+const numberAs = @import("../geometry/units.zig").numberAs;
+const Allocator = std.mem.Allocator;
+const Mask = @import("../scene.zig").ContentMask(g.ScaledPixels);
+const Point = g.Point(g.ScaledPixels);
+const Rect = g.Bounds(g.ScaledPixels);
+const Params = f.RenderGlyphParams;
+
+/// A line keeps its clip and the most recently resolved font and color.
+/// Font and color may change independently at decoration boundaries.
+pub const GlyphPaintState = struct {
+    content_mask: Mask,
+    resolved_font: ?struct { id: f.FontId, size: g.Pixels } = null,
+    subpixel_rendering: bool = false,
+    raw_color: ?f.Hsla = null,
+    color: f.Hsla = .{},
+    dilation: u8 = 0,
+};
+
+/// All non-positional state shared by a span with one font and color.
+pub const PreparedGlyphRun = struct {
+    content_mask: Mask,
+    font_id: f.FontId,
+    font_size: g.Pixels,
+    subpixel_rendering: bool,
+    color: f.Hsla,
+    dilation: u8,
+};
+
+pub const Baseline = struct {
+    origin: Point,
+    variant: g.Point(u8),
+
+    fn axis(coordinate: f32, comptime variants: u8) struct { g.ScaledPixels, u8 } {
+        const n: f32 = @floatFromInt(variants);
+        const quantized = grid.roundHalfTowardZero(coordinate * n) / n;
+        // Raster variants only translate right and down, including to the
+        // left of zero. Truncating the integer part would lose the shift.
+        const integer = @floor(quantized);
+        return .{ .init(integer), numberAs(u8, (quantized - integer) * n) };
+    }
+
+    pub fn quantize(scaled: Point) Baseline {
+        const x, const dx = axis(scaled.x.value, f.SUBPIXEL_VARIANTS_X);
+        const y, const dy = axis(scaled.y.value, f.SUBPIXEL_VARIANTS_Y);
+        return .{ .origin = .init(x, y), .variant = .init(dx, dy) };
+    }
+};
+
+pub const MAX_GLYPH_CACHE_ENTRIES = 16_384;
+
+const CachedGlyph = struct {
+    raster_bounds: a.DeviceBounds,
+    tile: ?a.AtlasTile = null,
+};
+
+/// Actual post-rasterization extent and atlas coordinates.
+pub const ResolvedGlyph = struct {
+    bounds: Rect,
+    tile: a.AtlasTile,
+
+    fn init(origin: Point, tile: a.AtlasTile) ResolvedGlyph {
+        return .{ .bounds = .init(origin, tile.bounds.size.toGeometry().map(g.ScaledPixels.from)), .tile = tile };
+    }
+};
+
+const Raster = struct {
+    allocator: Allocator,
+    system: *text.TextSystem,
+    params: Params,
+    bounds: a.DeviceBounds,
+
+    fn build(self: *const Raster) !?a.AtlasData {
+        const bitmap = try self.system.rasterizeGlyphWithBounds(self.allocator, self.params, self.bounds);
+        // PlatformAtlas consumes the allocation even when an upload fails.
+        return .{ .size = bitmap.size, .bytes = bitmap.data, .owner = self.allocator };
+    }
+};
+
+/// Foreground-only cache. Bind it to a single window atlas and consume
+/// invalidations once before painting each frame, never once per glyph.
+pub const WindowGlyphCache = struct {
+    allocator: Allocator,
+    entries: std.HashMapUnmanaged(Params, CachedGlyph, Params.Context, 80) = .empty,
+
+    pub fn init(allocator: Allocator) WindowGlyphCache {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *WindowGlyphCache) void {
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn clear(self: *WindowGlyphCache) void {
+        self.entries.clearRetainingCapacity();
+    }
+
+    /// Cache empty ink and offscreen metrics. A rejected upload leaves the
+    /// bounds available for a retry, with no tile until the upload succeeds.
+    pub fn resolveGlyph(
+        self: *WindowGlyphCache,
+        params: Params,
+        baseline: Point,
+        mask: Rect,
+        window_text: *text.WindowTextSystem,
+        atlas: a.PlatformAtlas,
+    ) !?ResolvedGlyph {
+        const system = window_text.text_system;
+        const entry = self.entries.getPtr(params) orelse blk: {
+            if (self.entries.count() >= MAX_GLYPH_CACHE_ENTRIES) self.clear();
+            const bounds = try system.rasterBounds(params);
+            const slot = try self.entries.getOrPut(self.allocator, params);
+            slot.value_ptr.* = .{ .raster_bounds = bounds };
+            break :blk slot.value_ptr;
+        };
+        const raster = entry.raster_bounds;
+        const origin = baseline.add(raster.origin.map(g.ScaledPixels.from));
+        if (entry.tile) |tile| {
+            const hit = ResolvedGlyph.init(origin, tile);
+            return if (hit.bounds.intersects(mask)) hit else null;
+        }
+        if (raster.isZero()) return null;
+        // Until rasterized, ink may extend by one pixel on a shifted axis.
+        var size = raster.size.map(g.ScaledPixels.from);
+        if (params.subpixel_variant.x != 0) size.width.value += 1;
+        if (params.subpixel_variant.y != 0) size.height.value += 1;
+        if (!Rect.init(origin, size).intersects(mask)) return null;
+
+        const source = Raster{ .allocator = self.allocator, .system = system, .params = params, .bounds = raster };
+        const tile = try atlas.getOrInsertWith(.{ .glyph = params }, .init(&source, Raster.build)) orelse
+            return error.MissingGlyphTile;
+        entry.tile = tile;
+        return ResolvedGlyph.init(origin, tile);
+    }
+};
+
+test "subpixel placement agrees with a signed integer grid including midpoint ties" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x5ba5e1);
+    const random = prng.random();
+    for (0..10_000) |_| {
+        const x = random.int(i16);
+        const y = random.int(i16);
+        const result = Baseline.quantize(.init(.init(@as(f32, @floatFromInt(x)) / 8), .init(@as(f32, @floatFromInt(y)) / 8)));
+        const quarters = @divTrunc(x, 2);
+        try t.expectEqual(@as(f32, @floatFromInt(@divFloor(quarters, 4))), result.origin.x.value);
+        try t.expectEqual(@as(u8, @intCast(@mod(quarters, 4))), result.variant.x);
+        const nearest = @divTrunc(@as(i32, y) + @as(i32, if (y < 0) -3 else 3), 8);
+        try t.expectEqual(@as(f32, @floatFromInt(nearest)), result.origin.y.value);
+        try t.expectEqual(0, result.variant.y);
+    }
+    // Like a saturating float cast, non-finite inputs cannot trap.
+    const invalid = Baseline.quantize(.init(.init(std.math.inf(f32)), .init(std.math.nan(f32))));
+    try t.expectEqual(g.Point(u8){}, invalid.variant);
+}

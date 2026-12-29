@@ -464,6 +464,39 @@ test "Apple grayscale masks, subpixel padding, dilation and invalid raster param
     try t.expectError(error.InvalidGlyphId, api.glyphRasterBounds(key));
 }
 
+// Some Core Text releases draw the monochrome outline of a COLR v1
+// glyph. Load and draw the fixture independently of the GPUI font cache,
+// shaping, bounds and pixel conversion so this follows the host renderer.
+fn nativeFixtureIsRed(bytes: []const u8) !bool {
+    const data = cf.CFDataCreate(null, bytes.ptr, @intCast(bytes.len)) orelse return error.OutOfMemory;
+    defer cf.CFRelease(data);
+    const faces = cf.CTFontManagerCreateFontDescriptorsFromData(data) orelse return error.InvalidFont;
+    defer cf.CFRelease(faces);
+    try t.expectEqual(1, cf.CFArrayGetCount(faces));
+    const face = cf.CTFontCreateWithFontDescriptor(cf.CFArrayGetValueAtIndex(faces, 0).?, 32, null) orelse return error.InvalidFont;
+    defer cf.CFRelease(face);
+    var glyph: [1]u16 = undefined;
+    try t.expect(cf.CTFontGetGlyphsForCharacters(face, &.{'A'}, &glyph, 1));
+    var rgba: [128 * 128][4]u8 = @splat(@splat(0));
+    {
+        const space = cf.CGColorSpaceCreateDeviceRGB() orelse return error.OutOfMemory;
+        defer cf.CGColorSpaceRelease(space);
+        const ctx = cf.CGBitmapContextCreate(&rgba, 128, 128, 8, 128 * 4, space, 1) orelse return error.BitmapContextFailed;
+        defer cf.CGContextRelease(ctx);
+        cf.CGContextScaleCTM(ctx, 2, 2);
+        cf.CGContextSetGrayFillColor(ctx, 0, 1);
+        cf.CTFontDrawGlyphs(face, &glyph, &.{.{ .x = 8, .y = 16 }}, 1, ctx);
+    }
+    var visible = false;
+    for (&rgba) |pixel| {
+        if (pixel[3] == 0) continue;
+        visible = true;
+        if (pixel[0] > pixel[2]) return true;
+    }
+    try t.expect(visible);
+    return false;
+}
+
 test "Apple per-glyph COLR and system emoji produce straight-alpha BGRA" {
     var backend = Apple.init(a, t.io);
     defer backend.deinit();
@@ -487,14 +520,19 @@ test "Apple per-glyph COLR and system emoji produce straight-alpha BGRA" {
         var bitmap = try api.rasterizeGlyph(a, key, try api.glyphRasterBounds(key));
         defer bitmap.deinit(a);
         try t.expectEqual(bitmap.data.len, @as(usize, @intCast(bitmap.size.width.value * bitmap.size.height.value * 4)));
+        var visible = false;
         var colorful = false;
         for (std.mem.bytesAsSlice([4]u8, bitmap.data)) |pixel| {
-            if (pixel[3] != 0 and pixel[2] > pixel[0]) {
+            if (pixel[3] == 0) continue;
+            visible = true;
+            if (pixel[2] > pixel[0]) {
                 colorful = true;
                 if (i < 2) try t.expectEqualSlices(u8, &.{ 0, 0, 255 }, pixel[0..3]);
-            }
+            } else if (i < 2) try t.expectEqual(0, pixel[0] | pixel[1] | pixel[2]);
         }
-        try t.expect(colorful);
+        try t.expect(visible);
+        const expected_color = if (i == 2) true else try nativeFixtureIsRed(if (i == 0) color else color_v1);
+        try t.expectEqual(expected_color, colorful);
     }
 }
 

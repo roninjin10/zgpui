@@ -23,11 +23,11 @@ pub fn build(b: *std.Build) void {
         // These classes are resolved through the Objective-C runtime.
         gpui.linkFramework("Foundation", .{ .needed = true });
         gpui.linkFramework("QuartzCore", .{ .needed = true });
-        for ([_][]const u8{ "CoreFoundation", "CoreText", "CoreGraphics", "CoreVideo", "Metal" }) |framework| {
+        for ([_][]const u8{ "CoreFoundation", "CoreText", "CoreGraphics", "CoreVideo", "Metal", "ImageIO", "UniformTypeIdentifiers" }) |framework| {
             gpui.linkFramework(framework, .{});
         }
         if (target.result.os.tag == .macos) {
-            for ([_][]const u8{ "AppKit", "Carbon", "ColorSync", "UniformTypeIdentifiers", "UserNotifications" }) |framework| {
+            for ([_][]const u8{ "AppKit", "Carbon", "ColorSync", "UserNotifications" }) |framework| {
                 gpui.linkFramework(framework, .{ .needed = true });
             }
         }

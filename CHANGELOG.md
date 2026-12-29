@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add native ImageIO decoding, platform and headless interfaces, retained frame replay, view caching, and sprite painting.
 - Add the native Metal renderer, Core Text and OpenType backend, macOS pasteboard, Quick Look, and system notification services.
 - Integrate window pointer dispatch, application focus handles, platform executors, macOS keyboard events and Apple display services.
 - Add text shaping and caches, HTTP and file providers, and window painting with clipped borders, shadows, paths and decorations.

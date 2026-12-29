@@ -782,6 +782,7 @@ pub const fill = window.fill;
 pub const outline = window.outline;
 
 const is_apple = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .ios;
+pub const apple_image = if (is_apple) @import("apple_image.zig") else void;
 pub const apple_text = if (is_apple) @import("apple_text.zig") else void;
 pub const metal = if (is_apple) @import("metal.zig") else void;
 pub const macos_services = if (@import("builtin").os.tag == .macos) @import("macos_services.zig") else void;
@@ -826,9 +827,64 @@ pub const TaskExt = executor.TaskExt;
 pub const detachAndLogErr = executor.detachAndLogErr;
 pub const detachAndLogErrWithBacktrace = executor.detachAndLogErrWithBacktrace;
 
+pub const platform = @import("platform.zig");
+pub const PlatformWindowFor = platform.PlatformWindowFor;
+pub const PlatformWindow = platform.PlatformWindow;
+pub const PlatformFor = platform.PlatformFor;
+pub const Platform = platform.Platform;
+pub const HeadlessWindowsFor = platform.HeadlessWindowsFor;
+pub const HeadlessWindows = platform.HeadlessWindows;
+pub const VisualTestPlatformFor = platform.VisualTestPlatformFor;
+pub const VisualTestPlatform = platform.VisualTestPlatform;
+pub const AnyInputHandler = platform.AnyInputHandler;
+pub const GpuSpecs = platform.GpuSpecs;
+pub const SystemWindowTab = platform.SystemWindowTab;
+pub const PlatformDisplay = platform.PlatformDisplay;
+pub const PlatformHeadlessRenderer = platform.PlatformHeadlessRenderer;
+pub const NativeWindowHandle = platform.NativeWindowHandle;
+pub const NativeDisplayHandle = platform.NativeDisplayHandle;
+
+pub const frame_records = @import("frame_records.zig");
+pub const Frame = frame_records.Frame;
+pub const FrameRecords = frame_records.FrameRecords;
+pub const FrameRecord = frame_records.FrameRecord;
+pub const ViewRecording = frame_records.ViewRecording;
+pub const ViewCacheKey = frame_records.ViewCacheKey;
+pub const LayoutRange = frame_records.LayoutRange;
+pub const DeferredDraw = frame_records.DeferredDraw;
+pub const DeferredDrawId = frame_records.DeferredDrawId;
+pub const FreedRecords = frame_records.FreedRecords;
+pub const FrameRecordsCheckpoint = frame_records.FrameRecordsCheckpoint;
+pub const InspectorElementId = frame_records.InspectorElementId;
+pub const FrameOracleSnapshot = frame_records.FrameOracleSnapshot;
+
+pub const view = @import("view.zig");
+pub const Views = view.Views;
+pub const EmptyView = view.EmptyView;
+pub const WithView = view.WithView;
+pub const withView = view.withView;
+pub const Render = view.Render;
+pub const RenderOnce = view.RenderOnce;
+pub const View = view.View;
+pub const ViewElement = view.ViewElement;
+pub const AnyView = view.AnyView;
+pub const AnyWeakView = view.AnyWeakView;
+
+pub const window_sprites = @import("window_sprites.zig");
+pub const GlyphPaintState = window_sprites.GlyphPaintState;
+pub const PreparedGlyphRun = window_sprites.PreparedGlyphRun;
+pub const WindowGlyphCache = window_sprites.WindowGlyphCache;
+pub const ResolvedGlyph = window_sprites.ResolvedGlyph;
+pub const FramePacer = window_sprites.FramePacer;
+pub const FrameDemand = window_sprites.FrameDemand;
+pub const FrameOptions = window_sprites.FrameOptions;
+pub const SpritePainter = window_sprites.SpritePainter;
+
 test {
     _ = macos_services;
+    _ = apple_image;
     _ = apple_text;
+    _ = view.FrameTests(frame_records);
     if (is_apple) _ = metal.SceneTests(scene);
     _ = macos_events;
     _ = apple_display;
@@ -885,4 +941,8 @@ test {
     _ = platform_scheduler;
     _ = threaded_dispatcher;
     _ = executor;
+    _ = platform;
+    _ = frame_records;
+    _ = view;
+    _ = window_sprites;
 }
