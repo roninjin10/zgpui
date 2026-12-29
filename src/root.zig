@@ -142,6 +142,31 @@ pub const ContextEntry = keymap.ContextEntry;
 pub const KeymapVersion = keymap.KeymapVersion;
 pub const Keymap = keymap.Keymap;
 
+pub const entity = @import("entity.zig");
+pub const Entity = entity.Entity;
+pub const AnyEntity = entity.AnyEntity;
+pub const WeakEntity = entity.WeakEntity;
+pub const AnyWeakEntity = entity.AnyWeakEntity;
+pub const EntityId = entity.EntityId;
+pub const Reservation = entity.Reservation;
+pub const GpuiBorrow = entity.GpuiBorrow;
+pub const EntityMap = entity.EntityMap;
+pub const EntitySet = entity.EntitySet;
+
+pub const subscription = @import("subscription.zig");
+pub const Subscription = subscription.Subscription;
+pub const SubscriberSet = subscription.SubscriberSet;
+pub const SingleSubscriberSet = subscription.SingleSubscriberSet;
+
+pub const arena = @import("arena.zig");
+pub const ArenaBox = arena.ArenaBox;
+pub const Arena = arena.Arena;
+
+pub const queue = @import("queue.zig");
+pub const PriorityQueueReceiver = queue.PriorityQueueReceiver;
+pub const PriorityQueueSender = queue.PriorityQueueSender;
+pub const PriorityQueue = queue.PriorityQueue;
+
 test {
     _ = action;
     _ = geometry;
@@ -152,4 +177,8 @@ test {
     _ = spring;
     _ = keystroke;
     _ = keymap;
+    _ = entity;
+    _ = subscription;
+    _ = arena;
+    _ = queue;
 }
