@@ -126,6 +126,7 @@ pub const Host = struct {
     waker: ?p.FrameWaker,
     pacer: sprites.FramePacer = .{},
     busy: bool = true,
+    check_focus_on_leave: bool = false,
     closing: bool = false,
     rendering: bool = false,
     scheduled: bool = false,
@@ -231,6 +232,18 @@ pub const Host = struct {
         if (!self.busy) self.rt.unregister(self);
     }
     pub fn leave(self: *Host) void {
+        // A nested effect flush must not re-enter a leased window. Keep
+        // this lease during blur so a synchronous close defers destruction.
+        const check_focus = self.check_focus_on_leave;
+        const cx = self.window.app;
+        self.check_focus_on_leave = false;
+        if (check_focus) cx.startUpdate();
+        defer if (check_focus) cx.finishUpdate();
+        if (check_focus and !self.closing and !self.rt.shutting_down) {
+            if (self.window.focusedId()) |id| {
+                if (cx.focus_registry.isRetired(id)) self.window.blur();
+            }
+        }
         self.busy = false;
         if (self.closing) self.rt.unregister(self);
     }

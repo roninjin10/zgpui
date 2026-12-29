@@ -112,6 +112,24 @@ fn same(a: String, b: String) bool {
     return std.mem.eql(u8, a, b);
 }
 
+/// Accept a keystroke, a binding, or a type with an asKeystroke method.
+/// The result borrows all strings from the argument, even through pointers.
+pub fn AsKeystroke(comptime T: type) type {
+    return struct {
+        pub fn get(value: T) Keystroke {
+            if (comptime @typeInfo(T) == .pointer) {
+                if (@typeInfo(T).pointer.size != .one) @compileError("expected a single keystroke or a reference to one");
+                if (comptime @typeInfo(@typeInfo(T).pointer.child) == .pointer) return asKeystroke(value.*);
+            }
+            return value.asKeystroke();
+        }
+    };
+}
+
+pub fn asKeystroke(value: anytype) Keystroke {
+    return AsKeystroke(@TypeOf(value)).get(value);
+}
+
 pub const Keystroke = struct {
     modifiers: Modifiers = .{},
     /// Physical key, or its ASCII equivalent on non-Latin layouts.
@@ -540,4 +558,22 @@ test "2480 parsing, display and simulated IME cases agree with GPUI" {
         hash.update(&.{0xff});
     };
     try testing.expectEqual(@as(u64, 0xf0e572d56163a86e), hash.final());
+}
+
+test "AsKeystroke borrows the physical keystroke through nested references" {
+    const event = Keystroke{ .key = "2", .modifiers = .{ .shift = true }, .key_char = "@" };
+    const binding = KeybindingKeystroke{ .inner = event, .display_key = "@", .display_modifiers = .{} };
+    const ptr = &binding;
+    const Wrapper = struct {
+        original: Keystroke,
+        pub fn asKeystroke(self: *const @This()) Keystroke {
+            return self.original;
+        }
+    };
+    const wrapped = Wrapper{ .original = event };
+    inline for (.{ event, binding, ptr, &ptr, &wrapped }) |value| {
+        const stroke = asKeystroke(value);
+        try std.testing.expect(event.eql(stroke));
+        try std.testing.expect(event.key.ptr == stroke.key.ptr);
+    }
 }

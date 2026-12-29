@@ -9,6 +9,8 @@ pub const panic = web.logging.panic;
 comptime {
     web.entry.exportHost();
 }
+const Editor = @import("editor.zig");
+var editor: ?Editor = null;
 var backend: ?*web.WebPlatform = null;
 var application: ?ui.Application = null;
 var clicks: u32 = 0;
@@ -18,6 +20,8 @@ var request: ?ui.scheduler.Task(ui.http_client.Response) = null;
 const Demo = struct {
     fn create(window: *W, cx: *ui.App) !ui.Entity(Demo) {
         try window.setWindowTitle("GPUI browser");
+        editor = .{ .focus = try cx.focusHandle() };
+        try window.focus(&editor.?.focus, cx);
         return cx.create(Demo{});
     }
     fn clicked(_: *const ui.ClickEvent, window: *W, _: *ui.App) void {
@@ -33,8 +37,13 @@ const Demo = struct {
         const msg = try std.fmt.bufPrint(&buf, "Clicked {d} times", .{clicks});
         const button = (try ui.div(W, a)).px5().py3().roundedLg().bg(ui.rgb(if (clicks % 2 == 0) 0x83e4b6 else 0xb0b5ff)).textColor(ui.rgb(0x12251d))
             .child(ui.text(@src(), try ui.SharedString.init(a, msg)));
+        const field = &editor.?;
+        const content = if (field.value.len != 0) field.value else "Type here · العربية · AV · 👩‍💻";
+        const prompt = (try ui.div(W, a)).textColor(ui.rgb(0xbac8db)).textBase()
+            .child(ui.text(@src(), try ui.SharedString.init(a, content)))
+            .child((try ui.canvas(W, a, Editor.prepare, field)).absolute().sizeFull());
         return (try ui.div(W, a)).sizeFull().flex().flexCol().gap4().itemsCenter().justifyCenter()
-            .id("browser").bg(ui.rgb(0x172238)).onClick(clicked).child(title).child(hint).child(button);
+            .id("browser").bg(ui.rgb(0x172238)).onClick(clicked).child(title).child(hint).child(button).child(prompt);
     }
 };
 fn launch(cx: *ui.App) !void {
@@ -49,6 +58,7 @@ fn start(preference: u32) !void {
         else => .auto,
     } });
     backend = platform;
+    platform.on_fonts_changed = fontsChanged;
     web.entry.bind(platform);
     application = try ui.Application.init(A, io, platform.platform());
     try application.?.run(launch);
@@ -62,6 +72,9 @@ export fn gpui_start(preference: u32) u32 {
     };
     return 0;
 }
+fn fontsChanged() void {
+    if (application) |*app| app.textSystem().addFonts(&.{}) catch |err| std.log.err("Font invalidation failed ({s})", .{@errorName(err)});
+}
 export fn gpui_count() u32 {
     return clicks;
 }
@@ -73,6 +86,10 @@ export fn gpui_stop() void {
     if (request) |*task| {
         task.deinit();
         request = null;
+    }
+    if (editor) |*field| {
+        field.deinit();
+        editor = null;
     }
     if (application) |*app| {
         app.deinit();
@@ -118,4 +135,54 @@ export fn gpui_poll() u32 {
         },
         .cancelled => return 6,
     }
+}
+
+// Read-only view of the committed / marked field while the instance lives.
+export fn gpui_field(which: u32) usize {
+    const field = editor orelse return 0;
+    return switch (which) {
+        0 => @intFromPtr(field.value.ptr),
+        1 => field.value.len,
+        2 => field.selection.start,
+        3 => field.selection.end,
+        4 => @intFromBool(field.marked != null),
+        else => 0,
+    };
+}
+
+// Browser integration probe. Shape through the live PlatformTextSystem and
+// include mask coverage in the results so a placement-only fix cannot pass.
+export fn gpui_shape(ptr: usize, n: usize, scale: f32, result: usize) usize {
+    const text = @as([*]const u8, @ptrFromInt(ptr))[0..n];
+    const out = @as([*]align(1) f32, @ptrFromInt(result))[0 .. 4 + n * 3];
+    const system = &(backend orelse return 0).system;
+    const id = system.fontId(.{ .family = "serif" }) catch return 0;
+    const size = ui.px(32);
+    var line = system.layoutLine(A, text, size, &.{.{ .len = text.len, .font_id = id }}) catch return 0;
+    defer line.deinit(A);
+    out[0] = line.width.value;
+    out[1] = line.ascent.value;
+    out[2] = line.descent.value;
+    var coverage: f64 = 0;
+    var count: usize = 0;
+    for (line.runs.items) |*run| for (run.glyphs.items()) |glyph| {
+        const params = ui.RenderGlyphParams{ .font_id = run.font_id, .font_size = size, .glyph_id = glyph.id, .scale_factor = scale };
+        const bounds = system.glyphRasterBounds(params) catch return 0;
+        var mask = system.rasterizeGlyph(A, params, bounds) catch return 0;
+        defer mask.deinit(A);
+        var i: usize = if (glyph.is_emoji) 3 else 0;
+        while (i < mask.data.len) : (i += if (glyph.is_emoji) @as(usize, 4) else 1) coverage += @floatFromInt(mask.data[i]);
+        out[4 + count * 3] = @floatFromInt(glyph.index);
+        out[5 + count * 3] = glyph.position.x.value;
+        out[6 + count * 3] = @floatFromInt(@intFromBool(glyph.is_emoji));
+        count += 1;
+    };
+    out[3] = @floatCast(coverage);
+    return count;
+}
+export fn gpui_add_font(ptr: usize, n: usize) u32 {
+    const bytes = @as([*]const u8, @ptrFromInt(ptr))[0..n];
+    const app = if (application) |*app| app else return 1;
+    app.textSystem().addFonts(&.{bytes}) catch return 2;
+    return 0;
 }

@@ -855,6 +855,41 @@ pub const App = struct {
         }
     }
 
+    /// GPUI app.rs release_dropped_focus_handles. A slot generation
+    /// replaces the temporary list of dropped IDs and survives reuse
+    /// during synchronous blur callbacks. Never keep a map iterator or
+    /// slice across an update. Hosts can close, open or refocus windows.
+    fn releaseDroppedFocusHandles(self: *App) bool {
+        if (!self.focus_registry.retireDropped()) return false;
+        const runtime = self.runtime orelse return false;
+        var cursor: usize = 0;
+        var blurred = false;
+        while (!runtime.shutting_down and cursor < runtime.windows.count()) {
+            const host = runtime.windows.values()[cursor];
+            cursor += 1;
+            if (host.closing) continue;
+            const focused = host.window.focusedId() orelse continue;
+            if (!self.focus_registry.isRetired(focused)) continue;
+            if (host.busy) {
+                host.check_focus_on_leave = true;
+                continue;
+            }
+
+            const handle = host.handle();
+            handle.update(self, struct {
+                fn blur(_: anytype, window: anytype, _: *App) void {
+                    window.blur();
+                }
+            }.blur) catch |err| self.recordEffectError(err);
+            blurred = true;
+            // orderedRemove may also have shifted earlier windows. Resume
+            // after this ID, or rescan if the callback destroyed its host.
+            // Already blurred windows have no current ID to process again.
+            cursor = if (runtime.windows.getIndex(handle.id)) |i| i + 1 else 0;
+        }
+        return blurred;
+    }
+
     fn flushEffects(self: *App) anyerror!void {
         self.event_arena.beginScope();
         {
@@ -863,7 +898,10 @@ pub const App = struct {
                 // Never clear the arena on allocation failure here. A later
                 // retry still owns any queued payloads.
                 try self.releaseDropped();
-                var item = self.pending.popFront() orelse break;
+                const blurred = self.releaseDroppedFocusHandles();
+                // A blur can drop another handle or entity even if no
+                // observer queued an effect. Finish that work as well.
+                var item = self.pending.popFront() orelse if (blurred) continue else break;
                 defer item.deinit();
                 switch (item) {
                     .notify => |id| {
@@ -1286,6 +1324,7 @@ pub fn Context(comptime T: type) type {
 test {
     _ = cell_types;
     _ = @import("app/tests.zig");
+    _ = @import("app/focus_tests.zig");
 }
 
 test "application focus handles share identity and survive registry teardown" {

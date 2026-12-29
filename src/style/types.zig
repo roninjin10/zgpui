@@ -147,6 +147,33 @@ pub const AlignContent = enum {
     pub const jsonParseFromValue = Codec.fromValue;
 };
 
+/// Double-ended traversal of the declaration order used by the platform.
+pub const CursorStyleIter = struct {
+    const all = std.meta.tags(CursorStyle);
+    front: usize = 0,
+    back: usize = all.len,
+
+    pub fn len(self: CursorStyleIter) usize {
+        return self.back - self.front;
+    }
+    pub fn next(self: *CursorStyleIter) ?CursorStyle {
+        return self.nth(0);
+    }
+    pub fn nth(self: *CursorStyleIter, n: usize) ?CursorStyle {
+        if (n >= self.len()) {
+            self.front = self.back;
+            return null;
+        }
+        self.front += n + 1;
+        return all[self.front - 1];
+    }
+    pub fn nextBack(self: *CursorStyleIter) ?CursorStyle {
+        if (self.front == self.back) return null;
+        self.back -= 1;
+        return all[self.back];
+    }
+};
+
 pub const CursorStyle = enum {
     arrow,
     i_beam,
@@ -169,6 +196,10 @@ pub const CursorStyle = enum {
     drag_link,
     drag_copy,
     contextual_menu,
+
+    pub fn iter() CursorStyleIter {
+        return .{};
+    }
 
     pub const default: @This() = .arrow;
     const Codec = json.Enum(@This(), &.{ "Arrow", "IBeam", "Crosshair", "ClosedHand", "OpenHand", "PointingHand", "ResizeLeft", "ResizeRight", "ResizeLeftRight", "ResizeUp", "ResizeDown", "ResizeUpDown", "ResizeUpLeftDownRight", "ResizeUpRightDownLeft", "ResizeColumn", "ResizeRow", "IBeamCursorForVerticalLayout", "OperationNotAllowed", "DragLink", "DragCopy", "ContextualMenu" });

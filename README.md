@@ -53,6 +53,27 @@ Create a window with `try Window.create(&app, &text_system, config)`. Both objec
 
 Fluent builders consume their receiver. Passing an element or an entity to a parent or window transfers ownership. Clone a handle to keep a separate reference. Use `.id(...)` for containers with persistent interaction state. Borrowed text slices must stay valid through layout. Use `SharedString` for text made in a temporary buffer. Methods that can fail during fluent construction store the failure for `check()` or layout.
 
+## Protocols and ownership
+
+Use `const ui = @import("zgpui").prelude;` for the common adapters.
+`ui.IntoElement(Window, T).Element` gives the concrete drawable type.
+A component can supply `render(self, window, app)` and use
+[`deriveIntoElement`](src/element_traits.zig) to defer rendering to layout.
+Passing optional children consumes their contents. A child slice transfers the
+entries and leaves the slice storage with the caller.
+
+[`appContext(cx)`](src/app_context.zig) adapts synchronous, asynchronous and
+window contexts. Use `DeriveWindowContext` to delegate through named fields
+of an application-specific context. Use [`Inventory`](src/action_registry.zig)
+to collect actions at compile time. Its iterator exposes schemas and aliases
+without building an application.
+
+Wrap a scheduler future with `try withTimeout(future, duration, &background)`.
+The returned future owns the timer and cancels the losing operation. Call
+`take()` on the result to transfer a completed output or get `error.Timeout`.
+[`blockOn`](src/util/block_on.zig) waits for a native future using its waker.
+It does not pump a UI dispatcher.
+
 ## Application lifetime
 
 Use `App.init(allocator, io)` for synchronous work and `ApplicationHandle.init(allocator, io)` for stable storage shared with callbacks. A strong handle owns the application. `toAsync()` creates a weak, main-thread reference. Its `tryRead` and `tryUpdate` methods report conflicting borrows, shutdown, and release. Call `deinit` on every owned handle and subscription. Call `detach` on a subscription when the app should keep it for the lifetime of the observed object.

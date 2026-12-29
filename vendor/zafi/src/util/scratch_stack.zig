@@ -118,7 +118,10 @@ pub const ScratchStack = struct {
     inline fn isTop(self: *const ScratchStack, memory: []u8) bool {
         if (self.chunk >= self.chunks.items.len) return false;
         const c = self.chunks.items[self.chunk];
-        return @intFromPtr(memory.ptr) + memory.len == @intFromPtr(c.ptr) + self.offset;
+        // Adjacent backing allocations can share a boundary. At offset zero
+        // the last allocation in the previous chunk can end at our cursor.
+        return memory.len <= self.offset and
+            @intFromPtr(memory.ptr) == @intFromPtr(c.ptr) + (self.offset - memory.len);
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, _: Alignment, new_len: usize, _: usize) bool {
@@ -176,4 +179,24 @@ test "scratch stack reports huge requests as out of memory instead of overflowin
     try std.testing.expectError(error.OutOfMemory, stack.allocator().alloc(u8, std.math.maxInt(usize)));
     _ = try stack.allocator().alloc(u8, 16);
     try std.testing.expectError(error.OutOfMemory, stack.allocator().alloc(u8, std.math.maxInt(usize) - 8));
+}
+
+test "adjacent scratch chunks cannot pop the wrong chunk" {
+    var storage: [40 * 1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    var scratch = ScratchStack.init(fixed.allocator());
+    defer scratch.deinit();
+    // Reserve metadata first so allocation of the chunks is consecutive.
+    try scratch.chunks.ensureTotalCapacity(scratch.backing, 2);
+    const a = scratch.allocator();
+    _ = try a.alloc(u8, 1);
+    const last = try a.alloc(u8, scratch.chunks.items[0].len - 1);
+    const next = try a.alloc(u8, 1);
+    try std.testing.expectEqual(@intFromPtr(last.ptr) + last.len, @intFromPtr(next.ptr));
+    a.free(next);
+    try std.testing.expect(!a.resize(last, last.len + 1));
+    a.free(last);
+    try std.testing.expectEqual(1, scratch.chunk);
+    try std.testing.expectEqual(0, scratch.offset);
+    try std.testing.expectEqual(@intFromPtr(next.ptr), @intFromPtr((try a.alloc(u8, 1)).ptr));
 }

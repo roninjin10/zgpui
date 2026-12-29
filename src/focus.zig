@@ -103,6 +103,23 @@ const State = struct {
         return .{ .id = id, .state = self };
     }
 
+    /// Called with the registry locked. A free slot always has a new
+    /// generation before it can be handed back to allocate().
+    fn reclaim(self: *State, output: ?[]FocusId) void {
+        if (output) |ids| std.debug.assert(ids.len == self.dropped_count);
+        var index: usize = 0;
+        while (self.dropped_head) |i| : (index += 1) {
+            const slot = &self.slots.items[i];
+            if (output) |ids| ids[index] = FocusId.init(i, slot.generation);
+            self.dropped_head = slot.next;
+            slot.generation +%= 2;
+            slot.next = self.free_head;
+            self.free_head = i;
+        }
+        self.dropped_tail = null;
+        self.dropped_count = 0;
+    }
+
     fn release(self: *State, kind: union(enum) { registry, weak, handle: FocusId }) void {
         self.lock();
         if (kind == .weak) {
@@ -174,18 +191,30 @@ pub const FocusRegistry = struct {
         state.lock();
         defer state.unlock();
         const ids = try state.allocator.alloc(FocusId, state.dropped_count);
-        for (ids) |*id| {
-            const i = state.dropped_head.?;
-            const slot = &state.slots.items[i];
-            id.* = FocusId.init(i, slot.generation);
-            state.dropped_head = slot.next;
-            slot.generation +%= 2;
-            slot.next = state.free_head;
-            state.free_head = i;
-        }
-        state.dropped_tail = null;
-        state.dropped_count = 0;
+        state.reclaim(ids);
         return ids;
+    }
+
+    /// App's allocation-free alternative to reclaimDropped. Windows carry
+    /// generational IDs, so the slots themselves record which handles were
+    /// retired. No registry lock is held while calling window hooks.
+    pub fn retireDropped(self: *const FocusRegistry) bool {
+        const state = self.state;
+        state.lock();
+        defer state.unlock();
+        if (state.dropped_count == 0) return false;
+        state.reclaim(null);
+        return true;
+    }
+
+    /// A handle dropped by another thread after retirement is still in
+    /// this generation. Its blur belongs to a later effect boundary.
+    pub fn isRetired(self: *const FocusRegistry, id: FocusId) bool {
+        const state = self.state;
+        state.lock();
+        defer state.unlock();
+        const index = id.slotIndex();
+        return index < state.slots.items.len and FocusId.init(index, state.slots.items[index].generation) != id;
     }
 };
 

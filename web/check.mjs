@@ -25,6 +25,68 @@ function counts(canvas){
     }
     return {navy,white,mint,purple,width:w,height:h,first:rgba.slice(0,4).join()};
 }
+function checkShape(wasm){
+    const encoder=new TextEncoder();
+    const ref=document.createElement("canvas");
+    ref.width=2048;ref.height=256;
+    const ctx=ref.getContext("2d",{willReadFrequently:true});
+    function layout(value,scale){
+        const bytes=encoder.encode(value);
+        const n=bytes.length,outBytes=4*(4+3*n);
+        const ptr=wasm.gpui_allocate(n),out=wasm.gpui_allocate(outBytes);
+        try{
+            new Uint8Array(wasm.memory.buffer,ptr,n).set(bytes);
+            const count=wasm.gpui_shape(ptr,n,scale,out);
+            assert(count>0,"no shaped glyphs for "+value);
+            const f=new Float32Array(wasm.memory.buffer,out,4+count*3);
+            const glyphs=[];
+            for(let i=4;i<f.length;i+=3)glyphs.push({index:f[i],x:f[i+1],color:!!f[i+2]});
+            for(let i=1;i<count;i++)assert(glyphs[i].x>=glyphs[i-1].x,"nonvisual order "+value);
+            return {width:f[0],ascent:f[1],descent:f[2],coverage:f[3],glyphs};
+        }finally{wasm.gpui_release(ptr,n);wasm.gpui_release(out,outBytes);}
+    }
+    function font(scale){
+        ctx.font="normal 400 "+(scale*32)+"px serif, sans-serif";
+        ctx.direction="ltr";ctx.textAlign="left";ctx.textBaseline="alphabetic";
+        ctx.fontKerning="normal";ctx.textRendering="geometricPrecision";
+    }
+    for(const value of ["AVATAR","office","العربية","שלום","Ág","abc אבג xyz"]){
+        for(const scale of [1,1.5,2]){
+            const line=layout(value,scale);
+            font(1);
+            const m=ctx.measureText(value);
+            const detail=value+" @"+scale+" "+JSON.stringify(line);
+            assert(Math.abs(m.width-line.width)<.05,"wrong contextual advance "+m.width+" "+detail);
+            assert(line.ascent>20 && line.descent>2,"bad line metrics "+detail);
+            if(value==="שלום")assert(line.glyphs.map(g=>g.index).join()==="6,4,2,0","Hebrew byte indices "+detail);
+            if(value==="Ág")assert(line.glyphs.map(g=>g.index).join()==="0,3","combining mark split "+detail);
+            if(value==="abc אבג xyz")assert(line.glyphs.map(g=>g.index).join()==="0,1,2,3,8,6,4,10,11,12,13","mixed bidi "+detail);
+            font(scale);
+            ctx.clearRect(0,0,ref.width,ref.height);
+            ctx.fillText(value,10,150);
+            const rgba=ctx.getImageData(0,0,Math.ceil(m.width*scale+30),200).data;
+            let expected=0;
+            for(let i=3;i<rgba.length;i+=4)expected+=rgba[i];
+            assert(Math.abs(expected-line.coverage)<expected*.12,"wrong mask coverage "+expected+" "+detail);
+        }
+    }
+    const emoji=layout("X👩‍💻Y",1).glyphs;
+    assert(emoji.length===3 && emoji[1].color && emoji[2].index===12,"ZWJ fallback grapheme");
+}
+async function checkFonts(wasm){
+    for(const style of ["Regular","Bold"]){
+        const bytes=new Uint8Array(await (await fetch("/font/"+style)).arrayBuffer());
+        const ptr=wasm.gpui_allocate(bytes.length);
+        try{
+            new Uint8Array(wasm.memory.buffer,ptr,bytes.length).set(bytes);
+            assert(wasm.gpui_add_font(ptr,bytes.length)===0,"font rejected "+style);
+        }finally{wasm.gpui_release(ptr,bytes.length);}
+    }
+    await document.fonts.ready;
+    const entries=[...document.fonts].filter(face=>face.family==="GpuiTestFallback");
+    await Promise.all(entries.map(face=>face.loaded));
+    assert(entries.map(face=>face.weight).sort().join()==="400,700","missing browser font styles");
+}
 async function run(backend,errors){
     const snapshots=[],events=new Set();
     const canvas=document.createElement("canvas");
@@ -38,6 +100,9 @@ async function run(backend,errors){
     const {ime}=app;
     try{
         await until(()=>snapshots.some(s=>s.navy>10000 && s.mint>250 && s.white>50),()=> "no rendered application "+state());
+        checkShape(wasm);
+        await checkFonts(wasm);
+        await until(()=>events.has(12),()=> "no async font invalidation "+state());
         const rect=canvas.getBoundingClientRect();
         const pointer={bubbles:true,cancelable:true,clientX:rect.left+rect.width/2,clientY:rect.top+rect.height/2,
             pointerId:1,pointerType:"mouse",button:0};
@@ -48,10 +113,41 @@ async function run(backend,errors){
         canvas.dispatchEvent(new WheelEvent("wheel",{...pointer,deltaY:2}));
         ime.dispatchEvent(new KeyboardEvent("keydown",{key:"ArrowLeft",bubbles:true,cancelable:true}));
         ime.dispatchEvent(new KeyboardEvent("keyup",{key:"ArrowLeft",bubbles:true,cancelable:true}));
+        function field(expected,start,end=start,marked=false){
+            const len=wasm.gpui_field(1);
+            const value=len?new TextDecoder().decode(new Uint8Array(wasm.memory.buffer,wasm.gpui_field(0),len)):"";
+            const actual=[value,wasm.gpui_field(2),wasm.gpui_field(3),!!wasm.gpui_field(4)];
+            assert(JSON.stringify(actual)===JSON.stringify([expected,start,end,marked]),"editor "+JSON.stringify(actual)+" "+state());
+        }
         ime.dispatchEvent(new CompositionEvent("compositionstart"));
+        ime.dispatchEvent(new CompositionEvent("compositionupdate",{data:"か"}));
+        field("か",1,1,true);
         ime.dispatchEvent(new CompositionEvent("compositionupdate",{data:"かな"}));
         ime.value="かな";
-        ime.dispatchEvent(new CompositionEvent("compositionend",{data:"かな"}));
+        ime.dispatchEvent(new InputEvent("input",{data:"かな",isComposing:true}));
+        field("かな",2,2,true);
+        ime.value="仮名";
+        ime.dispatchEvent(new CompositionEvent("compositionend",{data:"仮名"}));
+        field("仮名",2);
+        ime.dispatchEvent(new InputEvent("input",{data:"仮名"}));
+        field("仮名",2);
+        ime.value="仮名👩‍💻";
+        ime.dispatchEvent(new InputEvent("input",{inputType:"insertText",data:"👩‍💻"}));
+        field("仮名👩‍💻",7);
+        ime.setSelectionRange(2,7);
+        document.dispatchEvent(new Event("selectionchange"));
+        field("仮名👩‍💻",2,7);
+        ime.value="仮名ب";
+        ime.dispatchEvent(new InputEvent("input",{inputType:"insertReplacementText",data:"ب"}));
+        field("仮名ب",3);
+        ime.dispatchEvent(new CompositionEvent("compositionstart"));
+        ime.dispatchEvent(new CompositionEvent("compositionupdate",{data:"a"}));
+        field("仮名بa",4,4,true);
+        ime.dispatchEvent(new CompositionEvent("compositionend",{data:""}));
+        field("仮名ب",3);
+        await tick();
+        assert(ime.value==="仮名ب" && ime.selectionStart===3,"mirror diverged after composition");
+        assert(events.has(40)&&events.has(42)&&events.has(47),"IME protocol was not exercised");
         for(const code of [20,21,22,25,26,27,43,44,45])assert(events.has(code),"missing event "+code+" "+state());
         for(const name of ["pointerdown","pointermove","pointercancel"]){
             canvas.dispatchEvent(new PointerEvent(name,{...pointer,pointerType:"touch",pointerId:2}));
@@ -77,6 +173,7 @@ async function run(backend,errors){
         app.stop();
         assert(app.liveHandles()===0,"leaked GPU handles");
         assert(!ime.isConnected,"IME not released");
+        assert(![...document.fonts].some(face=>face.family==="GpuiTestFallback"),"font leak");
     }
 }
 async function clipboardTest(){
@@ -158,5 +255,5 @@ export async function check(){
     }catch(err){
         throw Error(err.stack+"\n"+errors.join("\n"));
     }
-    await fetch("/result",{method:"POST",body:"PASS "+lines.join(", ")+", pointer, keyboard, composition, resize, clipboard formats, fetch, timeout and shutdown"});
+    await fetch("/result",{method:"POST",body:"PASS "+lines.join(", ")+", contextual text at 3 scales, bidi, font loading, pointer, keyboard, UTF-16 composition and selection, resize, clipboard formats, fetch, timeout and shutdown"});
 }

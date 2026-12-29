@@ -62,6 +62,8 @@ jobs:
           unzip -q "$sdk/sdk.zip" lib/libwgpu_native.so -d "$sdk"
           ZGPUI_WGPU_LIBRARY="$sdk/lib/libwgpu_native.so" zig test -j2 -lc src/wgpu.zig --test-filter wgpu
           python3 src/linux_native/test.py "$sdk/lib/libwgpu_native.so"
+      - run: zig test vendor/zafi/src/util/scratch_stack.zig
+        if: runner.os == 'Linux'
       - run: zig run tools/style/generate.zig -- check
         if: runner.os == 'Linux'
       - run: zig build web --summary all
@@ -87,6 +89,8 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           export RUSTUP_TOOLCHAIN=1.100.0
+          python3 tools/geometry/compare.py --checkout upstream
+          python3 tools/geometry/compare.py --checkout upstream --offline --seed 42 --count 8192
           python3 tools/color/compare.py --checkout upstream
           python3 tools/layout/compare.py --checkout upstream
           python3 tools/keyboard/check.py upstream

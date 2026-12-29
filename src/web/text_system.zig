@@ -16,7 +16,35 @@ const canvas = @import("canvas_text.zig");
 const runs = @import("run_replacements.zig");
 const bit: usize = 1 << (@bitSizeOf(usize) - 1);
 const Font = struct { id: f.FontId, desc: f.Font, mono: bool };
-const FontFile = struct { name: []u8, data: ts.FontData };
+const Traits = struct {
+    weight: u16 = 400,
+    style: f.FontStyle = .normal,
+    mono: bool = false,
+    fn read(bytes: Str) Traits {
+        const dir = ot.Directory.init(bytes, 0) orelse return .{};
+        var face = Traits{};
+        if (dir.table("head".*)) |head| if (head.len >= 46) {
+            const flags = ot.be16(head, 44);
+            if (flags & 2 != 0) face.style = .italic;
+            if (flags & 1 != 0) face.weight = 700;
+        };
+        if (dir.table("OS/2".*)) |os| {
+            if (os.len >= 6) {
+                const weight = ot.be16(os, 4);
+                if (weight >= 1 and weight <= 1000) face.weight = weight;
+            }
+            if (os.len >= 64) {
+                const flags = ot.be16(os, 62);
+                if (flags & 512 != 0) face.style = .oblique else if (flags & 1 != 0) face.style = .italic;
+            }
+        }
+        if (dir.table("post".*)) |post| if (post.len >= 16) {
+            face.mono = ot.be32(post, 12) != 0;
+        };
+        return face;
+    }
+};
+const FontFile = struct { name: []u8, data: ts.FontData, face: Traits };
 const Key = struct { font: usize, glyph: u32, size: u32 };
 const T = WebTextSystem;
 pub const WebTextSystem = struct {
@@ -27,6 +55,8 @@ pub const WebTextSystem = struct {
     glyphs: GlyphCache = .{},
     fonts: std.ArrayList(Font) = .empty,
     files: std.ArrayList(FontFile) = .empty,
+    // Older IDs may still be referenced by retained scenes and cached metrics.
+    current_fonts: usize = 0,
     cache: std.AutoHashMapUnmanaged(Key, canvas.Metrics) = .empty,
     sink: ?f.MissingGlyphSink = null,
 
@@ -47,6 +77,23 @@ pub const WebTextSystem = struct {
     pub fn setMissingGlyphSink(self: *T, sink: ?f.MissingGlyphSink) void {
         self.sink = sink;
     }
+    pub fn fontsChanged(self: *T) void {
+        self.cache.clearRetainingCapacity();
+        if (self.native == null) self.current_fonts = self.fonts.items.len;
+    }
+    fn match(self: *T, desc: f.Font) ?*FontFile {
+        var best: ?*FontFile = null;
+        var score: f32 = std.math.inf(f32);
+        for (self.files.items) |*file| {
+            if (!std.ascii.eqlIgnoreCase(file.name, desc.family)) continue;
+            const distance = @abs(@as(f32, @floatFromInt(file.face.weight)) - desc.weight.value) + @as(f32, if (file.face.style == desc.style) 0 else 1000);
+            if (distance <= score) {
+                best = file;
+                score = distance;
+            }
+        }
+        return best;
+    }
     pub fn addFonts(self: *T, files: []const Str) !void {
         if (self.native) |native| {
             try native.addFonts(files);
@@ -59,9 +106,17 @@ pub const WebTextSystem = struct {
             var data = try ts.FontData.init(self.allocator, bytes, 0);
             errdefer data.deinit();
             try self.files.ensureUnusedCapacity(self.allocator, 1);
-            if (self.host.call(.font_add, .{ .text = name, .data = bytes }) == 0) return error.FontLoadFailed;
-            self.files.appendAssumeCapacity(.{ .name = name, .data = data });
-            self.cache.clearRetainingCapacity();
+            const face = Traits.read(bytes);
+            if (self.host.call(.font_add, .{ .text = name, .data = bytes, .x = @floatFromInt(face.weight), .flags = @backingInt(face.style) }) == 0) return error.FontLoadFailed;
+            for (self.files.items) |*old| {
+                if (old.face.style == face.style and old.face.weight == face.weight and std.mem.eql(u8, old.name, name)) {
+                    self.allocator.free(old.name);
+                    old.data.deinit();
+                    old.* = .{ .name = name, .data = data, .face = face };
+                    break;
+                }
+            } else self.files.appendAssumeCapacity(.{ .name = name, .data = data, .face = face });
+            self.fontsChanged();
         }
     }
     pub fn allFontNames(self: *T, a: A) ![][]const u8 {
@@ -83,12 +138,12 @@ pub const WebTextSystem = struct {
     pub fn fontId(self: *T, desc: f.Font) !f.FontId {
         const id = if (self.native) |native| try native.fontId(desc) else f.FontId.init(self.fonts.items.len);
         if (id.value >= bit) return error.FontIdExhausted;
-        for (self.fonts.items) |font| if (if (self.native != null) font.id.eql(id) else font.desc.eql(desc)) return font.id;
+        for (self.fonts.items[self.current_fonts..]) |font| if (if (self.native != null) font.id.eql(id) else font.desc.eql(desc)) return font.id;
         const mono = if (self.native) |native| blk: {
             const thin = try native.glyphForChar(id, 'i') orelse break :blk false;
             const wide = try native.glyphForChar(id, 'm') orelse break :blk false;
             break :blk (try native.advance(id, thin)).width == (try native.advance(id, wide)).width;
-        } else std.ascii.findIgnoreCase(desc.family, "mono") != null;
+        } else if (self.match(desc)) |file| file.face.mono else std.ascii.findIgnoreCase(desc.family, "mono") != null;
         try self.fonts.ensureUnusedCapacity(self.allocator, 1);
         self.fonts.appendAssumeCapacity(.{ .id = id, .mono = mono, .desc = try desc.clone(self.allocator) });
         return id;
@@ -120,7 +175,7 @@ pub const WebTextSystem = struct {
         if (id.value & bit != 0) return null;
         if (self.native) |native| return native.fontData(id);
         const font = try self.record(id);
-        for (self.files.items) |item| if (std.mem.eql(u8, item.name, font.desc.family)) return item.data.clone();
+        if (self.match(font.desc)) |file| return file.data.clone();
         return null;
     }
     pub fn fallbackFont(self: *T, id: f.FontId, character: u21, excluded: []const f.FontId) !?f.FontId {
@@ -133,7 +188,7 @@ pub const WebTextSystem = struct {
         const ink = try self.measure(id, glyph, 1000);
         const cap = try self.measure(id, try self.glyphs.getOrInsert(self.allocator, id, "H", false), 1000);
         const lower = try self.measure(id, try self.glyphs.getOrInsert(self.allocator, id, "x", false), 1000);
-        return .{ .units_per_em = 1000, .ascent = ink.ascent, .descent = -ink.descent, .line_gap = 0, .underline_position = -100, .underline_thickness = 50, .cap_height = cap.ascent, .x_height = lower.ascent, .bounding_box = .init(.init(ink.left, -ink.descent), .init(ink.right - ink.left, ink.ascent + ink.descent)) };
+        return .{ .units_per_em = 1000, .ascent = if (ink.font_ascent > 0) ink.font_ascent else ink.ascent, .descent = if (ink.font_descent > 0) -ink.font_descent else -ink.descent, .line_gap = 0, .underline_position = -100, .underline_thickness = 50, .cap_height = cap.ascent, .x_height = lower.ascent, .bounding_box = .init(.init(ink.left, -ink.descent), .init(ink.right - ink.left, ink.ascent + ink.descent)) };
     }
     fn units(self: *T, id: f.FontId) !f32 {
         return if (self.native) |native| @floatFromInt((try native.fontMetrics(base(id))).units_per_em) else 1000;
@@ -153,14 +208,15 @@ pub const WebTextSystem = struct {
         const text = bytes[0..try std.unicode.utf8Encode(c, &bytes)];
         return try self.glyphs.getOrInsert(self.allocator, id, text, if (classify.classifyCanvasFallback(text)) |choice| choice.emoji_presentation else false);
     }
-    fn css(self: *T, id: f.FontId, size: f32, color: bool) ![]u8 {
+    pub fn css(self: *T, id: f.FontId, size: f32, color: bool) ![]u8 {
         const font = try self.record(id);
         return canvas.cssFont(self.allocator, font.desc, font.mono, color, size);
     }
-    fn measure(self: *T, id: f.FontId, glyph: f.GlyphId, size: f32) !canvas.Metrics {
+    pub fn measure(self: *T, id: f.FontId, glyph: f.GlyphId, size: f32) anyerror!canvas.Metrics {
         const key = Key{ .font = id.value, .glyph = glyph.value, .size = @bitCast(size) };
         if (self.cache.get(key)) |value| return value;
         const entry = self.glyphs.glyph(id, glyph) orelse return error.InvalidGlyph;
+        if (entry.word) |whole| return (try self.measure(id, whole, size)).slice(entry.crop);
         const family = try self.css(id, size, entry.color);
         defer self.allocator.free(family);
         const result = try canvas.measure(self.host, entry.text, family);
@@ -170,14 +226,16 @@ pub const WebTextSystem = struct {
     }
     pub fn glyphRasterBounds(self: *T, p: f.RenderGlyphParams) !g.Bounds(g.DevicePixels) {
         if (self.isNative(p.font_id)) return self.native.?.glyphRasterBounds(p);
-        return (try self.measure(p.font_id, p.glyph_id, p.font_size.value * p.scale_factor)).bounds(p);
+        const entry = self.glyphs.glyph(p.font_id, p.glyph_id) orelse return error.InvalidGlyph;
+        return (try self.measure(p.font_id, p.glyph_id, p.font_size.value * p.scale_factor)).croppedBounds(p, entry.crop);
     }
     pub fn rasterizeGlyph(self: *T, a: A, p: f.RenderGlyphParams, bounds: g.Bounds(g.DevicePixels)) !ts.RasterizedGlyph {
         if (self.isNative(p.font_id)) return self.native.?.rasterizeGlyph(a, p, bounds);
         const entry = self.glyphs.glyph(p.font_id, p.glyph_id) orelse return error.InvalidGlyph;
         const family = try self.css(p.font_id, p.font_size.value * p.scale_factor, entry.color);
         defer self.allocator.free(family);
-        return .{ .size = bounds.size, .data = try canvas.rasterize(a, self.host, entry.text, family, entry.color, p, bounds) };
+        const shift = if (entry.word) |whole| (try self.measure(p.font_id, whole, p.font_size.value * p.scale_factor)).advance * entry.crop.first() else 0;
+        return .{ .size = bounds.size, .data = try canvas.rasterizeAt(a, self.host, entry.text, family, entry.color, p, bounds, shift) };
     }
     pub fn recommendedRenderingMode(self: *T, id: f.FontId, size: g.Pixels) f.TextRenderingMode {
         return if (self.isNative(id)) self.native.?.recommendedRenderingMode(id, size) else .grayscale;
@@ -187,7 +245,7 @@ pub const WebTextSystem = struct {
     }
 
     pub fn layoutLine(self: *T, a: A, text: Str, size: g.Pixels, fonts: []const l.FontRun) !l.LineLayout {
-        const native = self.native orelse return self.canvasLine(a, text, size, fonts);
+        const native = self.native orelse return @import("context.zig").layout(self, a, text, size, fonts);
         const mapped = try a.alloc(l.FontRun, fonts.len);
         defer a.free(mapped);
         for (fonts, mapped) |run, *target| target.* = .{ .len = run.len, .font_id = base(run.font_id) };
@@ -223,31 +281,6 @@ pub const WebTextSystem = struct {
                 };
             };
             if (missing.items.len != 0) sink.report(a, try f.MissingGlyph.forTextIndices(a, text, mapped, missing.items, self));
-        }
-        return line;
-    }
-    fn canvasLine(self: *T, a: A, text: Str, size: g.Pixels, fonts: []const l.FontRun) !l.LineLayout {
-        var line = l.LineLayout{ .font_size = size, .len = text.len };
-        errdefer line.deinit(a);
-        var it = try f.GraphemeIterator.init(text);
-        var next: usize = 0;
-        var end: usize = 0;
-        while (it.next()) |cluster| {
-            const start = it.offset() - cluster.len;
-            while (end <= start and next < fonts.len) : (next += 1) end += fonts[next].len;
-            if (start >= end) return error.InvalidFontRuns;
-            const id = base(fonts[next - 1].font_id);
-            if (line.runs.items.len == 0 or !line.runs.items[line.runs.items.len - 1].font_id.eql(id)) {
-                try line.runs.append(a, .{ .font_id = id });
-                const metrics = try self.fontMetrics(id);
-                line.ascent = line.ascent.max(metrics.ascentPx(size));
-                line.descent = line.descent.max(metrics.descentPx(size));
-            }
-            const color = if (classify.classifyCanvasFallback(cluster)) |eligible| eligible.emoji_presentation else false;
-            const glyph = try self.glyphs.getOrInsert(self.allocator, id, cluster, color);
-            const ink = try self.measure(id, glyph, size.value);
-            try line.runs.items[line.runs.items.len - 1].glyphs.push(a, .{ .id = glyph, .position = .init(line.width, .{}), .index = start, .is_emoji = color });
-            line.width.value += ink.advance;
         }
         return line;
     }
@@ -314,4 +347,8 @@ test "web: browser shaping caches measurements, uses byte indices and reports bo
     defer image.deinit(a);
     try t.expectEqual(100, image.data.len);
     try t.expectError(error.InvalidRasterSize, system.rasterizeGlyph(a, params, .init(.{}, .init(.init(4096), .init(4096)))));
+}
+
+test {
+    _ = @import("context_tests.zig");
 }

@@ -124,7 +124,7 @@ pub const KeyBinding = struct {
     pub fn matchSequence(self: *const KeyBinding, typed: anytype) ?bool {
         if (typed.len > self.keystrokes.len) return null;
         for (self.keystrokes[0..typed.len], typed) |target, event| {
-            if (!event.asKeystroke().shouldMatch(target)) return null;
+            if (!keyboard.asKeystroke(event).shouldMatch(target)) return null;
         }
         return self.keystrokes.len > typed.len;
     }

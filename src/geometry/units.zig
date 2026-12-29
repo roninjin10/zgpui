@@ -192,6 +192,14 @@ fn Unit(comptime kind: Kind) type {
             return .init(self.value - other.value);
         }
 
+        pub fn addAssign(self: *Self, rhs: Self) void {
+            self.* = self.add(rhs);
+        }
+
+        pub fn subAssign(self: *Self, rhs: Self) void {
+            self.* = self.sub(rhs);
+        }
+
         pub fn neg(self: Self) Self {
             return .init(-self.value);
         }
@@ -211,6 +219,24 @@ fn Unit(comptime kind: Kind) type {
             const amount = numberAs(Scalar, divisor);
             if (Scalar == i32) return .init(@divTrunc(self.value, amount));
             return .init(self.value / amount);
+        }
+
+        pub fn mulAssign(self: *Self, factor: anytype) void {
+            self.* = self.mul(factor);
+        }
+
+        /// GPUI's distance /= distance stores the ratio in the original
+        /// wrapper, while distance / distance returns a bare scalar.
+        pub fn divAssign(self: *Self, divisor: anytype) void {
+            if (@TypeOf(divisor) == Self) {
+                self.* = .init(self.div(divisor));
+            } else {
+                self.* = self.div(divisor);
+            }
+        }
+
+        pub fn remAssign(self: *Self, divisor: Self) void {
+            self.* = self.rem(divisor);
         }
 
         pub fn half(self: Self) Self {

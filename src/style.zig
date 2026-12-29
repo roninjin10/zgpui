@@ -24,6 +24,23 @@ pub const Position = types.Position;
 pub const AlignItems = types.AlignItems;
 pub const AlignContent = types.AlignContent;
 pub const CursorStyle = types.CursorStyle;
+pub const CursorStyleIter = types.CursorStyleIter;
+
+/// Legacy GPUI group descriptor. New elements can use groupHover and
+/// groupActive directly. Owns its group name and borrows style resources
+/// with the same lifetime as StyleRefinement.
+pub const GroupStyle = struct {
+    group: @import("shared_string.zig").SharedString,
+    style: StyleRefinement,
+
+    pub fn clone(self: *const GroupStyle) GroupStyle {
+        return .{ .group = self.group.clone(), .style = self.style };
+    }
+    pub fn deinit(self: *GroupStyle) void {
+        self.group.deinit();
+        self.* = undefined;
+    }
+};
 pub const BorderStyle = types.BorderStyle;
 pub const AlignSelf = types.AlignSelf;
 pub const JustifyItems = types.JustifyItems;

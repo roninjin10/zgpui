@@ -216,6 +216,7 @@ export function bindDOM(canvas,send) {
         case 32:
             if(!flags && ime.value!==text)ime.value=text;
             if(ime.selectionStart!==x||ime.selectionEnd!==y)ime.setSelectionRange(x,y);
+            if(out.byteLength===8)new Uint32Array(out.buffer,out.byteOffset,2).set([ime.selectionStart,ime.selectionEnd]);
             break;
         case 33:
             if(syncTimer===undefined)syncTimer=setTimeout(()=>{syncTimer=undefined;if(attached)sendMirror(47);},0);

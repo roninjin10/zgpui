@@ -55,9 +55,11 @@ def source_tree(repo):
     }
 
 
-def target_name(item):
+def target_names(item):
     symbol = item.split()[-1].split("::")[-1]
-    return re.sub(r"_([a-z])", lambda m: m[1].upper(), symbol) if symbol.islower() else symbol
+    yield symbol
+    if symbol.islower() and "_" in symbol:
+        yield re.sub(r"_([a-z])", lambda m: m[1].upper(), symbol)
 
 
 def main():
@@ -80,7 +82,7 @@ def main():
         raise SystemExit("The inventory revision differs from the reference pin")
     zig = (ROOT / "src/root.zig").read_text()
     names = set(re.findall(r"^pub (?:const|fn|var) (\w+)", zig, re.M))
-    missing = [item for item in data["facade"] if target_name(item) not in names]
+    missing = [item for item in data["facade"] if names.isdisjoint(target_names(item))]
     print(f'{len(data["crates"])} crate directories, {len(data["examples"])} examples, '
           f'{len(data["visual_scenes"])} visual scenes')
     print(f'{len(missing)} of {len(data["facade"])} facade entries lack a same-named Zig declaration. '

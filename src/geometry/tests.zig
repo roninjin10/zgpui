@@ -562,3 +562,88 @@ test "serialized shapes require full fields while refinements accept omissions" 
         try eq(required, obj.get("required").?.array.items.len);
     }
 }
+
+test "Half, Along and IsZero dispatch for borrowed units, numbers and custom coordinates" {
+    const Cell = struct {
+        span: i32,
+
+        pub fn half(self: *const @This()) @This() {
+            return .{ .span = @divFloor(self.span, 2) };
+        }
+
+        pub fn isZero(self: *const @This()) bool {
+            return self.span <= 0;
+        }
+    };
+    const odd: i32 = -5;
+    try eq(-2, g.half(&odd));
+    const cell = Cell{ .span = -5 };
+    try eq(-3, g.Half(Cell).half(cell).span);
+    try eq(-3, g.half(&cell).span);
+    try expect(g.IsZero(Cell).isZero(cell));
+    try expect(g.isZero(&cell));
+    try expect(!g.isZero(&odd));
+    try eq(@as(f32, -2.5), g.Half(f32).half(-5));
+    try expect(math.signbit(g.half(px(-0.0)).value));
+
+    const extent = size(px(6), px(0));
+    try expect(g.isZero(&extent));
+    try eq(Pixels, g.Along(@TypeOf(extent)).Unit);
+    try eq(px(6), g.along(&extent, .horizontal));
+    try eq(size(px(3), px(0)), g.applyAlong(&extent, .horizontal, Pixels.half));
+    const sides = Edges(i32){ .top = 5, .left = -5, .right = 7, .bottom = 8 };
+    const A = g.Along(*const Edges(i32));
+    try eq(i32, A.Unit);
+    try eq(2, A.along(&sides, .horizontal));
+    try eq(Edges(i32){ .top = 5, .left = -2, .right = 3, .bottom = 8 }, A.applyAlong(&sides, .horizontal, g.half));
+}
+
+test "assignment arithmetic retains wrappers for dimensionless quotients" {
+    inline for (.{ Pixels, ScaledPixels }) |T| {
+        var x = T.init(-15);
+        x.addAssign(.init(5));
+        x.subAssign(.init(1));
+        x.mulAssign(3);
+        x.divAssign(T.init(2));
+        try eq(T.init(-16.5), x);
+        try eq(@as(f32, -8.25), x.div(T.init(2)));
+        x.remAssign(.init(3));
+        try eq(T.init(-1.5), x);
+        x.divAssign(0.5);
+        try eq(T.init(-3), x);
+    }
+    var pos = point(px(-4), px(2));
+    pos.addAssign(point(px(6), px(3)));
+    pos.subAssign(point(px(1), px(2)));
+    pos.mulAssign(2.5);
+    try eq(point(px(2.5), px(7.5)), pos);
+    var extent = size(px(3), px(2));
+    extent.mulAssign(1.5);
+    try eq(size(px(4.5), px(3)), extent);
+    var rect = bounds(pos, extent);
+    rect.mulAssign(-2);
+    try eq(bounds(point(px(-5), px(-15)), size(px(-9), px(-6))), rect);
+    var sides = Edges(i32).all(3);
+    sides.mulAssign(5);
+    try eq(Edges(i32).all(15), sides);
+    var radii = Corners(Pixels).all(px(5));
+    radii.mulAssign(0.5);
+    try eq(Corners(Pixels).all(px(2.5)), radii);
+    try eq(size(px(10), px(20)), size(rems(1), rems(2)).mul(px(10)));
+}
+
+test "generic size multiplication infers a different output coordinate type" {
+    const Fraction = struct {
+        value: f32,
+
+        pub fn default() @This() {
+            return .{ .value = 0 };
+        }
+
+        pub fn mul(self: @This(), base: Pixels) Pixels {
+            return base.mul(self.value);
+        }
+    };
+    const fractions = Size(Fraction){ .height = .{ .value = 0.75 } };
+    try eq(size(px(0), px(15)), fractions.mul(px(20)));
+}

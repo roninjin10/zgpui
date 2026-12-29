@@ -10,7 +10,12 @@ pub const UnitAction = action.UnitAction;
 pub const isNoAction = action.isNoAction;
 pub const isUnbind = action.isUnbind;
 
+pub const prelude = @import("prelude.zig");
+
 pub const geometry = @import("geometry.zig");
+pub const Half = geometry.Half;
+pub const IsZero = geometry.IsZero;
+pub const Along = geometry.Along;
 pub const Pixels = geometry.Pixels;
 pub const PrecisePixels = geometry.PrecisePixels;
 pub const ScaledPixels = geometry.ScaledPixels;
@@ -125,6 +130,8 @@ pub const keystroke_parse_expected_message = keystroke.keystroke_parse_expected_
 pub const KEYSTROKE_PARSE_EXPECTED_MESSAGE = keystroke.keystroke_parse_expected_message;
 pub const InvalidKeystrokeError = keystroke.InvalidKeystrokeError;
 pub const Keystroke = keystroke.Keystroke;
+pub const AsKeystroke = keystroke.AsKeystroke;
+pub const asKeystroke = keystroke.asKeystroke;
 pub const KeybindingKeystroke = keystroke.KeybindingKeystroke;
 pub const KeystrokeDisplay = keystroke.KeystrokeDisplay;
 pub const KeyEquivalents = keystroke.KeyEquivalents;
@@ -180,6 +187,8 @@ pub const ArcCow = arc_cow.ArcCow;
 pub const ArcCowStr = arc_cow.ArcCowStr;
 
 pub const refineable = @import("refineable.zig");
+pub const IsEmpty = refineable.IsEmpty;
+pub const isEmpty = refineable.isEmpty;
 pub const Refineable = refineable.Refineable;
 pub const Refinement = refineable.Refinement;
 pub const Cascade = refineable.Cascade;
@@ -328,6 +337,8 @@ pub const Position = style.Position;
 pub const AlignItems = style.AlignItems;
 pub const AlignContent = style.AlignContent;
 pub const CursorStyle = style.CursorStyle;
+pub const CursorStyleIter = style.CursorStyleIter;
+pub const GroupStyle = style.GroupStyle;
 pub const BorderStyle = style.BorderStyle;
 pub const AlignSelf = style.AlignSelf;
 pub const JustifyItems = style.JustifyItems;
@@ -697,6 +708,12 @@ pub const Hitbox = native_view.Hitbox;
 pub const HitTest = native_view.HitTest;
 
 pub const element = @import("element.zig");
+pub const element_traits = @import("element_traits.zig");
+pub const Element = element_traits.Element;
+pub const IntoElement = element_traits.IntoElement;
+pub const intoElement = element_traits.intoElement;
+pub const ParentElement = element_traits.ParentElement;
+pub const deriveIntoElement = element_traits.deriveIntoElement;
 pub const ElementId = element.ElementId;
 pub const GlobalElementId = element.GlobalElementId;
 pub const PathHash = element.PathHash;
@@ -892,7 +909,7 @@ pub const EmptyView = view.EmptyView;
 pub const WithView = view.WithView;
 pub const withView = view.withView;
 pub const Render = view.Render;
-pub const RenderOnce = view.RenderOnce;
+pub const RenderOnce = element_traits.RenderOnce;
 pub const View = view.View;
 pub const ViewElement = view.ViewElement;
 pub const AnyView = view.AnyView;
@@ -1030,6 +1047,8 @@ pub const TestWindow = test_platform.TestWindow;
 pub const TestPlatform = test_platform.TestPlatform;
 
 pub const testing = @import("testing.zig");
+pub const seedStrategy = testing.seedStrategy;
+pub const applySeedToProptestConfig = testing.applySeedToProptestConfig;
 pub const TestBackgroundExecutorExt = testing.TestBackgroundExecutorExt;
 pub const TestForegroundExecutorExt = testing.TestForegroundExecutorExt;
 pub const waitFor = testing.waitFor;
@@ -1210,6 +1229,8 @@ pub const FRAME_BUDGET_FLOOR = profiler.FRAME_BUDGET_FLOOR;
 pub const FRAME_DURATION_BUCKETS_MS = profiler.FRAME_DURATION_BUCKETS_MS;
 pub const FRAME_WORK_BUCKETS_PERCENT = profiler.FRAME_WORK_BUCKETS_PERCENT;
 pub const GlobalThreadTimings = profiler.GlobalThreadTimings;
+/// Registry shared by all dispatchers. Use getAllTimings to read snapshots.
+pub const GLOBAL_THREAD_TIMINGS = &profiler.GLOBAL_THREAD_TIMINGS;
 pub const GuardedTaskTimings = profiler.GuardedTaskTimings;
 pub const RefreshIntervalFrames = profiler.RefreshIntervalFrames;
 pub const ThreadTimings = profiler.ThreadTimings;
@@ -1274,7 +1295,54 @@ pub const BenchMeasurement = bench_metrics.BenchMeasurement;
 pub const CountingAllocator = bench_metrics.CountingAllocator;
 pub const MetricReport = bench_metrics.MetricReport;
 
+pub const app_context = @import("app_context.zig");
+pub const Global = app_context.Global;
+pub const ReadGlobal = app_context.ReadGlobal;
+pub const UpdateGlobal = app_context.UpdateGlobal;
+pub const GlobalContext = app_context.GlobalContext;
+pub const BorrowAppContext = app_context.BorrowAppContext;
+pub const EventEmitter = app_context.EventEmitter;
+pub const isGlobal = app_context.isGlobal;
+pub const isEventEmitter = app_context.isEventEmitter;
+pub const isAppContext = app_context.isAppContext;
+pub const isGlobalContext = app_context.isGlobalContext;
+pub const isWindowContext = app_context.isWindowContext;
+pub const DeriveAppContext = app_context.DeriveAppContext;
+pub const DeriveWindowContext = app_context.DeriveWindowContext;
+pub const DeriveVisualContext = app_context.DeriveVisualContext;
+pub const canDeriveAppContext = app_context.canDeriveAppContext;
+pub const canDeriveWindowContext = app_context.canDeriveWindowContext;
+pub const appContext = app_context.appContext;
+pub const AppContext = app_context.AppContext;
+
+pub const action_registry = @import("action_registry.zig");
+pub const actions = action_registry.actions;
+pub const deriveAction = action_registry.deriveAction;
+pub const actionName = action_registry.actionName;
+pub const ActionSchemas = action_registry.ActionSchemas;
+pub const ActionData = action_registry.ActionData;
+pub const RegisteredActions = action_registry.RegisteredActions;
+pub const debugAction = action_registry.debugAction;
+pub const registerAction = action_registry.registerAction;
+pub const Inventory = action_registry.Inventory;
+
+pub const util = @import("util.zig");
+pub const FutureExt = util.FutureExt;
+pub const withTimeout = util.withTimeout;
+pub const WithTimeout = util.WithTimeout;
+pub const Timeout = util.Timeout;
+pub const TimeoutResult = util.TimeoutResult;
+pub const blockOn = util.blockOn;
+pub const atomicIncrIfNotZero = util.atomicIncrIfNotZero;
+
+pub const bench = @import("bench.zig");
+pub const benchMain = bench.benchMain;
+pub const benchGroup = bench.benchGroup;
+pub const Benchmark = bench.Benchmark;
+
 test {
+    _ = prelude;
+    _ = action_registry.AppTests(App);
     _ = linux_text;
     _ = windows_services;
     _ = windows_text;
@@ -1334,6 +1402,7 @@ test {
     _ = scene;
     _ = native_view;
     _ = element;
+    _ = @import("element_traits/tests.zig").IntegrationTests(@This());
     _ = a11y;
     _ = assets;
     _ = text_system;
@@ -1391,4 +1460,8 @@ test {
     _ = visual_test_context;
     _ = bench_context;
     _ = bench_metrics;
+    _ = app_context;
+    _ = action_registry;
+    _ = util;
+    _ = bench;
 }

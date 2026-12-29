@@ -11,6 +11,7 @@ const GlobalElementId = @import("id.zig").GlobalElementId;
 const storage = @import("arena.zig");
 const common = @import("common.zig");
 const draw = @import("draw.zig");
+const traits = @import("../element_traits.zig");
 const text = @import("../text.zig");
 const Payload = common.Payload;
 const invoke = entity.invoke;
@@ -82,6 +83,7 @@ pub fn Elements(comptime W: type) type {
         /// Resolve a user conversion, a concrete element, or a renderable
         /// component. Windows with full view caching provide viewElement().
         pub fn IntoElement(comptime T: type) type {
+            if (@typeInfo(T) == .optional or T == @TypeOf(null)) return AnyElement;
             if (comptime text.isTextInput(T)) return text.Text;
             if (comptime std.meta.hasFn(T, "intoElement"))
                 return Payload(@TypeOf(@as(T, undefined).intoElement()));
@@ -98,6 +100,7 @@ pub fn Elements(comptime W: type) type {
         /// intoElement method should obey this same convention.
         pub fn intoElement(value: anytype) anyerror!IntoElement(@TypeOf(value)) {
             const T = @TypeOf(value);
+            if (@typeInfo(T) == .optional or T == @TypeOf(null)) return traits.intoElement(W, value);
             if (comptime text.isTextInput(T)) return text.Text.newInaccessible(value);
             if (comptime std.meta.hasFn(T, "intoElement")) return value.intoElement();
             if (comptime std.meta.hasFn(T, "requestLayout")) return value;
@@ -108,7 +111,7 @@ pub fn Elements(comptime W: type) type {
         /// Consumes value and returns an owned erased handle. An existing
         /// AnyElement is moved through unchanged without an extra arena box.
         pub fn intoAnyElement(value: anytype) anyerror!AnyElement {
-            return intoAny(try intoElement(value));
+            return traits.intoAnyElement(W, value);
         }
 
         pub fn intoAny(value: anytype) anyerror!AnyElement {
@@ -210,48 +213,7 @@ pub fn Elements(comptime W: type) type {
         /// ParentElement(Self).child. extend([]const AnyElement) must take
         /// ownership on success, copying the handles before returning.
         pub fn ParentElement(comptime Parent: type) type {
-            return struct {
-                pub fn child(self: *Parent, item: anytype) anyerror!*Parent {
-                    var erased = try intoAnyElement(item);
-                    errdefer erased.deinit();
-                    try unwrap(self.extend(@as([]const AnyElement, &.{erased})));
-                    return self;
-                }
-
-                /// Accept heterogeneous tuples, slices, arrays or a pointer to
-                /// an iterator with next(). Already appended children remain
-                /// owned by the parent on error. All input values are consumed.
-                pub fn children(self: *Parent, items: anytype) anyerror!*Parent {
-                    const T = @TypeOf(items);
-                    if (comptime @typeInfo(T) == .pointer and std.meta.hasFn(@typeInfo(T).pointer.child, "next")) {
-                        while (try unwrap(items.next())) |item| _ = try child(self, item);
-                    } else if (comptime @typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".is_tuple) {
-                        inline for (items, 0..) |item, i| {
-                            _ = child(self, item) catch |err| {
-                                inline for (i + 1..items.len) |j| discard(items[j]);
-                                return err;
-                            };
-                        }
-                    } else {
-                        for (items, 0..) |item, i| {
-                            _ = child(self, item) catch |err| {
-                                for (items[i + 1 ..]) |remaining| discard(remaining);
-                                return err;
-                            };
-                        }
-                    }
-                    return self;
-                }
-
-                fn discard(value: anytype) void {
-                    var owned = value;
-                    const arena = storage.elementArena() catch {
-                        common.drop(std.heap.page_allocator, &owned);
-                        return;
-                    };
-                    common.drop(arena.allocator, &owned);
-                }
-            };
+            return traits.ParentElement(W, Parent);
         }
 
         const VTable = struct {

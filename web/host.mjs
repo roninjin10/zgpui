@@ -141,7 +141,7 @@ export async function clipboardEntries(items,preference,live,emit){
                 }catch{/* Keep supported sibling entries. */}
             }else{
                 const mime=key.replace(/^web /,"").split(";",1)[0].trim().toLowerCase();
-                if(/^image\/[a-z0-9][a-z0-9!#function clipboard(send){^_.+-]{0,126}$/.test(mime)){
+                if(/^image\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/.test(mime)){
                     images.push({key,rank:rank.get(mime)??Infinity,index:entries.length});
                 }else unsupported=true;
             }
@@ -192,18 +192,76 @@ function textSystem(send){
     canvas.width=canvas.height=1;
     const ctx=canvas.getContext("2d",{willReadFrequently:true});
     const fonts=new Map();
+    // Range offsets use UTF-16, just like selectionStart. Isolate the
+    // measurement spans from author styles and keep them out of the a11y tree.
+    const probe=document.createElement("div");
+    probe.setAttribute("aria-hidden","true");
+    probe.inert=true;
+    probe.style.cssText="all:initial;position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;width:max-content;contain:layout style paint";
+    const row=document.createElement("span");
+    row.style.cssText="display:inline-block;white-space:pre;direction:ltr;unicode-bidi:isolate;font-kerning:normal;text-rendering:geometricPrecision";
+    probe.attachShadow({mode:"closed"}).append(row);
+    function shape(value,data,out){
+        if(!document.body)return 0;
+        if(!probe.isConnected)document.body.append(probe);
+        const faces=text(data).split("\n");
+        const u=new Uint32Array(out.buffer,out.byteOffset,out.byteLength/4);
+        const coord=new Float32Array(out.buffer,out.byteOffset,u.length);
+        const spans=[];
+        // Match Canvas's HTML whitespace handling for single-line text.
+        value=value.replace(/[\t\r\n\f]/g," ");
+        try{
+            for(let i=0,start=0;i<u.length;){
+                const face=u[i+1],first=i;
+                while(i<u.length && u[i+1]===face)i+=4;
+                const end=u[i-4];
+                const span=document.createElement("span");
+                span.style.font=faces[face];
+                span.style.fontKerning="normal";
+                span.textContent=value.slice(start,end);
+                row.append(span);
+                spans.push({node:span.firstChild,first,limit:i,start});
+                start=end;
+            }
+            const box=row.getBoundingClientRect();
+            let scale=1;
+            if(faces.length===1 && box.width>0){
+                // Layout rounds to CSS subpixels. Use Canvas's exact advance
+                // so the masks and the trailing caret agree.
+                configure(faces[0]);
+                scale=ctx.measureText(value).width/box.width;
+            }
+            const range=document.createRange();
+            for(const {node,first,limit,start} of spans){
+                for(let i=first,prev=0;i<limit;i+=4){
+                    const end=u[i]-start;
+                    range.setStart(node,prev);
+                    range.setEnd(node,end);
+                    const rect=range.getBoundingClientRect();
+                    coord[i+2]=Math.max(0,rect.left-box.left)*scale;
+                    coord[i+3]=Math.max(0,rect.right-box.left)*scale;
+                    prev=end;
+                }
+            }
+            return 1;
+        }finally{row.replaceChildren();}
+    }
     function configure(css){
         ctx.font="10px sans-serif";ctx.font=css;
+        ctx.fontKerning="normal";ctx.textRendering="geometricPrecision";
         ctx.direction="ltr";ctx.textAlign="left";ctx.textBaseline="alphabetic";
         ctx.fillStyle="#fff";
     }
     function remove(name){const face=fonts.get(name);if(face){document.fonts.delete(face);fonts.delete(name);}}
+    const loaded=()=>send(12);
+    document.fonts.addEventListener("loadingdone",loaded);
     function command(op,flags,x,y,w,h,value,data,out){
         switch(op){
         case 34:{
             configure(text(data));
             const m=ctx.measureText(value);
-            new Float32Array(out.buffer,out.byteOffset,5).set([m.width,-m.actualBoundingBoxLeft,m.actualBoundingBoxRight,m.actualBoundingBoxAscent,m.actualBoundingBoxDescent]);
+            new Float32Array(out.buffer,out.byteOffset,7).set([m.width,-m.actualBoundingBoxLeft,m.actualBoundingBoxRight,
+                m.actualBoundingBoxAscent,m.actualBoundingBoxDescent,m.fontBoundingBoxAscent??0,m.fontBoundingBoxDescent??0]);
             break;
         }
         case 35:{
@@ -221,18 +279,21 @@ function textSystem(send){
             break;
         }
         case 36:{
-            const face=new FontFace(value,data.slice().buffer);
+            const style=["normal","italic","oblique"][flags]??"normal";
+            const key=JSON.stringify([value,x,style]);
+            const face=new FontFace(value,data.slice().buffer,{weight:String(x),style});
             if(face.status==="error"){face.loaded.catch(()=>{});return 0;}
-            remove(value);
-            fonts.set(value,face);document.fonts.add(face);
-            face.loaded.then(()=>{if(fonts.get(value)===face)send(3);}).catch(console.warn);
+            remove(key);
+            fonts.set(key,face);document.fonts.add(face);
+            face.loaded.then(()=>{if(fonts.get(key)===face)send(12);}).catch(console.warn);
             break;
         }
-        case 37:remove(value);break;
+        case 37:for(const [key,face] of fonts)if(face.family===value)remove(key);break;
+        case 38:return shape(value,data,out);
         }
         return 1;
     }
-    return {command,stop(){for(const name of fonts.keys())remove(name);}};
+    return {command,stop(){document.fonts.removeEventListener("loadingdone",loaded);probe.remove();for(const name of fonts.keys())remove(name);}};
 }
 
 /**
@@ -246,7 +307,8 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
     if(!["webgpu","webgl2","auto"].includes(backend))throw Error("Unknown graphics backend");
     let exports,gl,device,stopped=false,started=false,presented=false;
     const memory=()=>exports.memory;
-    const view=(ptr,len)=>new Uint8Array(memory().buffer,ptr>>>0,len>>>0);
+    // Zero-length Zig slices may have an undefined pointer.
+    const view=(ptr,len)=>new Uint8Array(memory().buffer,len?ptr>>>0:0,len>>>0);
     const gpu=createImports({getMemory:memory,getCanvas:id=>id===1?canvas:null});
     function send(code,{id=0,flags=0,x=0,y=0,w=0,h=0,time=performance.now(),extra=0,text="",data=""}={}){
         if(!exports || stopped)return 0;
@@ -297,7 +359,7 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
         case 20:return clock.schedule(id,flags,x,y);
         case 21:clock.cancel(id);return 1;
         case 22:return clock.remaining();
-        case 34:case 35:case 36:case 37:
+        case 34:case 35:case 36:case 37:case 38:
             try{return fonts.command(op,flags,x,y,w,h,text(t),d,out);}catch(err){console.warn(err);return 0;}
         case 40:clip.read(id,text(t).split("\n"));return 1;
         case 41:navigator.clipboard?.writeText(text(t)).catch(console.warn);return 1;

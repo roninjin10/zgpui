@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const s = @import("scheduler.zig");
-const core = @import("scheduler/core.zig");
+const ownership = @import("util/ownership.zig");
 const platform = @import("platform_scheduler.zig");
 const SourceLocation = std.lang.SourceLocation;
 const Duration = std.Io.Duration;
@@ -252,36 +252,11 @@ pub const TaskExt = struct {
                     .pending => return .pending,
                     .cancelled => return .cancelled,
                     .failed => |err| self.report(err),
-                    .ready => |value| {
-                        if (@typeInfo(T.Output) == .error_union) {
-                            var result = value catch |err| {
-                                self.report(err);
-                                return .{ .ready = {} };
-                            };
-                            core.dropValue(&result);
-                        } else {
-                            var result = value;
-                            core.dropValue(&result);
-                        }
-                    },
+                    .ready => |value| if (ownership.discardTaskResult(value)) |err| self.report(err),
                 }
                 return .{ .ready = {} };
             }
             pub fn deinit(self: *@This()) void {
-                // Cancellation may discard this observer before its first
-                // poll. Unwrap any already-owned success so its destructor
-                // runs even though error unions have no deinit method.
-                if (@typeInfo(T.Output) == .error_union and self.inner != .consumed and self.inner.isReady()) {
-                    switch (self.inner.poll(.noop)) {
-                        .ready => |result| {
-                            var value = result catch return;
-                            core.dropValue(&value);
-                        },
-                        .failed, .cancelled => {},
-                        .pending => unreachable,
-                    }
-                    return;
-                }
                 self.inner.deinit();
             }
         };

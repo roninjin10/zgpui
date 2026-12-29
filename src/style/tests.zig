@@ -296,3 +296,26 @@ test "style JSON round-trips fills, shadows and all platform cursor variants" {
         try expect(patch.eql(value.value));
     }
 }
+
+test "cursor enumeration interleaves both ends and huge skips exhaust it" {
+    var both = s.CursorStyle.iter();
+    try eq(21, both.len());
+    try eq(s.CursorStyle.arrow, both.next().?);
+    try eq(s.CursorStyle.contextual_menu, both.nextBack().?);
+    try eq(s.CursorStyle.pointing_hand, both.nth(4).?);
+    try eq(14, both.len());
+    try expect(both.nth(std.math.maxInt(usize)) == null);
+    try expect(both.next() == null and both.nextBack() == null);
+    var all = s.CursorStyle.iter();
+    for (std.meta.tags(s.CursorStyle)) |cursor| try eq(cursor, all.next().?);
+    try eq(0, all.len());
+}
+
+test "a group style owns its retained name and refines a style" {
+    var value = s.GroupStyle{ .group = try .init(t.allocator, "toolbar-action-buttons"), .style = .{ .opacity = 0.75 } };
+    var copy = value.clone();
+    defer copy.deinit();
+    value.deinit();
+    try t.expectEqualStrings("toolbar-action-buttons", copy.group.asStr());
+    try eq(0.75, copy.style.resolve().opacity.?);
+}

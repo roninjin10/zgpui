@@ -38,6 +38,9 @@ pub const WebPlatform = struct {
     display: display_api.WebDisplay,
     monitors: [1]p.PlatformDisplay = undefined,
     system: @import("text_system.zig").WebTextSystem,
+    /// Optional borrowed app callback for asynchronously loaded document
+    /// faces. Call app.textSystem().addFonts(&.{}) to invalidate layouts.
+    on_fonts_changed: ?*const fn () void = null,
     canvas_id: u32,
     preference: graphics.WebBackendPreference,
     factory: ?graphics.Graphics.Factory,
@@ -267,6 +270,10 @@ pub const WebPlatform = struct {
     pub fn deliver(self: *T, op: h.Event, packet: h.Packet) !bool {
         switch (op) {
             .job => return self.dispatcher.deliver(packet.id),
+            .fonts_changed => {
+                self.system.fontsChanged();
+                if (self.on_fonts_changed) |notify| notify();
+            },
             .clip_text, .clip_image, .clip_complete, .headers, .chunk, .fetch_end => return self.hub.complete(op, packet),
             .restore_cursor, .motion, .down => if (!self.cursor_visible) {
                 self.cursor_visible = true;
@@ -286,6 +293,6 @@ pub const WebPlatform = struct {
             if (w.editor()) |handler| if (try self.paste.item(self.a)) |item| try handler.paste(item);
             return true;
         }
-        return w.deliver(op, packet);
+        return w.deliver(if (op == .fonts_changed) .redraw else op, packet);
     }
 };

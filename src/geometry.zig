@@ -45,16 +45,33 @@ pub const Axis = axes.Axis;
 pub const Anchor = axes.Anchor;
 pub const GridLocation = axes.GridLocation;
 pub const GridPlacement = axes.GridPlacement;
+pub const Half = arith.Half;
+pub const IsZero = arith.IsZero;
 pub const half = arith.half;
 pub const isZero = arith.isZero;
 
-/// Generic access to the corresponding component (or both edge widths).
-pub fn along(value: anytype, axis: Axis) @TypeOf(value.along(axis)) {
-    return value.along(axis);
+/// Read or transform an axis without assuming a particular coordinate type.
+/// For edges, reading sums both sides and transforming visits each separately.
+pub fn Along(comptime T: type) type {
+    return struct {
+        pub const Unit = @TypeOf(@as(T, undefined).along(.horizontal));
+
+        pub fn along(value: T, axis: Axis) Unit {
+            return value.along(axis);
+        }
+
+        pub fn applyAlong(value: T, axis: Axis, f: anytype) arith.Value(T) {
+            return value.applyAlong(axis, f);
+        }
+    };
 }
 
-pub fn applyAlong(value: anytype, axis: Axis, f: anytype) @TypeOf(value) {
-    return value.applyAlong(axis, f);
+pub fn along(value: anytype, axis: Axis) Along(@TypeOf(value)).Unit {
+    return Along(@TypeOf(value)).along(value, axis);
+}
+
+pub fn applyAlong(value: anytype, axis: Axis, f: anytype) arith.Value(@TypeOf(value)) {
+    return Along(@TypeOf(value)).applyAlong(value, axis, f);
 }
 
 /// Unsuffixed literal pairs should remain usable at run time.
@@ -189,12 +206,24 @@ pub fn Point(comptime T: type) type {
             return .init(arith.minus(self.x, rhs.x), arith.minus(self.y, rhs.y));
         }
 
+        pub fn addAssign(self: *Self, rhs: Self) void {
+            self.* = self.add(rhs);
+        }
+
+        pub fn subAssign(self: *Self, rhs: Self) void {
+            self.* = self.sub(rhs);
+        }
+
         pub fn neg(self: Self) Self {
             return .init(arith.negative(self.x), arith.negative(self.y));
         }
 
         pub fn mul(self: Self, scalar: anytype) Self {
             return .init(arith.times(self.x, scalar), arith.times(self.y, scalar));
+        }
+
+        pub fn mulAssign(self: *Self, scalar: anytype) void {
+            self.* = self.mul(scalar);
         }
 
         pub fn div(self: Self, scalar: anytype) Self {
@@ -349,15 +378,12 @@ pub fn Size(comptime T: type) type {
 
         /// A size of dimensionless factors times a pixel value becomes a
         /// pixel size. Multiplication by a numeric scalar keeps the unit.
-        pub fn mul(self: Self, factor: anytype) Size(switch (@TypeOf(factor)) {
-            Pixels, ScaledPixels => @TypeOf(factor),
-            else => T,
-        }) {
-            if (T == Rems and @TypeOf(factor) == Pixels)
-                return .init(self.width.toPixels(factor), self.height.toPixels(factor));
-            if (@TypeOf(factor) == Pixels or @TypeOf(factor) == ScaledPixels)
-                return .init(factor.mul(self.width), factor.mul(self.height));
+        pub fn mul(self: Self, factor: anytype) Size(@TypeOf(arith.times(self.width, factor))) {
             return .init(arith.times(self.width, factor), arith.times(self.height, factor));
+        }
+
+        pub fn mulAssign(self: *Self, scalar: anytype) void {
+            self.* = self.mul(scalar);
         }
 
         pub fn div(self: Self, scalar: anytype) Self {
@@ -627,6 +653,10 @@ pub fn Bounds(comptime T: type) type {
             return .init(self.origin.mul(scalar), self.size.mul(scalar));
         }
 
+        pub fn mulAssign(self: *Self, scalar: anytype) void {
+            self.* = self.mul(scalar);
+        }
+
         pub fn div(self: Self, scalar: anytype) Self {
             return .init(self.origin.div(scalar), self.size.div(scalar));
         }
@@ -741,6 +771,10 @@ pub fn Edges(comptime T: type) type {
         }
 
         /// Either multiply by a scalar or combine two sets of edge weights.
+        pub fn mulAssign(self: *Self, factor: anytype) void {
+            self.* = self.mul(factor);
+        }
+
         pub fn mul(self: Self, factor: anytype) Self {
             const rhs = if (@TypeOf(factor) == Self) factor else Edges(@TypeOf(factor)).all(factor);
             return .{
@@ -896,6 +930,10 @@ pub fn Corners(comptime T: type) type {
                 .left_center => arith.half(arith.plus(self.top_left, self.bottom_left)),
                 .right_center => arith.half(arith.plus(self.top_right, self.bottom_right)),
             };
+        }
+
+        pub fn mulAssign(self: *Self, factor: anytype) void {
+            self.* = self.mul(factor);
         }
 
         pub fn mul(self: Self, factor: anytype) Self {

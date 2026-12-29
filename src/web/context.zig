@@ -1,0 +1,138 @@
+//! Browser text layout. One DOM range query pass per line gives us caret
+//! positions after browser shaping and bidi resolution. Atlas masks retain
+//! a bounded span of context so kerning, joining and ligatures survive paint.
+const std = @import("std");
+const f = @import("../font.zig");
+const g = @import("../geometry.zig");
+const l = @import("../line_layout.zig");
+const classify = @import("canvas_fallback.zig");
+const A = std.mem.Allocator;
+const Str = []const u8;
+const px = g.px;
+
+/// In/out records for op 38. The first half is supplied by Zig. The host
+/// returns the second half in CSS pixels, relative to the left of the line.
+pub const Cell = extern struct { end_utf16: u32, face: u32, left: f32 = 0, right: f32 = 0 };
+const Face = struct { font: f.FontId, color: bool };
+const Cluster = struct { start: usize, end: usize, isolate: bool, word: usize = 0 };
+const Word = struct { start: usize, end: usize, left: f32, right: f32 };
+const max_word = 64;
+fn fraction(x: f32, word: Word) u16 {
+    return @intFromFloat(@round(65535 * std.math.clamp((x - word.left) / (word.right - word.left), 0, 1)));
+}
+fn before(cells: []const Cell, x: usize, y: usize) bool {
+    return if (cells[x].left == cells[y].left) x < y else cells[x].left < cells[y].left;
+}
+/// Bound both the retained text and the cost of re-shaping it for each mask.
+/// A direction change or a nonadjacent visual cell starts a fresh context.
+fn partition(a: A, clusters: []Cluster, cells: []const Cell) ![]Word {
+    var words: std.ArrayList(Word) = .empty;
+    errdefer words.deinit(a);
+    var i: usize = 0;
+    while (i < clusters.len) {
+        var word = Word{ .start = clusters[i].start, .end = clusters[i].end, .left = cells[i].left, .right = cells[i].right };
+        clusters[i].word = words.items.len;
+        var j = i + 1;
+        if (!clusters[i].isolate) {
+            var dir: std.math.Order = .eq;
+            while (j < clusters.len and j - i < max_word and !clusters[j].isolate and cells[j].face == cells[i].face) : (j += 1) {
+                const cell = cells[j];
+                const next = std.math.order(cell.left, cells[j - 1].left);
+                if (next != .eq and dir != .eq and dir != next) break;
+                if (next != .eq) dir = next;
+                if (cell.left > word.right + 0.5 or cell.right < word.left - 0.5) break;
+                word.left = @min(word.left, cell.left);
+                word.right = @max(word.right, cell.right);
+                word.end = clusters[j].end;
+                clusters[j].word = words.items.len;
+            }
+        }
+        try words.append(a, word);
+        i = j;
+    }
+    return words.toOwnedSlice(a);
+}
+pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l.FontRun) !l.LineLayout {
+    if (!(size.value > 0) or !std.math.isFinite(size.value)) return error.InvalidFontSize;
+    var total: usize = 0;
+    for (fonts) |run| {
+        if (run.len > text.len - total) return error.InvalidFontRuns;
+        total += run.len;
+        if (total < text.len and text[total] & 0xc0 == 0x80) return error.InvalidFontRuns;
+    }
+    if (total != text.len) return error.InvalidFontRuns;
+    var line = l.LineLayout{ .font_size = size, .len = text.len };
+    errdefer line.deinit(a);
+    if (text.len == 0) return line;
+    var css: std.ArrayList(u8) = .empty;
+    defer css.deinit(a);
+    var faces: std.AutoArrayHashMapUnmanaged(Face, void) = .empty;
+    defer faces.deinit(a);
+    var cells: std.ArrayList(Cell) = .empty;
+    defer cells.deinit(a);
+    var clusters: std.ArrayList(Cluster) = .empty;
+    defer clusters.deinit(a);
+    var next: usize = 0;
+    var end: usize = 0;
+    var utf16: u32 = 0;
+    var it = try f.GraphemeIterator.init(text);
+    while (it.next()) |cluster| {
+        const start = it.offset() - cluster.len;
+        while (end <= start) : (next += 1) end += fonts[next].len;
+        const eligible = classify.classifyCanvasFallback(cluster);
+        const face = Face{ .font = fonts[next - 1].font_id, .color = if (eligible) |hint| hint.emoji_presentation else false };
+        const slot = try faces.getOrPut(a, face);
+        if (!slot.found_existing) {
+            const name = try system.css(face.font, size.value, face.color);
+            defer system.allocator.free(name);
+            if (css.items.len != 0) try css.append(a, '\n');
+            try css.appendSlice(a, name);
+            const metrics = try system.fontMetrics(face.font);
+            line.ascent = line.ascent.max(metrics.ascentPx(size));
+            line.descent = line.descent.max(px(-metrics.descentPx(size).value));
+        }
+        utf16 = std.math.add(u32, utf16, @intCast(try std.unicode.calcUtf16LeLen(cluster))) catch return error.LineTooLong;
+        try cells.append(a, .{ .end_utf16 = utf16, .face = @intCast(slot.index) });
+        try clusters.append(a, .{ .start = start, .end = it.offset(), .isolate = eligible != null or cluster[0] <= 32 });
+    }
+    // Embedders with a Canvas-only host may have no DOM. In that case each
+    // grapheme is still measured and rendered intact, including ZWJ sequences.
+    const shaped = cells.items.len > 1 and system.host.call(.shape, .{ .text = text, .data = css.items, .out = std.mem.sliceAsBytes(cells.items) }) > 0;
+    const order = try a.alloc(usize, cells.items.len);
+    defer a.free(order);
+    var visual = true;
+    for (cells.items, clusters.items, 0..) |*cell, *cluster, i| {
+        if (cell.face >= faces.count()) return error.InvalidFontMetrics;
+        const face = faces.keys()[cell.face];
+        if (!shaped) {
+            const glyph = try system.glyphs.getOrInsert(system.allocator, face.font, text[cluster.start..cluster.end], face.color);
+            cell.left = line.width.value;
+            cell.right = cell.left + (try system.measure(face.font, glyph, size.value)).advance;
+            cluster.isolate = true;
+        }
+        if (!std.math.isFinite(cell.left) or !std.math.isFinite(cell.right) or cell.left < 0 or cell.right < cell.left) return error.InvalidFontMetrics;
+        line.width.value = @max(line.width.value, cell.right);
+        order[i] = i;
+        if (i > 0 and cell.left < cells.items[i - 1].left) visual = false;
+    }
+    const words = try partition(a, clusters.items, cells.items);
+    defer a.free(words);
+    if (!visual) std.mem.sortUnstable(usize, order, @as([]const Cell, cells.items), before);
+    for (order, 0..) |index, vi| {
+        const cell = cells.items[index];
+        const cluster = clusters.items[index];
+        const face = faces.keys()[cell.face];
+        const word = words[cluster.word];
+        if (line.runs.items.len == 0 or !line.runs.items[line.runs.items.len - 1].font_id.eql(face.font)) try line.runs.append(a, .{ .font_id = face.font });
+        const glyph = if ((word.start == cluster.start and word.end == cluster.end) or word.right <= word.left)
+            try system.glyphs.getOrInsert(system.allocator, face.font, text[cluster.start..cluster.end], face.color)
+        else blk: {
+            // DOM ranges for ligature components can overlap. Each pixel
+            // belongs to precisely one of the visual neighbors.
+            const next_left = if (vi + 1 < order.len and clusters.items[order[vi + 1]].word == cluster.word) cells.items[order[vi + 1]].left else word.right;
+            break :blk try system.glyphs.getSlice(system.allocator, face.font, text[word.start..word.end], .{ .begin = fraction(cell.left, word), .end = fraction(next_left, word) });
+        };
+        try line.runs.items[line.runs.items.len - 1].glyphs.push(a, .{ .id = glyph, .position = .init(px(cell.left), .{}), .index = cluster.start, .is_emoji = face.color });
+    }
+    return line;
+}

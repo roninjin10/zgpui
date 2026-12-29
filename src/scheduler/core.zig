@@ -223,14 +223,7 @@ pub const Schedule = struct {
 };
 pub const WithInfo = Schedule;
 
-pub fn dropValue(value: anytype) void {
-    const T = @TypeOf(value.*);
-    switch (@typeInfo(T)) {
-        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "deinit")) value.deinit(),
-        .optional => if (value.*) |*v| dropValue(v),
-        else => {},
-    }
-}
+pub const dropValue = @import("../util/ownership.zig").dropValue;
 
 // Match IndexMap.swap_remove, including the order of subsequent cancellation.
 fn swapRemove(list: *List, node: *List.Node) void {

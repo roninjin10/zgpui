@@ -84,6 +84,37 @@ pub const ImeMirror = struct {
         self.window_start = 0;
         host.send(.mirror, .{});
     }
+    /// A moved selection can be a remote insertion before the window.
+    /// Verify its new alignment before writing to the textarea. Unnecessary
+    /// selection writes can reset a live mobile keyboard's private state.
+    fn consistent(self: *ImeMirror, a: A, handler: anytype, target: R, editable: R, length: usize) !bool {
+        if (length == 0 or target.start < self.selection.start or target.end < self.selection.end) return false;
+        const start = target.start - self.selection.start;
+        if (start != target.end - self.selection.end or start < editable.start or length > editable.end -| start) return false;
+        if (self.selection.start < 64 and start > editable.start) return false;
+        const end = start + length;
+        var adjusted: ?R = null;
+        if (length -| self.selection.end < 64 and end < editable.end) {
+            if (editable.end != std.math.maxInt(usize)) return false;
+            if (try handler.textForRange(a, .init(end, end + 1), &adjusted)) |extra| {
+                defer a.free(extra);
+                if (extra.len != 0) return false;
+            }
+        }
+        adjusted = null;
+        const fresh = try handler.textForRange(a, .init(start, end), &adjusted) orelse return false;
+        defer a.free(fresh);
+        if (!std.mem.eql(u8, fresh, self.text)) return false;
+        self.window_start = start;
+        return true;
+    }
+    /// The browser may clamp a requested selection, for example after
+    /// normalizing CRLF. Keep the actual DOM offsets for the next import.
+    fn write(host: h.Host, text: ?Str, selection: R) R {
+        var actual = [2]u32{ @intCast(selection.start), @intCast(selection.end) };
+        host.send(.mirror, .{ .flags = @intFromBool(text == null), .text = text orelse "", .x = @floatFromInt(selection.start), .y = @floatFromInt(selection.end), .out = std.mem.asBytes(&actual) });
+        return .init(actual[0], actual[1]);
+    }
     pub fn sync(self: *ImeMirror, a: A, host: h.Host, handler: anytype, live: Str, sel: R) !void {
         if (self.composing) return;
         const unchanged = std.mem.eql(u8, self.text, live);
@@ -93,6 +124,7 @@ pub const ImeMirror = struct {
         const target = current.range;
         const editable = handler.textInputEditableRange() orelse R.init(0, std.math.maxInt(usize));
         const length = units(self.text);
+        if (unchanged and std.meta.eql(self.selection, sel) and try self.consistent(a, handler, target, editable, length)) return;
         var adjusted: ?R = null;
         const start = self.window_start;
         const end = start +| length;
@@ -105,13 +137,16 @@ pub const ImeMirror = struct {
                 if (std.mem.startsWith(u8, fresh, self.text) and fresh_len <= length +| 1 and
                     (end - target.end >= 64 or fresh_len == length or end == editable.end))
                 {
-                    self.selection = .init(target.start - start, target.end - start);
-                    if (!std.meta.eql(self.selection, sel)) host.send(.mirror, .{ .flags = 1, .x = @floatFromInt(self.selection.start), .y = @floatFromInt(self.selection.end) });
-                    return;
+                    const requested = R.init(target.start - start, target.end - start);
+                    const actual = if (std.meta.eql(requested, sel)) sel else write(host, null, requested);
+                    if (std.meta.eql(actual, requested)) {
+                        self.selection = actual;
+                        return;
+                    }
                 }
             }
         }
-        const left = @max(editable.start, target.start -| 512);
+        const left = @min(editable.end, @max(editable.start, target.start -| 512));
         const range = R.init(left, @max(left, @min(editable.end, target.end +| 512)));
         adjusted = null;
         const content = try handler.textForRange(a, range, &adjusted) orelse return self.clear(a, host);
@@ -120,7 +155,7 @@ pub const ImeMirror = struct {
         self.window_start = (adjusted orelse range).start;
         const size = units(content);
         self.selection = .init(@min(target.start -| self.window_start, size), @min(target.end -| self.window_start, size));
-        host.send(.mirror, .{ .text = content, .x = @floatFromInt(self.selection.start), .y = @floatFromInt(self.selection.end) });
+        self.selection = write(host, content, self.selection);
     }
 };
 test "web: IME edit shape uses UTF-16 and fresh collaborative offsets" {
@@ -171,12 +206,27 @@ test "web: bounded IME context and selection edits track live document offsets" 
         }
     };
     var mock = Mock{};
+    // Distinguish a caret move from the same text shifting by one unit.
+    mock.text[500] = 'b';
     const host = h.Host{ .invoke = Mock.invoke, .context = &mock };
     var ime = ImeMirror{};
     defer ime.deinit(t.allocator);
     try ime.sync(t.allocator, host, &mock, "", zero);
     try t.expectEqual(1024, ime.text.len);
     try t.expectEqual(R.caret(512), ime.selection);
+    try t.expectEqual(188, ime.window_start);
+    try t.expectEqual(1, mock.writes);
+    // Remote insertion ahead of the current window, followed by its undo.
+    mock.text[500] = 'a';
+    mock.text[504] = 'b';
+    mock.live = .caret(704);
+    try ime.sync(t.allocator, host, &mock, ime.text, ime.selection);
+    try t.expectEqual(192, ime.window_start);
+    try t.expectEqual(1, mock.writes);
+    mock.text[504] = 'a';
+    mock.text[500] = 'b';
+    mock.live = .caret(700);
+    try ime.sync(t.allocator, host, &mock, ime.text, ime.selection);
     try t.expectEqual(188, ime.window_start);
     try t.expectEqual(1, mock.writes);
     mock.live = R.caret(701);
@@ -190,6 +240,7 @@ test "web: bounded IME context and selection edits track live document offsets" 
     mock.live = R.init(706, 713);
     try t.expect(!ime.importSelection(&mock, ime.text, .caret(22)));
     var contents: [1021]u8 = @splat('a');
+    contents[312] = 'b';
     @memcpy(contents[510..513], "字");
     const new = &contents;
     ime.composing = true;

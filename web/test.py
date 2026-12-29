@@ -23,6 +23,9 @@ def main(binary, browser=None):
     }
     for module in ["events", "host", "webgl", "check"]:
         files["/" + module + ".mjs"] = ("text/javascript", (HERE / (module + ".mjs")).read_bytes())
+    for style in ["Regular", "Bold"]:
+        font = HERE.parent / "src/apple_text/fixtures" / f"GpuiTestFallback-{style}.ttf"
+        files["/font/" + style] = ("font/ttf", font.read_bytes())
     done = threading.Event()
     results = []
 

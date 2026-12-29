@@ -24,6 +24,32 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const testing = std.testing;
 
+/// Generic IsEmpty dispatch for a named refinement or a generated patch.
+/// An optional field is present even if its payload is itself null or zero.
+/// Only non-optional fields represent recursive patches.
+pub fn IsEmpty(comptime T: type) type {
+    return struct {
+        pub fn isEmpty(patch: *const T) bool {
+            if (comptime std.meta.hasFn(T, "isEmpty")) return patch.isEmpty();
+            const info = @typeInfo(T).@"struct";
+            inline for (info.field_names, info.field_types) |name, F| {
+                const field = &@field(patch, name);
+                if (@typeInfo(F) == .optional) {
+                    if (field.* != null) return false;
+                } else if (!IsEmpty(F).isEmpty(field)) return false;
+            }
+            return true;
+        }
+    };
+}
+
+/// Accept a patch directly or borrow it without an intermediate copy.
+pub fn isEmpty(patch: anytype) bool {
+    const T = @TypeOf(patch);
+    if (@typeInfo(T) == .pointer) return IsEmpty(@typeInfo(T).pointer.child).isEmpty(patch);
+    return IsEmpty(T).isEmpty(&patch);
+}
+
 /// Derives the operations and companion field type from a named struct.
 pub fn Refineable(comptime S: type) type {
     return derive(S, if (@hasDecl(S, "refineable_fields")) S.refineable_fields else .{});
@@ -62,6 +88,21 @@ fn refinementType(comptime S: type, comptime nested: anytype) type {
         const empty: P = if (recursive) .{} else null;
         attrs[i] = .{ .default_value_ptr = &empty };
     }
+    // A public companion (e.g. PointRefinement) must retain its identity
+    // when passed through Cascade or used inside another refinement.
+    if (@hasDecl(S, "Refinement")) {
+        const R = S.Refinement;
+        if (@typeInfo(R).@"struct".field_names.len != info.field_names.len)
+            @compileError("unexpected field count in " ++ @typeName(R));
+        for (info.field_names, info.field_types, types) |name, F, P| {
+            // In Point(?T) the derive saw a generic T, not an Option.
+            // Its generated ??T distinguishes clearing a field from no-op.
+            if (!@hasField(R, name) or (@FieldType(R, name) != P and
+                (@hasField(@TypeOf(nested), name) or @FieldType(R, name) != ?F)))
+                @compileError("incompatible refinement field " ++ @typeName(R) ++ "." ++ name);
+        }
+        return R;
+    }
     return @Struct(.auto, null, info.field_names, &types, &attrs);
 }
 
@@ -69,6 +110,13 @@ fn refinementType(comptime S: type, comptime nested: anytype) type {
 /// Types with nontrivial defaults may define pub fn default() T.
 fn defaultValue(comptime T: type) T {
     if (comptime std.meta.hasFn(T, "default")) return T.default();
+    switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union" => {
+            if (@hasDecl(T, "default") and @TypeOf(T.default) == T) return T.default;
+            if (@typeInfo(T) == .@"union" and @hasDecl(T, "ZERO") and @TypeOf(T.ZERO) == T) return T.ZERO;
+        },
+        else => {},
+    }
     switch (@typeInfo(T)) {
         .@"struct" => |info| {
             var result: T = undefined;
@@ -161,13 +209,12 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
 
         /// Null fields and recursively empty nested patches are no-ops.
         pub fn isEmpty(patch: *const R) bool {
-            inline for (names) |name| if (present(patch, name)) return false;
-            return true;
+            return IsEmpty(R).isEmpty(patch);
         }
 
         /// The upstream derive checks for ANY present field, including nested ones.
         pub fn isSome(patch: *const R) bool {
-            return !isEmpty(patch);
+            return !Self.isEmpty(patch);
         }
 
         fn present(patch: *const R, comptime name: []const u8) bool {
@@ -223,7 +270,7 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
                 @field(result, name) = if (comptime isNested(name)) blk: {
                     const N = nestedOps(nested, name);
                     break :blk if (F == N.Refinement) field else N.fromRefinement(field);
-                } else if (@typeInfo(F) == .optional) field else field orelse defaultValue(F);
+                } else if (F == @FieldType(R, name)) field else field orelse defaultValue(F);
             }
             return result;
         }
@@ -952,4 +999,62 @@ test "owned JSON leaves survive the parsing arena and clean up all partial copie
 test "generic debug uses the base name" {
     const D = Refineable(Pair(i32));
     try testing.expectFmt("PairRefinement { x: Some(12), .. }", "{f}", .{D.debug(&.{ .x = 12 })});
+}
+
+test "IsEmpty recognizes named and generated, optional and nested patches" {
+    const Custom = struct {
+        remaining: u8,
+        pub fn isEmpty(self: *const @This()) bool {
+            return self.remaining == 0;
+        }
+    };
+    const custom: Custom = .{ .remaining = 0 };
+    try testing.expect(IsEmpty(Custom).isEmpty(&custom));
+    try testing.expect(!isEmpty(Custom{ .remaining = 1 }));
+    const P = struct { custom: Custom, optional: ??u8 };
+    const absent: P = .{ .custom = custom, .optional = null };
+    const clear: P = .{ .custom = custom, .optional = @as(?u8, null) };
+    try testing.expect(isEmpty(&absent));
+    try testing.expect(!isEmpty(&clear));
+    try testing.expect(isEmpty(StylePatch{}));
+    try testing.expect(!isEmpty(LabelPatch{ .size = 0 }));
+}
+
+test "generic cascades preserve named geometry refinements, including nested optional units" {
+    const g = @import("geometry.zig");
+    const Point = g.Point(?i32);
+    const Ops = Refineable(Point);
+    const Patch = g.PointRefinement(?i32);
+    try testing.expectEqual(Patch, Ops.Refinement);
+    try testing.expectEqual(Patch, Ops.RefinementOps.Refinement);
+    const clear: Patch = .{ .x = @as(?i32, null) };
+    var layers = Cascade(Point).init(testing.allocator);
+    defer layers.deinit();
+    layers.base().* = .{ .x = 4, .y = 7 };
+    try layers.set(try layers.reserve(), clear);
+    const merged: Patch = layers.merged();
+    try testing.expect(merged.isSome());
+    try testing.expect(merged.x != null and merged.x.? == null);
+    const expected = Point.init(null, 7);
+    try testing.expectEqual(expected, Ops.fromRefinement(merged));
+    try testing.expectEqual(expected, Ops.fromCascade(&layers));
+    try testing.expect(Ops.isSupersetOf(&expected, &clear));
+    try testing.expectEqual(merged, Ops.subtract(&expected, &.{}));
+    try testing.expectEqual(Patch{ .y = 7 }, Ops.subtract(&expected, &clear));
+    inline for (.{ g.Size(g.Length), g.Bounds(g.Pixels), g.Edges(g.AbsoluteLength), g.Corners(g.DefiniteLength) }) |Shape| {
+        const D = Refineable(Shape);
+        try testing.expectEqual(Shape.Refinement, D.Refinement);
+        try testing.expectEqual(Shape{}, D.fromRefinement(.{}));
+        try testing.expect(isEmpty(Shape.Refinement{}));
+    }
+
+    const Box = struct {
+        pub const refineable_fields = .{ .point = Point };
+        point: Point = .{},
+    };
+    const D = Refineable(Box);
+    const value = Box{ .point = .init(8, 2) };
+    const patch: D.Refinement = .{ .point = clear };
+    try testing.expect(!isEmpty(&patch));
+    try testing.expectEqual(Point.init(null, 2), D.refined(value, patch).point);
 }
