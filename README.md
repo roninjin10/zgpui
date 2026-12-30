@@ -2,7 +2,9 @@
 
 A Zig rewrite of [GPUI](https://gpui.rs/), the GPU-accelerated UI framework from Zed Industries.
 
-**Under development.** Build native applications on macOS, Windows, Linux and FreeBSD, or try the [browser](web/README.md) and [iOS](examples/ios/README.md) hosts. Cross-platform parity testing is in progress. There is no stable release. See [the changelog](CHANGELOG.md) for changes and [the migration guide](docs/rust-api.md) for the Rust interfaces.
+Build applications with Zig 0.17.1 on macOS, Windows, Linux and FreeBSD. The application library has no Rust build or link dependency. See the [platform guide](docs/platforms.md) for native dependencies, the [browser host](web/README.md) for Wasm and the [experimental iOS host](examples/ios/README.md) for UIKit.
+
+Pin a commit when you install the package. There is no stable release yet. Check the [changelog](CHANGELOG.md), the [Rust migration guide](docs/rust-api.md) and the [verification matrix](#verification-matrix) when choosing a revision.
 
 ## Start a desktop application
 
@@ -290,7 +292,22 @@ The [native shaping comparison](tools/shaping/README.md) checks font selection, 
 
 The [runtime comparison](tools/runtime/README.md) drives two independent public clients through the same entity transactions and window inputs. Use `python3 tools/runtime/compare.py --checkout ../gpui` to compare the complete callback trace.
 
-The [Rust to Zig guide](docs/rust-api.md) records each spelling difference and points to downstream tests. The inventory checks names only. A complete port requires behavioral comparisons against the reference, including errors and lifecycle, layout and text metrics, keyboard and pointer routing, accessibility, rendered frames and cache invalidation, and performance under load. Each supported backend must run real-window tests on its platform. macOS, Linux, FreeBSD, Windows, the browser, and experimental iOS are in scope. A successful package build alone establishes none of these guarantees.
+The [Rust to Zig guide](docs/rust-api.md) records spelling differences and points to downstream tests. Use the inventory to find an API and the behavioral comparisons to check how it works.
+
+## Verification matrix
+
+Open [Actions](https://github.com/roninjin10/zgpui/actions) and select the run for your pinned commit. The workflows exercise different parts of the library.
+
+| Workflow | Coverage |
+| --- | --- |
+| [CI](.github/workflows/ci.yml) | Desktop tests, reference fixtures, packaged consumers, examples, API docs, native window and accessibility checks, Chrome with WebGL2 and WebGPU, single-threaded and threaded Wasm |
+| [Visual comparison](.github/workflows/visual.yml) | Rendered scenes and native text shaping on macOS, Windows and Linux, plus application and input callback traces on Linux |
+| [Benchmark comparison](.github/workflows/performance.yml) | Paired Zig and Rust workloads on the same macOS runner. Read the measured times in the artifact to evaluate performance for your use case. |
+| [FreeBSD](.github/workflows/freebsd.yml) | Native FreeBSD tests and X11 with Vulkan in a virtual machine |
+| [illumos](.github/workflows/illumos.yml) | Headless applications on OmniOS |
+| [iOS](.github/workflows/ios.yml) | UIKit, touch, keyboard and frame capture in the simulator |
+
+Some tests skip when a host lacks a required backend. Check the job logs for the platforms you ship. Run your application on its target hardware and test its [accessibility tree and actions](docs/accessibility.md) with the intended assistive technology. The iOS simulator cannot verify physical device behavior.
 
 ## License
 
