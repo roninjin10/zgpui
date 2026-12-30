@@ -248,6 +248,24 @@ test "web: borrowed clipboard preferences, mixed entries, permission failure and
     defer result.deinit();
     try t.expectEqualStrings("denied", result.failure.denied.asStr());
 }
+test "web: fetch rejects opaque header values before dispatching to the browser" {
+    const http = @import("../http_client.zig");
+    var mock = Mock{};
+    const backend = try mock.backend();
+    defer backend.destroy();
+    const client = backend.fetchHttpClient();
+    const req = try http.Request.get(t.allocator, "/payload").header("X-Field", "\x80").body(.{});
+    if (client.send(req)) |unexpected| {
+        unexpected.deinit();
+        return error.ExpectedOpaqueHeaderRejection;
+    } else |err| try t.expectEqual(error.InvalidHeaderValue, err);
+    try t.expectEqual(0, mock.fetch_id);
+    const valid = try http.Request.get(t.allocator, "/payload").header("X-Field", "a\tb").body(.{});
+    var stream = try client.send(valid);
+    defer stream.deinit();
+    try t.expect(mock.fetch_id != 0);
+}
+
 test "web: pending fetch and clipboard reads end when a platform is released" {
     const http = @import("../http_client.zig");
     var mock = Mock{};

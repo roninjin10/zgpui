@@ -87,6 +87,8 @@ def main(binary, browser=None, *, threads=None):
         def do_GET(self):
             if self.path not in files:
                 return self.send_error(404)
+            if self.path == "/payload" and self.headers.get_all("X-Gpui-Field") != ["last"]:
+                return self.send_error(400, "Expected the final case-insensitive header value")
             if self.path == "/slow":
                 time.sleep(.4)
             mime, body = files[self.path]

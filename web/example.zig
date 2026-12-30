@@ -173,7 +173,7 @@ export fn gpui_fetch(mode: u32) u32 {
     const platform = backend orelse return 1;
     if (request != null) return 2;
     const builder = ui.http_client.Request.get(A, if (mode == 0) "/payload" else "/slow");
-    const req = builder.timeout(if (mode == 1) .fromMilliseconds(20) else .fromSeconds(4)).body(.{}) catch return 3;
+    const req = builder.header("X-Gpui-Field", "first").header("x-gpui-field", "last").timeout(if (mode == 1) .fromMilliseconds(20) else .fromSeconds(4)).body(.{}) catch return 3;
     request = platform.fetchHttpClient().sendAsync(req) catch return 4;
     return 0;
 }

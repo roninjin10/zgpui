@@ -140,7 +140,7 @@ function requests(send){
                 pending.set(id,{ctrl,url,ms,opts});
                 break;
             }
-            case 51:job.opts.headers.append(url,text(data));break;
+            case 51:job.opts.headers.set(url,text(data));break;
             case 52:
                 if(data.length)job.opts.body=data.slice();
                 run(id,job);

@@ -90,6 +90,8 @@ For direct configuration, `WebPlatform.create(allocator, web.entry.io(), options
 
 ## Remote images
 
+The Fetch transport requires ASCII header values. For duplicate names, including names that differ only in case, the browser receives the last value. Other HTTP transports can preserve repeated fields.
+
 Install the platform’s Fetch transport during launch to use HTTP images with
 the ordinary image element, cache and decoder. The platform must outlive
 the application and any outstanding requests.

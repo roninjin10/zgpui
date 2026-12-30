@@ -62,6 +62,12 @@ pub const FetchHttpClient = struct {
     pub fn send(self: FetchHttpClient, request: http.Request) !*Stream {
         var req = request;
         defer req.deinit();
+        // Fetch uses text headers. Validate before starting a browser job
+        // so no opaque byte can be replaced during JavaScript decoding.
+        var fields = req.headers.iter();
+        while (fields.next()) |field| {
+            for (field.value) |byte| if (byte >= 0x80) return error.InvalidHeaderValue;
+        }
         const a = self.hub.a;
         const stream = try a.create(Stream);
         stream.* = .{ .a = a, .headers = .init(a), .pending = .{ .context = stream, .deliver = Stream.deliver } };
