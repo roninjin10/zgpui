@@ -37,4 +37,22 @@ The paired runs disable the inspector in both release builds. Use `zig-out/bin/z
 
 The default covers seven cases with 20 samples per implementation. These exercise scene construction, sorting, line recording, typing and full refresh. The workflow uses `--extended` to run 16 cases. It adds a seeded random scene, editor scrolling and cursor blinking (20 samples), plain and wrapped layout cache hits and cold reflow of combining marks (100 samples), and focus cleanup for 10,000 handles, hover on a 300-row table and scrolling a 3,000-row table (10 samples). Add `--cpu-only` to either mode to omit workspace and dashboard frames.
 
+Use `--panel` for 21 more workloads or `--extended --panel` for all 37. The new workloads use the same upstream inputs and sample counts as their Rust counterparts. The seven CPU workloads are available with `--cpu-only --panel`. The performance workflow runs all 37 when the manual `panel` input is enabled or the branch starts with `ci/bench-panel-`.
+
+| Workloads | Cases | Samples per implementation |
+|---|---:|---:|
+| Metal atlas hits and misses with A8 and BGRA8 textures | 4 | 30 |
+| Editor scene sorting and striped scene construction | 2 | 20 |
+| Combining and CJK reflow, coordinate lookup, glyph bounds, wrapped and clipped frames | 6 | 100 |
+| Focus cleanup with ten windows | 1 | 10 |
+| Streaming, hover, font zoom and project navigation | 4 | 20 |
+| Interactive canvas with 300 rows | 1 | 10 |
+| Closed inspector with 500 rows | 1 | 30 |
+| Nested scrolling and installed font updates in 32 panels | 2 | 20 |
+
+```sh
+python3 tools/benchmarks/compare.py --checkout ../gpui --panel
+python3 tools/benchmarks/compare.py --checkout ../gpui --extended --panel
+```
+
 Read `target/performance/report.md` for the comparison and `measurements.json` in that directory for the individual observations and iteration counts. Each harness calibrates its own iteration counts, so the proportion of events hitting a scroll boundary can vary between batches. These workloads do not cover every interaction. Repeat on idle machines before drawing conclusions about regressions. Virtualized devices and temperature changes can affect results.

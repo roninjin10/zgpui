@@ -57,6 +57,64 @@ class Samples(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     compare.rust_samples(Path(tmp), self.label, 20)
 
+    def test_opt_in_panel_is_disjoint_and_preserves_original_16(self):
+        original_16 = {name for _, labels in compare.cases(True, False) for name in labels}
+        panel_groups = dict(compare.cases(False, False, panel=True))
+        panel_names = [name for labels in panel_groups.values() for name in labels]
+        self.assertEqual(len(panel_names), 21)
+        self.assertEqual(len(panel_names), len(set(panel_names)))
+        self.assertEqual(original_16 & set(panel_names), set())
+
+        combined = dict(compare.cases(True, False, panel=True))
+        combined_names = [name for labels in combined.values() for name in labels]
+        self.assertEqual(len(combined_names), 37)
+        self.assertEqual(len(combined_names), len(set(combined_names)))
+
+        cpu_panel = dict(compare.cases(False, True, panel=True))
+        self.assertEqual(set(cpu_panel), {"primitives", "line_layout", "focus_cleanup"})
+        self.assertEqual(sum(len(labels) for labels in cpu_panel.values()), 7)
+        for bench, labels in cpu_panel.items():
+            for label in labels:
+                self.assertFalse(compare.requires_gpu(bench, label))
+                self.assertEqual(compare.zig_suite(bench), "core")
+
+        cpu_combined = dict(compare.cases(True, True, panel=True))
+        self.assertEqual(sum(len(labels) for labels in cpu_combined.values()), 17)
+
+    def test_panel_suite_gpu_routing_regex_and_sample_parsing(self):
+        self.assertEqual(compare.zig_suite("atlas_upload"), "core")
+        self.assertEqual(compare.zig_suite("inspector_render"), "real")
+        self.assertEqual(compare.zig_suite("randomized_element_tree"), "tree")
+        self.assertTrue(compare.requires_gpu("atlas_upload", "atlas_upload/hit_a8/16x16_128"))
+        self.assertTrue(compare.requires_gpu("line_layout", "LineLayout/frame/wrapped"))
+        self.assertFalse(compare.requires_gpu("line_layout", "LineLayout/query/case/combined-10240"))
+        self.assertTrue(compare.requires_gpu("randomized_element_tree", "Scroll/workload/pane-with-static-siblings"))
+
+        # Space-containing labels must not gain backslash-space escapes rejected by Rust regex.
+        spaced = "TextPanels/installed font two updates/panels/32"
+        escaped = compare.regex_escape(spaced)
+        self.assertEqual(escaped, spaced)
+        self.assertNotIn("\\ ", escaped)
+        self.assertEqual(compare.log_name(spaced), "TextPanels_installed_font_two_updates_panels_32.log")
+        self.assertEqual(compare.log_name(self.label), "Primitives_scene_grid-256.log")
+
+        # Atlas stderr includes trailing lookups/s and tree stderr has space-containing labels.
+        atlas = "atlas_upload/hit_a8/16x16_128"
+        atlas_rows = [f"{atlas} sample {i} {i + 1}.50 ns/iter 2 iterations 12345.67 lookups/s" for i in range(30)]
+        times, counts = compare.zig_samples("\n".join(atlas_rows), atlas, 30)
+        self.assertEqual(len(times), 30)
+        self.assertEqual(counts, [2] * 30)
+
+        tree_rows = [f"{spaced} sample {i} {i + 1}.25 ns/iter 5 iterations" for i in range(20)]
+        times, counts = compare.zig_samples("\n".join(tree_rows), spaced, 20)
+        self.assertEqual(len(times), 20)
+        self.assertEqual(counts, [5] * 20)
+
+        for bench, labels in compare.PANEL.items():
+            n = compare.SAMPLES[bench]
+            self.assertGreater(n, 0)
+            self.assertGreater(len(labels), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
