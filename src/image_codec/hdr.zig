@@ -27,8 +27,7 @@ pub fn decode(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits) !t.Bitm
         try readRow(&r, row);
         for (row) |*p| {
             const src = p.*;
-            const scale = if (src[3] == 0) 0 else @exp2(@as(f32, @floatFromInt(src[3])) - 136);
-            p.* = .{ t.floatByte(@as(f32, @floatFromInt(src[2])) * scale), t.floatByte(@as(f32, @floatFromInt(src[1])) * scale), t.floatByte(@as(f32, @floatFromInt(src[0])) * scale), 255 };
+            p.* = .{ toByte(src[2], src[3]), toByte(src[1], src[3]), toByte(src[0], src[3]), 255 };
         }
         if (x[0] == '-') std.mem.reverse(Pixel, row);
     }
@@ -80,12 +79,66 @@ fn readRow(r: *t.Reader, row: []Pixel) !void {
     }
 }
 
+// The radiance of a channel is mantissa * 2^(exponent - 136).
+// Compute the rounded UNORM8 result directly. A mantissa of 255 with
+// exponent 119 is already below half a unit. Exponents of 136 and above
+// saturate every nonzero mantissa. This also avoids a dependency on ldexp
+// when LLVM turns floating-point powers of two into calls to the C runtime.
+fn toByte(mantissa: u8, exponent: u8) u8 {
+    if (mantissa == 0 or exponent <= 119) return 0;
+    if (exponent >= 136) return 255;
+    const shift: u5 = @intCast(136 - exponent);
+    const half = @as(u32, 1) << (shift - 1);
+    return @intCast(@min(255, (@as(u32, mantissa) * 255 + half) >> shift));
+}
+
 fn rgbe(p: Pixel) Pixel {
     const max = @max(p[0], p[1], p[2]);
     if (max == 0) return @splat(0);
-    const exponent: i16 = if (max == 255) 1 else -@as(i16, @clz(max));
-    const factor = @exp2(@as(f32, @floatFromInt(8 - exponent))) / 255;
-    return .{ @intFromFloat(@as(f32, @floatFromInt(p[2])) * factor), @intFromFloat(@as(f32, @floatFromInt(p[1])) * factor), @intFromFloat(@as(f32, @floatFromInt(p[0])) * factor), @intCast(exponent + 128) };
+    const shift: u5 = if (max == 255) 7 else 8 + @as(u5, @clz(max));
+    var result: Pixel = undefined;
+    inline for (0..3) |i| result[i] = @intCast((@as(u32, p[2 - i]) << shift) / 255);
+    result[3] = 136 - @as(u8, shift);
+    return result;
+}
+
+test "Radiance HDR every mantissa and exponent rounds to the nearest clipped byte" {
+    var scale: f64 = 0x1p-136;
+    for (0..256) |exponent| {
+        for (0..256) |mantissa| {
+            const expected: u8 = @intFromFloat(@min(255, @round(@as(f64, @floatFromInt(mantissa)) * 255 * scale)));
+            try std.testing.expectEqual(expected, toByte(@intCast(mantissa), @intCast(exponent)));
+        }
+        scale *= 2;
+    }
+    for (0..256) |value| {
+        const channel: u8 = @intCast(value);
+        const out = rgbe(.{ 0, channel / 2, channel, 255 });
+        if (channel == 0) {
+            try std.testing.expectEqual(@as(Pixel, @splat(0)), out);
+        } else {
+            try std.testing.expect(out[0] >= 128);
+            // RGBE truncates each mantissa at the shared exponent.
+            // At the brightest end that loses up to one byte value.
+            var normal = @as(f64, @floatFromInt(channel)) / 255;
+            var exponent: u8 = 128;
+            if (normal == 1) {
+                normal *= 0.5;
+                exponent += 1;
+            }
+            while (normal < 0.5) {
+                normal *= 2;
+                exponent -= 1;
+            }
+            try std.testing.expectEqual(exponent, out[3]);
+            try std.testing.expectEqual(@as(u8, @intFromFloat(normal * 256)), out[0]);
+            const decoded = toByte(out[0], out[3]);
+            try std.testing.expect(decoded <= channel and channel - decoded <= 1);
+            const secondary = toByte(out[1], out[3]);
+            try std.testing.expect(secondary <= channel / 2 and channel / 2 - secondary <= 1);
+            try std.testing.expectEqual(0, out[2]);
+        }
+    }
 }
 
 pub fn encode(w: *std.Io.Writer, source: t.Source) !void {
