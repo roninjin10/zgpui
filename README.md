@@ -42,6 +42,23 @@ Continue with [Build an interactive Zig application](docs/application.md) to han
 - [Make controls accessible](docs/accessibility.md) shows how to expose names, actions and virtual children.
 - [Platform setup](docs/platforms.md) covers backend selection, system dependencies and startup problems.
 
+## Update a pinned dependency
+
+Save a clean revision of your app, including `build.zig.zon`. Read the [changelog](CHANGELOG.md) and check the Zig version and platform dependencies for your target revision. During development, an update can require source changes.
+
+To try the latest commit on `main`, run these commands in your **existing application**. To try a specific commit, assign its full SHA to `revision` instead.
+
+```sh
+revision=$(git ls-remote https://github.com/roninjin10/zgpui.git refs/heads/main | cut -f1)
+zig fetch --save=zgpui "https://github.com/roninjin10/zgpui/archive/$revision.tar.gz"
+git diff -- build.zig.zon
+zig build
+```
+
+Zig warns that it is replacing the dependency named `zgpui`. Verify the archive URL and new content hash. Keep your own `src/main.zig` and the existing import in `build.zig`. Run your app's tests and check the first frame again. With the starter above, `zig build run -- --headless` should still exit with status zero. Commit the updated manifest alongside any application changes.
+
+To roll back, restore the previous manifest and any source changes made for the update from the saved revision. Rebuild and repeat the same checks. Cached packages can coexist in `zig-pkg` because Zig selects the package by its hash.
+
 ## Browse the API
 
 From a source checkout, generate a searchable reference and serve it on the loopback interface.
@@ -266,6 +283,8 @@ python3 tools/color/compare.py --checkout ../gpui
 python3 tools/keyboard/check.py ../gpui
 python3 tools/line_wrapper/compare.py --checkout ../gpui
 ```
+
+The [native shaping comparison](tools/shaping/README.md) checks font selection, glyph placement, line metrics, UTF-8 caret positions and hit testing against GPUI on each desktop platform. The two programs use identical bundled fonts, including a separately downloaded CJK font.
 
 The [runtime comparison](tools/runtime/README.md) drives two independent public clients through the same entity transactions and window inputs. Use `python3 tools/runtime/compare.py --checkout ../gpui` to compare the complete callback trace.
 
