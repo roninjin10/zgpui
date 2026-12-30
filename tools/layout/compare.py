@@ -14,11 +14,11 @@ ROOT = HERE.parents[1]
 PIN = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
 DIGESTS = {
     "Cargo.toml": "d637319759e985e38f0cbb21e07290b57cd0bf7eaf4ca3e9fa994c9987dd65e0",
-    "crates/gpui/Cargo.toml": "21cbd35a8b5fa5df78a5bce75767395eff11be085a5f8d2a447cb6cae9673613",
-    "Cargo.lock": "2a749f4339da8908907e2d3e88ab28f15edab8b24cd5cda210289f7370607944",
+    "crates/gpui/Cargo.toml": "36c6e2bb20815f6e99f6d7c66ea4528ad9641b9c1356443b0bbd9e7959446aef",
+    "Cargo.lock": "885acf3ee2565f0388f1c7d17db11bf7f2b98b21c8c419701e85ccd7ff9579c5",
     "taffy.rs": "356563d38245451b8054112d42a0b0788de699fca0a919c85dcfba216dac1103",
     "geometry.rs": "d76f4f1361b1ceec9f884def198026d155bc60eb7cddf2e983a0cc540b951a3e",
-    "style.rs": "8640070e9198e936ab1245b170a5db2cfdc9e10206b9ac7941dad0ca66ac3626",
+    "style.rs": "02b0eaecfebaa031e23fac7ff21968270c876e5c39bd547482920650d2f74a2c",
     "util.rs": "5c83749e541bd6eb5899d0a1a77524fe1781214ad5913999ed702ddb5b0c7830",
 }
 SEED = 0x47505549

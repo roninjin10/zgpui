@@ -13,9 +13,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PIN = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
 DIGESTS = {
-    "Cargo.lock": "2a749f4339da8908907e2d3e88ab28f15edab8b24cd5cda210289f7370607944",
+    "Cargo.lock": "885acf3ee2565f0388f1c7d17db11bf7f2b98b21c8c419701e85ccd7ff9579c5",
     "crates/gpui/src/geometry.rs": "d76f4f1361b1ceec9f884def198026d155bc60eb7cddf2e983a0cc540b951a3e",
-    "crates/gpui_util/src/lib.rs": "83e392ae095c3e20dd3c4871b477e3db4c81f6cba32eb4a2d89b614558c871a4",
+    "crates/gpui_util/src/lib.rs": "fc0806e4a4d2552e281fd1053d0f54b69b4ef6197d1bc200e039bbe8958653f3",
     "crates/refineable/src/refineable.rs": "6dfa4f3051e9f8eb7fabd3ea3a6f6e872fd1f3e97d7a7a2a3cac43e12b99429d",
     "crates/refineable/README.md": "471149daa757e0614d0301728eacd46a65b1e919bfed92ee58f777600e5c4eef",
     "crates/refineable/derive_refineable/src/derive_refineable.rs": "70e53891ef53e0972bbbbf9f29688a496b326e19b0964b45bdbacb16a5e8155d",
