@@ -1,5 +1,6 @@
 """Check Lean proofs and compare the executable specification to production Zig."""
 import hashlib
+from itertools import product
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 LEAN = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc"
 CASES = sum(6 ** n for n in range(6))
+SMALL_REFLOW = sum((n + 1) ** 2 * (n + 2) * 2 ** n for n in range(6))
+REFLOW_CASES = SMALL_REFLOW + 4096
 
 
 def compare(expected, actual):
@@ -25,6 +28,28 @@ def compare(expected, actual):
             if actual[index] != row:
                 raise ValueError(f"Hit test mismatch at row {index}, expected {row}, got {actual[index]}")
             index += 1
+
+
+def small_reflow():
+    for n in range(6):
+        for start, hint, gate, mask in product(range(n + 1), range(n + 2), range(n + 1), range(2 ** n)):
+            yield n, start, hint, 1, gate, mask
+
+
+def check_reflow(rows):
+    """Check coverage before passing the independent linear results to Zig."""
+    if len(rows) != REFLOW_CASES:
+        raise ValueError(f"Expected {REFLOW_CASES} reflow vectors, got {len(rows)}")
+    small = small_reflow()
+    for i, row in enumerate(rows):
+        index, n, start, hint, stride, gate, mask, first, cluster = map(int, row.split(","))
+        if index != i or not (0 <= start <= first <= cluster <= n):
+            raise ValueError(f"Invalid reflow vector {i}")
+        if i < SMALL_REFLOW:
+            if (n, start, hint, stride, gate, mask) != next(small):
+                raise ValueError(f"Missing exhaustive reflow vector {i}")
+        elif n != 6 + (i - SMALL_REFLOW) % 252:
+            raise ValueError(f"Invalid long reflow length at {i}")
 
 
 def check(binary):
@@ -52,6 +77,10 @@ def check(binary):
     latin = vectors(HERE / "FixedLatin.lean")
     subprocess.run([binary, "fixed-latin"], input=latin, text=True, timeout=60, check=True)
     print("Lean 4.35.0 and Zig agree on 272 AAT table pairs and their permitted strings")
+    reflow = vectors(HERE / "Reflow.lean")
+    check_reflow(reflow.splitlines())
+    subprocess.run([binary, "reflow"], input=reflow, text=True, timeout=60, check=True)
+    print(f"Lean 4.35.0 and Zig agree on {REFLOW_CASES} reflow searches in both coordinate modes")
 
 
 if __name__ == "__main__":

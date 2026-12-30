@@ -182,6 +182,52 @@ fn verifyFixedLatin(init: std.process.Init) !void {
     if (rows != 272) return error.IncompleteLatinTrace;
 }
 
+/// Compare the first overflow and the first overflowing cluster start
+/// independently. An all-start plan makes the second step an identity.
+fn verifyReflow(init: std.process.Init) !void {
+    const layout = @import("line_layout.zig");
+    const overflow = @import("line_layout/overflow.zig");
+    var storage: [257]layout.ShapedGlyph = undefined;
+    var choices: [storage.len]layout.Break = undefined;
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var rows: usize = 0;
+    while (try input.interface.takeDelimiter('\n')) |line| : (rows += 1) {
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+        var v: [9]usize = undefined;
+        for (&v) |*value| value.* = try std.fmt.parseInt(usize, fields.next() orelse return error.ShortRow, 10);
+        const row, const n, const start, const hint, const stride, const gate, const mask, const first, const cluster = v;
+        if (fields.next() != null or row != rows or n > storage.len or start > n or hint > n + 1 or
+            stride == 0 or stride > 4 or gate > n + 1 or mask > 255 or first < start or cluster < first or cluster > n)
+            return error.InvalidReflowTrace;
+        const glyphs = storage[0..n];
+        const plan = choices[0..n];
+        for (0..2) |mode| {
+            // In quarter pixels, (x - origin > width) iff i / stride >= gate.
+            // The second realization detects reassociation. In f32, 0.3 - 0.1
+            // exceeds 0.2 even though 0.3 equals the rounded sum 0.1 + 0.2.
+            const origin: f32 = if (mode == 0) (@as(f32, @floatFromInt(row % 17)) - 8) * 0.25 else 0.1;
+            const width: f32 = if (mode == 0) (@as(f32, @floatFromInt(gate)) - 1) * 0.25 else 0.2;
+            for (glyphs, 0..) |*glyph, i| {
+                const q = i / stride;
+                const x: f32 = if (mode == 0) origin + @as(f32, @floatFromInt(q)) * 0.25 else if (q < gate) 0.1 else 0.3;
+                glyph.* = .{ .index = i, .position = .init(g.px(x), g.px(0)) };
+            }
+            @memset(plan, .emergency);
+            const raw = overflow.firstClusterPast(glyphs, plan, start, hint, origin, width);
+            for (plan, 0..) |*choice, i| {
+                choice.* = if ((mask >> @intCast(i % 8)) & 1 == 0) .continuation else .preferred;
+            }
+            const end = overflow.firstClusterPast(glyphs, plan, start, hint, origin, width);
+            if (raw != first or end != cluster) {
+                std.debug.print("Reflow row {d} mode {d}, Lean ({d}, {d}), Zig ({d}, {d})\n", .{ row, mode, first, cluster, raw, end });
+                return error.ReflowMismatch;
+            }
+        }
+    }
+    if (rows != 15370) return error.IncompleteReflowTrace;
+}
+
 fn campaign(seed: u64, traces: usize) !void {
     if (traces == 0) return error.EmptyCampaign;
     var random = std.Random.DefaultPrng.init(seed);
@@ -202,6 +248,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 2 and std.mem.eql(u8, args[1], "hits")) return verifyHits(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "orders")) return verifyOrders(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "fixed-latin")) return verifyFixedLatin(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "reflow")) return verifyReflow(init);
     if (args.len == 4 and std.mem.eql(u8, args[1], "campaign"))
         return campaign(try std.fmt.parseInt(u64, args[2], 0), try std.fmt.parseInt(usize, args[3], 0));
     if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
@@ -209,5 +256,5 @@ pub fn main(init: std.process.Init) !void {
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scroll.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
-    return error.ExpectedHitsOrdersFixedLatinCampaignOrReplay;
+    return error.ExpectedHitsOrdersFixedLatinReflowCampaignOrReplay;
 }

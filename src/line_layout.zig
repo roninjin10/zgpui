@@ -12,6 +12,7 @@ const FontId = font.FontId;
 const wrapper = @import("line_wrapper.zig");
 const placement = @import("line_layout/placement.zig");
 const cache = @import("line_layout/cache.zig");
+const overflow = @import("line_layout/overflow.zig");
 
 pub const Hit = placement.Hit;
 pub const VisualRow = placement.VisualRow;
@@ -558,29 +559,6 @@ pub const LineLayout = struct {
         return self.wrapSequential(allocator, plan, width, max_lines);
     }
 
-    // Find the first glyph whose x is past the available row width. Keep
-    // the subtraction in the same order as WrapState, including at f32
-    // rounding boundaries. A preceding row's span is only a search hint.
-    fn firstPast(glyphs: []const ShapedGlyph, start: usize, hint: usize, origin: f32, width: f32) usize {
-        if (hint >= start and hint < glyphs.len and glyphs[hint].position.x.value - origin > width and
-            (hint == start or !(glyphs[hint - 1].position.x.value - origin > width))) return hint;
-
-        // Exponential search costs little even for many very short rows.
-        var low = start;
-        var high = start;
-        var step: usize = 1;
-        while (high < glyphs.len and !(glyphs[high].position.x.value - origin > width)) {
-            low = high + 1;
-            high = @min(high +| step, glyphs.len);
-            step *|= 2;
-        }
-        while (low < high) {
-            const mid = low + (high - low) / 2;
-            if (glyphs[mid].position.x.value - origin > width) high = mid else low = mid + 1;
-        }
-        return low;
-    }
-
     fn wrapMonotone(self: *const LineLayout, allocator: Allocator, glyphs: []const ShapedGlyph, plan: []const Break, width: f32, max_lines: ?usize) ![]WrapBoundary {
         var result: std.ArrayList(WrapBoundary) = .empty;
         defer result.deinit(allocator);
@@ -590,9 +568,7 @@ pub const LineLayout = struct {
         while (scan < plan.len and plan[scan] == .continuation) scan += 1;
         var hint: usize = 0;
         while (scan < plan.len) {
-            var end = firstPast(glyphs, scan + 1, hint, wrapping.start.x, width);
-            // A glyph inside a shaping or grapheme cluster cannot end a row.
-            while (end < plan.len and plan[end] == .continuation) end += 1;
+            const end = overflow.firstClusterPast(glyphs, plan, scan + 1, hint, wrapping.start.x, width);
             const x = if (end < plan.len) glyphs[end].position.x.value else self.width.value;
             // The layout width need not lie beyond the last glyph's origin.
             if (!(x - wrapping.start.x > width)) break;

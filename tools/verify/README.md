@@ -1,11 +1,11 @@
-# Verifying input, draw order, text shaping and scrolling
+# Verifying input, draw order, text shaping, reflow and scrolling
 
 Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.0 distribution from [leanprover/lean4](https://github.com/leanprover/lean4/releases/tag/v4.35.0). Set `LEAN` to its executable if it is outside PATH. The [workflow](../../.github/workflows/verify.yml) checks the downloaded archive digest. Normal library builds need none of the proof tooling.
 
 | Command | What it checks |
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
-| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing, draw order and glyph substitution checks |
+| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing, draw order, glyph substitution and reflow checks |
 | `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 production list traces with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
 | `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 list operations with the shipping tree fan-out |
@@ -36,6 +36,14 @@ The verifier also checks each frame on the [scene order cache](../../src/scene/o
 The `fixed-latin` command encodes 272 pairs of transition matrices from Lean as synthetic AAT tables. It checks the [production decoder, inspection and input scan](../../src/apple_text/fixed_latin.zig) without a platform font dependency. For each of the 259 approved pairs, it compares all 84 nonempty strings of one to three characters over a four-letter alphabet. The other 13 pairs must fail inspection.
 
 The proof starts with decoded transitions. Font parsing, canonical composition and glyph metrics remain outside it. Native tests independently compare long paragraphs, offsets and line breaks with Core Text. Review the correspondence between `inspect`, `collect` and the Lean transition rules before changing their entries in `hits.sha256`.
+
+## Monotone row search
+
+[Reflow.lean](Reflow.lean) proves two results for any starting index through the end of a run, any hint, and any boolean width comparison that stays true after its first match on that suffix. First, validating a hint or using a saturating exponential search followed by bisection gives the same index as a linear scan. Second, advancing past continuations from that index agrees with one linear scan for the first overflowing cluster start. Both return the length if there is no match. The proof allows any cluster mask. Its numeric cap models the largest machine index and must accommodate the run length.
+
+Lean emits two expected indices from separate linear scans. For lengths zero through five it covers every threshold, starting index, hint through length plus one, and cluster mask. Another 4,096 vectors extend through length 257 and include repeated coordinates. The verifier's `reflow` command calls the [production search](../../src/line_layout/overflow.zig) with both an all-start plan and the supplied mask. It runs each of the 15,370 vectors twice, using signed quarter-pixel origins and a second case where rounding distinguishes subtraction from adding the width to the origin.
+
+The proof assumes monotonicity. It does not establish properties of floating-point arithmetic, the run order flag, grapheme segmentation or subsequent row break choices. The [line layout tests](../../src/line_layout.zig) separately compare complete wraps with sequential wrapping. Review the search, its caller and the comparison order when updating their hashes in [the manifest](hits.sha256).
 
 ## Stateful list testing
 
