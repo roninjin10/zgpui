@@ -275,7 +275,16 @@ const KeyContext = struct {
                 const seed = (@as(u64, width) << 32) | height;
                 break :blk @truncate(std.hash.Wyhash.hash(seed, p.path));
             },
-            else => @truncate(key.hash()),
+            // Image IDs and animation frames are typically consecutive.
+            // Each odd multiplier permutes the low bits for a fixed value
+            // of the other component. Full-width equality stays authoritative.
+            .image => |p| blk: {
+                const id: u64 = @backingInt(p.image_id);
+                const frame: u64 = p.frame_index;
+                const mixed = id *% 0x9e3779b9 +% frame *% 0x85ebca6b;
+                break :blk @truncate(mixed +% (id >> 32) *% 0xc2b2ae35 +% (frame >> 32) *% 0x27d4eb2f);
+            },
+            .glyph => |p| @truncate(p.hash()),
         };
     }
     pub fn eql(_: KeyContext, lhs: Key, rhs: Key, _: usize) bool {
@@ -283,8 +292,15 @@ const KeyContext = struct {
     }
 };
 
+const hint_count = 1024;
+
 const Digest = struct {
     value: u32,
+
+    inline fn bucket(self: Digest) usize {
+        return self.value & (hint_count - 1);
+    }
+
     pub inline fn hash(self: Digest, _: Key) u32 {
         return self.value;
     }
@@ -309,8 +325,17 @@ const Paths = struct {
             self.count -= 1;
             break :blk first;
         } else try allocator.create(Block);
-        @memcpy(block.path[0..input.len], input);
-        return block.path[0..input.len];
+        // As with SVG key equality, use bounded head and tail words.
+        // Overlap writes identical bytes. Neither copy reads past input.
+        inline for (.{ 8, 16, 32, 4, 2, 1 }) |width| {
+            if (input.len -% width <= width) {
+                const last = input.len - width;
+                @memcpy(block.path[0..width], input[0..width]);
+                @memcpy(block.path[last..][0..width], input[last..][0..width]);
+                return block.path[0..input.len];
+            }
+        }
+        unreachable;
     }
 
     fn release(self: *Paths, allocator: Allocator, path: []const u8) void {
@@ -355,7 +380,11 @@ pub fn AtlasState(comptime Backend: type) type {
         paths: Paths = .{},
         // Hints are indices, never borrowed keys or pointers. A swap-remove
         // can stale any slot. Recheck bounds, the full key and tile liveness.
-        recent: [1024]u16 = @splat(0),
+        recent: [hint_count]u16 = @splat(0),
+        // Count keys by low hash bits. A zero rules out any matching key
+        // without reading the table. Saturated counts stay conservative
+        // until clear. Swap removal changes indices but never the sums.
+        population: [hint_count]u8 = @splat(0),
         // Repainting often follows insertion order, or repeats one tile.
         // A cursor is only an index hint, never proof of identity or life.
         previous: usize = std.math.maxInt(usize),
@@ -438,6 +467,7 @@ pub fn AtlasState(comptime Backend: type) type {
             for (self.tiles_by_key.keys()) |key| self.releaseKey(key);
             self.paths.clear(self.allocator);
             self.tiles_by_key.clearRetainingCapacity();
+            @memset(&self.population, 0);
             reset_backend(&self.backend);
             self.glyphs_invalidated.mark();
         }
@@ -505,30 +535,33 @@ pub fn AtlasState(comptime Backend: type) type {
 
         noinline fn lookupOrBuild(self: *Self, key: Key, builder: anytype) !?*const Entry {
             const digest = Digest{ .value = KeyContext.hash(.{}, key) };
-            const slot = &self.recent[digest.value & (self.recent.len - 1)];
-            const i = slot.*;
+            const bucket = digest.bucket();
             const map = &self.tiles_by_key;
-            const hit = i < map.count() and key.eql(map.keys()[i]);
-            const found = if (hit) @as(?usize, i) else map.getIndexAdapted(key, digest);
-            if (found) |index| {
-                const cached = &self.tiles_by_key.values()[index];
-                if (self.live(cached.tile)) {
-                    if (!hit) slot.* = @truncate(index);
-                    self.remember(index);
-                    return cached;
+            const owned_key = snapshot: {
+                if (self.population[bucket] != 0) {
+                    const i = self.recent[bucket];
+                    const hit = i < map.count() and key.eql(map.keys()[i]);
+                    const found = if (hit) @as(?usize, i) else map.getIndexAdapted(key, digest);
+                    if (found) |index| {
+                        const cached = &map.values()[index];
+                        if (self.live(cached.tile)) {
+                            if (!hit) self.recent[bucket] = @truncate(index);
+                            self.remember(index);
+                            return cached;
+                        }
+                        // Reuse the immutable key on independent eviction.
+                        // A borrowed path may itself point into this entry.
+                        break :snapshot self.detach(index, bucket);
+                    }
                 }
-                // A backend may have reclaimed the underlying page without
-                // notifying us. Discard only its obsolete CPU entry.
-                self.forget(index);
-            }
-            return self.buildEntry(key, builder, digest, slot);
-        }
-
-        noinline fn buildEntry(self: *Self, key: Key, builder: anytype, digest: Digest, slot: *u16) !?*const Entry {
-            // A builder may reuse its input storage. Snapshot the path
-            // before invoking it so the saved hash and key always agree.
-            var owned_key = key;
-            if (key == .svg) owned_key.svg.path = try self.paths.copy(self.allocator, key.svg.path);
+                // A builder may overwrite its input. Snapshot before calling
+                // out, without publishing an uninitialized entry in the map.
+                if (key != .svg) break :snapshot key;
+                break :snapshot Key{ .svg = .{
+                    .size = key.svg.size,
+                    .path = try self.paths.copy(self.allocator, key.svg.path),
+                } };
+            };
             errdefer self.releaseKey(owned_key);
             const result = try builder.build() orelse {
                 self.releaseKey(owned_key);
@@ -537,38 +570,41 @@ pub fn AtlasState(comptime Backend: type) type {
             const is_mask = @TypeOf(builder) == SvgBuilder;
             const data = if (is_mask) result.data() else result;
             defer data.deinit();
-            try self.tiles_by_key.ensureUnusedCapacity(self.allocator, 1);
-
-            const entry: Entry = .{
-                .tile = try self.backend.insert(key.textureKind(), key == .image, data.size, data.bytes),
-                .svg_size = if (is_mask) result.intrinsic_size else null,
-            };
-            const fresh = self.tiles_by_key.getOrPutAssumeCapacityAdapted(owned_key, digest);
+            try map.ensureUnusedCapacity(self.allocator, 1);
+            const tile = try self.backend.insert(owned_key.textureKind(), owned_key == .image, data.size, data.bytes);
+            const fresh = map.getOrPutAssumeCapacityAdapted(owned_key, digest);
             std.debug.assert(!fresh.found_existing);
             fresh.key_ptr.* = owned_key;
-            fresh.value_ptr.* = entry;
-            slot.* = @truncate(fresh.index);
+            fresh.value_ptr.* = .{ .tile = tile, .svg_size = if (is_mask) result.intrinsic_size else null };
+            self.population[bucket] +|= 1;
+            self.recent[bucket] = @truncate(fresh.index);
             self.remember(fresh.index);
             return fresh.value_ptr;
         }
 
-        fn forget(self: *Self, index: usize) void {
+        // Transfer ownership of the removed key. Rebuilds keep its SVG
+        // storage, while explicit eviction releases it immediately.
+        fn detach(self: *Self, index: usize, bucket: usize) Key {
             const key = self.tiles_by_key.keys()[index];
             self.tiles_by_key.swapRemoveAt(index);
-            self.releaseKey(key);
+            const count = &self.population[bucket];
+            if (count.* != std.math.maxInt(u8)) count.* -= 1;
             if (key == .glyph) self.glyphs_invalidated.mark();
+            return key;
         }
 
-        fn evict(self: *Self, index: usize) void {
+        fn evict(self: *Self, index: usize, bucket: usize) void {
             const tile = self.tiles_by_key.values()[index].tile;
-            self.forget(index);
+            self.releaseKey(self.detach(index, bucket));
             if (self.live(tile)) self.backend.remove(tile);
         }
 
         pub fn remove(self: *Self, key: Key) void {
             self.enter();
             defer self.busy = false;
-            if (self.tiles_by_key.getIndex(key)) |index| self.evict(index);
+            const digest = Digest{ .value = KeyContext.hash(.{}, key) };
+            if (self.population[digest.bucket()] == 0) return;
+            if (self.tiles_by_key.getIndexAdapted(key, digest)) |index| self.evict(index, digest.bucket());
         }
 
         pub fn removeWhere(self: *Self, predicate: AtlasPredicate) void {
@@ -576,8 +612,10 @@ pub fn AtlasState(comptime Backend: type) type {
             defer self.busy = false;
             var index: usize = 0;
             while (index < self.tiles_by_key.count()) {
-                if (predicate.matches(self.tiles_by_key.keys()[index])) {
-                    self.evict(index);
+                const key = self.tiles_by_key.keys()[index];
+                if (predicate.matches(key)) {
+                    const digest = Digest{ .value = KeyContext.hash(.{}, key) };
+                    self.evict(index, digest.bucket());
                 } else index += 1;
             }
         }
@@ -1083,4 +1121,82 @@ test "atlas resident view follows map growth, overrides, stale slots and indepen
     try testing.expect(try first.getOrInsertWith(imageKey(1199), .none) == null);
     const fresh = (try second.getOrInsertWith(imageKey(1199), .borrowed(&pixel))).?;
     try testing.expect(!fresh.eql(moved));
+}
+
+test "atlas bucket saturation cannot hide live keys during collisions and swap removals" {
+    var state = try HeadlessAtlas.init(testing.allocator);
+    defer state.deinit();
+    const atlas = state.platform();
+    const first = imageKey(33);
+    const digest = Digest{ .value = KeyContext.hash(.{}, first) };
+    var tiles: [300]Tile = undefined;
+    for (&tiles, 0..) |*tile, i| {
+        const key = imageKey(33 + i * hint_count);
+        const other = Digest{ .value = KeyContext.hash(.{}, key) };
+        try testing.expectEqual(digest.bucket(), other.bucket());
+        tile.* = (try atlas.getOrInsertWith(key, .borrowed(&pixel))).?;
+    }
+    try testing.expectEqual(std.math.maxInt(u8), state.population[digest.bucket()]);
+    var removed: usize = 0;
+    atlas.removeWhere(.init(&removed, struct {
+        fn even(count: *usize, key: Key) bool {
+            if (@backingInt(key.image.image_id) / hint_count % 2 == 1) return false;
+            count.* += 1;
+            return true;
+        }
+    }.even));
+    try testing.expectEqual(150, removed);
+    for (tiles, 0..) |tile, i| {
+        const key = imageKey(33 + i * hint_count);
+        if (i % 2 == 0) {
+            try testing.expect(try atlas.getOrInsertWith(key, .none) == null);
+        } else {
+            try testing.expectEqual(tile, (try atlas.getOrInsertWith(key, .none)).?);
+            atlas.remove(key);
+        }
+    }
+    try testing.expectEqual(0, state.tiles_by_key.count());
+    state.handleDeviceLost();
+    try testing.expect(std.mem.allEqual(u8, &state.population, 0));
+}
+
+test "atlas snapshots every short SVG path and transfers stale owned storage through rebuilds" {
+    const Rebuild = struct {
+        state: *HeadlessAtlas,
+        input: []u8,
+        fail: bool = false,
+
+        fn build(ctx: *const @This()) !?AtlasData {
+            try testing.expect(ctx.state.busy);
+            try testing.expectEqual(0, ctx.state.tiles_by_key.count());
+            @memset(ctx.input, 0xee);
+            if (ctx.fail) return error.NoRaster;
+            return pixel;
+        }
+    };
+    var state = try HeadlessAtlas.init(testing.allocator);
+    defer state.deinit();
+    var rng = std.Random.DefaultPrng.init(0xaa34ec3);
+    for (0..81) |len| {
+        var source: [81]u8 = undefined;
+        rng.random().bytes(&source);
+        const original = source;
+        const key = Key{ .svg = .{ .path = source[1..][0..len], .size = a.deviceSize(1, 2) } };
+        var ctx = Rebuild{ .state = &state, .input = source[1..][0..len] };
+        const builder = AtlasBuilder.init(&ctx, Rebuild.build);
+        const first = (try state.getOrInsertWith(key, builder)).?;
+        const saved = state.tiles_by_key.keys()[0];
+        try testing.expectEqualSlices(u8, original[1..][0..len], saved.svg.path);
+        state.backend.remove(first);
+        const second = (try state.getOrInsertWith(saved, builder)).?;
+        try testing.expect(!first.eql(second));
+        try testing.expectEqualSlices(u8, original[1..][0..len], state.tiles_by_key.keys()[0].svg.path);
+        state.backend.remove(second);
+        const borrowed = state.tiles_by_key.keys()[0];
+        ctx.fail = true;
+        try testing.expectError(error.NoRaster, state.getOrInsertWith(borrowed, builder));
+        try testing.expect(!state.busy);
+        try testing.expectEqual(0, state.tiles_by_key.count());
+        try testing.expect(std.mem.allEqual(u8, &state.population, 0));
+    }
 }
