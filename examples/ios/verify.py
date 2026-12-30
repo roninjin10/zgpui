@@ -43,7 +43,10 @@ def device_pair():
 def verify(udid):
     simctl("boot", udid)
     print(simctl("bootstatus", udid, "-b", timeout=420), flush=True)
-    simctl("install", udid, str(APP))
+    # The first install may block while a new runtime prepares its app
+    # database, even after bootstatus reports completion. Keep a separate
+    # deadline for provisioning so the app launch checks stay strict.
+    simctl("install", udid, str(APP), timeout=300)
     # On newly provisioned iOS 26 runtimes the application database can
     # still be indexing long after bootstatus and install have returned.
     container = Path(simctl("get_app_container", udid, BUNDLE, "data", timeout=240))
