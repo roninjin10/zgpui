@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Store the first two children of a `Div` alongside its interaction state. Small containers avoid extra allocations. Large element arenas can use more memory. The internal `items` and `interaction_box` types changed. Build children with `child`, `children` or `extend` and use the listener and image cache setters.
+- Skip empty paint and stack operations and avoid measuring child bounds twice for containers without scrolling, inspector data or prepaint listeners.
+
 - Enable native headless text shaping and rasterization on illumos with `.illumos_text = true`.
 - Keep missing-glyph callbacks active when an older text system using the same backend closes. Custom backends that share reporting clients should implement `removeMissingGlyphSink`.
 - Reduce work when draining entity and focus handles, reusing layout nodes and shaping highlighted labels.

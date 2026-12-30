@@ -1035,3 +1035,114 @@ test "div retained drag entity renders after source removal and frame layers exp
     try t.expect(!w.pointer.hasActiveDrag());
     try t.expectEqualStrings("VV", w.trace[0..w.len]);
 }
+
+fn growDivChildren(a1: std.mem.Allocator) !void {
+    var created: usize = 0;
+    var dropped_count: usize = 0;
+    defer std.debug.assert(created == dropped_count);
+    var parent = try d.div(Window, a1);
+    defer parent.deinit();
+    for (0..16) |index| {
+        const owned = (try div()).id(index).onClick(OwnedClick{ .releases = &dropped_count });
+        created += 1;
+        parent = parent.child(owned);
+        parent.check() catch |err| {
+            // The failed addition was consumed. Its siblings stayed in order.
+            try t.expectEqual(index, parent.items.items.len);
+            try t.expectEqual(1, dropped_count);
+            return err;
+        };
+        try t.expectEqual(index + 1, parent.items.items.len);
+        try t.expectEqual(index < 2, parent.items.items.ptr == &parent.items.local);
+        for (parent.items.items, 0..) |*child, i| {
+            const value = (try child.downcastMut(Div)).?;
+            try t.expect(value.elementId().?.eql(e.ElementId.from(i)));
+        }
+    }
+}
+
+test "div child lists grow atomically and release every prebuilt child once on allocation failure" {
+    try t.checkAllAllocationFailures(allocator, growDivChildren, .{});
+}
+
+test "div arena teardown and explicit abandonment release prebuilt child handles exactly once" {
+    var released: usize = 0;
+    const first = try E.intoAnyElement((try div()).onClick(OwnedClick{ .releases = &released }));
+    const second = try E.intoAnyElement((try div()).onClick(OwnedClick{ .releases = &released }));
+    var arena = try e.ElementArena.init(allocator, 65536);
+    defer arena.deinit();
+    var escaped: Div = undefined;
+    {
+        var scope = e.ElementArenaScope.enter(&arena);
+        defer scope.deinit();
+        var abandoned = (try div()).child(first);
+        abandoned.deinit();
+        try t.expectEqual(1, released);
+        escaped = (try div()).child(second);
+        try escaped.check();
+    }
+    try t.expectEqual(2, released);
+    try t.expectError(error.InvalidArenaBox, escaped.check());
+    escaped.deinit();
+    try t.expectEqual(2, released);
+}
+
+test "div typed paint transfers independent child IDs while an erased request can borrow storage" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    for (0..5) |count| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        defer w.element_states.endFrame() catch unreachable;
+        var container = try div();
+        for (0..count) |_| container = container.child((try div()).size(px(5)));
+        var scratch: Div.RequestLayoutScratch = undefined;
+        var request = try container.requestLayoutWithScratch(null, null, &w, &cx, &scratch);
+        defer request.state.deinit(allocator);
+        try t.expectEqual(count, request.state.child_layout_ids.len);
+        try t.expectEqual(count > scratch.len, request.state.owned);
+        if (!request.state.owned) try t.expect(request.state.child_layout_ids.ptr == &scratch);
+        container.deinit();
+    }
+    var painted: E.Drawable(Div).Painted = blk: {
+        var scope = try w.begin();
+        defer scope.deinit();
+        defer w.element_states.endFrame() catch unreachable;
+        var root = E.Drawable(Div).init((try div()).child((try div()).size(px(5))));
+        defer root.deinit(allocator);
+        _ = try root.layoutAsRoot(Window.AvailableSpace.fromSize(viewport), &w, &cx);
+        try root.prepaint(&w, &cx);
+        try w.pointer.finishPrepaint();
+        break :blk try root.paint(&w, &cx);
+    };
+    defer painted.deinit();
+    try t.expect(painted.request.owned);
+    try t.expectEqual(1, painted.request.child_layout_ids.len);
+    try t.expectEqual(px(5), (try w.layoutBounds(painted.request.child_layout_ids[0])).size.width);
+}
+
+test "div skips identity stack operations and passes inherited clip and opacity to descendants" {
+    const Observe = struct {
+        depth: usize,
+        pub fn call(self: *@This(), _: []const Bounds, w: *Window, _: *App) !void {
+            try t.expectEqual(self.depth, w.mask_depth);
+            try t.expectEqual(self.depth, w.opacity_depth);
+            try t.expectEqual(0, w.offset_depth);
+            w.callbacks += 1;
+        }
+    };
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var scope = try w.begin();
+    defer scope.deinit();
+    const leaf = (try div()).onChildrenPrepainted(Observe{ .depth = 1 });
+    const clipped = (try div()).overflowHidden().opacity(0.5).child(leaf);
+    try w.render((try div()).onChildrenPrepainted(Observe{ .depth = 0 }).child(clipped));
+    try t.expectEqual(2, w.callbacks);
+}

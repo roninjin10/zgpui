@@ -445,8 +445,9 @@ pub fn Interactivity(comptime W: type) type {
                     const text_patch = style.textStyle();
                     if (text_patch != null) try unwrap(w.pushTextStyle(text_patch));
                     defer if (text_patch != null) w.popTextStyle();
-                    try unwrap(w.pushContentMask(style.overflowMask(context.rect, w.remSize())));
-                    defer w.popContentMask();
+                    const mask = style.overflowMask(context.rect, w.remSize());
+                    if (mask != null) try unwrap(w.pushContentMask(mask));
+                    defer if (mask != null) w.popContentMask();
                     const box: ?p.Hitbox = if (item.needsHitbox(&style, w, context.app))
                         try w.pointer.insertHitbox(context.rect, item.hitbox_behavior)
                     else
@@ -468,8 +469,8 @@ pub fn Interactivity(comptime W: type) type {
                     const group = item.group_name != null and box != null;
                     if (group) try w.interactions.pushGroup(w, item.group_name.?, box.?, true);
                     defer if (group) w.interactions.popGroup();
-                    try unwrap(w.pushElementOpacity(style.opacity));
-                    defer w.popElementOpacity();
+                    if (style.opacity != null) try unwrap(w.pushElementOpacity(style.opacity));
+                    defer if (style.opacity != null) w.popElementOpacity();
                     return entity.invoke(if (function) callback else context.body, .{ &style, offset, box, w, context.app });
                 }
             };
@@ -568,8 +569,8 @@ pub fn Interactivity(comptime W: type) type {
                         }
                         return;
                     }
-                    try unwrap(w.pushElementOpacity(style.opacity));
-                    defer w.popElementOpacity();
+                    if (style.opacity != null) try unwrap(w.pushElementOpacity(style.opacity));
+                    defer if (style.opacity != null) w.popElementOpacity();
                     try unwrap(w.paintStyle(context.rect, &style, context.app));
                     {
                         // Finish even if a child fails so debug depth, clipping
@@ -578,10 +579,13 @@ pub fn Interactivity(comptime W: type) type {
                         const text_patch = style.textStyle();
                         if (text_patch != null) try unwrap(w.pushTextStyle(text_patch));
                         defer if (text_patch != null) w.popTextStyle();
-                        try unwrap(w.pushContentMask(style.overflowMask(context.rect, w.remSize())));
-                        defer w.popContentMask();
-                        try unwrap(w.pushElementTabGroup(if (item.tab_group) item.tab_index else null, if (item.tracked_focus_handle) |*handle| handle else null));
-                        defer w.popElementTabGroup();
+                        const mask = style.overflowMask(context.rect, w.remSize());
+                        if (mask != null) try unwrap(w.pushContentMask(mask));
+                        defer if (mask != null) w.popContentMask();
+                        const group_index = if (item.tab_group) item.tab_index else null;
+                        const tab_stop = group_index != null or item.tracked_focus_handle != null;
+                        if (tab_stop) try unwrap(w.pushElementTabGroup(group_index, if (item.tracked_focus_handle) |*handle| handle else null));
+                        defer if (tab_stop) w.popElementTabGroup();
                         const debug = @import("builtin").mode == .debug and style.debug_below;
                         if (debug) w.interactions.debug_depth += 1;
                         defer if (debug) {

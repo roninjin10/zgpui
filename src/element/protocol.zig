@@ -77,7 +77,7 @@ pub fn Elements(comptime W: type) type {
         }
 
         pub fn Drawable(comptime E: type) type {
-            return draw.Drawable(Family, Element(E));
+            return draw.Drawable(Family, Element(E), false);
         }
 
         /// Resolve a user conversion, a concrete element, or a renderable
@@ -117,11 +117,11 @@ pub fn Elements(comptime W: type) type {
         pub fn intoAny(value: anytype) anyerror!AnyElement {
             const E = @TypeOf(value);
             if (E == AnyElement) return value;
-            var drawable = Drawable(E).init(value);
-            const allocator = storage.activeAllocator() orelse std.heap.page_allocator;
-            errdefer drawable.deinit(allocator);
-            var boxed = try storage.ElementBox(Drawable(E)).init(allocator, drawable);
             const Ops = Erased(E);
+            const allocator = storage.activeAllocator() orelse std.heap.page_allocator;
+            var owned = value;
+            errdefer common.drop(allocator, &owned);
+            var boxed = try storage.ElementBox(Ops.D).initWith(allocator, owned, Ops.D.init);
             return .{ .box = boxed.map(anyopaque, Ops.erase), .vtable = &Ops.table };
         }
 
@@ -226,8 +226,8 @@ pub fn Elements(comptime W: type) type {
         };
 
         fn Erased(comptime E: type) type {
-            const D = Drawable(E);
             return struct {
+                const D = draw.Drawable(Family, Element(E), true);
                 const table: VTable = .{
                     .type_id = entity.TypeId.of(E),
                     .inner = inner,

@@ -19,8 +19,9 @@ const Point = g.Point(g.Pixels);
 pub fn DivFrameState(comptime W: type) type {
     return struct {
         child_layout_ids: []W.LayoutId,
+        owned: bool = true,
         pub fn deinit(self: *@This(), allocator: Allocator) void {
-            allocator.free(self.child_layout_ids);
+            if (self.owned) allocator.free(self.child_layout_ids);
             self.* = undefined;
         }
     };
@@ -42,15 +43,75 @@ pub fn Div(comptime W: type) type {
         const Self = @This();
         pub const RequestLayoutState = DivFrameState(W);
         pub const PrepaintState = ?pointer_types.Hitbox;
+        const inline_count = 2;
+        pub const RequestLayoutScratch = [inline_count]W.LayoutId;
+
+        // The builder moves by value. Its interaction box stays at a stable
+        // address, so it can hold both the first few children and the less
+        // common callbacks without enlarging the builder or allocating a list.
+        const ChildStorage = struct {
+            items: []UI.AnyElement = &.{},
+            capacity: usize = inline_count,
+            local: [inline_count]UI.AnyElement = undefined,
+            prepaint_listener: ?Listener = null,
+            image_cache: ?ImageProvider = null,
+            prepaint_order: ?Order = null,
+
+            fn append(self: *ChildStorage, allocator: Allocator, values: []const UI.AnyElement) !void {
+                const old_len = self.items.len;
+                if (self.capacity == inline_count and values.len <= inline_count - old_len) {
+                    const len = old_len + values.len;
+                    @memcpy(self.local[old_len..len], values);
+                    self.items = self.local[0..len];
+                    return;
+                }
+                var list: std.ArrayList(UI.AnyElement) = .empty;
+                if (self.capacity == inline_count) {
+                    // Reserve the entire spill before moving any child.
+                    const len = std.math.add(usize, old_len, values.len) catch return error.OutOfMemory;
+                    try list.ensureTotalCapacity(allocator, len);
+                    list.appendSliceAssumeCapacity(self.items);
+                    list.appendSliceAssumeCapacity(values);
+                } else {
+                    list.items = self.items;
+                    list.capacity = self.capacity;
+                    try list.appendSlice(allocator, values);
+                }
+                self.items = list.items;
+                self.capacity = list.capacity;
+            }
+
+            fn clear(self: *ChildStorage, allocator: Allocator) void {
+                for (self.items) |*item| item.deinit();
+                if (self.capacity != inline_count) allocator.free(self.items.ptr[0..self.capacity]);
+                common.drop(allocator, &self.prepaint_listener);
+                common.drop(allocator, &self.image_cache);
+                common.drop(allocator, &self.prepaint_order);
+            }
+        };
+
+        const Storage = struct {
+            interaction: Interactivity,
+            children: ChildStorage = .{},
+
+            fn init(allocator: Allocator) Storage {
+                return .{ .interaction = .init(allocator) };
+            }
+
+            pub fn deinit(self: *Storage) void {
+                const allocator = self.interaction.allocator;
+                self.interaction.deinit();
+                self.children.clear(allocator);
+            }
+        };
+
         allocator: Allocator,
-        interaction_box: e.ElementBox(Interactivity),
-        items: std.ArrayList(UI.AnyElement) = .empty,
-        prepaint_listener: ?Listener = null,
-        image_cache: ?ImageProvider = null,
-        prepaint_order: ?Order = null,
+        interaction_box: e.ElementBox(Storage),
+        items: *ChildStorage,
 
         pub fn init(allocator: Allocator) !Self {
-            return .{ .allocator = allocator, .interaction_box = try Interactivity.boxed(allocator) };
+            var box = try e.ElementBox(Storage).initWith(allocator, allocator, Storage.init);
+            return .{ .allocator = allocator, .interaction_box = box, .items = &box.getMut().children };
         }
         /// Use @src() to report the construction site to an inspector.
         pub fn initAt(allocator: Allocator, source: std.lang.SourceLocation) !Self {
@@ -59,15 +120,17 @@ pub fn Div(comptime W: type) type {
             return result;
         }
         pub fn deinit(self: *Self) void {
+            // Explicitly abandoned builders release their owned children
+            // immediately. A frame teardown may already have released them.
+            if (self.interaction_box == .arena and self.interaction_box.isValid()) {
+                self.items.clear(self.allocator);
+                self.items.* = .{};
+            }
             self.interaction_box.deinit();
-            cb.clear(self.allocator, &self.items);
-            common.drop(self.allocator, &self.prepaint_listener);
-            common.drop(self.allocator, &self.image_cache);
-            common.drop(self.allocator, &self.prepaint_order);
             self.* = undefined;
         }
         pub fn check(self: *const Self) !void {
-            try (try self.interaction_box.tryGet()).check();
+            try (try self.interaction_box.tryGet()).interaction.check();
         }
         /// Move this container into an erased element. Conversion consumes
         /// the element even when allocating the erased storage fails.
@@ -75,29 +138,30 @@ pub fn Div(comptime W: type) type {
             return UI.intoAny(self);
         }
         pub fn interactivity(self: *Self) *Interactivity {
-            return self.interaction_box.getMut();
+            return &self.interaction_box.getMut().interaction;
         }
         pub fn style(self: *Self) *styles.StyleRefinement {
             return &self.interactivity().base_style;
         }
         pub fn elementId(self: *const Self) ?e.ElementId {
-            return self.interaction_box.get().element_id;
+            return self.interaction_box.get().interaction.element_id;
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
-            return self.interaction_box.get().sourceLocation();
+            return self.interaction_box.get().interaction.sourceLocation();
         }
         pub fn a11yRole(self: *const Self) ?accessibility.Role {
-            return accessibility.divRole(self.interaction_box.get().override_role);
+            return accessibility.divRole(self.interaction_box.get().interaction.override_role);
         }
         pub fn writeA11yInfo(self: *const Self, node: *accessibility.Node) void {
-            self.interaction_box.get().writeA11yInfo(node);
+            self.interaction_box.get().interaction.writeA11yInfo(node);
         }
         pub fn writeA11ySyntheticChildren(self: *Self, _: *PrepaintState, builder: *accessibility.A11ySubtreeBuilder) !void {
             try self.interactivity().a11ySyntheticChildren(builder);
         }
 
         pub fn extend(self: *Self, values: []const UI.AnyElement) !void {
-            try self.items.appendSlice(self.allocator, values);
+            const data = try self.interaction_box.tryGetMut();
+            try data.children.append(self.allocator, values);
         }
         pub fn child(self: Self, value: anytype) Self {
             var result = self;
@@ -124,7 +188,7 @@ pub fn Div(comptime W: type) type {
                 result.interactivity().fail(err);
                 return result;
             };
-            cb.replace(self.allocator, &result.prepaint_listener, owned);
+            cb.replace(self.allocator, &result.interaction_box.getMut().children.prepaint_listener, owned);
             return result;
         }
 
@@ -136,7 +200,7 @@ pub fn Div(comptime W: type) type {
                 result.interactivity().fail(err);
                 return result;
             };
-            cb.replace(self.allocator, &result.prepaint_order, owned);
+            cb.replace(self.allocator, &result.interaction_box.getMut().children.prepaint_order, owned);
             return result;
         }
 
@@ -155,14 +219,14 @@ pub fn Div(comptime W: type) type {
                 result.interactivity().fail(err);
                 return result;
             };
-            cb.replace(self.allocator, &result.image_cache, owned);
+            cb.replace(self.allocator, &result.interaction_box.getMut().children.image_cache, owned);
             return result;
         }
         const CacheScope = struct {
             value: ?Cache = null,
             fn enter(container: *Self, window: *W, cx: *App) !@This() {
                 if (Cache != void) {
-                    if (container.image_cache) |provider| {
+                    if (container.interaction_box.get().children.image_cache) |provider| {
                         var value = try provider.call(.{ window, cx });
                         errdefer common.drop(container.allocator, &value);
                         try common.unwrap(window.pushImageCache(value));
@@ -180,11 +244,19 @@ pub fn Div(comptime W: type) type {
         };
 
         pub fn requestLayout(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, window: *W, cx: *App) anyerror!UI.LayoutRequest(RequestLayoutState) {
+            return self.requestLayoutWithScratch(global_id, inspector_id, window, cx, null);
+        }
+
+        /// Typed paint can transfer its state beyond the element's lifetime.
+        /// Only an erased draw supplies stable storage for its own layout IDs.
+        pub fn requestLayoutWithScratch(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, window: *W, cx: *App, scratch: ?*RequestLayoutScratch) anyerror!UI.LayoutRequest(RequestLayoutState) {
             try self.check();
             var cache = try CacheScope.enter(self, window, cx);
             defer cache.leave(window, self.allocator);
-            const ids = try cx.allocator.alloc(W.LayoutId, self.items.items.len);
-            errdefer cx.allocator.free(ids);
+            const count = self.items.items.len;
+            const borrowed = scratch != null and count <= inline_count;
+            const ids = if (borrowed) scratch.?[0..count] else try cx.allocator.alloc(W.LayoutId, count);
+            errdefer if (!borrowed) cx.allocator.free(ids);
             const Request = struct {
                 container: *Self,
                 layouts: []W.LayoutId,
@@ -198,7 +270,7 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var request = Request{ .container = self, .layouts = ids };
-            return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids } };
+            return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids, .owned = !borrowed } };
         }
 
         fn prepaintOne(item: *UI.AnyElement, window: *W, cx: *App) !void {
@@ -207,7 +279,7 @@ pub fn Div(comptime W: type) type {
         }
         fn prepaintChildren(self: *Self, window: *W, cx: *App) !void {
             const values = self.items.items;
-            if (self.prepaint_order) |order| {
+            if (self.items.prepaint_order) |order| {
                 const indices = try order.call(.{ window, cx });
                 if (indices.len != values.len) return error.InvalidPrepaintOrder;
                 const seen = try self.allocator.alloc(bool, values.len);
@@ -226,19 +298,23 @@ pub fn Div(comptime W: type) type {
             i.updateScrollAnchor(bounds.origin, window);
             const ids = request.child_layout_ids;
             const tracked = if (i.implicit_scroll_handle) null else i.tracked_scroll_handle;
-            const collect = self.prepaint_listener != null or tracked != null;
+            const collect = self.items.prepaint_listener != null or tracked != null;
             const reports = try self.allocator.alloc(Bounds, if (collect) ids.len else 0);
             defer self.allocator.free(reports);
             var child_min = Point.init(.MAX, .MAX);
             var child_max = Point{};
-            for (ids, 0..) |layout, index| {
+            // Only scrolling, inspector state and prepaint listeners use
+            // the aggregate bounds. Each child gets its own bounds when
+            // prepainted, after applying the parent's scroll offset.
+            const measure = collect or i.tracked_scroll_handle != null or inspector_id != null;
+            if (measure) for (ids, 0..) |layout, index| {
                 const rect: Bounds = try common.unwrap(window.layoutBounds(layout));
                 child_min = child_min.min(rect.origin);
                 child_max = child_max.max(rect.bottomRight());
                 if (collect) reports[index] = rect;
-            }
+            };
             if (tracked) |handle| try handle.setChildren(reports);
-            const content = if (ids.len == 0) g.Size(g.Pixels){} else child_max.sub(child_min).toSize();
+            const content = if (!measure or ids.len == 0) g.Size(g.Pixels){} else child_max.sub(child_min).toSize();
             const Children = struct {
                 container: *Self,
                 reports: []const Bounds,
@@ -248,11 +324,12 @@ pub fn Div(comptime W: type) type {
                     var cache = try CacheScope.enter(container, win, app);
                     defer cache.leave(win, container.allocator);
                     {
-                        try common.unwrap(win.pushElementOffset(offset));
-                        defer win.popElementOffset();
+                        const shifted = !offset.isZero();
+                        if (shifted) try common.unwrap(win.pushElementOffset(offset));
+                        defer if (shifted) win.popElementOffset();
                         try container.prepaintChildren(win, app);
                     }
-                    if (container.prepaint_listener) |listener| try listener.call(.{ body.reports, win, app });
+                    if (container.items.prepaint_listener) |listener| try listener.call(.{ body.reports, win, app });
                     return hitbox;
                 }
             };

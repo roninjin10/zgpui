@@ -20,13 +20,16 @@ pub const InspectorElementPath = struct {
     source_location: std.lang.SourceLocation,
 };
 
-pub fn Drawable(comptime Family: type, comptime E: type) type {
+pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) type {
     const W = Family.Window;
     const LayoutId = Family.LayoutId;
     const Space = Family.Space;
     const InspectorId = Family.InspectorElementId;
     const Req = E.RequestLayoutState;
     const Prep = E.PrepaintState;
+    // Only the erased handle pins the drawable for the entire request and
+    // drops both states itself. A typed caller may move the returned state.
+    const has_scratch = erased and @hasDecl(E, "RequestLayoutScratch") and std.meta.hasFn(E, "requestLayoutWithScratch");
     const accessible = @hasDecl(W, "A11y") and std.meta.hasFn(E, "a11yRole");
 
     return struct {
@@ -41,6 +44,7 @@ pub fn Drawable(comptime Family: type, comptime E: type) type {
         global_id: ?GlobalElementId = null,
         inspector_id: ?InspectorId = null,
         request: ?Req = null,
+        request_scratch: if (has_scratch) E.RequestLayoutScratch else void = undefined,
         prepared: ?Prep = null,
         state_allocator: ?Allocator = null,
 
@@ -147,6 +151,8 @@ pub fn Drawable(comptime Family: type, comptime E: type) type {
             errdefer self.phase = .failed;
             const result: Family.LayoutRequest(Req) = if (E == Family.AnyElement)
                 .{ .layout_id = try self.element.requestLayout(window, cx), .state = {} }
+            else if (has_scratch)
+                try unwrap(self.element.requestLayoutWithScratch(self.idPtr(), self.inspectorPtr(), window, cx, &self.request_scratch))
             else
                 try unwrap(self.element.requestLayout(self.idPtr(), self.inspectorPtr(), window, cx));
             self.layout_id = result.layout_id;
