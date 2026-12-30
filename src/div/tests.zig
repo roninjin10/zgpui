@@ -400,6 +400,39 @@ test "div active click state survives redraw, mouse filters exclude prompts and 
     try t.expectEqualStrings("O", w.trace[0..w.len]);
 }
 
+test "div resolves each phase again when focus changes during prepaint" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var handle = try cx.focusHandle();
+    defer handle.deinit();
+    w.focus_state.focus(handle);
+    var scope = try w.begin();
+    defer scope.deinit();
+    const Blur = struct {
+        fn beforePaint(children: []const Bounds, win: *Window, _: *App) !void {
+            // Layout and prepaint have already applied the focus patch.
+            try t.expectEqual(px(60), children[0].size.height);
+            try t.expectEqual(1, win.text_depth);
+            win.focus_state.blur();
+        }
+    };
+    const focused = styles.StyleRefinement{
+        .size = .{ .height = .from(px(60)) },
+        .text = .{ .font_family = "Focused" },
+        .visibility = .hidden,
+    };
+    try w.render((try div()).id("view").size(px(40)).trackFocus(&handle).focus(focused)
+        .onChildrenPrepainted(Blur.beforePaint).child((try div()).sizeFull()));
+    // A cached focus patch would hide the whole tree here. A custom window
+    // must also see the complete base style, including its original height.
+    try t.expectEqual(2, w.paint_count);
+    try t.expectEqual(g.Length.from(px(40)), w.paints[0].size.height);
+    try t.expect(w.paints[0].textStyle() == null);
+}
+
 test "div grouped styles and explicit hover dominate base style" {
     var cx = try App.init(allocator, t.io);
     defer cx.deinit();

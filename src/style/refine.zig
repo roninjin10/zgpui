@@ -10,8 +10,12 @@ pub fn Updates(comptime T: type, comptime Patch: type) type {
         const fields = @typeInfo(Patch).@"struct";
 
         pub fn refine(self: *T, patch: Patch) void {
+            refineBorrowed(self, &patch);
+        }
+
+        pub fn refineBorrowed(self: *T, patch: *const Patch) void {
             inline for (fields.field_names, fields.field_types) |field, Field| {
-                const value = @field(patch, field);
+                const value = @field(patch.*, field);
                 if (@typeInfo(Field) == .optional) {
                     if (value) |provided| @field(self, field) = provided;
                 } else {

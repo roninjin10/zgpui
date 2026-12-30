@@ -306,7 +306,7 @@ pub fn Interactivity(comptime W: type) type {
                     for (context.item.group_drag_styles.items) |*entry| {
                         if (!entry.token.eql(value.header.type_id)) continue;
                         const group = try context.win.interactions.groupHitbox(entry.group.name, context.win) orelse continue;
-                        if (group.isHovered(pointer)) context.patch.refine(entry.group.patch.get().*);
+                        if (group.isHovered(pointer)) context.patch.refineBorrowed(entry.group.patch.get());
                     }
                     if (bindings) |b| {
                         for (b.drag_styles.items) |entry| {
@@ -326,37 +326,43 @@ pub fn Interactivity(comptime W: type) type {
             if (apply.failure) |err| return err;
         }
 
-        fn resolve(self: *Self, state: ?*State, hitbox: ?p.Hitbox, window: *W, cx: *App) !Style {
-            var style = self.base_style.resolve();
+        inline fn resolve(self: *Self, state: ?*State, hitbox: ?p.Hitbox, window: *W, cx: *App, style: *Style) !void {
+            self.base_style.resolveInto(style);
+            // Focus needs a tracked handle, drag needs a hitbox, and active
+            // and remembered hover depend on persistent state.
+            if (state == null and hitbox == null and self.tracked_focus_handle == null) return;
+            try self.applyInteractionStyles(state, hitbox, window, cx, style);
+        }
+
+        fn applyInteractionStyles(self: *Self, state: ?*State, hitbox: ?p.Hitbox, window: *W, cx: *App, style: *Style) !void {
             const pointer = &window.pointer;
             const persistent = if (state) |s| s.events else null;
             if (self.tracked_focus_handle) |handle| {
                 const focused = window.focusedId() == handle.id;
                 if (self.in_focus_style) |*patch| {
                     const within = if (pointer.keyboard) |keyboard| handle.withinFocused(keyboard.focus, keyboard.tree) else focused;
-                    if (within) style.refine(patch.get().*);
+                    if (within) style.refineBorrowed(patch.get());
                 }
                 if (focused) {
-                    if (self.focus_style) |*patch| style.refine(patch.get().*);
-                    if (pointer.lastInputWasKeyboard()) if (self.focus_visible_style) |*patch| style.refine(patch.get().*);
+                    if (self.focus_style) |*patch| style.refineBorrowed(patch.get());
+                    if (pointer.lastInputWasKeyboard()) if (self.focus_visible_style) |*patch| style.refineBorrowed(patch.get());
                 }
             }
             if (!pointer.hasActiveDrag() and !pointer.lastInputWasTouch()) {
                 const remembered: events.ElementHoverState = if (persistent != null and !pointer.lastInputWasKeyboard()) persistent.?.hover else .{};
                 if (self.group_hover_style) |*group| {
                     const hit = if (hitbox != null) try window.interactions.groupHitbox(group.name, window) else null;
-                    if (if (hit) |ref| ref.isHovered(pointer) else remembered.group) style.refine(group.patch.get().*);
+                    if (if (hit) |ref| ref.isHovered(pointer) else remembered.group) style.refineBorrowed(group.patch.get());
                 }
                 if (self.hover_style) |*hover| {
-                    if (if (hitbox) |box| box.isHovered(pointer) else remembered.element) style.refine(hover.get().*);
+                    if (if (hitbox) |box| box.isHovered(pointer) else remembered.element) style.refineBorrowed(hover.get());
                 }
             }
-            if (hitbox) |box| try self.refineDrag(&style, box, window, cx);
+            if (hitbox) |box| try self.refineDrag(style, box, window, cx);
             if (persistent) |data| {
-                if (data.clicked.group) if (self.group_active_style) |*group| style.refine(group.patch.get().*);
-                if (data.clicked.element) if (self.active_style) |*patch| style.refine(patch.get().*);
+                if (data.clicked.group) if (self.group_active_style) |*group| style.refineBorrowed(group.patch.get());
+                if (data.clicked.element) if (self.active_style) |*patch| style.refineBorrowed(patch.get());
             }
-            return style;
         }
 
         pub fn computeStyle(self: *Self, global_id: Id, hitbox: ?p.Hitbox, window: *W, cx: *App) !Style {
@@ -365,7 +371,9 @@ pub fn Interactivity(comptime W: type) type {
                 box: ?p.Hitbox,
                 app: *App,
                 pub fn call(context: *@This(), state: ?*State, w: *W) !Style {
-                    return context.item.resolve(state, context.box, w, context.app);
+                    var style: Style = undefined;
+                    try context.item.resolve(state, context.box, w, context.app, &style);
+                    return style;
                 }
             };
             var compute = Compute{ .item = self, .box = hitbox, .app = cx };
@@ -386,7 +394,8 @@ pub fn Interactivity(comptime W: type) type {
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!W.LayoutId {
                     const item = context.item;
                     if (state) |s| try item.initializeState(s, w, context.app);
-                    const style = try item.resolve(state, null, w, context.app);
+                    var style: Style = undefined;
+                    try item.resolve(state, null, w, context.app, &style);
                     return entity.invoke(if (function) callback else context.body, .{ style, w, context.app });
                 }
             };
@@ -414,7 +423,8 @@ pub fn Interactivity(comptime W: type) type {
                 size: Size,
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!R {
                     const item = context.item;
-                    const style = try item.resolve(state, null, w, context.app);
+                    var style: Style = undefined;
+                    try item.resolve(state, null, w, context.app, &style);
                     if (state) |s| {
                         item.active = if (s.events) |data| data.clicked.element else false;
                         if (item.tooltip_builder == null) {
@@ -532,7 +542,8 @@ pub fn Interactivity(comptime W: type) type {
                 body: if (function) void else F,
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!void {
                     const item = context.item;
-                    const style = try item.resolve(state, context.box, w, context.app);
+                    var style: Style = undefined;
+                    try item.resolve(state, context.box, w, context.app, &style);
                     if (comptime std.meta.hasFn(W, "recordDebugBounds")) {
                         if (item.debug_selector) |selector| try unwrap(w.recordDebugBounds(selector, context.rect));
                     }

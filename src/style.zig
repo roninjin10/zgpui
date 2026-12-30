@@ -160,6 +160,8 @@ pub const Style = struct {
     };
     pub const Refinement = StyleRefinement;
     const Ops = Updates(@This(), Refinement);
+    /// Apply a sparse layer without taking a by-value copy of its storage.
+    pub const refineBorrowed = Ops.refineBorrowed;
     pub const refine = Ops.refine;
     pub const refined = Ops.refined;
     pub const fromCascade = Ops.fromCascade;
@@ -298,35 +300,51 @@ pub const StyleRefinement = struct {
     /// Resolve over UI defaults. Use Style.fromRefinement for the separate
     /// field-default conversion defined by the upstream derive macro.
     pub fn resolve(self: StyleRefinement) Style {
+        var result: Style = undefined;
+        self.resolveInto(&result);
+        return result;
+    }
+
+    /// Initialize a distinct destination in the caller's frame. The stage
+    /// which applies interactive overrides can then refine it in place.
+    pub fn resolveInto(self: *const StyleRefinement, noalias result: *Style) void {
         // A first layer has no prior optional values to preserve. Copy
         // matching fields (including the sparse text patch) directly and
         // apply UI defaults only to the remaining fields.
         const defaults = Style{};
-        var result: Style = undefined;
         inline for (@typeInfo(Style).@"struct".field_names) |field| {
-            const value = @field(self, field);
+            const value = @field(self.*, field);
             const default = @field(defaults, field);
             if (@TypeOf(value) == @TypeOf(default)) {
-                @field(result, field) = value;
+                @field(result.*, field) = value;
             } else if (@typeInfo(@TypeOf(value)) == .optional) {
-                @field(result, field) = value orelse default;
+                @field(result.*, field) = value orelse default;
             } else {
-                @field(result, field) = default.refined(value);
+                @field(result.*, field) = default.refined(value);
             }
         }
-        return result;
     }
 };
 
 test "initial style resolution matches refining UI defaults for sparse and dense patches" {
     var rng = std.Random.DefaultPrng.init(0xad145);
     const random = rng.random();
+    // Consecutive resolutions into the same storage must clear values
+    // that were present only on a prior layer.
+    var reused: Style = .{ .visibility = .hidden, .text = .{ .line_clamp = 1 } };
     for (0..256) |_| {
         var patch: StyleRefinement = .{};
         if (random.boolean()) patch.display = .flex;
         if (random.boolean()) patch.grid_location = .{};
         if (random.boolean()) patch.opacity = random.float(f32);
         if (random.boolean()) patch.size.width = .from(g.px(14));
+        if (random.boolean()) patch.min_size.height = .from(g.px(3));
+        if (random.boolean()) patch.max_size.width = .from(g.rems(10));
+        if (random.boolean()) patch.margin.left = .auto;
+        if (random.boolean()) patch.gap.height = .from(g.px(4));
+        if (random.boolean()) patch.border_widths.bottom = .from(g.rems(0.25));
+        if (random.boolean()) patch.corner_radii.top_right = .from(g.px(9));
+        if (random.boolean()) patch.background = .from(c.blue());
         if (random.boolean()) patch.inset.top = .from(g.px(0));
         if (random.boolean()) patch.padding.right = .from(g.rems(0.5));
         if (random.boolean()) patch.overflow.x = .hidden;
@@ -336,7 +354,10 @@ test "initial style resolution matches refining UI defaults for sparse and dense
         if (random.boolean()) patch.text.color = c.white();
         if (random.boolean()) patch.text.font_weight = .BOLD;
         if (random.boolean()) patch.text.text_overflow = .{ .truncate = "…" };
-        try std.testing.expect((Style{}).refined(patch).eql(patch.resolve()));
+        const expected = (Style{}).refined(patch);
+        try std.testing.expect(expected.eql(patch.resolve()));
+        patch.resolveInto(&reused);
+        try std.testing.expect(expected.eql(reused));
     }
 }
 
