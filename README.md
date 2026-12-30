@@ -234,7 +234,10 @@ zig build consumer-test
 python3 tools/reference.py --missing --require-mapping
 # To verify the inventory with a checkout at the exact revision
 python3 tools/reference.py --checkout ../gpui
+python3 tools/methods/check.py --checkout ../gpui
 ```
+
+The [method inventory](tools/methods/README.md) pairs public Rust methods with callable Zig declarations and typed adapters. The consumer suite checks these from a separate module. For layout, run `python3 tools/layout/compare.py --checkout ../gpui` to compare four frames per tree. See [measurement caching](tools/layout/README.md#parent-height-and-cached-measurements) for the default GPUI behavior and an opt-in height-sensitive policy.
 
 Run the [color and animation comparison](tools/color/README.md) to check packed pixels, palettes, easing and spring motion against Rust. The [keyboard comparison](tools/keyboard/check.py) checks Unicode tables and cross-platform keyboard parsing. Use Python 3.9+, Git, Zig 0.17.1 and Rust 1.100.0 with a clean reference checkout. The [line comparison](tools/line_wrapper/README.md) checks Unicode line breaks, wrapping, and truncation using synthetic glyph advances. Only reference comparisons need Rust.
 

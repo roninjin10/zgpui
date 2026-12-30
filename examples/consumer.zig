@@ -102,3 +102,7 @@ test "development host validates target and revision" {
     };
     try gpui.gpuiTest(t.allocator, t.io, "consumer.revisions", .{ .environment = .{} }, Test.run);
 }
+
+test {
+    _ = @import("consumer_methods.zig");
+}
