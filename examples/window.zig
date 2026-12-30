@@ -80,25 +80,26 @@ const Command = enum {
     }
 
     pub fn call(self: *const Command, _: *const gpui.ClickEvent, w: *Window, cx: *App) !void {
-        const handle = w.windowHandle().?;
         switch (self.*) {
             .close => w.removeWindow(),
             .nested => {
-                const parent = try handle.downcast(SubWindow).?.read(cx);
-                try self.open(cx, parent.headless);
+                var parent = try w.root(SubWindow) orelse return error.MissingRoot;
+                defer parent.deinit();
+                try self.open(cx, parent.read(cx).headless);
             },
             .resize => {
                 const content = w.viewportSize();
                 try w.host.?.native.resize(.init(content.height, content.width));
             },
             .hide, .prompt, .translated, .ok, .cancel => {
-                var view = try handle.downcast(WindowDemo).?.entity(cx);
+                var view = try w.root(WindowDemo) orelse return error.MissingRoot;
                 defer view.deinit();
                 try view.update(cx, Interaction{ .command = self.*, .window = w });
             },
             else => {
-                const parent = try handle.downcast(WindowDemo).?.read(cx);
-                try self.open(cx, parent.headless);
+                var parent = try w.root(WindowDemo) orelse return error.MissingRoot;
+                defer parent.deinit();
+                try self.open(cx, parent.read(cx).headless);
             },
         }
     }
@@ -249,7 +250,10 @@ const Interaction = struct {
             .prompt, .translated => {
                 const prompt: Prompt = if (self.command == .prompt) .english else .chinese;
                 const labels = prompt.buttons();
-                if (w.host.?.native.prompt(.info, question, null, &labels)) |answer| {
+                // Headless interactions use the translated in-window
+                // fallback even on platforms with a mock prompt queue.
+                const native = if (demo.headless) null else w.host.?.native.prompt(.info, question, null, &labels);
+                if (native) |answer| {
                     var job = Answer{ .task = answer };
                     errdefer job.deinit();
                     var task = try app.spawn(job);
@@ -431,4 +435,8 @@ test "translated prompt preserves roles even when labels are localized" {
     try std.testing.expect(buttons[0] == .ok and buttons[1].isCancel());
     try std.testing.expectEqualStrings("确定", buttons[0].label().asStr());
     try std.testing.expectEqualStrings("取消", buttons[1].label().asStr());
+}
+
+test "window commands open nested dialogs and dispatch prompt actions during the active window lease" {
+    try @import("tab_stop.zig").testLaunch(launch);
 }
