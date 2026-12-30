@@ -54,6 +54,14 @@ def compare(checkout, output):
     if (len(controls) != 32 or counts != list(range(8)) or switches != [0, 1] * 4
             or sum(line.startswith(b"controls close ") for line in rust) != 1):
         raise SystemExit("Incomplete accessibility or pointer dispatch trace")
+    scroll = [line for line in rust if line.startswith(b"scroll ")]
+    if scroll != [
+        b"scroll child 1 -10", b"scroll parent", b"scroll child 2 -30",
+        b"scroll child 3 -120", b"scroll parent", b"scroll child 4 -120", b"scroll parent",
+        b"scroll child 5 -105", b"scroll parent",
+        b"scroll close 0",
+    ]:
+        raise SystemExit("Unexpected overflow scroll offsets or propagation order")
     print(f"{len(rust)-1} public runtime observations matched GPUI {REVISION[:12]}")
 
 

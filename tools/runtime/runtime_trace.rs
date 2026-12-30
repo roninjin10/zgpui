@@ -59,6 +59,7 @@ fn main() {
     }
     cx.update(|_| ());
     accessibility(&mut cx);
+    scrolling(&mut cx);
     let mut visual = cx.add_empty_window();
     let _listener = cx.update(|app| {
         app.observe_keystrokes(|event, _, _| {
@@ -271,5 +272,49 @@ fn accessibility(cx: &mut TestAppContext) {
         assert_eq!(*original.get_or_insert_with(|| ids.clone()), ids);
     }
     println!("controls close {}", u8::from(win.simulate_close()));
+    cx.run_until_parked();
+}
+
+struct Scroller {
+    handle: gpui::ScrollHandle,
+    count: u32,
+}
+
+impl gpui::Render for Scroller {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{div, prelude::*};
+        div()
+            .size_full()
+            .on_scroll(|_, _, _| println!("scroll parent"))
+            .child(
+                div()
+                    .id("scroll")
+                    .size(px(80.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        this.count += 1;
+                        println!("scroll child {} {}", this.count, f32::from(this.handle.offset().y));
+                        if this.count == 2 {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(div().w(px(80.)).h(px(200.))),
+            )
+    }
+}
+
+fn scrolling(cx: &mut TestAppContext) {
+    let (_scroller, mut win) = cx.add_window_view(|_, _| Scroller {
+        handle: gpui::ScrollHandle::new(),
+        count: 0,
+    });
+    win.simulate_resize(size(px(320.), px(240.)));
+    win.run_until_parked_with_frame();
+    for dy in [-10., -20., -200., -20., 15.] {
+        win.simulate_scroll(point(px(20.), px(20.)), point(px(0.), px(dy)));
+        win.run_until_parked_with_frame();
+    }
+    println!("scroll close {}", u8::from(win.simulate_close()));
     cx.run_until_parked();
 }

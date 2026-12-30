@@ -107,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try cx.update(tick);
     try accessibility(&cx);
+    try scrolling(&cx);
     var visual = try cx.addEmptyWindow();
     defer visual.deinit();
     var listener = try cx.update(subscribe);
@@ -272,5 +273,52 @@ fn accessibility(cx: *ui.TestAppContext) !void {
         } else original = ids;
     }
     trace("controls close {d}", .{@intFromBool(try win.cx.simulateClose())});
+    try cx.runUntilParked();
+}
+
+const Scroller = struct {
+    handle: ui.ScrollHandle,
+    count: u32 = 0,
+    const Cx = ui.Context(Scroller);
+
+    fn build(_: *Window, cx: *Cx) !Scroller {
+        return .{ .handle = try .init(cx.app.allocator) };
+    }
+
+    pub fn deinit(self: *Scroller) void {
+        self.handle.deinit();
+    }
+
+    fn moved(self: *Scroller, _: *const ui.ScrollEvent, _: *Window, cx: *Cx) void {
+        self.count += 1;
+        trace("scroll child {d} {d}", .{ self.count, self.handle.offset().y.value });
+        if (self.count == 2) cx.app.stopPropagation();
+    }
+
+    fn parent(_: *const ui.ScrollEvent, _: *Window, _: *App) void {
+        trace("scroll parent", .{});
+    }
+
+    pub fn render(self: *Scroller, _: *Window, cx: *Cx) !ui.Div(Window) {
+        const a = cx.app.allocator;
+        var root = (try ui.div(Window, a)).sizeFull().onScroll(parent);
+        errdefer root.deinit();
+        var child = (try ui.div(Window, a)).id("scroll").size(ui.px(80)).overflowYScroll()
+            .trackScroll(self.handle).onScroll(cx.listener(moved));
+        errdefer child.deinit();
+        return root.child(child.child((try ui.div(Window, a)).w(ui.px(80)).h(ui.px(200))));
+    }
+};
+
+fn scrolling(cx: *ui.TestAppContext) !void {
+    var win = try cx.addWindowView(Scroller.build);
+    defer win.deinit();
+    try win.cx.simulateResize(.init(ui.px(320), ui.px(240)));
+    try win.cx.runUntilParkedWithFrame();
+    for ([_]f32{ -10, -20, -200, -20, 15 }) |dy| {
+        try win.cx.simulateScroll(.init(ui.px(20), ui.px(20)), .init(ui.px(0), ui.px(dy)));
+        try win.cx.runUntilParkedWithFrame();
+    }
+    trace("scroll close {d}", .{@intFromBool(try win.cx.simulateClose())});
     try cx.runUntilParked();
 }

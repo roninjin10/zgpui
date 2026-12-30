@@ -15,4 +15,6 @@ Each client performs 129 batches of zero to eight writes. Each write queues dupl
 
 An accessibility session exposes a panel, a button, a numeric control and a switch. It resizes the window and alternates display scales across eight frames, clicking the button seven times. Both consumers check node identity across frames. They compare role, label, order, device bounds, advertised click, focus and increment actions, numeric values and toggle state. The comparison also requires the expected counter and toggle sequences, so two inactive controls cannot pass by agreeing with one another.
 
+A nested scroll view receives five precise wheel events. The child reports the new offset before the parent listener runs. It stops propagation on the second event. The fourth event tests bubbling at the scroll limit and the fifth reverses direction.
+
 The script compares all output bytes, checks for missing sections and retains both traces in `target/runtime`. Whitespace typed into a window is significant. The Linux visual job uploads the traces with the desktop captures.
