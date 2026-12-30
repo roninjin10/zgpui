@@ -193,7 +193,8 @@ Use `--smoke` for a short correctness run. Only calibrated runs supply performan
 The reference is [zed-industries/gpui at 8033604](https://github.com/zed-industries/gpui/tree/8033604e6b36262fd4548998ff5d0091d824ff37). The source inventory includes all directories in the upstream crates tree, its main public exports across conditional builds, the runnable examples, and visual scenes.
 
 ```sh
-python3 tools/reference.py --missing
+zig build consumer-test
+python3 tools/reference.py --missing --require-mapping
 # To verify the inventory with a checkout at the exact revision
 python3 tools/reference.py --checkout ../gpui
 ```
@@ -206,7 +207,7 @@ python3 tools/keyboard/check.py ../gpui
 python3 tools/line_wrapper/compare.py --checkout ../gpui
 ```
 
-The inventory checks names only. A complete port requires behavioral comparisons against the reference, including errors and lifecycle, layout and text metrics, keyboard and pointer routing, accessibility, rendered frames and cache invalidation, and performance under load. Each supported backend must run real-window tests on its platform. macOS, Linux, FreeBSD, Windows, the browser, and experimental iOS are in scope. A successful package build alone establishes none of these guarantees.
+The [Rust to Zig guide](docs/rust-api.md) records each spelling difference and points to downstream tests. The inventory checks names only. A complete port requires behavioral comparisons against the reference, including errors and lifecycle, layout and text metrics, keyboard and pointer routing, accessibility, rendered frames and cache invalidation, and performance under load. Each supported backend must run real-window tests on its platform. macOS, Linux, FreeBSD, Windows, the browser, and experimental iOS are in scope. A successful package build alone establishes none of these guarantees.
 
 ## License
 

@@ -95,6 +95,15 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(unit_tests);
     const tests = b.step("test", "Run library and consumer tests");
     tests.dependOn(&run_tests.step);
+    const consumer = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/consumer.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zgpui", .module = gpui }},
+    }) });
+    const run_consumer = b.addRunArtifact(consumer);
+    b.step("consumer-test", "Check public interfaces from a downstream module").dependOn(&run_consumer.step);
+    tests.dependOn(&run_consumer.step);
 
     @import("build/web.zig").add(b);
     const check = b.step("check", "Check library, examples, and formatting");

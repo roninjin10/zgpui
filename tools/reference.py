@@ -62,12 +62,34 @@ def target_names(item):
         yield re.sub(r"_([a-z])", lambda m: m[1].upper(), symbol)
 
 
+def check_mapping(missing):
+    """Keep Rust-only names explicit and link each migration path to a consumer test."""
+    guide = (ROOT / "docs/rust-api.md").read_text()
+    consumer = (ROOT / "examples/consumer.zig").read_text()
+    tests = set(re.findall(r'^test "([^"]+)"', consumer, re.M))
+    mapped = set()
+    for row in guide.splitlines():
+        if not row.startswith("| `"):
+            continue
+        symbol, interface, test = (field.strip() for field in row.strip("|").split("|"))
+        key = symbol.strip("`")
+        if key in mapped or not interface or test not in tests:
+            raise SystemExit(f"Duplicate or untested migration entry for {key}")
+        mapped.add(key)
+    unaccounted = sorted(set(missing) - mapped)
+    stale = sorted(mapped - set(missing))
+    if unaccounted or stale:
+        raise SystemExit(f"Update docs/rust-api.md. Unmapped {unaccounted}, stale {stale}")
+    print(f"{len(mapped)} language and tooling differences linked to downstream tests.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, help="check a local GPUI checkout against the pinned inventory")
     parser.add_argument("--write", action="store_true", help="recreate the inventory from --checkout")
     parser.add_argument("--missing", action="store_true", help="list facade names with no matching Zig export")
     parser.add_argument("--require-names", action="store_true", help="fail when facade names are missing")
+    parser.add_argument("--require-mapping", action="store_true", help="check migration entries and consumer test names")
     args = parser.parse_args()
     if args.write and not args.checkout:
         parser.error("--write requires --checkout")
@@ -89,6 +111,8 @@ def main():
           'This source comparison cannot check behavior, signatures, macros or methods.')
     if args.missing:
         print(*missing, sep="\n")
+    if args.require_mapping:
+        check_mapping(missing)
     if args.require_names and missing:
         raise SystemExit(1)
 

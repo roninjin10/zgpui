@@ -112,4 +112,4 @@ jobs:
           ref: 8033604e6b36262fd4548998ff5d0091d824ff37
           path: upstream
           persist-credentials: false
-      - run: python3 tools/reference.py --checkout upstream
+      - run: python3 tools/reference.py --checkout upstream --require-mapping
