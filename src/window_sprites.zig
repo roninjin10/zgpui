@@ -258,7 +258,7 @@ pub const SpritePainter = struct {
     pub fn paintGlyphWithState(self: *SpritePainter, run: *const PreparedGlyphRun, origin: Point, glyph_id: f.GlyphId) !void {
         try self.checkPaint();
         const baseline = glyph.Baseline.quantize(origin.scale(self.scale_factor));
-        const resolved = try self.glyph_cache.resolveGlyph(.{
+        const params = f.RenderGlyphParams{
             .font_id = run.font_id,
             .glyph_id = glyph_id,
             .font_size = run.font_size,
@@ -266,7 +266,12 @@ pub const SpritePainter = struct {
             .scale_factor = self.scale_factor,
             .subpixel_rendering = run.subpixel_rendering,
             .dilation = run.dilation,
-        }, baseline.origin, run.content_mask.bounds, self.text_system, self.sprite_atlas) orelse return;
+        };
+        // Keep the common resident lookup in the shaped-line loop. Misses
+        // still go through the cache's out-of-line lookup and upload paths.
+        const resolved = try @call(.always_inline, WindowGlyphCache.resolveGlyph, .{
+            &self.glyph_cache, params, baseline.origin, run.content_mask.bounds, self.text_system, self.sprite_atlas,
+        }) orelse return;
 
         const sprite = @import("window_sprites/records.zig").Glyph{
             .bounds = resolved.bounds,

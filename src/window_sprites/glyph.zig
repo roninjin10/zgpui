@@ -7,7 +7,6 @@ const f = @import("../font.zig");
 const a = @import("../atlas.zig");
 const text = @import("../text_system.zig");
 const grid = @import("../layout/rounding.zig");
-const numberAs = @import("../geometry/units.zig").numberAs;
 const Allocator = std.mem.Allocator;
 const Mask = @import("../scene.zig").ContentMask(g.ScaledPixels);
 const Point = g.Point(g.ScaledPixels);
@@ -39,13 +38,16 @@ pub const Baseline = struct {
     origin: Point,
     variant: g.Point(u8),
 
-    fn axis(coordinate: f32, comptime variants: u8) struct { g.ScaledPixels, u8 } {
+    inline fn axis(coordinate: f32, comptime variants: u8) struct { g.ScaledPixels, u8 } {
+        if (variants == 1) return .{ .init(grid.roundHalfTowardZero(coordinate)), 0 };
         const n: f32 = @floatFromInt(variants);
         const quantized = grid.roundHalfTowardZero(coordinate * n) / n;
         // Raster variants only translate right and down, including to the
         // left of zero. Truncating the integer part would lose the shift.
         const integer = @floor(quantized);
-        return .{ .init(integer), numberAs(u8, (quantized - integer) * n) };
+        // The fractional part is in [0, 1) or NaN for non-finite input.
+        const fraction = quantized - integer;
+        return .{ .init(integer), if (fraction > 0) @intFromFloat(fraction * n) else 0 };
     }
 
     pub fn quantize(scaled: Point) Baseline {
@@ -67,7 +69,7 @@ pub const ResolvedGlyph = struct {
     bounds: Rect,
     tile: a.AtlasTile,
 
-    fn init(origin: Point, tile: a.AtlasTile) ResolvedGlyph {
+    inline fn init(origin: Point, tile: a.AtlasTile) ResolvedGlyph {
         return .{ .bounds = .init(origin, tile.bounds.size.toGeometry().map(g.ScaledPixels.from)), .tile = tile };
     }
 };
@@ -92,7 +94,7 @@ const GlyphKey = struct {
     glyph: u64,
     size_scale: u64,
 
-    fn init(params: Params) GlyphKey {
+    inline fn init(params: Params) GlyphKey {
         const flags: u32 = @bitCast([4]u8{
             params.subpixel_variant.x,
             params.subpixel_variant.y,
@@ -146,7 +148,7 @@ pub const WindowGlyphCache = struct {
         return self.lookupSlow(slot, key, params, system);
     }
 
-    fn lookupSlow(self: *WindowGlyphCache, slot: usize, key: GlyphKey, params: Params, system: *text.TextSystem) !*CachedGlyph {
+    noinline fn lookupSlow(self: *WindowGlyphCache, slot: usize, key: GlyphKey, params: Params, system: *text.TextSystem) !*CachedGlyph {
         const index = self.entries.getIndex(key) orelse blk: {
             if (self.entries.count() >= MAX_GLYPH_CACHE_ENTRIES) self.clear();
             const bounds = try system.rasterBounds(params);
@@ -174,9 +176,42 @@ pub const WindowGlyphCache = struct {
         const origin = baseline.add(raster.origin.map(g.ScaledPixels.from));
         if (entry.tile) |tile| {
             const hit = ResolvedGlyph.init(origin, tile);
-            return if (hit.bounds.intersects(mask)) hit else null;
+            return if (intersects(hit.bounds, mask)) hit else null;
         }
         if (raster.isZero()) return null;
+        return self.upload(entry, params, origin, mask, system, atlas);
+    }
+
+    // ScaledPixels uses a total order for NaNs. For ordered coordinates
+    // a strict overlap is exactly Bounds.intersects, including signed zero.
+    inline fn intersects(bounds: Rect, mask: Rect) bool {
+        const left = bounds.left().value;
+        const top = bounds.top().value;
+        const right = bounds.right().value;
+        const bottom = bounds.bottom().value;
+        if (left < mask.right().value and mask.left().value < right and
+            top < mask.bottom().value and mask.top().value < bottom) return true;
+        if (left >= mask.right().value or mask.left().value >= right or
+            top >= mask.bottom().value or mask.top().value >= bottom) return false;
+        return intersectsSlow(bounds, mask);
+    }
+
+    noinline fn intersectsSlow(bounds: Rect, mask: Rect) bool {
+        return bounds.intersects(mask);
+    }
+
+    // Keep atlas lookup, rasterization and their temporary storage off
+    // the resident glyph path, even when inlined into a long text span.
+    noinline fn upload(
+        self: *WindowGlyphCache,
+        entry: *CachedGlyph,
+        params: Params,
+        origin: Point,
+        mask: Rect,
+        system: *text.TextSystem,
+        atlas: a.PlatformAtlas,
+    ) !?ResolvedGlyph {
+        const raster = entry.raster_bounds;
         // Until rasterized, ink may extend by one pixel on a shifted axis.
         var size = raster.size.map(g.ScaledPixels.from);
         if (params.subpixel_variant.x != 0) size.width.value += 1;
@@ -209,4 +244,28 @@ test "subpixel placement agrees with a signed integer grid including midpoint ti
     // Like a saturating float cast, non-finite inputs cannot trap.
     const invalid = Baseline.quantize(.init(.init(std.math.inf(f32)), .init(std.math.nan(f32))));
     try t.expectEqual(g.Point(u8){}, invalid.variant);
+}
+
+test "resident glyph clipping and quantization retain strict edges and total float ordering" {
+    const t = std.testing;
+    const numberAs = @import("../geometry/units.zig").numberAs;
+    var rng = std.Random.DefaultPrng.init(0x1ee4d469 ^ @as(u64, t.random_seed));
+    const random = rng.random();
+    const edges = [_]f32{ 0, -0.0, 1, -1, 0.125, -0.125, 0.5, -0.5, std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32), -std.math.nan(f32) };
+    for (0..8192) |i| {
+        const x: f32 = if (i < edges.len * edges.len) edges[i % edges.len] else @bitCast(random.int(u32));
+        const y: f32 = if (i < edges.len * edges.len) edges[i / edges.len] else @bitCast(random.int(u32));
+        const scaled = Point.init(.init(x), .init(y));
+        const reference_x = grid.roundHalfTowardZero(x * 4) / 4;
+        const reference_y = grid.roundHalfTowardZero(y);
+        const snapped = Baseline.quantize(scaled);
+        try t.expect(snapped.origin.x.value == @floor(reference_x) or (std.math.isNan(snapped.origin.x.value) and std.math.isNan(reference_x)));
+        try t.expect(snapped.origin.y.value == @floor(reference_y) or (std.math.isNan(snapped.origin.y.value) and std.math.isNan(reference_y)));
+        try t.expectEqual(numberAs(u8, (reference_x - @floor(reference_x)) * 4), snapped.variant.x);
+        try t.expectEqual(0, snapped.variant.y);
+        const bounds = Rect.init(scaled, .init(.init(1), .init(1)));
+        const mask = Rect.init(.{}, .init(.init(1), .init(1)));
+        try t.expectEqual(bounds.intersects(mask), WindowGlyphCache.intersects(bounds, mask));
+        try t.expectEqual(mask.intersects(bounds), WindowGlyphCache.intersects(mask, bounds));
+    }
 }
