@@ -62,21 +62,46 @@ def verify(udid):
 
 def launch(udid, status, mode):
     status.unlink(missing_ok=True)
-    print(mode, simctl("launch", udid, BUNDLE, mode), flush=True)
+    args = ["xcrun", "simctl", "launch", udid, BUNDLE, mode]
+    print("simctl launch", mode, flush=True)
+    # On a newly created simulator the first launch can spend minutes
+    # provisioning services before the host enters main. The host writes
+    # "starting" before calling Zig. Observe that signal even if simctl
+    # has not returned yet, and never reset the app clock on progress.
     start = time.monotonic()
+    command_limit = 300 if mode == "--verify" else 120
+    app_start = None
+    acknowledged = False
     previous = None
-    while time.monotonic() - start < 75:
-        state = status.read_text() if status.is_file() else "waiting"
-        if state != previous:
-            print("Simulator check", state, flush=True)
-            previous = state
-        if state == "passed":
-            break
-        if state not in {"waiting", "starting", "scene", "uikit", "editor", "edited", "refocused"}:
-            raise SystemExit("iOS application reported " + state)
-        time.sleep(0.2)
-    else:
-        raise SystemExit(f"iOS application stalled at {previous}")
+    with subprocess.Popen(args) as process:
+        try:
+            while True:
+                code = process.poll()
+                elapsed = time.monotonic() - start
+                if not acknowledged and elapsed >= command_limit:
+                    raise TimeoutError(f"simctl launch exceeded {command_limit}s at {previous}")
+                if app_start is not None and elapsed - app_start >= 75 and previous != "passed":
+                    raise TimeoutError(f"iOS application stalled at {previous}")
+                if code is not None and not acknowledged:
+                    if code != 0:
+                        raise subprocess.CalledProcessError(code, args)
+                    print(f"simctl launch returned after {elapsed:.1f}s", flush=True)
+                    acknowledged = True
+                state = status.read_text() if status.is_file() else "waiting"
+                if state != previous:
+                    print(f"Simulator check {state} after {elapsed:.1f}s", flush=True)
+                    previous = state
+                if app_start is None and (acknowledged or state != "waiting"):
+                    app_start = elapsed
+                if state == "passed":
+                    if acknowledged:
+                        return
+                elif state not in {"waiting", "starting", "scene", "uikit", "editor", "edited", "refocused"}:
+                    raise RuntimeError("iOS application reported " + state)
+                time.sleep(0.2)
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 def check_pixels(udid):

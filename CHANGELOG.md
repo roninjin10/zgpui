@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Measure iOS Simulator launch provisioning and app checks separately. Enforce the app deadline from the first status or launch acknowledgement and require both to succeed.
 - Select one benchmark by full label with `--exact`. Paired runs disable the inspector for both release builds and preserve each sample’s iteration count.
 - Let automatic overflow scrolling update its offset before the element and ancestor scroll listeners run. A user listener can still stop propagation.
 - Reject non-ASCII browser request headers before submission and send the last value of a repeated field. Native HTTP header collections keep their original ordering.

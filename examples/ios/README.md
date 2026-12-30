@@ -22,6 +22,8 @@ The build creates the app bundle and a macOS screenshot checker in `zig-out/ios`
 - UIKit has no public initializer for a synthetic touch. The check sends a contact sample to the rendering view's touch selectors at the center of the actual GPUI button. It requires exactly one click and a redraw, then checks the simulator screenshot for background, button and text colors. This exercises the input adapter and display. Test physical touch hardware separately.
 - The second launch uses [the editor example](../input.zig). [The protocol check](editor.m) calls the real `UITextInput` and `UIKeyInput` methods on the main thread between frame callbacks. It checks UTF-16 offsets, selection, combining marks, emoji deletion, marked text and candidate geometry. It verifies that native resignation survives a repaint, that GPUI can refocus the field and that positions from the previous session cannot edit it.
 
+The runner starts the 75-second application deadline as soon as the app writes its first status or the launch command returns, whichever comes first. A cold simulator has up to five minutes for the first launch command and two minutes for the second. Both the command and the app must succeed. A timeout reports the last observed status. Run `python3 -B examples/ios/test_verify.py` to test the deadlines without a simulator.
+
 If Xcode reports a missing SDK, point `DEVELOPER_DIR` at the full Xcode developer directory for this shell. If no device is available, install an iOS runtime in Xcode. On failure the verifier prints the last application stage or error and requests recent logs for the example process. A missing Metal device or a blank frame fails the check.
 
 ## Tap the button yourself
