@@ -208,6 +208,23 @@ pub fn init(a: Allocator, io: std.Io, without_display: bool, options: gp.Applica
     return gp.Application.initWithOptions(a, io, platform, options);
 }
 
+test "ApplicationSession native launch failure returns without a window or explicit quit" {
+    switch (@import("builtin").os.tag) {
+        .macos, .windows, .linux, .freebsd, .illumos => {},
+        else => return error.SkipZigTest,
+    }
+    const t = std.testing;
+    var app = try headless(t.allocator, t.io);
+    defer app.deinit();
+    const Launch = struct {
+        fn fail(_: *@import("app.zig").App) !void {
+            return error.LaunchFailed;
+        }
+    };
+    try t.expectError(error.LaunchFailed, app.run(Launch.fail));
+    try app.check();
+}
+
 test "ApplicationSession native platform survives factory scope, window creation and shutdown" {
     const target = @import("builtin").os.tag;
     if (target != .macos and target != .windows and target != .linux and target != .freebsd and target != .illumos) return error.SkipZigTest;
@@ -233,18 +250,17 @@ test "ApplicationSession native platform survives factory scope, window creation
     native.deinit();
     var app = try gp.Application.init(t.allocator, t.io, retained);
     defer app.deinit();
+    app.setQuitMode(.last_window_closed);
     const Launch = struct {
         completed: bool = false,
         const Finish = struct {
             launch: *bool,
-            pub fn call(self: *@This(), w: *Window, cx: *App) void {
+            pub fn call(self: *@This(), w: *Window, _: *App) void {
                 self.launch.* = w.scene().quads.items.len == 1;
                 w.removeWindow();
-                cx.quit();
             }
         };
         pub fn call(self: *@This(), cx: *App) !void {
-            errdefer cx.quit();
             try t.expectEqual(@as(@import("keystroke.zig").OperatingSystem, switch (target) {
                 .macos => .mac,
                 .windows => .windows,

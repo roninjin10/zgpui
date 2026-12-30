@@ -31,6 +31,33 @@ const Counter = struct {
     }
 };
 
+test "ApplicationSession launch errors stop the platform and close partially opened windows" {
+    const Fail = struct {
+        open_window: bool,
+        pub fn call(self: *@This(), cx: *App) !void {
+            if (self.open_window) _ = try cx.openWindow(.{}, Counter.make);
+            return error.LaunchFailed;
+        }
+    };
+    for ([_]bool{ false, true }) |open| {
+        var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+        defer timer.deinit();
+        const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+        defer fg.deinit();
+        var host = try sim.TestPlatform.init(a, fg);
+        defer host.deinit();
+        var application = try gp.Application.init(a, t.io, host.platform());
+        defer application.deinit();
+        application.setQuitMode(.explicit);
+        var start = Fail{ .open_window = open };
+        try t.expectError(error.LaunchFailed, application.run(&start));
+        try timer.scheduler().run();
+        try t.expect(application.runtime.shutting_down);
+        try t.expectEqual(0, application.runtime.windows.count());
+        try application.check();
+    }
+}
+
 test "ApplicationSession owns platform frames, root state, event wiring and stale handle lifetime" {
     var timer = try scheduler.TestRuntime.init(a, t.io, .{});
     defer timer.deinit();

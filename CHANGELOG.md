@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Return application launch errors after requesting platform shutdown. A nested macOS headless launch loop can no longer lose a quit or end a subsequent session.
+
 - Match GPUI’s clipped mouse-down-out bounds and stop key-up delivery when a keyboard click consumes the event.
 
 - Measure iOS Simulator launch provisioning and app checks separately. Enforce the app deadline from the first status or launch acknowledgement and require both to succeed.

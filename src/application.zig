@@ -191,7 +191,12 @@ pub const Application = struct {
             fn start(job: *@This()) void {
                 job.weak.tryUpdate(job) catch |err| {
                     const cell = job.weak.cell orelse return;
-                    if (cell.strong > 0) cell.app.recordEffectError(err);
+                    if (cell.strong > 0) {
+                        // There may be no window or frame left to drive shutdown.
+                        // Preserve the launch failure before requesting teardown.
+                        cell.app.recordEffectError(err);
+                        cell.app.quit();
+                    }
                 };
             }
             pub fn call(job: *@This(), cx: *App) !void {

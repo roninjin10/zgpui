@@ -111,6 +111,57 @@ pub const Event = union(enum) {
     validate: Id,
 };
 
+/// Only the main thread walks this stack. A queued quit carries a unique
+/// run ID, so it can arrive after the application or its stack frame is gone.
+const HeadlessRun = struct {
+    var active: ?*HeadlessRun = null;
+    var next_id: usize = 1;
+
+    id: usize,
+    outer: ?*HeadlessRun,
+    stopped: bool = false,
+    pumping: bool = false,
+
+    fn run(app: *Application) !void {
+        if (next_id == std.math.maxInt(usize)) return error.RunIdExhausted;
+        var session = HeadlessRun{ .id = next_id, .outer = active };
+        next_id += 1;
+        active = &session;
+        defer {
+            active = session.outer;
+            // An outer application's quit must not stop the inner application.
+            // Resume its pending stop once it owns the loop again.
+            if (session.outer) |outer| {
+                if (outer.stopped and outer.pumping) CFRunLoopStop(CFRunLoopGetMain());
+            }
+        }
+        app.headless_run.store(session.id, .release);
+        app.emit(.launch);
+        // A launch callback may have already pumped the queue and consumed
+        // the stop. Latch delivery, not submission, to preserve FIFO ordering.
+        if (!session.stopped) {
+            session.pumping = true;
+            CFRunLoopRun();
+            session.pumping = false;
+        }
+        session.stopped = true;
+        app.headless_run.store(0, .release);
+        app.emit(.quit);
+    }
+
+    fn stop(raw: ?Id) callconv(.c) void {
+        const id = @intFromPtr(raw);
+        var cursor = active;
+        while (cursor) |session| : (cursor = session.outer) {
+            if (session.id != id) continue;
+            if (session.stopped) return;
+            session.stopped = true;
+            if (active == session) CFRunLoopStop(CFRunLoopGetMain());
+            return;
+        }
+    }
+};
+
 /// Stable while attached. Deferred native work retains only the delegate.
 /// Clearing its ivar cuts off all delivery, including already queued work.
 pub const Application = struct {
@@ -119,6 +170,7 @@ pub const Application = struct {
     headless: bool,
     policy: t.ActivationPolicy = .regular,
     running: bool = false,
+    headless_run: std.atomic.Value(usize) = .init(0),
     app: ?Id = null,
     delegate: ?Id = null,
     dock: ?*const ?Id = null,
@@ -176,12 +228,7 @@ pub const Application = struct {
         defer self.running = false;
         const pool = n.Pool.init();
         defer pool.deinit();
-        if (self.headless) {
-            self.emit(.launch);
-            CFRunLoopRun();
-            self.emit(.quit);
-            return;
-        }
+        if (self.headless) return HeadlessRun.run(self);
         const app = try shared();
         if (slot(app).* != null) return error.AlreadyRunning;
         const delegate = try self.getDelegate();
@@ -209,11 +256,9 @@ pub const Application = struct {
     /// Closing windows can synchronously reenter the app. Do this only once
     /// the current app borrow has unwound.
     pub fn quit(self: *const Application) void {
-        n.dispatchMain(null, if (self.headless) stop else terminate);
-    }
-
-    fn stop(_: ?Id) callconv(.c) void {
-        CFRunLoopStop(CFRunLoopGetMain());
+        if (!self.headless) return n.dispatchMain(null, terminate);
+        const id = self.headless_run.load(.acquire);
+        if (id != 0) n.dispatchMain(@ptrFromInt(id), HeadlessRun.stop);
     }
 
     fn terminate(_: ?Id) callconv(.c) void {
@@ -377,4 +422,85 @@ test "headless CFRunLoop defers workspace and screen events before asynchronous 
     try testing.expectEqual(0, r.count);
     try r.app.run();
     try testing.expectEqualSlices(std.meta.Tag(Event), &.{ .launch, .sleep, .wake, .displays, .quit }, r.log[0..r.count]);
+}
+
+const MainRunLoop = @import("../apple_dispatcher/run_loop.zig").MainRunLoop;
+
+const QuitProbe = struct {
+    app: Application = undefined,
+    quits: usize = 0,
+    timed_out: bool = false,
+    failure: ?anyerror = null,
+    nested: ?MainRunLoop.Result = null,
+
+    fn watchdog(self: *QuitProbe) void {
+        self.timed_out = true;
+        CFRunLoopStop(CFRunLoopGetMain());
+    }
+
+    fn record(raw: Id, event: Event) bool {
+        const self: *QuitProbe = @ptrCast(@alignCast(raw));
+        switch (event) {
+            .launch => {
+                const worker = std.Thread.spawn(.{}, Application.quit, .{&self.app}) catch |err| {
+                    self.failure = err;
+                    self.app.quit();
+                    return false;
+                };
+                worker.join();
+                self.nested = MainRunLoop.runInMode(.fromSeconds(1), false);
+            },
+            .quit => self.quits += 1,
+            else => {},
+        }
+        return true;
+    }
+};
+
+test "headless launch remembers a worker quit consumed by a nested run loop" {
+    var probe: QuitProbe = .{};
+    probe.app = .{ .context = &probe, .handle = QuitProbe.record, .headless = true };
+    defer probe.app.deinit();
+    var guard = try MainRunLoop.Timer.init(.fromSeconds(3), .fromSeconds(3), &probe, QuitProbe.watchdog);
+    defer guard.deinit();
+    try probe.app.run();
+    if (probe.failure) |err| return err;
+    try testing.expectEqual(MainRunLoop.Result.stopped, probe.nested.?);
+    try testing.expect(!probe.timed_out);
+    try testing.expectEqual(1, probe.quits);
+}
+
+test "headless stop delivery cannot end a later run at the same address" {
+    const Probe = struct {
+        app: Application = undefined,
+        previous: usize = 0,
+        stale_stop: bool = false,
+        quits: usize = 0,
+
+        fn record(raw: Id, event: Event) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .launch) {
+                if (self.previous != 0) {
+                    // Replay a worker submission delayed across teardown.
+                    n.dispatchMain(@ptrFromInt(self.previous), HeadlessRun.stop);
+                    self.stale_stop = MainRunLoop.runInMode(.fromMilliseconds(25), false) == .stopped;
+                }
+                self.previous = self.app.headless_run.load(.acquire);
+                self.app.quit();
+            }
+            if (event == .quit) self.quits += 1;
+            return true;
+        }
+    };
+    var probe: Probe = .{};
+    for (0..2) |_| {
+        probe.app = .{ .context = &probe, .handle = Probe.record, .headless = true };
+        defer probe.app.deinit();
+        try probe.app.run();
+        try testing.expect(probe.previous != 0);
+        try testing.expectEqual(0, probe.app.headless_run.load(.acquire));
+        probe.app.quit();
+    }
+    try testing.expect(!probe.stale_stop);
+    try testing.expectEqual(2, probe.quits);
 }

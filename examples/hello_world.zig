@@ -118,7 +118,6 @@ fn hosted(init: std.process.Init, headless: bool) !void {
         }
 
         pub fn call(self: *@This(), cx: *gpui.App) !void {
-            errdefer cx.quit();
             const handle = try cx.openWindow(.{
                 .window_bounds = .centered(null, viewport, cx.platform().displayContext()),
             }, makeRoot);
