@@ -71,6 +71,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configure(b, gpui);
+    @import("build/ios.zig").add(b, gpui);
     if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
         // Type-check all tests, including real display bindings, without
         // resolving a cross target's system libraries. Only the unlinked
