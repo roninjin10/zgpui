@@ -112,7 +112,10 @@ pub const Text = struct {
             const owned = try SharedString.init(cx.allocator, self.content.borrowed);
             self.content = .{ .owned = owned };
         }
-        var state = try TextLayout.initLabel(cx.allocator);
+        var state = if (@TypeOf(window.textSystem()) == *@import("text_system.zig").WindowTextSystem) blk: {
+            const system = window.textSystem();
+            break :blk try system.labels.acquire(system.allocator);
+        } else try TextLayout.initLabel(cx.allocator);
         errdefer state.deinit();
         return .{ .layout_id = try state.request(&self.content.owned, null, window), .state = state };
     }

@@ -48,6 +48,53 @@ const Label = struct {
     state: State,
     single: [1]f.TextRun,
     family: [32]u8,
+    pool: ?*LabelPool.Owner,
+};
+
+/// Key replacement retires the previous label immediately after the next
+/// label was created. A single spare covers that pattern even for very long
+/// lists. Never reuse a live label or keep the measurement it used to own.
+pub const LabelPool = struct {
+    owner: ?*Owner = null,
+
+    // Layouts and retained measure keys can outlive their originating window.
+    // Only the window and live labels own references. The spare owns none.
+    const Owner = struct {
+        a: Allocator,
+        refs: usize = 1,
+        spare: ?*Label = null,
+
+        fn release(self: *Owner) void {
+            self.refs -= 1;
+            if (self.refs != 0) return;
+            if (self.spare) |label| self.a.destroy(label);
+            self.a.destroy(self);
+        }
+        fn recycle(self: *Owner, label: *Label) void {
+            if (self.spare == null) self.spare = label else self.a.destroy(label);
+            self.release();
+        }
+    };
+
+    pub fn acquire(self: *LabelPool, a: Allocator) !TextLayout {
+        const owner = self.owner orelse blk: {
+            const owner = try a.create(Owner);
+            owner.* = .{ .a = a };
+            self.owner = owner;
+            break :blk owner;
+        };
+        const label = owner.spare orelse try owner.a.create(Label);
+        owner.spare = null;
+        owner.refs += 1;
+        label.pool = owner;
+        label.state = .{ .allocator = owner.a, .label = .available };
+        return .{ .state = &label.state };
+    }
+
+    pub fn deinit(self: *LabelPool) void {
+        if (self.owner) |owner| owner.release();
+        self.owner = null;
+    }
 };
 
 const State = struct {
@@ -83,6 +130,7 @@ pub const TextLayout = struct {
     /// can coexist with the first and retain independent snapshots.
     pub fn initLabel(allocator: Allocator) !TextLayout {
         const label = try allocator.create(Label);
+        label.pool = null;
         label.state = .{ .allocator = allocator, .label = .available };
         return .{ .state = &label.state };
     }
@@ -103,7 +151,7 @@ pub const TextLayout = struct {
         } else {
             std.debug.assert(state.label == .available);
             const label: *Label = @fieldParentPtr("state", state);
-            state.allocator.destroy(label);
+            if (label.pool) |pool| pool.recycle(label) else state.allocator.destroy(label);
         }
     }
 
@@ -710,4 +758,57 @@ test "one allocation holds the layout and a plain label snapshot" {
     defer key.deinit();
     try t.expectEqual(1, counted.allocations);
     try t.expectEqual(input.asStr().len, key.runs[0].len);
+}
+
+fn exerciseLabelPool(a: Allocator) !void {
+    const t = std.testing;
+    var pool: LabelPool = .{};
+    defer pool.deinit();
+    const input = SharedString.newStatic("Retained");
+    var retained = blk: {
+        var original = try pool.acquire(a);
+        defer original.deinit();
+        break :blk try TextMeasure.init(original, &input, null, .{ .font_family = "Original" }, px(12), px(17), 1, 0);
+    };
+    defer retained.deinit();
+
+    const previous = blk: {
+        var view = try pool.acquire(a);
+        defer view.deinit();
+        try t.expect(view.state != retained.element_state.state);
+        view.state.placement = .{ .bounds = .{}, .alignment = .left };
+        break :blk @intFromPtr(view.state);
+    };
+    var second = try pool.acquire(a);
+    defer second.deinit();
+    try t.expectEqual(previous, @intFromPtr(second.state));
+    try t.expect(!second.isPlaced() and !second.isMeasured());
+    var extra = try pool.acquire(a);
+    extra.deinit();
+    pool.deinit();
+    try t.expectEqualStrings("Original", retained.runs[0].font.family);
+    try t.expectEqualStrings("Retained", retained.text.asStr());
+    var after = second.clone();
+    after.deinit();
+}
+
+test "window label pool never recycles a retained key and supports outstanding handles at shutdown" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseLabelPool, .{});
+}
+
+test "window label pool holds only one spare during steady-state key replacement" {
+    const t = std.testing;
+    var counted = t.FailingAllocator.init(t.allocator, .{ .fail_index = 3 });
+    const a = counted.allocator();
+    var pool: LabelPool = .{};
+    defer pool.deinit();
+    var old = try pool.acquire(a);
+    defer old.deinit();
+    for (0..1000) |_| {
+        const next = try pool.acquire(a);
+        try t.expect(old.state != next.state);
+        old.deinit();
+        old = next;
+    }
+    try t.expectEqual(3, counted.allocations);
 }

@@ -489,6 +489,7 @@ pub const WindowTextSystem = struct {
     allocator: Allocator,
     text_system: *TextSystem,
     cache: l.LineLayoutCache,
+    labels: @import("text/layout.zig").LabelPool = .{},
     font_runs: std.ArrayList(l.FontRun) = .empty,
     generation: usize,
     font_ids: FontIds = .empty,
@@ -512,6 +513,7 @@ pub const WindowTextSystem = struct {
     }
 
     pub fn deinit(self: *WindowTextSystem) void {
+        self.labels.deinit();
         self.cache.deinit();
         self.font_runs.deinit(self.allocator);
         clearDescriptors(self.allocator, &self.font_ids);
