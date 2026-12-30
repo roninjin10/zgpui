@@ -13,6 +13,9 @@ pub const Texture = struct {
 
     pub fn init(ctx: *Context, label: []const u8, width: u32, height: u32, format: c.WGPUTextureFormat, usage: c.WGPUTextureUsage) !Texture {
         if (width == 0 or height == 0 or @max(width, height) > ctx.limits.maxTextureDimension2D) return error.InvalidTextureSize;
+        // A non-null WebGPU handle can still represent an error object. Do
+        // not install it in the atlas or persistent render target caches.
+        var generation = ctx.errors.currentGeneration();
         const texture = ctx.api.deviceCreateTexture(ctx.device, &.{
             .label = api.string(label),
             .usage = usage,
@@ -23,7 +26,10 @@ pub const Texture = struct {
             .sampleCount = 1,
         }) orelse return error.TextureCreationFailed;
         errdefer ctx.api.textureRelease(texture);
+        try ctx.check(&generation);
         const view = ctx.api.textureCreateView(texture, null) orelse return error.TextureViewCreationFailed;
+        errdefer ctx.api.textureViewRelease(view);
+        try ctx.check(&generation);
         return .{ .texture = texture, .view = view, .width = width, .height = height, .format = format };
     }
     pub fn deinit(self: *Texture, ctx: *Context) void {
@@ -42,5 +48,9 @@ pub const Texture = struct {
 
 pub fn buffer(ctx: *Context, label: []const u8, size: u64, usage: c.WGPUBufferUsage) !c.WGPUBuffer {
     if (size == 0 or size > ctx.limits.maxBufferSize) return error.InvalidBufferSize;
-    return ctx.api.deviceCreateBuffer(ctx.device, &.{ .label = api.string(label), .size = size, .usage = usage }) orelse error.BufferCreationFailed;
+    var generation = ctx.errors.currentGeneration();
+    const handle = ctx.api.deviceCreateBuffer(ctx.device, &.{ .label = api.string(label), .size = size, .usage = usage }) orelse return error.BufferCreationFailed;
+    errdefer ctx.api.bufferRelease(handle);
+    try ctx.check(&generation);
+    return handle;
 }

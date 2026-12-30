@@ -257,6 +257,7 @@ pub const App = struct {
     profile_action: ?struct { window: *@import("window.zig").Window, command: Action } = null,
     foreground_journal: if (profiler.enabled) profiler.journal.ForegroundJournal else void,
     hang_monitor: if (profiler.enabled) profiler.hang.HangMonitor else void = if (profiler.enabled) .{} else {},
+    hang_flush_requested: bool = false,
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
@@ -365,18 +366,26 @@ pub const App = struct {
         std.debug.assert(self.depth == 0);
         if (profiler.enabled) {
             // Requests already queued are completed before the monitor exits.
-            if (self.hang_monitor.requestFlush() catch null) |receipt| {
-                var pending = receipt;
-                pending.deinit();
+            if (!self.hang_flush_requested) {
+                if (self.hang_monitor.requestFlush() catch null) |receipt| {
+                    var pending = receipt;
+                    pending.deinit();
+                }
             }
             self.hang_monitor.deinit();
         }
         const a = self.allocator;
         var guard = self.entities.refCountsDropHandle();
         defer guard.deinit();
-        while (self.pending.popFront()) |item| {
-            var effect = item;
-            effect.deinit();
+        // Drain user-owned globals while notification storage is still valid.
+        // Do not dispatch queued observers during final teardown.
+        while (true) {
+            while (self.pending.popFront()) |item| {
+                var effect = item;
+                effect.deinit();
+            }
+            if (self.globals.count() == 0) break;
+            self.clearGlobals();
         }
         self.pending.deinit(a);
         self.event_arena.deinit();
@@ -389,7 +398,6 @@ pub const App = struct {
         self.global_observers.deinit();
         self.drag.deinit();
         self.resetPromptBuilder();
-        self.clearGlobals();
         self.globals.deinit(a);
         self.keymap.deinit();
         self.global_actions.deinit(a);
@@ -450,17 +458,56 @@ pub const App = struct {
     pub fn svgRenderer(self: *const App) *const @import("svg_renderer.zig").SvgRenderer {
         return &self.global(@import("svg.zig").SvgServices).renderer;
     }
+    pub fn initColors(self: *App) !void {
+        try self.setGlobal(@import("colors.zig").GlobalColors{});
+    }
+    pub fn defaultColors(self: *const App) *const @import("colors.zig").Colors {
+        return @import("colors.zig").defaultColors(self);
+    }
+
+    /// Replace both consumers together. Submitted jobs retain their own copies.
+    pub fn setFileSystem(self: *App, provider: ?@import("file_system.zig").FileSystem) !void {
+        const images = try self.globalMut(@import("image_loader.zig").Services);
+        const svg = try self.globalMut(@import("svg.zig").SvgServices);
+        var image_files = images.file_system;
+        var svg_files = svg.file_system;
+        images.file_system = if (provider) |files| files.clone() else null;
+        svg.file_system = if (provider) |files| files.clone() else null;
+        if (image_files) |*files| files.deinit();
+        if (svg_files) |*files| files.deinit();
+    }
+
+    /// Install only after all allocations succeed. Release the old providers
+    /// after publishing every replacement, in case an owner runs user code.
+    pub fn setAssetSource(self: *App, source: @import("assets.zig").AssetSource) !void {
+        const images = try self.globalMut(@import("image_loader.zig").Services);
+        const svg = try self.globalMut(@import("svg.zig").SvgServices);
+        var copy = svg.*;
+        copy.renderer.asset_source = source;
+        const adapter = try copy.imageRenderer();
+        var old_adapter = images.svg_renderer;
+        var old_svg = svg.renderer.asset_source;
+        var old_images = images.asset_source;
+        svg.renderer.asset_source = source.clone();
+        images.asset_source = source.clone();
+        images.svg_renderer = adapter;
+        if (old_adapter) |*previous| previous.deinit();
+        old_svg.deinit();
+        old_images.deinit();
+    }
     pub fn setHttpClient(self: *App, client: ?@import("http_client.zig").HttpClient) !void {
         const services = try self.globalMut(@import("image_loader.zig").Services);
         const replacement = if (client) |provider| provider.clone() else null;
-        if (services.http_client) |*previous| previous.deinit();
+        var old = services.http_client;
         services.http_client = replacement;
+        if (old) |*previous| previous.deinit();
     }
     pub fn setImageDecoder(self: *App, decoder: @import("assets.zig").ImageDecoder) !void {
         const services = try self.globalMut(@import("image_loader.zig").Services);
         const replacement = decoder.clone();
-        services.decoder.deinit();
+        var old = services.decoder;
         services.decoder = replacement;
+        old.deinit();
     }
 
     /// A borrowed native backend for platform-specific capabilities.
@@ -480,11 +527,13 @@ pub const App = struct {
     pub fn compositorName(self: *const App) []const u8 {
         return self.platform().compositorName();
     }
+    pub const debugState = @import("app/diagnostics.zig").debugState;
+
     pub fn graphicalEnvironment(self: *const App) ?t.GraphicalEnvironment {
         return self.platform().graphicalEnvironment();
     }
     pub fn requestWindowing(self: *const App, request: t.WindowingRequest) p.ResultTask {
-        if (self.runtime) |rt| if (rt.windows.count() != 0) return .ready(error.WindowsOpen);
+        if (self.runtime) |rt| if (rt.opening != null or rt.windows.count() != 0) return .ready(error.WindowsOpen);
         return self.platform().requestWindowing(request);
     }
     pub fn setActivationPolicy(self: *const App, policy: t.ActivationPolicy) void {
@@ -539,7 +588,7 @@ pub const App = struct {
         return self.platform().thermalState();
     }
     pub fn powerMode(self: *const App) t.PowerMode {
-        return self.platform().powerMode();
+        return (self.runtime orelse @panic("a hosted application is required")).power_mode;
     }
     pub fn preventAppNap(self: *const App, reason: []const u8) t.ActivityGuard {
         return self.platform().preventAppNap(reason);
@@ -764,6 +813,9 @@ pub const App = struct {
     pub const withWindow = wc.withWindow;
     pub const ensureWindow = wc.ensureWindow;
 
+    pub const openWindowTask = @import("app/tasks.zig").openWindowTask;
+
+    /// Immediate variant for borrowed root builders.
     pub fn openWindow(self: *App, options: @import("platform_types.zig").WindowOptions, builder: anytype) anyerror!application.WindowHandle(application.RootType(@TypeOf(builder))) {
         const runtime = self.runtime orelse return error.NoApplication;
         return runtime.open(options, builder);
@@ -1364,8 +1416,10 @@ pub const App = struct {
         errdefer self.allocator.destroy(box.downcastConst(T).?);
         try self.notifyGlobal(token);
         const entry = self.globals.getOrPutAssumeCapacity(token);
-        if (entry.found_existing) entry.value_ptr.deinit(self.allocator);
+        // User destructors can read the new global or grow the table.
+        var previous: ?e.EntityValue = if (entry.found_existing) entry.value_ptr.* else null;
         entry.value_ptr.* = box;
+        if (previous) |*old| old.deinit(self.allocator);
     }
 
     /// Returns ownership to the caller.
@@ -1395,12 +1449,15 @@ pub const App = struct {
     }
 
     pub fn clearGlobals(self: *App) void {
-        var values = self.globals.valueIterator();
-        while (values.next()) |value| {
-            if (value.ptr == null) @panic("cannot clear globals during a global update");
-            value.deinit(self.allocator);
-        }
-        self.globals.clearRetainingCapacity();
+        var active = self.globals.valueIterator();
+        while (active.next()) |value| if (value.ptr == null) @panic("cannot clear globals during a global update");
+        // A destructor may install a replacement. Never hold an iterator into
+        // the live table over arbitrary application code.
+        var retired = self.globals;
+        self.globals = .empty;
+        defer retired.deinit(self.allocator);
+        var values = retired.valueIterator();
+        while (values.next()) |value| value.deinit(self.allocator);
     }
 };
 

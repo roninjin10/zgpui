@@ -164,6 +164,14 @@ fn Handle(comptime weak: bool) type {
             return cell.app.openWindow(options, builder);
         }
 
+        /// Asynchronous counterpart of openWindow. Fails on conflicting
+        /// access before consuming the builder or scheduling a task.
+        pub fn openWindowTask(self: *const Self, options: @import("../platform_types.zig").WindowOptions, builder: anytype) !@import("../scheduler.zig").Task(gp.WindowHandle(gp.RootType(@TypeOf(builder)))) {
+            const cell = try self.borrow(.{ .kind = .mutable, .location = @src() });
+            defer cell.end();
+            return cell.app.openWindowTask(options, builder);
+        }
+
         fn runtime(self: *const Self) !*gp.Runtime {
             const cell = self.cell orelse return error.Released;
             if (cell.strong == 0) return error.Released;

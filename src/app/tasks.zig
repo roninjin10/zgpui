@@ -23,6 +23,7 @@ fn submit(owner: anytype, priority: s.Priority, weak: anytype, f: anytype) !s.Ta
     const Weak = @TypeOf(weak);
     const Cb = @TypeOf(capture(f));
     const R = Output(Weak, @TypeOf(f), Cb);
+    if (owner.cell == null) return error.NoApplication;
     var context = owner.toAsync();
     errdefer context.deinit();
     const foreground = try context.foregroundExecutor();
@@ -113,4 +114,32 @@ pub fn onDrop(cx: anytype, owner: anytype, f: anytype) !OnDrop(@TypeOf(owner.*).
 pub fn onEntityDrop(context: anytype, f: anytype) !OnDrop(@TypeOf(context.handle.*).Value, @TypeOf(capture(f))) {
     if (context.app.cell == null) return error.NoApplication;
     return .{ .cx = context.app.toAsync(), .owner = context.weakEntity(), .callback = capture(f) };
+}
+
+const gp = @import("../application.zig");
+const WindowOptions = @import("../platform_types.zig").WindowOptions;
+
+/// Queue root creation on the application's foreground executor. Options
+/// are retained. A successful submission owns a value builder and borrows
+/// a pointer builder. Cancellation releases both the options and capture.
+pub fn openWindowTask(owner: *app.App, options: WindowOptions, builder: anytype) !s.Task(gp.WindowHandle(gp.RootType(@TypeOf(builder)))) {
+    if (owner.runtime == null) return error.NoApplication;
+    if (owner.runtime.?.shutting_down) return error.Quitting;
+    const V = gp.RootType(@TypeOf(builder));
+    const B = @TypeOf(builder);
+    const Builder = if (@typeInfo(B) == .@"fn") *const B else B;
+    const Open = struct {
+        request: WindowOptions,
+        build: Builder,
+        pub fn call(self: *@This(), cx: *app.AsyncApp) anyerror!gp.WindowHandle(V) {
+            return cx.openWindow(self.request, if (@typeInfo(Builder) == .pointer) self.build else &self.build);
+        }
+        pub fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            common.drop(allocator, &self.build);
+            self.request.deinit();
+        }
+    };
+    var retained = options.clone();
+    errdefer retained.deinit();
+    return owner.spawn(Open{ .request = retained, .build = builder });
 }

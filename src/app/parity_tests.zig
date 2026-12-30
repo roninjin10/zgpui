@@ -239,3 +239,142 @@ test "app parity registry queries include aliases, documentation and unknown sch
     defer schemas.deinit();
     try t.expectEqual(cx.allActionNames().len, schemas.items.len);
 }
+
+test "app parity diagnostics and windowing see a reserved ID during root construction" {
+    const Empty = @import("../test_context.zig").Empty;
+    const Window = @import("../window.zig").Window;
+    const Build = struct {
+        fn expectBusy(cx: *App) !void {
+            const json = try cx.debugState(a);
+            defer a.free(json);
+            try t.expect(std.mem.indexOf(u8, json, "\"updating\":true") != null);
+            try t.expect(std.mem.indexOf(u8, json, "\"viewport_size\"") == null);
+        }
+        fn root(_: *Window, context: *app.Context(Empty)) !Empty {
+            var blocked = context.app.requestWindowing(.headless);
+            defer blocked.deinit();
+            try t.expectError(error.WindowsOpen, blocked.poll(.noop).ready);
+            try expectBusy(context.app);
+            return .{};
+        }
+        fn failure(_: *Window, context: *app.Context(Empty)) !Empty {
+            try expectBusy(context.app);
+            return error.TestBuilderFailed;
+        }
+    };
+    var session = try Test.single(a, t.io);
+    defer session.deinit();
+    const rt = session.state.application.runtime;
+    const cx = rt.appContext();
+    try t.expectError(error.TestBuilderFailed, session.addWindow(Build.failure));
+    try t.expect(rt.opening == null);
+    try t.expectEqual(0, rt.windows.count());
+    _ = try session.addWindow(Build.root);
+    const json = try cx.debugState(a);
+    defer a.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try t.expect(parsed.value == .object);
+    inline for (.{ "displays", "windows", "power_mode", "viewport_size", "display_id", "cursor_style", "next_frame_callbacks", "gpu", "platform" }) |field| {
+        try t.expect(std.mem.indexOf(u8, json, "\"" ++ field ++ "\"") != null);
+    }
+    const host = rt.windows.values()[0];
+    host.busy = true;
+    defer host.leave();
+    try Build.expectBusy(cx);
+}
+
+test "app parity application palette and loader services update every retained copy" {
+    const colors = @import("../colors.zig");
+    const Svg = @import("../svg.zig").SvgServices;
+    var session = try Test.single(a, t.io);
+    defer session.deinit();
+    const cx = session.state.application.runtime.appContext();
+    try cx.setGlobal(colors.GlobalColors{ .colors = colors.Colors.dark() });
+    try t.expectEqual(colors.Colors.dark(), cx.defaultColors().*);
+    try cx.initColors();
+    try t.expectEqual(colors.Colors.light(), cx.defaultColors().*);
+    var retained = cx.fileSystem().?.clone();
+    defer retained.deinit();
+    try cx.setFileSystem(null);
+    try t.expect(cx.fileSystem() == null);
+    try t.expect(cx.global(Svg).file_system == null);
+    try cx.setFileSystem(retained);
+    try t.expect(cx.fileSystem() != null);
+    try t.expect(cx.global(Svg).file_system != null);
+    try cx.setAssetSource(cx.assetSource());
+    try cx.setAssetSource(.empty);
+    try t.expect(cx.global(@import("../image_loader.zig").Services).svg_renderer != null);
+}
+
+test "app parity global destructors can inspect replacements and repopulate a cleared map" {
+    const Value = struct {
+        count: *usize,
+        cx: *App,
+        generation: usize,
+        pub fn deinit(value: *@This()) void {
+            value.count.* += 1;
+            if (value.generation == 1) {
+                std.debug.assert(value.cx.global(@This()).generation == 2);
+            } else {
+                std.debug.assert(!value.cx.hasGlobal(@This()));
+                value.cx.setGlobal(@as(u16, 314)) catch unreachable;
+            }
+        }
+    };
+    var cx = try App.init(a, t.io);
+    defer cx.deinit();
+    try t.expectError(error.NoApplication, cx.debugState(a));
+    var count: usize = 0;
+    try cx.setGlobal(Value{ .count = &count, .cx = &cx, .generation = 1 });
+    try cx.setGlobal(Value{ .count = &count, .cx = &cx, .generation = 2 });
+    try t.expectEqual(1, count);
+    cx.clearGlobals();
+    try t.expectEqual(2, count);
+    try t.expectEqual(314, cx.global(u16).*);
+}
+
+test "app parity queued window creation retains options and releases cancelled builders" {
+    const Empty = @import("../test_context.zig").Empty;
+    const Entity = @import("../entity.zig").Entity;
+    const Window = @import("../window.zig").Window;
+    const Root = struct {
+        built: *usize,
+        drops: *usize,
+        pub fn call(self: *@This(), _: *Window, cx: *App) !Entity(Empty) {
+            self.built.* += 1;
+            return cx.create(Empty{});
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    var session = try Test.single(a, t.io);
+    defer session.deinit();
+    const rt = session.state.application.runtime;
+    const cx = rt.appContext();
+    var built: usize = 0;
+    var drops: usize = 0;
+    const root = Root{ .built = &built, .drops = &drops };
+    var async_app = cx.toAsync();
+    defer async_app.deinit();
+    var cancelled = try async_app.openWindowTask(.{}, root);
+    cancelled.deinit();
+    try session.scheduler().run();
+    try t.expectEqual(0, built);
+    try t.expectEqual(1, drops);
+    var config = @import("../platform_types.zig").WindowOptions{
+        .app_id = try @import("../shared_string.zig").SharedString.init(a, "app.test"),
+    };
+    defer config.deinit();
+    var queued = try cx.openWindowTask(config, root);
+    defer queued.deinit();
+    config.deinit();
+    try t.expectEqual(0, rt.windows.count());
+    try session.scheduler().run();
+    const handle = queued.poll(.noop).ready;
+    try t.expect(handle.isOpen(cx));
+    try t.expectEqual(1, built);
+    try t.expectEqual(2, drops);
+    try cx.checkEffects();
+}

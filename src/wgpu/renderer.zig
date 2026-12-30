@@ -105,6 +105,7 @@ core: ?Core,
 redraw: bool = false,
 failed_frames: u32 = 0,
 surface_error: bool = false,
+reconfigure_pending: bool = false,
 is_bgr: bool = false,
 
 pub fn open(allocator: Allocator, opts: context.Options, source: context.NativeSurface, config: WgpuSurfaceConfig) !*Self {
@@ -151,12 +152,37 @@ pub fn replaceSurface(self: *Self, source: context.NativeSurface, config: WgpuSu
     errdefer ctx.api.surfaceRelease(surface);
     try self.replaceOwnedSurface(surface, config);
 }
+fn configureSurface(self: *Self, ctx: *Context, surface: c.WGPUSurface, settings: Settings) !void {
+    settings.configure(ctx, surface) catch |err| {
+        if (surface == self.surface) {
+            // A validation error can arrive after the platform has changed
+            // the swapchain. Restore the live configuration before acquiring
+            // another frame, even when the first attempt at rollback fails.
+            self.redraw = true;
+            self.reconfigure_pending = false;
+            self.settings.configure(self.core.?.ctx, surface) catch {
+                self.reconfigure_pending = true;
+            };
+        } else {
+            ctx.api.surfaceUnconfigure(surface);
+        }
+        return err;
+    };
+    self.reconfigure_pending = false;
+}
+
+fn reconfigure(self: *Self, surface: c.WGPUSurface, settings: Settings) !void {
+    const core = &self.core.?;
+    var replacement = try core.prepareRebuild(settings.formats.view, settings.alpha() == c.WGPUCompositeAlphaMode_Premultiplied);
+    errdefer if (replacement) |*prepared| prepared.deinit(core.ctx);
+    if (surface != null) try self.configureSurface(core.ctx, surface, settings);
+    if (replacement) |prepared| core.installPipelines(prepared);
+}
+
 pub fn replaceOwnedSurface(self: *Self, surface: c.WGPUSurface, config: WgpuSurfaceConfig) !void {
     const core = if (self.core) |*value| value else return error.RendererReleased;
     const settings = try Settings.init(core.ctx, surface, config);
-    try settings.configure(core.ctx, surface);
-    errdefer core.ctx.api.surfaceUnconfigure(surface);
-    try core.rebuild(settings.formats.view, settings.alpha() == c.WGPUCompositeAlphaMode_Premultiplied);
+    try self.reconfigure(surface, settings);
     if (self.surface != surface) self.unconfigureSurface();
     self.surface = surface;
     self.settings = settings;
@@ -172,7 +198,11 @@ pub fn recoverWithContext(self: *Self, ctx: *Context, surface: c.WGPUSurface) !v
     var core = try Core.init(self.allocator, ctx, settings.formats.view, settings.alpha() == c.WGPUCompositeAlphaMode_Premultiplied);
     errdefer core.deinit();
     core.setSubpixelLayout(self.is_bgr);
-    try settings.configure(ctx, surface);
+    try ctx.check(&core.generation);
+    try self.configureSurface(ctx, surface, settings);
+    // Reusing this renderer's owned handle transfers it to the new core.
+    // Destroying the old core must not unconfigure or release that handle.
+    if (surface == self.surface) self.surface = null;
     self.destroy();
     self.atlas.handleDeviceLost(ctx);
     self.core = core;
@@ -227,19 +257,14 @@ pub fn updateDrawableSize(self: *Self, size: a.DeviceSize) !void {
     if (dims[0] == settings.width and dims[1] == settings.height) return;
     settings.width = dims[0];
     settings.height = dims[1];
-    if (self.surface != null) try settings.configure(self.core.?.ctx, self.surface);
+    if (self.surface != null) try self.configureSurface(self.core.?.ctx, self.surface, settings);
     self.settings = settings;
 }
 pub fn updateTransparency(self: *Self, transparent: bool) !void {
     if (self.settings.transparent == transparent) return;
     var settings = self.settings;
     settings.transparent = transparent;
-    if (self.core) |*core| {
-        if (settings.alpha() != self.settings.alpha()) {
-            try core.rebuild(settings.formats.view, settings.alpha() == c.WGPUCompositeAlphaMode_Premultiplied);
-            if (self.surface != null) try settings.configure(core.ctx, self.surface);
-        }
-    }
+    if (self.core != null and settings.alpha() != self.settings.alpha()) try self.reconfigure(self.surface, settings);
     self.settings = settings;
 }
 
@@ -287,8 +312,16 @@ pub fn draw(self: *Self, s: *const Scene) !bool {
     const ctx = core.ctx;
     if (self.surface_error or ctx.errors.observeError(&core.generation) != null) {
         self.surface_error = false;
+        if (self.reconfigure_pending) self.redraw = true;
         self.reportFailure();
         return false;
+    }
+    if (self.reconfigure_pending) {
+        self.settings.configure(ctx, self.surface) catch |err| {
+            self.redraw = true;
+            return err;
+        };
+        self.reconfigure_pending = false;
     }
     var frame: c.WGPUSurfaceTexture = .{};
     ctx.api.surfaceGetCurrentTexture(self.surface, &frame);
@@ -300,8 +333,10 @@ pub fn draw(self: *Self, s: *const Scene) !bool {
                 ctx.api.textureRelease(frame.texture);
                 frame.texture = null;
             }
-            try self.settings.configure(ctx, self.surface);
             self.redraw = true;
+            self.reconfigure_pending = true;
+            try self.settings.configure(ctx, self.surface);
+            self.reconfigure_pending = false;
             return false;
         },
         c.WGPUSurfaceGetCurrentTextureStatus_Timeout, c.WGPUSurfaceGetCurrentTextureStatus_Occluded => return false,
@@ -311,6 +346,12 @@ pub fn draw(self: *Self, s: *const Scene) !bool {
         },
     }
     if (frame.texture == null) return error.SurfaceTextureMissing;
+    // Surface dimensions are requests. During a resize the compositor can
+    // still give us a differently sized frame. Depth and viewport must agree
+    // with that frame without overwriting the next requested configuration.
+    const width = ctx.api.textureGetWidth(frame.texture);
+    const height = ctx.api.textureGetHeight(frame.texture);
+    if (width == 0 or height == 0 or @max(width, height) > ctx.limits.maxTextureDimension2D) return error.InvalidTextureSize;
     const view = ctx.api.textureCreateView(frame.texture, &.{
         .format = self.settings.formats.view,
         .dimension = c.WGPUTextureViewDimension_2D,
@@ -319,7 +360,7 @@ pub fn draw(self: *Self, s: *const Scene) !bool {
         .mipLevelCount = 1,
     }) orelse return error.TextureViewCreationFailed;
     defer ctx.api.textureViewRelease(view);
-    core.render(&self.atlas, s, view, self.settings.width, self.settings.height, true, null) catch |err| {
+    core.render(&self.atlas, s, view, width, height, true, null) catch |err| {
         self.reportFailure();
         return err;
     };

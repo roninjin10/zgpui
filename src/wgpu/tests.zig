@@ -228,6 +228,9 @@ const TestSurface = struct {
     ctx: *WgpuContext,
     width: u32 = 0,
     height: u32 = 0,
+    acquired_size: ?[2]u32 = null,
+    configured_alpha: u32 = 0,
+    fail_configures: usize = 0,
     count: usize = 0,
     presents: usize = 0,
     released: usize = 0,
@@ -261,7 +264,12 @@ const TestSurface = struct {
         const self = ptr(surface);
         self.width = cfg.*.width;
         self.height = cfg.*.height;
+        self.configured_alpha = cfg.*.alphaMode;
         self.count += 1;
+        if (self.fail_configures > 0) {
+            self.fail_configures -= 1;
+            self.ctx.errors.record("injected surface validation error");
+        }
         std.debug.assert(cfg.*.presentMode == abi.WGPUPresentMode_Fifo);
     }
     fn unconfigure(surface: abi.WGPUSurface) callconv(.c) void {
@@ -272,8 +280,9 @@ const TestSurface = struct {
         std.debug.assert(self.width > 0);
         result.* = .{ .status = self.status };
         if (self.status == abi.WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal or self.status == abi.WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+            const size = self.acquired_size orelse [2]u32{ self.width, self.height };
             result.*.texture = self.ctx.api.deviceCreateTexture(self.ctx.device, &.{
-                .size = .{ .width = self.width, .height = self.height, .depthOrArrayLayers = 1 },
+                .size = .{ .width = size[0], .height = size[1], .depthOrArrayLayers = 1 },
                 .format = self.formats[0],
                 .usage = abi.WGPUTextureUsage_RenderAttachment,
                 .dimension = abi.WGPUTextureDimension_2D,
@@ -314,7 +323,12 @@ test "wgpu native surface statuses, transparent captures and recovery retain atl
     const b = rect(0, 0, 30, 12);
     try s.insertPrimitive(scene.Quad{ .bounds = b, .content_mask = .{ .bounds = b }, .background = .{ .solid = .{ .l = 1, .a = 0.5 } } });
     try s.finish();
+    first.acquired_size = .{ 29, 11 };
     try t.expect(try renderer.draw(&s));
+    try t.expectEqual(@as(u32, 29), renderer.core.?.depth.?.width);
+    try t.expectEqual(@as(u32, 11), renderer.core.?.depth.?.height);
+    try t.expectEqual(dims(33, 13), renderer.viewportSize());
+    first.acquired_size = null;
     try t.expectEqual(@as(usize, 1), first.presents);
     var capture = try renderer.renderToImage(&s, .transparent);
     defer capture.deinit();
@@ -352,4 +366,125 @@ test "wgpu native surface statuses, transparent captures and recovery retain atl
     try t.expectEqual(@as(usize, 1), second.released);
     try t.expectEqual(@as(usize, 1), last.released);
     try t.expectError(error.RendererReleased, renderer.renderToImage(&s, .transparent));
+}
+
+test "wgpu native configuration rollback and same-handle recovery" {
+    const t = std.testing;
+    const ctx = try testContext(false);
+    defer ctx.release();
+    var surface = TestSurface{ .ctx = ctx };
+    surface.install();
+    const renderer = try WgpuRenderer.create(t.allocator, ctx, surface.handle(), .{ .size = dims(19, 13) });
+    defer renderer.deinit();
+    const original = renderer.core.?.pipelines.globals_buffer;
+    surface.fail_configures = 1;
+    try t.expectError(error.WebGpuError, renderer.updateTransparency(true));
+    try t.expectEqual(original, renderer.core.?.pipelines.globals_buffer);
+    try t.expect(!renderer.core.?.pipelines.premultiplied_alpha);
+    try t.expectEqual(@as(u32, abi.WGPUCompositeAlphaMode_Opaque), surface.configured_alpha);
+    try t.expect(!renderer.settings.transparent);
+
+    surface.fail_configures = 1;
+    try t.expectError(error.WebGpuError, renderer.replaceOwnedSurface(surface.handle(), .{ .size = dims(7, 5) }));
+    try t.expectEqual(@as(u32, 19), surface.width);
+    try t.expectEqual(@as(usize, 0), surface.released);
+
+    var other = TestSurface{ .ctx = ctx, .fail_configures = 1 };
+    try t.expectError(error.WebGpuError, renderer.replaceOwnedSurface(other.handle(), .{ .size = dims(17, 3) }));
+    try t.expectEqual(@as(u32, 0), other.width);
+    try t.expectEqual(@as(usize, 0), other.released);
+    try t.expectEqual(surface.handle(), renderer.surface);
+
+    surface.fail_configures = 2;
+    try t.expectError(error.WebGpuError, renderer.updateDrawableSize(dims(8, 12)));
+    try t.expectEqual(dims(19, 13), renderer.viewportSize());
+    try t.expect(renderer.reconfigure_pending);
+    var s = scene.Scene.init(t.allocator);
+    defer s.deinit();
+    try s.finish();
+    // First draw observes the device-wide error generation. The next retries
+    // the known-good configuration before acquiring a texture.
+    try t.expect(!try renderer.draw(&s));
+    try t.expect(renderer.needsRedraw());
+    try t.expect(try renderer.draw(&s));
+    try t.expect(!renderer.reconfigure_pending);
+    try t.expectEqual(@as(u32, 19), surface.width);
+    try renderer.recoverWithContext(ctx, surface.handle());
+    try t.expectEqual(@as(usize, 0), surface.released);
+    try t.expect(try renderer.draw(&s));
+    renderer.destroy();
+    try t.expectEqual(@as(usize, 1), surface.released);
+}
+
+// Non-null error objects are legal WebGPU return values. These dispatch
+// callbacks inject synchronous validation errors without requiring a GPU.
+const ErrorObjects = struct {
+    const Self = @This();
+    ctx: *WgpuContext,
+    fail_texture: bool = false,
+    textures: usize = 0,
+    views: usize = 0,
+    buffers: usize = 0,
+    groups: usize = 0,
+
+    fn owner(handle: anytype) *Self {
+        return @ptrCast(@alignCast(handle.?));
+    }
+    fn texture(device: abi.WGPUDevice, _: [*c]const abi.WGPUTextureDescriptor) callconv(.c) abi.WGPUTexture {
+        const self = owner(device);
+        if (self.fail_texture) self.ctx.errors.record("invalid texture");
+        return @ptrCast(self);
+    }
+    fn view(handle: abi.WGPUTexture, _: [*c]const abi.WGPUTextureViewDescriptor) callconv(.c) abi.WGPUTextureView {
+        const self = owner(handle);
+        self.ctx.errors.record("invalid view");
+        return @ptrCast(self);
+    }
+    fn buffer(device: abi.WGPUDevice, _: [*c]const abi.WGPUBufferDescriptor) callconv(.c) abi.WGPUBuffer {
+        const self = owner(device);
+        self.ctx.errors.record("invalid buffer");
+        return @ptrCast(self);
+    }
+    fn group(device: abi.WGPUDevice, _: [*c]const abi.WGPUBindGroupDescriptor) callconv(.c) abi.WGPUBindGroup {
+        const self = owner(device);
+        self.ctx.errors.record("invalid bind group");
+        return @ptrCast(self);
+    }
+    fn releaseTexture(handle: abi.WGPUTexture) callconv(.c) void {
+        owner(handle).textures += 1;
+    }
+    fn releaseView(handle: abi.WGPUTextureView) callconv(.c) void {
+        owner(handle).views += 1;
+    }
+    fn releaseBuffer(handle: abi.WGPUBuffer) callconv(.c) void {
+        owner(handle).buffers += 1;
+    }
+    fn releaseGroup(handle: abi.WGPUBindGroup) callconv(.c) void {
+        owner(handle).groups += 1;
+    }
+};
+
+test "wgpu validation errors release non-null resource handles before caching" {
+    const t = std.testing;
+    const resources = @import("resources.zig");
+    var ctx = WgpuContext{ .allocator = t.allocator, .api = undefined, .limits = .{ .maxTextureDimension2D = 256, .maxBufferSize = 4096 } };
+    var mock = ErrorObjects{ .ctx = &ctx };
+    ctx.device = @ptrCast(&mock);
+    ctx.api.deviceCreateTexture = &ErrorObjects.texture;
+    ctx.api.textureCreateView = &ErrorObjects.view;
+    ctx.api.deviceCreateBuffer = &ErrorObjects.buffer;
+    ctx.api.deviceCreateBindGroup = &ErrorObjects.group;
+    ctx.api.textureRelease = &ErrorObjects.releaseTexture;
+    ctx.api.textureViewRelease = &ErrorObjects.releaseView;
+    ctx.api.bufferRelease = &ErrorObjects.releaseBuffer;
+    ctx.api.bindGroupRelease = &ErrorObjects.releaseGroup;
+    try t.expectError(error.WebGpuError, resources.Texture.init(&ctx, "view", 16, 16, abi.WGPUTextureFormat_BGRA8Unorm, abi.WGPUTextureUsage_RenderAttachment));
+    mock.fail_texture = true;
+    try t.expectError(error.WebGpuError, resources.Texture.init(&ctx, "texture", 16, 16, abi.WGPUTextureFormat_BGRA8Unorm, abi.WGPUTextureUsage_RenderAttachment));
+    try t.expectError(error.WebGpuError, resources.buffer(&ctx, "buffer", 64, abi.WGPUBufferUsage_CopyDst));
+    try t.expectError(error.WebGpuError, @import("pipelines.zig").group(&ctx, null, &.{}));
+    try t.expectEqual(@as(usize, 2), mock.textures);
+    try t.expectEqual(@as(usize, 1), mock.views);
+    try t.expectEqual(@as(usize, 1), mock.buffers);
+    try t.expectEqual(@as(usize, 1), mock.groups);
 }

@@ -73,7 +73,11 @@ fn layout(ctx: *Context, entries: []const c.WGPUBindGroupLayoutEntry) !c.WGPUBin
     return ctx.api.deviceCreateBindGroupLayout(ctx.device, &.{ .entryCount = entries.len, .entries = entries.ptr }) orelse error.LayoutCreationFailed;
 }
 pub fn group(ctx: *Context, bgl: c.WGPUBindGroupLayout, entries: []const c.WGPUBindGroupEntry) !c.WGPUBindGroup {
-    return ctx.api.deviceCreateBindGroup(ctx.device, &.{ .layout = bgl, .entryCount = entries.len, .entries = entries.ptr }) orelse error.BindGroupCreationFailed;
+    var generation = ctx.errors.currentGeneration();
+    const handle = ctx.api.deviceCreateBindGroup(ctx.device, &.{ .layout = bgl, .entryCount = entries.len, .entries = entries.ptr }) orelse return error.BindGroupCreationFailed;
+    errdefer ctx.api.bindGroupRelease(handle);
+    try ctx.check(&generation);
+    return handle;
 }
 
 fn module(ctx: *Context, dual_source: bool) !c.WGPUShaderModule {

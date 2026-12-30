@@ -195,6 +195,8 @@ export function createImports({ getMemory, getCanvas, gpu = globalThis.navigator
             context.configure({device: get(device), format: formats.get(format),
                 alphaMode: alpha === 2 ? "premultiplied" : "opaque"});
         },
+        wgpuTextureGetWidth(id) { return get(id).width; },
+        wgpuTextureGetHeight(id) { return get(id).height; },
         zgpuAcquire(id) {
             try { return retain(get(id).getCurrentTexture()); }
             catch { return 0; }

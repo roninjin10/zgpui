@@ -60,6 +60,7 @@ pub const Application = struct {
         errdefer owner.deinit();
         const fg = platform.foregroundExecutor();
         errdefer fg.deinit();
+        if (!fg.scheduler().isMainThread()) return error.NotMainThread;
         const cx = &owner.cell.?.app;
         try app.SystemWindowTabController.init(cx);
         try animation.install(cx, fg.inner);
@@ -78,6 +79,7 @@ pub const Application = struct {
             .text_system = system,
             .epoch = epoch,
             .quit_mode = options.quit_mode,
+            .power_mode = platform.powerMode(),
             .accessibility_force_disabled = options.accessibility_force_disabled,
         };
         errdefer runtime.platform.deinit();
@@ -237,6 +239,8 @@ pub fn RootType(comptime B: type) type {
 
 /// Stable storage borrowed by the App and by its registered windows.
 pub const Runtime = struct {
+    pub const Opening = struct { id: t.WindowId, previous: ?*const Opening };
+
     owner: app.ApplicationHandle,
     platform: p.Platform,
     foreground: executor.ForegroundExecutor,
@@ -246,6 +250,10 @@ pub const Runtime = struct {
     accessibility_force_disabled: bool = false,
     started: bool = false,
     shutting_down: bool = false,
+    power_mode: t.PowerMode = .unknown,
+    // Register the ID before native construction and the root callback.
+    // Builders may open further windows in the same app transaction.
+    opening: ?*const Opening = null,
     events: signals.Events,
     glyphs: @import("application/glyphs.zig").Registrations = .{},
     menus: commands.Menus = .{},
@@ -298,6 +306,9 @@ pub const Runtime = struct {
         cx.startUpdate();
         defer cx.finishUpdate();
         const id = try allocateId();
+        const registration = Opening{ .id = id, .previous = self.opening };
+        self.opening = &registration;
+        defer self.opening = registration.previous;
         var params = options.toParams(self.placement(), self.platform.displayContext());
         defer params.deinit();
         const host = try Host.create(self, id, options, params);
@@ -308,6 +319,7 @@ pub const Runtime = struct {
         host.root = Window.Views.AnyView.from(value);
         host.window.root_view = host.root.?.entityId();
         try self.windows.putNoClobber(cx.allocator, id, host);
+        self.opening = registration.previous;
         errdefer _ = self.windows.orderedRemove(id);
         try host.attach();
         try host.draw(true);
@@ -328,7 +340,7 @@ pub const Runtime = struct {
         cx.startUpdate();
         self.events.emit(cx, .{ .closed = id });
         cx.finishUpdate();
-        if (self.windows.count() != 0) return;
+        if (self.windows.count() != 0 or self.opening != null) return;
         const should_quit = switch (self.quit_mode) {
             .platform_default => self.platform.quitsAfterLastWindowByDefault(),
             .last_window_closed => true,

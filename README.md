@@ -139,6 +139,8 @@ Run `zig build web` to create the [browser example](web/README.md). Run `zig bui
 
 ## Lifecycle and embedding
 
+Use `try cx.openWindowTask(options, builder)` for foreground submission with retained options. A successful submission owns the builder value. Keep pointer builders alive until completion. Dropping the task cancels pending work. Use `try cx.debugState(allocator)` for an owned JSON snapshot and free the returned bytes with the same allocator. Treat the snapshot as private, since it may include window titles.
+
 The application owns the host and its native callback registrations. Keep the subscription returned by `onAppLifecycle`, `observeDisplays`, `onWindowClosed` or another observer, or call `detach()` on it. Callback arguments are borrowed through the call. A window close handler can open a replacement before the last-window quit policy runs. Restart observers can change the path and arguments for one restart. The application copies those strings.
 
 To host GPUI from another event loop, call `try application.runEmbedded(launch)` on a platform that returns after launch. Success transfers ownership to the returned `ApplicationHandle`. Release the handle with `deinit()` and avoid reusing the original application. A handle can open a window between updates. Inside an update use the supplied `App` instead. Weak async handles report `error.Released` after the last owner goes away.

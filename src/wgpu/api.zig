@@ -60,6 +60,8 @@ pub const Api = struct {
     bufferRelease: c.Proc.wgpuBufferRelease,
     deviceCreateTexture: c.Proc.wgpuDeviceCreateTexture,
     textureCreateView: c.Proc.wgpuTextureCreateView,
+    textureGetWidth: c.Proc.wgpuTextureGetWidth,
+    textureGetHeight: c.Proc.wgpuTextureGetHeight,
     textureViewRelease: c.Proc.wgpuTextureViewRelease,
     textureRelease: c.Proc.wgpuTextureRelease,
     deviceCreateSampler: c.Proc.wgpuDeviceCreateSampler,

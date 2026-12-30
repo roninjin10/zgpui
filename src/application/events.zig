@@ -304,6 +304,10 @@ const Dispatch = struct {
             else => {},
         };
         switch (self.event) {
+            .power => {
+                rt.power_mode = rt.platform.powerMode();
+                rt.events.emit(cx, self.event);
+            },
             .displays_changed => rt.events.changed(cx) catch |err| cx.recordEffectError(err),
             else => rt.events.emit(cx, self.event),
         }
@@ -401,9 +405,50 @@ pub const Events = struct {
         }
         for (changes[0..count]) |event| self.emit(cx, .{ .display = event });
     }
+    /// Ask the monitor first, so its final snapshot overlaps quit handlers.
+    /// The monitor has an Io.Event, not a scheduler waker. Check completion
+    /// with a short timer under the same deadline as the other futures.
+    fn flushMonitor(cx: *App) !void {
+        if (comptime !@import("../profiler.zig").enabled or @import("builtin").target.cpu.arch.isWasm()) return;
+        const completion = (try cx.hang_monitor.requestFlush()) orelse return;
+        cx.hang_flush_requested = true;
+        const Wait = struct {
+            pub const Output = void;
+            rt: *gp.Runtime,
+            receipt: @TypeOf(completion),
+            timer: ?s.Timer = null,
+
+            pub fn poll(self: *@This(), waker: s.Waker) s.Poll(void) {
+                while (!self.receipt.isDone()) {
+                    if (self.timer == null) {
+                        self.timer = self.rt.foreground.inner.timer(.fromMilliseconds(1)) catch |err| return .{ .failed = err };
+                    }
+                    switch (self.timer.?.poll(waker)) {
+                        .ready => {
+                            self.timer.?.deinit();
+                            self.timer = null;
+                        },
+                        .pending => return .pending,
+                        .cancelled => return .cancelled,
+                        .failed => |err| return .{ .failed = err },
+                    }
+                }
+                self.receipt.wait() catch |err| return .{ .failed = err };
+                return .{ .ready = {} };
+            }
+            pub fn deinit(self: *@This()) void {
+                if (self.timer) |*timer| timer.deinit();
+                self.receipt.deinit();
+            }
+        };
+        const rt = cx.runtime.?;
+        try rt.events.pending.add(cx, Wait{ .rt = rt, .receipt = completion });
+    }
+
     fn begin(cx: *App) void {
         const rt = cx.runtime.?;
         rt.shutting_down = true;
+        flushMonitor(cx) catch |err| cx.recordEffectError(err);
         rt.events.emit(cx, .quit);
         while (rt.windows.count() != 0) {
             const host = rt.windows.values()[rt.windows.count() - 1];

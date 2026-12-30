@@ -25,7 +25,9 @@ generation: u64,
 pub fn init(allocator: std.mem.Allocator, ctx: *Context, format: c.WGPUTextureFormat, premultiplied: bool) !Core {
     const pipelines = try pipes.Pipelines.init(ctx, format, premultiplied);
     var self = Core{ .allocator = allocator, .ctx = ctx.retain(), .pipelines = pipelines, .gamma = .init(), .generation = ctx.errors.currentGeneration() };
-    self.writeGamma();
+    errdefer self.deinit();
+    self.writeGamma(&self.pipelines);
+    try ctx.check(&self.generation);
     return self;
 }
 pub fn deinit(self: *Core) void {
@@ -39,18 +41,27 @@ pub fn deinit(self: *Core) void {
 }
 pub fn setSubpixelLayout(self: *Core, is_bgr: bool) void {
     self.gamma.is_bgr = @intFromBool(is_bgr);
-    self.writeGamma();
+    self.writeGamma(&self.pipelines);
 }
-fn writeGamma(self: *Core) void {
-    self.ctx.api.queueWriteBuffer(self.ctx.queue, self.pipelines.globals_buffer, self.pipelines.gamma_offset, &self.gamma, @sizeOf(pipes.GammaParams));
+fn writeGamma(self: *Core, pipelines: *const pipes.Pipelines) void {
+    self.ctx.api.queueWriteBuffer(self.ctx.queue, pipelines.globals_buffer, pipelines.gamma_offset, &self.gamma, @sizeOf(pipes.GammaParams));
 }
-pub fn rebuild(self: *Core, format: c.WGPUTextureFormat, premultiplied: bool) !void {
-    if (self.pipelines.premultiplied_alpha == premultiplied and self.pipelines.format == format) return;
-    const p = try pipes.Pipelines.init(self.ctx, format, premultiplied);
+
+/// Keep the current pipelines and bind groups live until both the new
+/// pipelines and the corresponding surface configuration have succeeded.
+pub fn prepareRebuild(self: *Core, format: c.WGPUTextureFormat, premultiplied: bool) !?pipes.Pipelines {
+    if (self.pipelines.premultiplied_alpha == premultiplied and self.pipelines.format == format) return null;
+    var p = try pipes.Pipelines.init(self.ctx, format, premultiplied);
+    errdefer p.deinit(self.ctx);
+    var generation = self.ctx.errors.currentGeneration();
+    self.writeGamma(&p);
+    try self.ctx.check(&generation);
+    return p;
+}
+pub fn installPipelines(self: *Core, p: pipes.Pipelines) void {
     self.clearGroups();
     self.pipelines.deinit(self.ctx);
     self.pipelines = p;
-    self.writeGamma();
 }
 
 fn clearGroups(self: *Core) void {

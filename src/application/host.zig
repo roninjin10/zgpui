@@ -121,6 +121,7 @@ pub const Host = struct {
     entity_observers: @import("../app/context_hooks.zig").WindowObservers = .{},
     last_display: ?t.DisplayId = null,
     last_visibility: t.WindowVisibility = .visible,
+    last_appearance: t.WindowAppearance = .light,
     key_timer: ?commands.TimeoutTask = null,
     press_timer: ?commands.TimeoutTask = null,
     keyboard_scheduled: bool = false,
@@ -173,6 +174,7 @@ pub const Host = struct {
         w.host = self;
         self.last_display = w.displayId();
         self.last_visibility = native.visibility();
+        self.last_appearance = native.appearance();
         if (profiler.enabled) {
             w.window_profiler.window_id = @backingInt(id);
             w.recordVisibility(self.last_visibility) catch |err| cx.recordEffectError(err);
@@ -310,6 +312,7 @@ pub const Host = struct {
         if (!self.closing) self.entity_observers.send(.button);
     }
     fn appearance(self: *Host) void {
+        self.last_appearance = self.native.appearance();
         self.refresh();
         self.observers.send(self.window, .appearance);
         if (!self.closing) self.entity_observers.send(.appearance);
@@ -451,7 +454,7 @@ pub const Host = struct {
             .active = self.window.isWindowActive(),
             .has_next_frame_callbacks = self.hasNextFrameCallbacks(),
             .thermal_state = self.rt.platform.thermalState(),
-            .power_mode = self.rt.platform.powerMode(),
+            .power_mode = self.rt.power_mode,
         };
     }
     pub fn runNextFrameCallbacks(self: *Host) !void {
