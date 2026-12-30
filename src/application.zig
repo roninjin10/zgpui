@@ -195,7 +195,7 @@ pub const Application = struct {
                         // There may be no window or frame left to drive shutdown.
                         // Preserve the launch failure before requesting teardown.
                         cell.app.recordEffectError(err);
-                        cell.app.quit();
+                        if (cell.app.runtime) |live| live.platform.quitAfterFailedLaunch();
                     }
                 };
             }

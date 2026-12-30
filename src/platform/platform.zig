@@ -22,6 +22,7 @@ pub fn PlatformFor(comptime Handler: type) type {
             textSystem: fn () p.PlatformTextSystem,
             run: fn (p.VoidCallback) void,
             quit: fn () void,
+            quitAfterFailedLaunch: ?fn () void,
             quitsAfterLastWindowByDefault: fn () bool,
             setInitialWindowing: ?fn (t.WindowingRequest) void,
             requestWindowing: ?fn (t.WindowingRequest) p.ResultTask,
@@ -154,6 +155,13 @@ pub fn PlatformFor(comptime Handler: type) type {
 
         pub fn quit(self: Self) void {
             return self.impl.call("quit", .{});
+        }
+
+        /// Called after the launch callback has unwound its app borrow.
+        /// A synchronous host may have no running dispatcher to drain a quit.
+        pub fn quitAfterFailedLaunch(self: Self) void {
+            if (self.impl.has("quitAfterFailedLaunch")) return self.impl.call("quitAfterFailedLaunch", .{});
+            self.quit();
         }
 
         pub fn quitsAfterLastWindowByDefault(self: Self) bool {

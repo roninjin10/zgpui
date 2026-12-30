@@ -412,14 +412,22 @@ pub fn TestPlatformFor(comptime Handler: type) type {
             };
             task.detach();
         }
+        pub fn quitAfterFailedLaunch(self: Self) void {
+            // run() returns directly. A failed constructor may destroy the
+            // dispatcher immediately, before an enqueued quit can run.
+            self.deliverQuit();
+        }
+        fn deliverQuit(self: Self) void {
+            const slot = &self.state.quit;
+            if (slot.take()) |cb| {
+                if (cb.invoke(.{})) p.discard(cb) else slot.replace(cb);
+            }
+        }
         const Quit = struct {
             pub const Output = void;
             owner: Self,
             pub fn poll(self: *Quit, _: scheduler.Waker) scheduler.Poll(void) {
-                const slot = &self.owner.state.quit;
-                if (slot.take()) |cb| {
-                    if (cb.invoke(.{})) p.discard(cb) else slot.replace(cb);
-                }
+                self.owner.deliverQuit();
                 return .{ .ready = {} };
             }
             pub fn deinit(self: *Quit) void {

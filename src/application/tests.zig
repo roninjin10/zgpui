@@ -51,9 +51,10 @@ test "ApplicationSession launch errors stop the platform and close partially ope
         application.setQuitMode(.explicit);
         var start = Fail{ .open_window = open };
         try t.expectError(error.LaunchFailed, application.run(&start));
-        try timer.scheduler().run();
+        // The failed constructor need not pump the simulated dispatcher.
         try t.expect(application.runtime.shutting_down);
         try t.expectEqual(0, application.runtime.windows.count());
+        try timer.scheduler().run();
         try application.check();
     }
 }
