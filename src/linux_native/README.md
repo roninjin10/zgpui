@@ -151,6 +151,12 @@ exit status and `ZGPUI_FREEBSD_X11_PASS` are required. This exercises the
 Vulkan software driver. Hardware acceleration, Wayland sessions and
 arm64 execution remain outside the FreeBSD job.
 
+The seeded guest also opts into [X11 interaction tests](../x11/integration.zig)
+on that private display. A separate process checks key input, window
+title, resize, close handling and clipboard transfers including PRIMARY,
+incremental data and image bytes. The fixture verifies both tests ran and
+rejects skipped probes. The standalone display command omits these probes.
+
 ### Compositor checks
 
 The isolated compositor fixture below also accepts FreeBSD when
