@@ -21,6 +21,7 @@ fn snapshot(w: &Window) {
 }
 
 fn main() {
+    shortcuts();
     let mut cx = TestAppContext::single();
     {
         let counter = cx.new(|_| Counter(0));
@@ -79,4 +80,93 @@ fn main() {
     }
     println!("close {}", u8::from(visual.simulate_close()));
     cx.run_until_parked();
+}
+
+gpui::actions!(trace, [Alpha, Beta, Gamma]);
+
+fn shortcuts() {
+    use gpui::{KeyBinding, KeyBindingMetaIndex, KeyContext, Keymap, Keystroke, NoAction, Unbind};
+    const CHORDS: [&str; 7] = [
+        "ctrl-k",
+        "ctrl-k ctrl-c",
+        "ctrl-k ctrl-x",
+        "ctrl-k ctrl-c x",
+        "x",
+        "x x",
+        "shift-tab",
+    ];
+    const PREDICATES: [Option<&str>; 9] = [
+        None,
+        Some("Workspace"),
+        Some("Editor"),
+        Some("Pane > Editor"),
+        Some("Editor && mode == full"),
+        Some("!Terminal"),
+        Some("mode != mini"),
+        Some("Workspace > Pane > Editor"),
+        Some("Pane || Terminal"),
+    ];
+    let contexts = [
+        "Workspace",
+        "Pane",
+        "Editor mode=full",
+        "Terminal",
+        "Editor mode=mini",
+    ]
+    .map(|s| KeyContext::parse(s).unwrap());
+    let summarize = |b: &KeyBinding| {
+        let name = b.action().name().split("::").last().unwrap();
+        format!(
+            "{}{}{}",
+            &name[..1],
+            b.meta().map_or(9, |m| m.0),
+            b.keystrokes().len()
+        )
+    };
+    let mut state = 0x76543210_u32;
+    let mut choose = |count: usize| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 8) as usize % count
+    };
+    for case in 0..32 {
+        let mut map = Keymap::default();
+        for _ in 0..36 {
+            let keys = CHORDS[choose(CHORDS.len())];
+            let when = PREDICATES[choose(PREDICATES.len())];
+            let mut binding = match choose(5) {
+                0 => KeyBinding::new(keys, Alpha, when),
+                1 => KeyBinding::new(keys, Beta, when),
+                2 => KeyBinding::new(keys, Gamma, when),
+                3 => KeyBinding::new(keys, NoAction, when),
+                _ => KeyBinding::new(keys, Unbind("trace::Alpha".into()), when),
+            };
+            let source = choose(4);
+            if source != 3 {
+                binding.set_meta(KeyBindingMetaIndex(source as u32));
+            }
+            map.add_bindings([binding]);
+        }
+        for depth in 0..=contexts.len() {
+            let stack = &contexts[..depth];
+            let visible: String = map
+                .bindings_for_action_in_context(&Alpha, stack)
+                .map(summarize)
+                .collect();
+            println!("visible {case} {depth} [{visible}]");
+            for keys in CHORDS.into_iter().chain(["", "ctrl-k x", "tab"]) {
+                let input: Vec<_> = keys
+                    .split_whitespace()
+                    .map(|s| Keystroke::parse(s).unwrap())
+                    .collect();
+                let (matches, pending) = map.bindings_for_input(&input, stack);
+                let next = map.possible_next_bindings_for_input(&input, stack);
+                let matched: String = matches.iter().map(summarize).collect();
+                let candidates: String = next.iter().map(summarize).collect();
+                println!(
+                    "shortcut {case} {depth} [{keys}] {} [{matched}] [{candidates}]",
+                    u8::from(pending)
+                );
+            }
+        }
+    }
 }

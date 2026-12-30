@@ -9,6 +9,8 @@ python3 tools/runtime/compare.py --checkout ../gpui
 
 The [Zig client](../../examples/runtime_trace.zig) imports the public package. The [Rust client](runtime_trace.rs) builds with the reference checkout's Cargo.lock and test-support features. The script temporarily adds a new binary source under gpui_visual_tests, refuses to overwrite an existing file and removes its source on exit. The clients use deterministic test windows and the same inputs.
 
+Both clients start by constructing 32 keymaps with 36 bindings each. An identical sequence of choices combines three commands, targeted unbinding, disabled bindings, four source priorities and nine context predicates. For each map they query six context depths and ten input sequences. The 1,920 shortcut records include pending state, dispatch order and longer chords available to complete the sequence. Another 192 records list the shortcuts displayed for Alpha. Each binding appears as an action initial, a metadata index (9 for absent) and the number of strokes.
+
 Each client performs 129 batches of zero to eight writes. Each write queues duplicate notifications around a typed event. The trace records delivery order, the state observed from each callback, deferred work, a final batch after cancelling the event subscription and the state at release. Twelve input sequences exercise resizing, display scale changes, mouse motion, Unicode scalar input, whitespace in shortcut sequences, modified Tab, click delivery, keyboard modality, hover and a close request.
 
 The script compares all output bytes, checks for missing sections and retains both traces in `target/runtime`. Whitespace typed into a window is significant. The Linux visual job uploads the traces with the desktop captures.

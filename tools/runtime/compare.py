@@ -44,7 +44,9 @@ def compare(checkout, output):
         raise SystemExit("Runtime traces differ")
     if (rust.count(b"deferred") != 129 or sum(line.startswith(b"window ") for line in rust) != 36
             or sum(line.startswith(b"release ") for line in rust) != 1
-            or sum(line.startswith(b"key ") for line in rust) != 108 or rust[-1]):
+            or sum(line.startswith(b"key ") for line in rust) != 108
+            or sum(line.startswith(b"shortcut ") for line in rust) != 1920
+            or sum(line.startswith(b"visible ") for line in rust) != 192 or rust[-1]):
         raise SystemExit("Incomplete runtime trace")
     print(f"{len(rust)-1} public runtime observations matched GPUI {REVISION[:12]}")
 
