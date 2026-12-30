@@ -979,6 +979,48 @@ const FocusRegistry = @import("focus.zig").FocusRegistry;
 const alpha = Action.unit("test::Alpha");
 const beta = Action.unit("test::Beta");
 
+test "dispatch reuse preserves shuffled free order, generation and parent through a failed stack growth" {
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var failing = testing.FailingAllocator.init(alloc, .{});
+    var tree = DispatchTree.init(failing.allocator(), &map, &registry);
+    defer tree.deinit();
+    var rng = std.Random.DefaultPrng.init(0x15ac_924e);
+    var ids: [257]DispatchNodeId = undefined;
+    for (&ids) |*id| {
+        id.* = try tree.pushNode();
+        tree.popNode();
+    }
+    rng.random().shuffle(DispatchNodeId, &ids);
+    tree.freeNodes(&ids);
+    const capacity = tree.node_stack.capacity;
+    try testing.expect(capacity < ids.len);
+    var parent: ?DispatchNodeId = null;
+    for (0..ids.len) |i| {
+        const expected = ids[ids.len - i - 1];
+        const generation = tree.nodes.items[expected.index()].generation;
+        if (i == capacity) {
+            failing.fail_index = failing.alloc_index;
+            failing.resize_fail_index = failing.resize_index;
+            try testing.expectError(error.OutOfMemory, tree.pushNode());
+            try testing.expectEqual(expected, tree.free_head.?);
+            try testing.expectEqual(parent, tree.activeNodeId());
+            try testing.expectEqual(generation, tree.nodes.items[expected.index()].generation);
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+        }
+        const id = try tree.pushNode();
+        try testing.expectEqual(expected, id);
+        try testing.expectEqual(parent, tree.node(id).parent);
+        try testing.expectEqual(generation + 1, tree.node(id).generation);
+        try testing.expect(tree.node(id).next_free == null);
+        parent = id;
+    }
+    try testing.expect(tree.free_head == null);
+}
+
 test "dispatch skips unscoped suffixes without changing traversal through clears and published moves" {
     const Check = struct {
         fn path(tree: *const DispatchTree, last: ?DispatchNodeId) !void {
