@@ -377,7 +377,7 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
         }finally{
             if(size)exports.gpui_release(ptr,size);
         }
-        onEvent?.(code,result);
+        onEvent?.(code,result,flags);
         if(presented){presented=false;onFrame?.(canvas);}
         return result;
     }
@@ -422,8 +422,11 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
             try{gl=createWebGL(canvas);return 1;}catch(err){console.warn(err);return 0;}
         case 61:gl?.dispose();gl=undefined;return 1;
         case 71:presented=true;return 1;
+        case 74:
+            if(!gl)return flags?0:(device?.limits.maxTextureDimension2D??0);
+            return gl.command(op,flags,x,y,w,h,t,d,out);
         default:
-            if(op>=62 && op<=74){
+            if(op>=62 && op<=73){
                 try{return gl.command(op,flags,x,y,w,h,t,d,out);}catch(err){console.warn(err);return 0;}
             }
             return 0;

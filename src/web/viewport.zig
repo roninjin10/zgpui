@@ -36,12 +36,35 @@ pub const Snapshot = extern struct {
     pub fn physical(s: Snapshot) p.DeviceSize {
         return .init(.from(@max(1, s.physical_w)), .from(@max(1, s.physical_h)));
     }
+    pub fn presentable(s: Snapshot) bool {
+        return s.physical_w > 0 and s.physical_h > 0;
+    }
+    /// ResizeObserver's device-pixel content box is authoritative. If it is
+    /// unavailable, retain CSS precision until a device limit is reached.
+    pub fn constrain(s: *Snapshot, limit: f32) void {
+        if (!(s.dpr > 0) or !std.math.isFinite(s.dpr)) s.dpr = 1;
+        if (!s.presentable()) {
+            s.width = 0;
+            s.height = 0;
+            s.physical_w = 0;
+            s.physical_h = 0;
+            return;
+        }
+        const clamped = s.physical_w > limit or s.physical_h > limit;
+        if (clamped or s.flags & 32 != 0) {
+            s.physical_w = @min(s.physical_w, limit);
+            s.physical_h = @min(s.physical_h, limit);
+            s.width = s.physical_w / s.dpr;
+            s.height = s.physical_h / s.dpr;
+        }
+    }
     pub fn size(s: Snapshot) p.Size {
         return .init(px(s.width), px(s.height));
     }
 };
 pub const WebViewport = struct {
     sample: Snapshot = .{},
+    max_dimension: f32 = 16384,
     visible: p.Bounds = .{},
     insets: p.types.WindowInsets = .{},
     held: ?struct { width: f32, height: f32, deadline: ?f64 = null } = null,
@@ -95,6 +118,7 @@ pub const WebViewport = struct {
         } };
         const changed = !std.meta.eql(visible, self.visible) or !insets.eql(self.insets);
         self.sample = s;
+        self.sample.constrain(self.max_dimension);
         self.visible = visible;
         self.insets = insets;
         return changed;
@@ -107,4 +131,23 @@ test "web: visual viewport clips in CSS coordinates independently of DPR" {
     try std.testing.expectEqual(p.Bounds.init(.init(px(10), px(0)), .init(px(230), px(96))), vp.visible);
     try std.testing.expectEqual(14, vp.insets.safe_area.top.value);
     try std.testing.expect(!vp.apply(s));
+}
+
+test "web: observer physical pixels, CSS fallback, capped textures and hidden canvases" {
+    const t = std.testing;
+    var css = Snapshot{ .width = 301.25, .height = 200, .dpr = 2, .physical_w = 603, .physical_h = 400 };
+    css.constrain(8192);
+    try t.expectEqual(301.25, css.width);
+    css.flags |= 32;
+    css.constrain(8192);
+    try t.expectEqual(301.5, css.width);
+    css.flags &= ~@as(u32, 32);
+    css.physical_h = 8000;
+    css.constrain(4096);
+    try t.expectEqual(2048, css.height);
+    try t.expectEqual(4096, css.physical().height.value);
+    css.physical_w = 0;
+    css.constrain(4096);
+    try t.expectEqual(p.Size{}, css.size());
+    try t.expect(!css.presentable());
 }

@@ -13,6 +13,7 @@ const Mock = struct {
     clipboard_id: u32 = 0,
     fetch_id: u32 = 0,
     frames: usize = 0,
+    last_frame: p.types.RequestFrameOptions = .{},
     scheduled: usize = 0,
     inputs: usize = 0,
     draws: usize = 0,
@@ -29,6 +30,7 @@ const Mock = struct {
                 self.gamma_bytes = packet.data.len;
             },
             .render_end => self.draws += 1,
+            .render_info => return 4096,
             .now => return 4,
             .idle_remaining => return 2.5,
             .schedule => {
@@ -50,8 +52,9 @@ const Mock = struct {
     fn launch(self: *Mock) void {
         self.launched = true;
     }
-    fn frame(self: *Mock, _: p.types.RequestFrameOptions) void {
+    fn frame(self: *Mock, request: p.types.RequestFrameOptions) void {
         self.frames += 1;
+        self.last_frame = request;
     }
     fn input(self: *Mock, _: *const @import("../interactive.zig").PlatformInput) p.DispatchEventResult {
         self.inputs += 1;
@@ -213,4 +216,46 @@ test "web: pending fetch and clipboard reads end when a platform is released" {
     backend.destroy();
     try t.expectEqual(error.DispatcherClosed, task.poll(.noop).failed);
     try t.expectEqual(error.DispatcherClosed, paste.poll(.noop).failed);
+}
+
+test "web: resize presents before paint, preserves rAF and suspends a zero-sized canvas" {
+    var mock = Mock{};
+    const backend = try mock.backend();
+    defer backend.destroy();
+    const platform = backend.platform();
+    platform.run(.init(&mock, Mock.launch));
+    var params = (p.types.WindowOptions{}).toParams(null, p.types.DisplaySet{});
+    defer params.deinit();
+    var window = try platform.openWindow(@fromBackingInt(1), params);
+    defer window.deinit();
+    window.onRequestFrame(.init(&mock, Mock.frame));
+    try t.expectEqual(1, mock.scheduled);
+    const sample = &mock.sample.sample;
+    sample.dpr = 2;
+    sample.physical_w = 9999;
+    sample.physical_h = 900;
+    _ = try backend.deliver(.viewport, .{ .flags = 1 });
+    try t.expectEqual(1, mock.frames);
+    try t.expect(mock.last_frame.require_presentation and mock.last_frame.force_render);
+    try t.expectEqual(2048, window.contentSize().width.value);
+    try t.expectEqual(450, window.contentSize().height.value);
+    try t.expectEqual(1, mock.scheduled);
+    _ = try backend.deliver(.viewport, .{ .flags = 1 });
+    try t.expectEqual(1, mock.frames);
+    _ = try backend.deliver(.frame, .{});
+    try t.expectEqual(2, mock.frames);
+    try t.expect(!mock.last_frame.require_presentation);
+    sample.physical_h = 0;
+    _ = try backend.deliver(.viewport, .{ .flags = 1 });
+    try t.expectEqual(p.Size{}, window.contentSize());
+    try t.expectEqual(2, mock.frames);
+    var frame = p.Scene.init(t.allocator);
+    defer frame.deinit();
+    try t.expectEqual(.deferred, window.draw(&frame));
+    try t.expectEqual(0, mock.draws);
+    sample.physical_h = 900;
+    _ = try backend.deliver(.viewport, .{ .flags = 1 });
+    try t.expectEqual(3, mock.frames);
+    try t.expect(mock.last_frame.require_presentation and mock.last_frame.force_render);
+    try t.expectEqual(.presented, window.draw(&frame));
 }

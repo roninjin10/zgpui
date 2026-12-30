@@ -78,14 +78,22 @@ pub const WebWindow = struct {
         if (host.call(.attach, .{ .id = owner.canvas_id }) == 0) return error.CanvasUnavailable;
         errdefer host.send(.detach, .{});
         var vp = viewport.WebViewport{};
+        // The WebGPU device is prepared before startup. WebGL reports its
+        // limit once Renderer.init has acquired the context below.
+        const gpu_limit = host.call(.render_info, .{});
+        if (gpu_limit >= 1024 and gpu_limit <= 65536) vp.max_dimension = @floatCast(gpu_limit);
         _ = vp.update(host);
         const flags = vp.sample.flags;
         const anchor = try a.create(Anchor);
         anchor.* = .{ .allocator = a };
         errdefer anchor.release();
-        const size = vp.sample.physical();
-        var renderer = try render.Renderer.init(a, host, owner.canvas_id, size, owner.preference, owner.factory);
+        var renderer = try render.Renderer.init(a, host, owner.canvas_id, vp.sample.physical(), owner.preference, owner.factory);
         errdefer renderer.deinit(a);
+        if (renderer == .gl) {
+            vp.max_dimension = @floatFromInt(renderer.gl.store.backend.maxTextureDimension().value);
+            vp.sample.constrain(vp.max_dimension);
+        }
+        const size = vp.sample.physical();
         const result = try p.PlatformWindow.initOwned(a, W{ .a = a, .host = host, .owner = owner, .id = id, .anchor = anchor, .renderer = renderer, .viewport = vp, .physical = size, .active = flags & 1 != 0, .hidden = flags & 2 != 0, .dark = flags & 4 != 0, .touch = flags & 8 != 0, .fullscreen = flags & 16 != 0 });
         anchor.window = from(result);
         return result;
@@ -124,11 +132,27 @@ pub const WebWindow = struct {
                 self.frame_pending = false;
                 if (self.hidden) return false;
                 const changed = self.prepareFrame();
+                if (!self.viewport.sample.presentable()) return false;
                 const options = t.RequestFrameOptions{ .signal_at = h.timestamp(packet.time), .force_render = self.force_render or changed };
                 self.force_render = false;
                 _ = self.callbacks.frame.invoke(.{options});
             },
-            .viewport => try self.scheduleFrame(),
+            .viewport => {
+                if (packet.flags & 1 == 0) {
+                    try self.scheduleFrame();
+                } else {
+                    // ResizeObserver runs between layout and paint. Submit
+                    // immediately to avoid stretching the previous framebuffer.
+                    // Preserve any independently scheduled rAF wakeup.
+                    if (!self.prepareFrame()) return false;
+                    if (self.hidden or !self.viewport.sample.presentable()) {
+                        self.force_render = true;
+                        return false;
+                    }
+                    self.force_render = false;
+                    _ = self.callbacks.frame.invoke(.{t.RequestFrameOptions{ .require_presentation = true, .force_render = true }});
+                }
+            },
             .redraw => {
                 self.force_render = true;
                 try self.scheduleFrame();
@@ -230,7 +254,7 @@ pub const WebWindow = struct {
         self.syncIme();
     }
     pub fn showSoftKeyboard(self: *W) void {
-        self.showKeyboard();
+        if (self.touch) self.showKeyboard();
     }
     pub fn hideSoftKeyboard(self: *W) void {
         if (!self.touch) return;
@@ -364,6 +388,7 @@ pub const WebWindow = struct {
         self.callbacks.insets.replace(v);
     }
     pub fn draw(self: *W, scene: *const p.Scene) t.DrawOutcome {
+        if (!self.viewport.sample.presentable()) return .deferred;
         const target = self.viewport.sample.physical();
         if (!std.meta.eql(target, self.physical)) {
             self.renderer.resize(target) catch return .deferred;

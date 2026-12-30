@@ -1,6 +1,6 @@
 // DOM bindings for the packet types in src/web/host.zig. Editor and
 // pointer state are kept by Zig. Event strings never outlive dispatch.
-const coarse = () => matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0;
+const coarse = () => matchMedia("(pointer: coarse)").matches;
 const dark = () => matchMedia("(prefers-color-scheme: dark)").matches;
 const mods = e => +e.ctrlKey | (+e.altKey<<1) | (+e.shiftKey<<2) | (+e.metaKey<<3);
 const active = () => !document.hidden && document.hasFocus();
@@ -14,6 +14,14 @@ export function predicted(event,candidates){
         best={x:event.clientX+(p.clientX-event.clientX)*scale,y:event.clientY+(p.clientY-event.clientY)*scale};
     }
     return best;
+}
+
+// WebKit can restart a dismissed input session by refocusing the active
+// element. Other engines require a blur first. Suppress activation events
+// around the whole operation in the caller.
+export function restartInput(element,ios){
+    if(!ios && document.activeElement===element)element.blur();
+    element.focus({preventScroll:true});
 }
 
 export function bindDOM(canvas,send) {
@@ -56,7 +64,7 @@ export function bindDOM(canvas,send) {
             measured?deviceSize.width:Math.round(rect.width*dpr),measured?deviceSize.height:Math.round(rect.height*dpr),
             screen.width||1920,screen.height||1080,innerWidth,innerHeight
         ]);
-        new DataView(out.buffer,out.byteOffset).setUint32(84,+active()|(+document.hidden<<1)|(+dark()<<2)|(+coarse()<<3)|(+!!document.fullscreenElement<<4),true);
+        new DataView(out.buffer,out.byteOffset).setUint32(84,+active()|(+document.hidden<<1)|(+dark()<<2)|(+coarse()<<3)|(+!!document.fullscreenElement<<4)|(+!!measured<<5),true);
     }
     const dirty = () => { if (attached) send(3); };
     const sendMirror = (event,packet={}) => send(event,{...packet,text:ime.value,x:ime.selectionStart,y:ime.selectionEnd});
@@ -75,12 +83,14 @@ export function bindDOM(canvas,send) {
         const viewport=window.visualViewport;
         for(const target of [window,viewport]) for(const name of ["resize","scroll"]) listen(target,name,dirty,{passive:true});
         resizeObserver=new ResizeObserver(entries => {
+            let resized=false;
             for(const entry of entries) if(entry.target===canvas){
+                resized=true;
                 const d=entry.devicePixelContentBoxSize?.[0];
                 lastDPR=devicePixelRatio;
                 deviceSize=d && {width:d.inlineSize,height:d.blockSize,cssW:entry.contentRect.width,cssH:entry.contentRect.height};
             }
-            dirty();
+            if(attached)send(3,{flags:+resized});
         });
         try { resizeObserver.observe(canvas,{box:"device-pixel-content-box"}); }
         catch { resizeObserver.observe(canvas); }
@@ -193,13 +203,19 @@ export function bindDOM(canvas,send) {
                 if(restart){
                     const ios=/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.platform) && navigator.maxTouchPoints>1);
                     suppressFocus=true;
-                    try{if(!ios)ime.blur();focus();}finally{suppressFocus=false;}
+                    try{restartInput(ime,ios);}finally{suppressFocus=false;}
                     clearTimeout(focusTimer);
                     focusTimer=setTimeout(()=>{if(attached)send(4,{flags:+active()});},0);
                 }
             }else if(flags===2){
-                ime.inputMode="none";ime.blur();clearTimeout(focusTimer);
-                focusTimer=setTimeout(()=>{if(active()&&ime.inputMode==="none")focus();},0);
+                ime.inputMode="none";clearTimeout(focusTimer);
+                suppressFocus=true;
+                try{ime.blur();}finally{suppressFocus=false;}
+                focusTimer=setTimeout(()=>{
+                    if(!attached||!active()||ime.inputMode!=="none")return;
+                    suppressFocus=true;
+                    try{focus();}finally{suppressFocus=false;}
+                },0);
             }else if(flags===3){ime.readOnly=false;focus();}
             else if(flags===4)ime.readOnly=true;
             else if(flags===6)ime.inputMode="none";
@@ -211,8 +227,10 @@ export function bindDOM(canvas,send) {
             break;
         case 31:
             ime.setAttribute("autocorrect",flags&1?"on":"off");
-            ime.autocapitalize=text;ime.spellcheck=!!(flags&2);
-            ime.autocomplete=flags&2?"on":"off";ime.enterKeyHint=data;break;
+            ime.autocapitalize=text==="none"?"off":text;ime.spellcheck=!!(flags&2);
+            ime.autocomplete=flags&2?"on":"off";
+            if(data)ime.setAttribute("enterkeyhint",data);else ime.removeAttribute("enterkeyhint");
+            break;
         case 32:
             if(!flags && ime.value!==text)ime.value=text;
             if(ime.selectionStart!==x||ime.selectionEnd!==y)ime.setSelectionRange(x,y);

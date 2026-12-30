@@ -136,7 +136,8 @@ const WebGL = struct {
     seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     transparent: bool = false,
     fn resize(self: *WebGL, size: Size) void {
-        self.host.send(.render_size, .{ .w = @floatFromInt(size.width.value), .h = @floatFromInt(size.height.value) });
+        const limit = self.store.backend.maxTextureDimension().value;
+        self.host.send(.render_size, .{ .w = @floatFromInt(@min(limit, size.width.value)), .h = @floatFromInt(@min(limit, size.height.value)) });
     }
     fn draw(self: *WebGL, s: *const p.Scene) !void {
         const gamma = @import("../text_system/platform.zig").getGammaCorrectionRatios(1.8);

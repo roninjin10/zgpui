@@ -69,6 +69,9 @@ pub fn keystrokeModifiers(key: Str, mods: keys.Modifiers, has_case: bool) keys.M
     if (result.shift and !has_case and (std.unicode.utf8CountCodepoints(key) catch 0) == 1) result.shift = false;
     return result;
 }
+pub fn hardwareTextInput(mods: keys.Modifiers, os: keys.OperatingSystem) bool {
+    return insertsText(mods, os == .mac or os == .ios);
+}
 pub fn insertsText(mods: keys.Modifiers, mac: bool) bool {
     if (mac) return !mods.platform and !mods.control;
     return (!mods.control and !mods.alt and !mods.platform and !mods.function) or (mods.control and mods.alt);
@@ -103,5 +106,10 @@ test "web: touches, wheel units, symbol bindings and user agent precedence" {
     try t.expect(keystrokeModifiers("tab", .{ .shift = true }, false).shift);
     try t.expect(keystrokeModifiers("a", .{ .shift = true }, true).shift);
     try t.expectEqual(.ios, platformInfo("Mac", "MacIntel", 5).os);
+    try t.expect(hardwareTextInput(.{ .alt = true }, .ios));
+    try t.expect(hardwareTextInput(.{ .alt = true }, .mac));
+    try t.expect(!hardwareTextInput(.{ .alt = true }, .windows));
+    try t.expect(hardwareTextInput(.{ .alt = true, .control = true }, .windows));
+    try t.expect(!hardwareTextInput(.{ .alt = true, .control = true }, .ios));
     try t.expectEqual(.android, platformInfo("Android Linux", "Linux", 2).os);
 }

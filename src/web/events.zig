@@ -49,7 +49,7 @@ fn keyboard(w: anytype, op: h.Event, packet: h.Packet, mods: keys.Modifiers) !bo
     const result = send(w, .{ .key_down = .{ .keystroke = stroke, .is_held = packet.flags & 32 != 0 } });
     defer w.syncIme();
     if (!result.propagate or s.ime.composing or packet.flags & 64 != 0) return true;
-    if (tr.insertsText(mods, w.owner.info.os == .mac)) if (ch) |text| {
+    if (tr.hardwareTextInput(mods, w.owner.info.os)) if (ch) |text| {
         if (w.editor()) |editor| try editor.replaceTextInRange(null, text);
         return true;
     };
@@ -89,7 +89,7 @@ fn touch(w: anytype, op: h.Event, packet: h.Packet, position: p.Point) !bool {
         .timestamp = if (packet.time > 0) h.timestamp(packet.time) else null,
     } }});
     if (completed and result != null and !result.?.default_prevented) if (w.editor()) |editor| {
-        if (editor.queryAcceptsTextInput()) if (editor.elementBounds()) |r| if (r.contains(position)) w.showKeyboard();
+        if (editor.queryAcceptsTextInput()) if (editor.elementBounds()) |r| if (r.contains(position)) w.showSoftKeyboard();
     };
     if (op == .up) w.syncIme();
     return true;

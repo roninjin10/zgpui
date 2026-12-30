@@ -1,7 +1,7 @@
 // End-to-end test of the example. Read the canvas in the frame callback
 // before presentation invalidates the current WebGPU / WebGL surface.
 import {createWebGL} from "./webgl.mjs";
-import {predicted} from "./events.mjs";
+import {predicted,restartInput} from "./events.mjs";
 import {start,clipboardEntries} from "./host.mjs";
 function assert(ok,reason){if(!ok)throw Error(reason);}
 const tick=()=>new Promise(resolve=>setTimeout(resolve,16));
@@ -104,11 +104,14 @@ async function checkFonts(wasm){
     }
 }
 async function run(backend,errors){
-    const snapshots=[],events=new Set();
+    const snapshots=[],events=new Set(),observed=[];
     const canvas=document.createElement("canvas");
     document.querySelector("canvas").replaceWith(canvas);
     const app=await start({backend,canvas,onFrame:surface=>snapshots.push(counts(surface)),
-        onEvent:code=>events.add(code),onLog:(level,msg)=>{if(level<=1)errors.push(msg);}});
+        onEvent:(code,result,flags)=>{
+            events.add(code);
+            if(code===3&&(flags&1))observed.push({css:canvas.getBoundingClientRect().width,pixels:canvas.width});
+        },onLog:(level,msg)=>{if(level<=1)errors.push(msg);}});
     const wasm=app.exports;
     app.device?.addEventListener("uncapturederror",e=>errors.push(e.error.message));
     const state=()=>JSON.stringify({backend,events:[...events],renders:wasm.gpui_renders(),clicks:wasm.gpui_count(),frames:snapshots.length,
@@ -173,6 +176,15 @@ async function run(backend,errors){
         const reduced=Math.floor(rect.width*.75);
         canvas.style.width=reduced+"px";
         await until(()=>snapshots.some(s=>Math.abs(s.width-reduced*devicePixelRatio)<=1 && s.purple>250),()=> "no resized frame "+state());
+        await until(()=>observed.some(s=>s.css===reduced&&Math.abs(s.pixels-reduced*devicePixelRatio)<=1),
+            ()=>"resize did not update the backing store before paint "+JSON.stringify(observed));
+        const width=canvas.width,height=canvas.height;
+        canvas.style.display="none";
+        await until(()=>observed.at(-1)?.css===0,()=>"hidden canvas size was not observed");
+        assert(canvas.width===width&&canvas.height===height,"zero size reconfigured the backing store");
+        const before=snapshots.length;
+        canvas.style.display="block";
+        await until(()=>snapshots.length>before&&snapshots.at(-1).purple>250,()=>"canvas not redrawn on reveal "+state());
         for(const [mode,status] of [[0,200],[1,408]]){
             const code=wasm.gpui_fetch(mode);assert(code===0,"failed to begin fetch "+code);
             let result;
@@ -344,6 +356,19 @@ async function glPackets(){
 export async function check(){
     await glPackets();
     await clipboardTest();
+    const receiver=document.createElement("textarea");
+    document.body.append(receiver);
+    try{
+        receiver.focus();
+        const focus=receiver.focus.bind(receiver);
+        let focuses=0,blurs=0;
+        receiver.focus=options=>{assert(options.preventScroll,"IME refocus could scroll");focuses++;focus(options);};
+        receiver.addEventListener("blur",()=>blurs++);
+        restartInput(receiver,true);
+        assert(focuses===1&&blurs===0,"WebKit needs a direct refocus even on the active textarea");
+        restartInput(receiver,false);
+        assert(focuses===2&&blurs===1&&document.activeElement===receiver,"missing input restart");
+    }finally{receiver.remove();}
     const point=predicted({timeStamp:5,clientX:1,clientY:11},[
         {timeStamp:5,clientX:3,clientY:7},{timeStamp:7,clientX:49,clientY:89},{timeStamp:20,clientX:31,clientY:71}
     ]);
