@@ -148,6 +148,19 @@ pub fn build(b: *std.Build) void {
     });
     b.step("runtime-trace", "Record the public GPUI runtime comparison").dependOn(&b.addRunArtifact(runtime_trace).step);
 
+    const shaping_trace = b.addExecutable(.{
+        .name = "shaping-trace",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/shaping_trace.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zgpui", .module = gpui }},
+        }),
+    });
+    const run_shaping = b.addRunArtifact(shaping_trace);
+    run_shaping.has_side_effects = true;
+    b.step("shaping-trace", "Record native glyph and hit-test observations").dependOn(&run_shaping.step);
+
     @import("build/web.zig").add(b);
     const check = b.step("check", "Check library, examples, and formatting");
     const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("web/example.zig"), b.path("examples"), b.path("build"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });

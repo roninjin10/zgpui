@@ -1,0 +1,43 @@
+# Native text shaping
+
+Run the two clients on the same machine. Each calls the platform text system
+directly, with Core Text on macOS, DirectWrite on Windows, and GPUI’s Cosmic Text
+and the Zig Linux text backend on Linux. The [visual workflow](../../.github/workflows/visual.yml)
+runs this check separately on all three systems.
+
+Use Zig 0.17.1, Rust 1.100.0 and the visual workflow’s platform prerequisites.
+From the Zig repository root, with an unmodified checkout of
+[GPUI 8033604](https://github.com/zed-industries/gpui/tree/8033604e6b36262fd4548998ff5d0091d824ff37)
+at `upstream/`, run
+
+```sh
+bash upstream/crates/gpui_visual_tests/fonts/fetch-cjk-font.sh
+cp upstream/crates/gpui_visual_tests/fonts/noto/NotoSansCJKsc-Regular.otf src/visual_tests/fonts/noto/
+python3 -B tools/shaping/test_compare.py
+python3 tools/shaping/compare.py --checkout upstream
+```
+
+[Zig](../../examples/shaping_trace.zig) reads the [corpus](corpus.json) and
+registers its fonts with the native backend. [Rust](shaping_trace.rs) checks
+their bytes and registration order against GPUI’s bundled fonts, then registers
+the GPUI copies. Each client uses the same fallback families and any per-span
+prefix. The script temporarily adds an exclusively created binary source file
+to `gpui_visual_tests` and removes it on exit.
+
+Each JSON line records a case in paint order. A collection index, byte count
+and FNV-1a fingerprint identify the selected face across processes. The traces
+include line dimensions, native font metrics per run, glyph IDs and positions,
+UTF-8 cluster offsets, emoji flags, and unscaled glyph advances where available.
+Each UTF-8 scalar boundary records its selected face, x coordinate and both hit
+tests. A separate grid probes negative coordinates, interior points, the line
+width and far beyond the text.
+
+The comparator checks every field and sequence length. It rounds floating
+point JSON numbers back to the API’s `f32` precision before comparison, treats
+either signed zero as zero, and rejects even a one-step difference in a finite
+`f32`. IDs, indices, fingerprints and hit results remain exact.
+
+Inspect `target/shaping/{rust.jsonl,zig.jsonl,report.md,differences.txt}` or
+the corresponding visual workflow artifact. To repeat comparison of saved
+traces, run `python3 tools/shaping/compare.py --compare-only --out target/shaping`.
+To capture just the Zig client, run `zig build shaping-trace > zig.jsonl`.
