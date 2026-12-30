@@ -31,6 +31,8 @@ zig build run -- --headless
 zig build run -- --window
 ```
 
+The headless run checks that the first frame has at least seven quads and exits with status zero. No window or console output is expected. The native run shows **Hello, World!** and six colored blocks. Close that window to exit. If the example copy fails because you have several revisions in `zig-pkg`, use the directory matching the hash in `build.zig.zon`.
+
 The view's `render` method builds the element tree on each update. Change `"World"` in `makeRoot` to update the greeting. The window owns the returned entity and releases it when closed. The [standalone consumer tests](tools/package/README.md) exercise the installed module with private caches.
 
 ## Run the checks
@@ -196,7 +198,7 @@ The [client](src/hot_reload/development.zig) filters notifications by build and 
 
 ## Upgrading
 
-Run `zig version` if a compiler or build API error occurs. Use the pinned version and a clean project cache. Build products in `.zig-cache` and `zig-out` are disposable. No release precedes this version. Pin a Git commit in clients, run both test modes when updating, and restore the previous pin if a change breaks a consumer.
+Run `zig version` if a compiler or build API error occurs. Use the pinned version and a clean project cache. Build products in `.zig-cache` and `zig-out` are disposable. There is no prior stable release or persisted application state managed by the package. Keep the dependency URL and hash together in version control. To update, run the archive fetch command again with the new commit, review the changes to `build.zig.zon`, then run the application’s tests and the headless starter in Debug and ReleaseSafe. Keep local application edits in `src`. To roll back, restore the previous manifest and any corresponding application changes from version control and rebuild. See the [changelog](CHANGELOG.md) for API changes.
 
 ## Styling
 

@@ -16,6 +16,7 @@ ROOT = HERE.parents[1]
 # Native interfaces ship as Zig ABI declarations, independent of OS SDKs.
 REQUIRED = {
     "build.zig", "build.zig.zon", "LICENSE", "NOTICE", "README.md",
+    "CHANGELOG.md", "docs/rust-api.md", "reference.json", "tools/reference.py",
     "src/root.zig", "src/windows_platform/abi.zig", "src/macos_platform/native.zig",
     "src/linux_platform/native.zig", "src/ios/native.zig", "src/wgpu/abi.zig",
     "src/metal/shaders.metal", "src/d3d11/shaders.hlsl", "src/wgpu/shaders.wgsl",
@@ -39,7 +40,7 @@ def verify_package(archive, package):
                 raise ValueError(f"expected a source archive with one root, got {path}")
             name = "/".join(path.parts[1:])
             if name not in REQUIRED and not name.startswith(
-                ("src/", "build/", "examples/", "web/", "vendor/svg/", "vendor/zafi/")
+                ("src/", "build/", "examples/", "web/", "docs/", "tools/", "vendor/svg/", "vendor/zafi/")
             ):
                 continue
             installed = package / name
