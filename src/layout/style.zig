@@ -93,7 +93,11 @@ pub const LayoutStyle = struct {
     /// Keeping this out of line also keeps the request's other arguments
     /// out of each branch of the generated union comparisons.
     pub noinline fn matches(self: *const LayoutStyle, other: anytype) bool {
-        inline for (@typeInfo(LayoutStyle).@"struct".field_names) |name| {
+        return matchesFields(self, other);
+    }
+
+    inline fn matchesFields(self: anytype, other: anytype) bool {
+        inline for (@typeInfo(@TypeOf(self.*)).@"struct".field_names) |name| {
             const T = @FieldType(LayoutStyle, name);
             const a = &@field(self, name);
             const b = &@field(other, name);
@@ -149,6 +153,160 @@ pub const LayoutStyle = struct {
             .grid_row = gridLine(location.row),
             .grid_column = gridLine(location.column),
         };
+    }
+};
+
+/// A retained projection of LayoutStyle. Twenty-three box lengths would
+/// otherwise require 304 bytes of nested tagged unions, even on a label
+/// with automatic limits and zero borders. Store one unit and one float
+/// for each, without hashing, reading padding, or borrowing Style memory.
+pub const Snapshot = struct {
+    const Unit = enum { auto, pixels, rems, fraction };
+    const Length = struct {
+        unit: Unit,
+        value: f32 = 0,
+
+        fn from(length: anytype) Length {
+            return switch (@TypeOf(length.*)) {
+                g.Length => switch (length.*) {
+                    .auto => .{ .unit = .auto },
+                    .definite => |*v| from(v),
+                },
+                g.DefiniteLength => switch (length.*) {
+                    .fraction => |v| .{ .unit = .fraction, .value = v },
+                    .absolute => |*v| from(v),
+                },
+                g.AbsoluteLength => switch (length.*) {
+                    .pixels => |v| .{ .unit = .pixels, .value = v.value },
+                    .rems => |v| .{ .unit = .rems, .value = v.value },
+                },
+                else => unreachable,
+            };
+        }
+    };
+
+    // Keep the scalar and fast comparisons in the same component order.
+    const box_fields = .{ "inset", "min_size", "max_size", "margin", "padding", "border_widths", "gap", "scrollbar_width" };
+    const auto_count = 8; // inset, min_size, max_size
+    const pixel_count = 15; // margin, padding, borders, gap, scrollbar
+    const pixel_start = auto_count - 1; // include a zero lane for a full vector
+    const Component = struct {
+        field: []const u8,
+        part: ?[]const u8 = null,
+
+        fn Type(comptime c: Component) type {
+            const T = @FieldType(LayoutStyle, c.field);
+            return if (c.part) |part| @FieldType(T, part) else T;
+        }
+
+        inline fn get(comptime c: Component, style: anytype) *const c.Type() {
+            const ptr = &@field(style, c.field);
+            return if (c.part) |part| &@field(ptr, part) else ptr;
+        }
+    };
+    const components = blk: {
+        var parts: [auto_count + pixel_count]Component = undefined;
+        var i: usize = 0;
+        for (box_fields) |name| {
+            const T = @FieldType(LayoutStyle, name);
+            if (T == g.AbsoluteLength) {
+                parts[i] = .{ .field = name };
+                i += 1;
+            } else for (@typeInfo(T).@"struct".field_names) |part| {
+                parts[i] = .{ .field = name, .part = part };
+                i += 1;
+            }
+        }
+        std.debug.assert(i == parts.len);
+        break :blk parts;
+    };
+
+    // Preserve every other field as authored. New LayoutStyle fields
+    // participate by default, including optional grid placements.
+    const Fields = blk: {
+        const info = @typeInfo(LayoutStyle).@"struct";
+        const n = info.field_names.len - box_fields.len;
+        var names: [n]@TypeOf(info.field_names[0]) = undefined;
+        var types: [n]type = undefined;
+        var i: usize = 0;
+        outer: for (info.field_names, info.field_types) |name, T| {
+            for (box_fields) |field| {
+                if (std.mem.eql(u8, name, field)) continue :outer;
+            }
+            names[i] = name;
+            types[i] = T;
+            i += 1;
+        }
+        break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
+    };
+
+    units: [components.len]Unit,
+    values: [components.len]f32,
+    standard_box: bool,
+    fields: Fields,
+
+    pub fn init(style: *const LayoutStyle) Snapshot {
+        @setEvalBranchQuota(8000);
+        var cached: Snapshot = undefined;
+        inline for (@typeInfo(Fields).@"struct".field_names) |field|
+            @field(cached.fields, field) = @field(style, field);
+        cached.standard_box = true;
+        inline for (components, 0..) |c, i| {
+            const v = Length.from(c.get(style));
+            cached.units[i] = v.unit;
+            cached.values[i] = v.value;
+            const usual: Unit = if (i < auto_count) .auto else .pixels;
+            if (v.unit != usual or std.math.isNan(v.value)) cached.standard_box = false;
+        }
+        return cached;
+    }
+
+    // For an ordinary box, the units are already known on one side.
+    // Compare only the incoming tags and gather the fifteen active
+    // payloads. Lane zero is the last cached auto, always zero. Pixel
+    // NaNs, which compare by payload, always take the general path.
+    inline fn matchesStandard(self: *const Snapshot, style: anytype) bool {
+        var pixels: [pixel_count + 1]f32 = undefined;
+        pixels[0] = 0;
+        inline for (components, 0..) |c, i| {
+            const v = c.get(style);
+            if (i < auto_count) {
+                if (v.* != .auto) return false;
+            } else {
+                const definite = if (c.Type() == g.Length) blk: {
+                    if (v.* != .definite) return false;
+                    break :blk &v.definite;
+                } else v;
+                const absolute = if (@TypeOf(definite.*) == g.DefiniteLength) blk: {
+                    if (definite.* != .absolute) return false;
+                    break :blk &definite.absolute;
+                } else definite;
+                if (absolute.* != .pixels) return false;
+                pixels[i - pixel_start] = absolute.pixels.value;
+            }
+        }
+        const a: @Vector(pixel_count + 1, f32) = pixels;
+        const b: @Vector(pixel_count + 1, f32) = self.values[pixel_start..].*;
+        return @reduce(.And, a == b);
+    }
+
+    noinline fn matchesOther(self: *const Snapshot, style: anytype) bool {
+        @setEvalBranchQuota(8000);
+        inline for (components, 0..) |c, i| {
+            const v = Length.from(c.get(style));
+            if (self.units[i] != v.unit) return false;
+            if (self.values[i] != v.value and
+                (v.unit != .pixels or !g.px(self.values[i]).eql(g.px(v.value)))) return false;
+        }
+        return true;
+    }
+
+    pub noinline fn matches(self: *const Snapshot, style: anytype) bool {
+        @setEvalBranchQuota(8000);
+        if (self.standard_box) {
+            if (!self.matchesStandard(style)) return false;
+        } else if (!self.matchesOther(style)) return false;
+        return LayoutStyle.matchesFields(&self.fields, style);
     }
 };
 
@@ -322,4 +480,93 @@ test "default style and border widths use GPUI stroke snapping" {
     try std.testing.expectEqual(1, s.border.right.resolve(0));
     try std.testing.expectEqual(1, s.border.bottom.resolve(0));
     try std.testing.expectEqual(2, s.border.left.resolve(0));
+}
+
+test "compact box snapshots agree with field comparison for every unit, value and active tag" {
+    @setEvalBranchQuota(40000);
+    const t = std.testing;
+    const Reference = struct {
+        fn compare(a: *const style_types.Style, b: *const style_types.Style) !void {
+            const reference = LayoutStyle.fromStyle(a);
+            const other = LayoutStyle.fromStyle(b);
+            const compact = Snapshot.init(&reference);
+            const expected = reference.eql(&other);
+            try t.expectEqual(expected, compact.matches(b));
+            try t.expectEqual(expected, compact.matches(&other));
+        }
+
+        fn check(comptime T: type, value: *T, style: *style_types.Style) !void {
+            // Mutate exactly one component, including unit-only changes,
+            // then compare with both the original and another copy of itself.
+            const original = style.*;
+            defer style.* = original;
+            const nan: f32 = @bitCast(@as(u32, 0x7fc00012));
+            const next_nan: f32 = @bitCast(@as(u32, 0x7fc00013));
+            for ([_]f32{ 0, -0.0, 2.125, -3.5, std.math.inf(f32), nan }) |v| {
+                value.* = .from(g.px(v));
+                try compare(&original, style);
+                try compare(style, style);
+                const px_style = style.*;
+                if (std.math.isNan(v)) {
+                    value.* = .from(g.px(next_nan));
+                    try compare(&px_style, style);
+                }
+                value.* = .from(g.rems(v));
+                try compare(&px_style, style);
+                try compare(style, style);
+                if (T != g.AbsoluteLength) {
+                    const rem_style = style.*;
+                    value.* = .from(g.relative(v));
+                    try compare(&rem_style, style);
+                    try compare(style, style);
+                }
+            }
+            if (T == g.Length) {
+                value.* = .auto;
+                try compare(&original, style);
+                try compare(style, style);
+            }
+        }
+    };
+    var style = style_types.Style{};
+    try t.expect(Snapshot.init(&.{}).standard_box);
+    try t.expect(@sizeOf(Snapshot) < @sizeOf(LayoutStyle));
+    inline for (@typeInfo(LayoutStyle).@"struct".field_names) |name| {
+        const T = @FieldType(LayoutStyle, name);
+        if (T == g.Edges(g.Length) or T == g.Size(g.Length) or T == g.Edges(g.DefiniteLength) or
+            T == g.Size(g.DefiniteLength) or T == g.Edges(g.AbsoluteLength))
+        {
+            inline for (@typeInfo(T).@"struct".field_names) |component| {
+                try Reference.check(@FieldType(T, component), &@field(@field(style, name), component), &style);
+            }
+        } else if (T == g.Length or T == g.AbsoluteLength) {
+            try Reference.check(T, &@field(style, name), &style);
+        }
+    }
+}
+
+test "compact style snapshot owns a full layout projection and excludes paint changes" {
+    const t = std.testing;
+    var style = style_types.Style{
+        .display = .grid,
+        .grid_cols = .{ .repeat = 2 },
+        .grid_location = .{ .row = .{ .start = .{ .line = -2 } } },
+        .gap = .init(.from(g.px(3)), .from(g.px(17))),
+        .padding = .{ .right = .from(g.px(13)), .bottom = .from(g.px(7)) },
+    };
+    var projection = LayoutStyle.fromStyle(&style);
+    const cached = Snapshot.init(&projection);
+    try t.expect(cached.standard_box);
+    projection = .{};
+    style.opacity = 0.5;
+    try t.expect(cached.matches(&style));
+    try t.expect(!cached.matches(&projection));
+    std.mem.swap(g.DefiniteLength, &style.gap.width, &style.gap.height);
+    try t.expect(!cached.matches(&style));
+    std.mem.swap(g.DefiniteLength, &style.gap.width, &style.gap.height);
+    style.grid_location.?.row.start = .{ .span = 2 };
+    try t.expect(!cached.matches(&style));
+    style.grid_location.?.row.start = .{ .line = -2 };
+    style.grid_cols.?.repeat = 3;
+    try t.expect(!cached.matches(&style));
 }

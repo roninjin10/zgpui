@@ -1119,3 +1119,51 @@ test "default measured leaves retain exact invalidation across style, stretch an
     try engine.computeLayout(next, max_space, 1, &counter);
     try t.expectEqual(size(11, 19), (try engine.layoutBounds(next, 1)).size);
 }
+
+test "a rejected box edit does not poison subsequent borrowed styles or ancestor geometry" {
+    const Resolved = @import("../style.zig").Style;
+    const Case = struct {
+        fn render(engine: *Engine, style: *const Resolved, reject: bool, leaf_first: bool) ![3]Bounds {
+            const leaf = try engine.requestLayout(7, fixed(34, 9), rem, 1.25, &.{});
+            if (reject) {
+                var bad = style.*;
+                bad.padding.left = .from(g.rems(3));
+                bad.grid_cols = .{ .repeat = 3 };
+                try t.expectError(error.DuplicateChild, engine.requestStyledLayout(7, &bad, rem, 1.25, &.{ leaf, leaf }));
+            }
+            const middle = try engine.requestStyledLayout(7, style, rem, 1.25, &.{leaf});
+            const root = try engine.requestLayout(9, .{
+                .padding = .all(.from(px(1.5))),
+                .size = .init(.from(px(230)), .from(px(96))),
+            }, rem, 1.25, &.{middle});
+            try engine.computeLayout(root, max_space, 1.25, {});
+            const ids = [_]Id{ leaf, middle, root };
+            var result: [ids.len]Bounds = undefined;
+            for (0..ids.len) |i| {
+                const index = if (leaf_first) i else ids.len - 1 - i;
+                result[index] = try engine.layoutBounds(ids[index], 1.25);
+            }
+            engine.clear();
+            return result;
+        }
+    };
+    var retained = Engine.init(t.allocator);
+    defer retained.deinit();
+    var style = Resolved{};
+    for (0..48) |i| {
+        const x = px(@as(f32, @floatFromInt(i % 8)) / 2);
+        switch (i % 6) {
+            0 => style = .{ .margin = .all(.from(x)), .padding = .all(.from(x)) },
+            1 => style.border_widths.right = .from(x),
+            2 => style.padding.left = .from(g.rems(0.375)),
+            3 => style.margin.left = .from(g.relative(0.125)),
+            4 => style.min_size.height = .from(px(62)),
+            else => style.opacity = 0.5,
+        }
+        var fresh = Engine.init(t.allocator);
+        defer fresh.deinit();
+        const expected = try Case.render(&fresh, &style, false, i % 2 == 0);
+        const actual = try Case.render(&retained, &style, i != 0, i % 2 == 1);
+        try t.expectEqualDeep(expected, actual);
+    }
+}

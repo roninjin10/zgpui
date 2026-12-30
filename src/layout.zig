@@ -82,7 +82,7 @@ const DefaultStyle = struct {};
 
 const CachedNode = struct {
     id: ?LayoutId = null,
-    style: LayoutStyle = undefined,
+    style: styles.Snapshot = undefined,
     rem_size: Pixels = undefined,
     scale_factor: f32 = undefined,
     templates: ?*styles.GridTemplates = null,
@@ -367,10 +367,17 @@ pub fn LayoutEngine(comptime Context: type) type {
             return id;
         }
 
-        fn lookupScope(self: *Self, hash: PathHash) ?*LayoutScope {
+        // Requests within one scope dominate a retained frame. Keep that
+        // lookup and the Pending record local to the requesting call, and
+        // leave full map probes and structural edits out of this path.
+        inline fn lookupScope(self: *Self, hash: PathHash) ?*LayoutScope {
             if (self.last_scope) |i| {
                 if (self.scopes.keys()[i] == hash) return &self.scopes.values()[i];
             }
+            return self.findScope(hash);
+        }
+
+        noinline fn findScope(self: *Self, hash: PathHash) ?*LayoutScope {
             const index = self.scopes.getIndex(hash) orelse return null;
             self.last_scope = index;
             return &self.scopes.values()[index];
@@ -387,7 +394,11 @@ pub fn LayoutEngine(comptime Context: type) type {
             replace_children: bool = false,
         };
 
-        fn nextRequest(self: *Self, hash: PathHash, children: []const LayoutId) !Pending {
+        noinline fn validateChildren(self: *Self, children: []const LayoutId) !void {
+            for (children) |child| self.checkLive(child) catch return error.InvalidChildNode;
+        }
+
+        inline fn nextRequest(self: *Self, hash: PathHash, children: []const LayoutId) !Pending {
             if (self.computing) return error.LayoutInProgress;
             var pending = Pending{ .scope = self.lookupScope(hash) };
             if (pending.scope) |scope| {
@@ -401,26 +412,26 @@ pub fn LayoutEngine(comptime Context: type) type {
                     // can claim a child earlier in this frame. Every retained
                     // edge is live: eviction detaches pooled nodes first.
                     const old = data.children.slice();
-                    if (old.len == children.len and switch (old.len) {
+                    if (old.len == children.len and switch (children.len) {
                         0 => true,
                         1 => old[0] == children[0],
                         else => std.mem.eql(LayoutId, old, children),
                     }) return pending;
                 }
             }
-            for (children) |child| self.checkLive(child) catch return error.InvalidChildNode;
+            try self.validateChildren(children);
             pending.replace_children = true;
             return pending;
         }
 
-        fn acquireNode(self: *Self, pending: *const Pending, hash: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+        inline fn acquireNode(self: *Self, pending: *const Pending, hash: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
             const first = pending.ordinal == 0;
             if (first) try self.requested_scopes.ensureUnusedCapacity(self.allocator, 1);
             const id = pending.cached orelse return self.appendNode(pending, hash, style, rem_size, scale_factor, children);
             const node = self.nodeFor(id);
             std.debug.assert(node.frame != self.frame);
             if (!node.matches(style, rem_size, scale_factor)) {
-                try self.replaceStyle(node, id, &LayoutStyle.fromStyle(style), rem_size, scale_factor, children, false, pending.replace_children);
+                try self.updateStyle(node, id, style, rem_size, scale_factor, children, pending.replace_children);
                 // replaceStyle resets the entire snapshot, including this
                 // provenance bit, before a new source can claim the slot.
                 if (@TypeOf(style) == DefaultStyle) node.default_style = true;
@@ -491,7 +502,7 @@ pub fn LayoutEngine(comptime Context: type) type {
             if (children.len != 0) try self.tree.set_children(id, children);
             self.nodes.items[z.tree.node.indexOf(id)] = .{
                 .id = id,
-                .style = style.*,
+                .style = .init(style),
                 .rem_size = rem_size,
                 .scale_factor = scale_factor,
                 .templates = templates,
@@ -499,8 +510,13 @@ pub fn LayoutEngine(comptime Context: type) type {
             return id;
         }
 
+        // A full LayoutStyle temporary is needed only on a miss.
+        noinline fn updateStyle(self: *Self, node: *CachedNode, id: LayoutId, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId, replace_children: bool) !void {
+            return self.replaceStyle(node, id, &LayoutStyle.fromStyle(style), rem_size, scale_factor, children, false, replace_children);
+        }
+
         noinline fn replaceStyle(self: *Self, node: *CachedNode, id: LayoutId, style: *const LayoutStyle, rem_size: Pixels, scale_factor: f32, children: []const LayoutId, recycled: bool, replace_children: bool) !void {
-            const same_grid = std.meta.eql(style.grid_rows, node.style.grid_rows) and std.meta.eql(style.grid_cols, node.style.grid_cols);
+            const same_grid = std.meta.eql(style.grid_rows, node.style.fields.grid_rows) and std.meta.eql(style.grid_cols, node.style.fields.grid_cols);
             const templates = if (same_grid) node.templates else try self.makeTemplates(style);
             errdefer if (!same_grid) {
                 if (templates) |t| self.allocator.destroy(t);
@@ -525,7 +541,7 @@ pub fn LayoutEngine(comptime Context: type) type {
                 if (replace_style) try self.tree.set_style(id, resolved);
             }
             if (!same_grid) node.releaseTemplates(self.allocator);
-            node.* = .{ .id = id, .style = style.*, .rem_size = rem_size, .scale_factor = scale_factor, .templates = templates };
+            node.* = .{ .id = id, .style = .init(style), .rem_size = rem_size, .scale_factor = scale_factor, .templates = templates };
         }
 
         /// Finish a fully rendered frame, evicting all unrequested nodes.
@@ -666,15 +682,38 @@ pub fn LayoutEngine(comptime Context: type) type {
             return px((roundHalfTowardZero(end) - roundHalfTowardZero(start)) / scale_factor);
         }
 
-        fn absoluteLayout(self: *Self, id: LayoutId) !*const AbsoluteLayout {
+        inline fn absoluteLayout(self: *Self, id: LayoutId) !*const AbsoluteLayout {
             if (self.computing) return error.LayoutInProgress;
             try self.checkLive(id);
             const target = self.nodeFor(id);
             if (target.absolute_epoch == self.absolute_epoch) return &target.absolute;
 
-            // A top-down walk usually needs just this node. Save a child
-            // on the preallocated stack only if its parent is unresolved.
-            // Use one Zafi lookup for both the parent and unrounded box.
+            // Prepaint normally walks from parent to child. Resolve that
+            // one box directly, touching the stack only for a cold ancestor.
+            const data = self.tree.raw_node_const(id) orelse return error.InvalidInputNode;
+            const origin = if (data.parent) |parent| blk: {
+                const ancestor = self.nodeFor(parent);
+                if (ancestor.absolute_epoch != self.absolute_epoch)
+                    return self.resolveAncestors(id, target);
+                break :blk ancestor.absolute.outer_origin;
+            } else Point(f32){};
+            self.resolveBox(target, data, origin);
+            return &target.absolute;
+        }
+
+        inline fn resolveBox(self: *Self, node: *CachedNode, data: anytype, parent: Point(f32)) void {
+            const layout = if (self.tree.use_rounding) &data.final_layout else &data.unrounded_layout;
+            const origin = parent.add(.init(layout.location.x, layout.location.y));
+            const far = origin.add(.init(layout.size.width, layout.size.height));
+            node.absolute = .{
+                .outer_origin = origin,
+                .snapped = .fromCorners(origin.map(roundHalfTowardZero), far.map(roundHalfTowardZero)),
+            };
+            node.absolute_epoch = self.absolute_epoch;
+        }
+
+        noinline fn resolveAncestors(self: *Self, id: LayoutId, target: *CachedNode) !*const AbsoluteLayout {
+            // Walk iteratively so leaf-first queries on deep trees are safe.
             const stack = &self.scratch;
             stack.clearRetainingCapacity();
             var current = id;
@@ -691,15 +730,9 @@ pub fn LayoutEngine(comptime Context: type) type {
                 data = self.tree.raw_node_const(current) orelse return error.InvalidInputNode;
             }
             while (true) {
-                const layout = if (self.tree.use_rounding) &data.final_layout else &data.unrounded_layout;
-                origin = origin.add(.init(layout.location.x, layout.location.y));
-                const far = origin.add(.init(layout.size.width, layout.size.height));
                 const node = self.nodeFor(current);
-                node.absolute = .{
-                    .outer_origin = origin,
-                    .snapped = .fromCorners(origin.map(roundHalfTowardZero), far.map(roundHalfTowardZero)),
-                };
-                node.absolute_epoch = self.absolute_epoch;
+                self.resolveBox(node, data, origin);
+                origin = node.absolute.outer_origin;
                 current = stack.pop() orelse return &target.absolute;
                 data = self.tree.raw_node_const(current).?;
             }
