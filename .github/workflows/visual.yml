@@ -1,7 +1,7 @@
 name: Visual comparison with Rust GPUI
 on:
   push:
-    branches: ['ci/visual-*']
+    branches: ['ci/full-*', 'ci/visual-*']
   workflow_dispatch:
     inputs:
       report_only:

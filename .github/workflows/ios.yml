@@ -1,5 +1,12 @@
 name: iOS Simulator
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: ['ci/full-*', main, 'ci/ios-*']
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

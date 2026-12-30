@@ -1,7 +1,7 @@
 name: FreeBSD native
 on:
   push:
-    branches: [main, ci/freebsd-01a2c372]
+    branches: ['ci/full-*', main, ci/freebsd-01a2c372]
   workflow_dispatch:
 
 permissions:

@@ -2,7 +2,7 @@ name: Benchmark comparison with Rust GPUI
 on:
   workflow_dispatch:
   push:
-    branches: ['ci/bench-*']
+    branches: ['ci/full-*', 'ci/bench-*']
 permissions:
   contents: read
 jobs:

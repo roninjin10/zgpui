@@ -112,7 +112,7 @@ descriptor passing over a private socket pair and text shaping.
 ### FreeBSD native CI
 
 The [FreeBSD native workflow](../../.github/workflows/freebsd.yml) runs
-on pushes to `main` and `ci/freebsd-01a2c372` and on manual dispatch.
+on pushes to `main`, `ci/full-*` and `ci/freebsd-01a2c372` and on manual dispatch.
 It uses a disposable Ubuntu x86-64 worker with KVM. A new push cancels
 the previous run on the same ref. The guest gets two CPUs, 8 GiB of RAM
 and up to 35 minutes within the 45-minute job.

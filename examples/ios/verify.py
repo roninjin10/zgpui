@@ -12,7 +12,8 @@ APP = ROOT / "zig-out/ios/ZGPUIIosExample.app"
 BUNDLE = "org.zgpui.ios-example"
 
 
-def simctl(*args, timeout=60):
+def simctl(*args, timeout=120):
+    print("simctl", args[0], flush=True)
     return subprocess.check_output(
         ["xcrun", "simctl", *args], text=True, timeout=timeout,
     ).strip()
@@ -41,9 +42,13 @@ def device_pair():
 
 def verify(udid):
     simctl("boot", udid)
-    simctl("bootstatus", udid, "-b", timeout=300)
+    print(simctl("bootstatus", udid, "-b", timeout=420), flush=True)
     simctl("install", udid, str(APP))
-    container = Path(simctl("get_app_container", udid, BUNDLE, "data"))
+    # On newly provisioned iOS 26 runtimes the application database can
+    # still be indexing long after bootstatus and install have returned.
+    container = Path(simctl("get_app_container", udid, BUNDLE, "data", timeout=240))
+    if not container.is_absolute() or not container.is_dir():
+        raise RuntimeError("Simulator returned an invalid app container")
     status = container / "Documents/zgpui.txt"
     launch(udid, status, "--verify")
     check_pixels(udid)
