@@ -784,12 +784,30 @@ fn orderIndices(keys: []SortKey, varying: u64) void {
     const texture_bits = 32 - @clz(@as(u32, @truncate(varying)));
     const order_bits = 32 - @clz(@as(u32, @truncate(varying >> 32)));
     const width = @as(u7, texture_bits) + order_bits;
-    if (width > 8 or keys.len < 32) {
-        std.mem.sortUnstable(SortKey, keys, {}, SortKey.less);
-        return;
+    if (keys.len >= 32) {
+        if (width <= 8) return countIndices(usize, 8, keys, varying, width, texture_bits);
+        // A longer list of sprites can have a few hundred draw orders and
+        // several atlas textures. Keep the denser histogram within 4 KiB
+        // and visit at most four buckets per input. The last offset after
+        // scattering equals keys.len and must still fit the counter type.
+        if (width <= 11 and keys.len <= std.math.maxInt(u16) and
+            keys.len >= @as(usize, 1) << @intCast(width - 2))
+        {
+            return countIndices(u16, 11, keys, varying, width, texture_bits);
+        }
     }
+    std.mem.sortUnstable(SortKey, keys, {}, SortKey.less);
+}
 
-    var offsets: [256]usize = undefined;
+fn countIndices(
+    comptime Index: type,
+    comptime capacity_bits: comptime_int,
+    keys: []SortKey,
+    varying: u64,
+    width: u7,
+    texture_bits: u6,
+) void {
+    var offsets: [1 << capacity_bits]Index = undefined;
     const buckets = offsets[0 .. @as(usize, 1) << @intCast(width)];
     @memset(buckets, 0);
     for (keys) |*item| {
@@ -798,7 +816,7 @@ fn orderIndices(keys: []SortKey, varying: u64) void {
         item.key = bucket;
         buckets[@intCast(bucket)] += 1;
     }
-    var start: usize = 0;
+    var start: Index = 0;
     for (buckets) |*offset| {
         const count = offset.*;
         offset.* = start;
@@ -1762,6 +1780,48 @@ test "scene compact and wide sort keys match a stable reference including consta
                 try testing.expectEqual(entry.source, sprite.tile.tile_id.value);
             }
         }
+    }
+}
+
+test "scene stable sort matches a comparison sort across dense histogram thresholds" {
+    var generator = std.Random.DefaultPrng.init(0x9160_acd4);
+    const rng = generator.random();
+    var keys: [1025]SortKey = undefined;
+    var expected: [keys.len]SortKey = undefined;
+    for (9..13) |width| {
+        const threshold = @as(usize, 1) << @intCast(width - 2);
+        const mask = ((@as(u64, 1) << @intCast(width - 3)) - 1) << 32 | 7;
+        for (threshold - 1..threshold + 2) |len| {
+            for (keys[0..len], 0..) |*key, i| {
+                // The first pair forces every varying bit. Most other entries
+                // share an order and texture with at least one other entry.
+                const bits = switch (i) {
+                    0 => mask,
+                    1 => 0,
+                    else => rng.int(u64) & mask & 0x15_0000_0005,
+                };
+                key.* = .{ .key = ~mask | bits, .index = i };
+            }
+            @memcpy(expected[0..len], keys[0..len]);
+            std.mem.sort(SortKey, expected[0..len], {}, SortKey.less);
+            orderIndices(keys[0..len], mask);
+            for (keys[0..len], expected[0..len]) |actual, reference|
+                try testing.expectEqual(reference.index, actual.index);
+        }
+    }
+}
+
+test "scene dense histogram counters fit the last offset or use the wide fallback" {
+    const limit = std.math.maxInt(u16);
+    const keys = try testing.allocator.alloc(SortKey, limit + 1);
+    defer testing.allocator.free(keys);
+    for ([_]usize{ limit, limit + 1 }) |len| {
+        // One leading high key makes both the prefix sum and the last
+        // scatter advance to the exact length, with all other keys tied.
+        for (keys[0..len], 0..) |*key, i|
+            key.* = .{ .key = if (i == 0) 0x7ff else 0, .index = i };
+        orderIndices(keys[0..len], 0x7ff);
+        for (keys[0..len], 0..) |key, i| try testing.expectEqual((i + 1) % len, key.index);
     }
 }
 

@@ -163,12 +163,19 @@ inline fn broadcast(value: i32) IntLanes {
     return @splat(value);
 }
 
-inline fn decodeLanes(keys: IntLanes) FloatLanes {
-    return @bitCast(keys ^ ((keys >> @splat(31)) & broadcast(0x7fff_ffff)));
+inline fn totalOrderLanes(bits: IntLanes) IntLanes {
+    return bits ^ ((bits >> @splat(31)) & broadcast(0x7fff_ffff));
 }
 
-inline fn extentLanes(low: IntLanes, high: IntLanes) FloatLanes {
-    const length = decodeLanes(high) - decodeLanes(low);
+inline fn decodeLanes(keys: IntLanes) FloatLanes {
+    return @bitCast(totalOrderLanes(keys));
+}
+
+inline fn extentLanes(low: IntLanes, high: IntLanes, has_negative: bool) FloatLanes {
+    const length = if (has_negative) blk: {
+        @branchHint(.unlikely);
+        break :blk decodeLanes(high) - decodeLanes(low);
+    } else @as(FloatLanes, @bitCast(high)) - @as(FloatLanes, @bitCast(low));
     const zero: FloatLanes = @splat(0);
     return @select(f32, length > zero, length, zero);
 }
@@ -179,8 +186,16 @@ inline fn slotMask(left: Matches, right: Matches, top: Matches, bottom: Matches)
     const x = @select(bool, left, right, none);
     const y = @select(bool, top, bottom, none);
     const bits = @select(bool, x, y, none);
+    const arch = @import("builtin").target.cpu.arch;
+    if (arch == .aarch64 or arch == .aarch64_be) {
+        // NEON can add the selected powers of two in one vector register.
+        // Assigning weights by lane also fixes the bit order on big endian.
+        const Weights = @Vector(page_capacity, u16);
+        const weights = Weights{ 1, 2, 4, 8, 16, 32, 64, 128 };
+        return @intCast(@reduce(.Add, @select(u16, bits, weights, @as(Weights, @splat(0)))));
+    }
     const mask: u8 = @bitCast(bits);
-    return if (@import("builtin").target.cpu.arch.endian() == .big) @bitReverse(mask) else mask;
+    return if (arch.endian() == .big) @bitReverse(mask) else mask;
 }
 
 /// Each aligned coordinate array spans two 128-bit SIMD registers. Keep
@@ -251,6 +266,9 @@ fn Page(comptime Child: type) type {
         keys: [page_capacity]Key = undefined,
         children: [page_capacity]Child = undefined,
         len: u8 = 0,
+        // The low len bits are set. One padding byte saves rebuilding the
+        // mask every time a traversal visits this page.
+        used_mask: u8 = 0,
 
         fn isFull(self: *const Self) bool {
             return self.len == page_capacity;
@@ -260,12 +278,8 @@ fn Page(comptime Child: type) type {
             return self.keys[self.len - 1];
         }
 
-        inline fn usedMask(self: *const Self) u8 {
-            return @intCast((@as(u16, 1) << @intCast(self.len)) - 1);
-        }
-
         inline fn intersectionMask(self: *const Self, query: NodeBounds) u8 {
-            return self.lanes.intersectionMask(query) & self.usedMask();
+            return self.lanes.intersectionMask(query) & self.used_mask;
         }
 
         fn bounds(self: *const Self) NodeBounds {
@@ -313,6 +327,7 @@ fn Page(comptime Child: type) type {
             assert(!self.isFull());
             const slot = self.len;
             self.len += 1;
+            self.used_mask = (self.used_mask << 1) | 1;
             self.putSorted(slot, item);
         }
 
@@ -323,37 +338,76 @@ fn Page(comptime Child: type) type {
         noinline fn split(pages: *std.ArrayList(Self), index: usize, extra: Entry) Split {
             const left = &pages.items[index];
             assert(left.isFull());
-            var entries: [page_capacity + 1]Entry = undefined;
-            var overall = extra.bounds;
-            for (0..page_capacity) |i| {
-                entries[i] = left.entry(i);
-                overall = overall.unite(entries[i].bounds);
-            }
-            entries[page_capacity] = extra;
-
+            // Only full pages split, so every lane belongs in these reductions.
+            const overall = extra.bounds.unite(.{
+                .min_x = @reduce(.Min, @as(IntLanes, left.lanes.min_x)),
+                .min_y = @reduce(.Min, @as(IntLanes, left.lanes.min_y)),
+                .max_x = @reduce(.Max, @as(IntLanes, left.lanes.max_x)),
+                .max_y = @reduce(.Max, @as(IntLanes, left.lanes.max_y)),
+            });
             const width = heuristicExtent(overall.min_x, overall.max_x);
             const height = heuristicExtent(overall.min_y, overall.max_y);
-            var centers: [entries.len]i32 = undefined;
-            for (0..entries.len) |i| {
-                const item = entries[i];
-                const b = item.bounds;
-                const center = if (height > width) centerKey(b.min_y, b.max_y) else centerKey(b.min_x, b.max_x);
+            const vertical = height > width;
+            const low: IntLanes = if (vertical) left.lanes.min_y else left.lanes.min_x;
+            const high: IntLanes = if (vertical) left.lanes.max_y else left.lanes.max_x;
+            const scale: FloatLanes = @splat(0.5);
+            const raw: IntLanes = @bitCast(decodeLanes(low) * scale + decodeLanes(high) * scale);
+            const positions: [page_capacity]i32 = totalOrderLanes(raw);
+            const b = extra.bounds;
+            const last = if (vertical) centerKey(b.min_y, b.max_y) else centerKey(b.min_x, b.max_x);
+
+            // Sort indices, moving each entry's rectangle and child only
+            // once into its destination. Bias signed center keys before
+            // appending the source slot as a stable tie breaker.
+            var centers: [page_capacity + 1]u64 = undefined;
+            for (positions ++ [_]i32{last}, 0..) |center, i| {
+                const biased = @as(u32, @bitCast(center)) ^ 0x8000_0000;
+                const key = (@as(u64, biased) << 32) | i;
                 var j = i;
-                while (j > 0 and centers[j - 1] > center) : (j -= 1) {
+                while (j > 0 and centers[j - 1] > key) : (j -= 1) {
                     centers[j] = centers[j - 1];
-                    entries[j] = entries[j - 1];
                 }
-                centers[j] = center;
-                entries[j] = item;
+                centers[j] = key;
             }
 
-            left.len = 0;
-            for (entries[0..split_left_len]) |item| left.push(item);
+            // Snapshot before rewriting the original page. The reserved
+            // sibling cannot relocate pages or invalidate left.
+            var entries: [page_capacity + 1]Entry = undefined;
+            for (0..page_capacity) |i| entries[i] = left.entry(i);
+            entries[page_capacity] = extra;
             const right_index = pages.items.len;
             const right = pages.addOneAssumeCapacity();
             right.* = .{};
-            for (entries[split_left_len..]) |item| right.push(item);
-            return .{ .left = left.summary(index), .right = right.summary(right_index) };
+            return .{
+                .left = left.writePartition(index, &entries, centers[0..split_left_len]),
+                .right = right.writePartition(right_index, &entries, centers[split_left_len..]),
+            };
+        }
+
+        /// Sort a center-ordered partition by draw key, keeping the center
+        /// order for ties. A key uses 40 bits, so four spare bits easily
+        /// hold the source slot (0 through 8) during the sort.
+        inline fn writePartition(self: *Self, index: usize, entries: *const [page_capacity + 1]Entry, partition: anytype) InternalPage.Entry {
+            var sorted: [partition.len]u64 = undefined;
+            var cover: NodeBounds = undefined;
+            for (partition, 0..) |center, i| {
+                const slot: u32 = @truncate(center);
+                const item = entries[slot];
+                cover = if (i == 0) item.bounds else cover.unite(item.bounds);
+                var j = i;
+                while (j > 0 and sorted[j - 1] >> 4 > item.key) : (j -= 1) {
+                    sorted[j] = sorted[j - 1];
+                }
+                sorted[j] = (item.key << 4) | slot;
+            }
+            self.len = partition.len;
+            self.used_mask = (1 << partition.len) - 1;
+            for (sorted, 0..) |key, slot| self.set(slot, entries[@as(u4, @truncate(key))]);
+            return .{
+                .bounds = cover,
+                .key = self.maxKey(),
+                .child = .{ .index = @intCast(index), .leaf = Child == void },
+            };
         }
     };
 }
@@ -361,7 +415,7 @@ fn Page(comptime Child: type) type {
 /// Only the first contained slot needs checking. If its key is too high,
 /// so is every later key. We only attempt replacement in this leaf.
 fn subsumedSlot(page: *const LeafPage, outer: NodeBounds, key: Key) ?usize {
-    const mask = page.lanes.containedMask(outer) & page.usedMask();
+    const mask = page.lanes.containedMask(outer) & page.used_mask;
     if (mask == 0) return null;
     const slot = @ctz(mask);
     return if (page.keys[slot] <= key) slot else null;
@@ -375,13 +429,21 @@ fn chooseSubtree(page: *const InternalPage, b: NodeBounds) u3 {
     const min_y: IntLanes = lanes.min_y;
     const max_x: IntLanes = lanes.max_x;
     const max_y: IntLanes = lanes.max_y;
-    const perimeters = extentLanes(min_x, max_x) + extentLanes(min_y, max_y);
-    const widths = extentLanes(@min(min_x, broadcast(b.min_x)), @max(max_x, broadcast(b.max_x)));
-    const heights = extentLanes(@min(min_y, broadcast(b.min_y)), @max(max_y, broadcast(b.max_y)));
+    // The total-order transform is the identity for every nonnegative
+    // bit pattern. Check all signs together, including inverted extents,
+    // before reinterpreting the common positive-only page as floats.
+    const signs = min_x | min_y | max_x | max_y;
+    const has_negative = (@reduce(.Min, signs) | b.min_x | b.min_y | b.max_x | b.max_y) < 0;
+    const perimeters = extentLanes(min_x, max_x, has_negative) + extentLanes(min_y, max_y, has_negative);
+    const widths = extentLanes(@min(min_x, broadcast(b.min_x)), @max(max_x, broadcast(b.max_x)), has_negative);
+    const heights = extentLanes(@min(min_y, broadcast(b.min_y)), @max(max_y, broadcast(b.max_y)), has_negative);
     const sizes: [page_capacity]f32 = perimeters;
     const growth: [page_capacity]f32 = widths + heights - perimeters;
     var best: usize = 0;
-    for (1..page.len) |slot| {
+    // Constant candidate indices let the compiler keep the scores in
+    // registers. Stop at len even when inactive lanes contain old values.
+    inline for (1..page_capacity) |slot| {
+        if (slot >= page.len) return @intCast(best);
         if (growth[slot] < growth[best] or
             (growth[slot] == growth[best] and sizes[slot] < sizes[best]))
         {
@@ -817,6 +879,7 @@ const Audit = struct {
 
     fn checkKeys(page: anytype, minimum: usize) !void {
         try testing.expect(page.len >= minimum and page.len <= page_capacity);
+        try testing.expectEqual((@as(u16, 1) << @intCast(page.len)) - 1, page.used_mask);
         try testing.expect(page.keys[0] != 0);
         for (1..page.len) |slot| try testing.expect(page.keys[slot - 1] <= page.keys[slot]);
     }
@@ -1293,7 +1356,7 @@ test "SIMD masks exclude unused slots and choose the same subtree as scalar geom
             if (b.intersects(q)) hits |= bit;
             if (query.contains(corners)) contained |= bit;
             try testing.expectEqual(hits, page.intersectionMask(query));
-            try testing.expectEqual(contained, page.lanes.containedMask(query) & page.usedMask());
+            try testing.expectEqual(contained, page.lanes.containedMask(query) & page.used_mask);
             const size = corners.halfPerimeter();
             const growth = corners.unite(query).halfPerimeter() - size;
             if (i == 0 or growth < best_growth or (growth == best_growth and size < best_size)) {
@@ -1340,6 +1403,66 @@ test "splits partition by the longer axis, prefer x on ties and preserve child i
                 const y: f32 = @floatFromInt(id);
                 try testing.expectEqual(NodeBounds.fromBounds(rect(8 - y, y * y_scale, 1, 1)), page.lanes.get(slot));
             }
+        }
+    }
+}
+
+test "page splits match scalar stable sorts for exceptional coordinates, ties and high draw orders" {
+    const Entry = InternalPage.Entry;
+    const Reference = struct {
+        fn center(vertical: bool, entry: Entry) i32 {
+            const b = entry.bounds;
+            return if (vertical) centerKey(b.min_y, b.max_y) else centerKey(b.min_x, b.max_x);
+        }
+
+        fn byCenter(vertical: bool, lhs: Entry, rhs: Entry) bool {
+            return center(vertical, lhs) < center(vertical, rhs);
+        }
+
+        fn byKey(_: void, lhs: Entry, rhs: Entry) bool {
+            return lhs.key < rhs.key;
+        }
+    };
+
+    var pages = try std.ArrayList(InternalPage).initCapacity(testing.allocator, 2);
+    defer pages.deinit(testing.allocator);
+    var gen = std.Random.DefaultPrng.init(0xd3f4_0835);
+    const rng = gen.random();
+    const scenarios = [_]Scenario{ .edge_values, .negative_sizes, .random, .overlap };
+    for (0..1024) |iteration| {
+        pages.clearRetainingCapacity();
+        pages.appendAssumeCapacity(.{});
+        var inputs: [page_capacity + 1]ScaledBounds = undefined;
+        scenarios[iteration % scenarios.len].generate(rng, &inputs);
+        inputs[2] = inputs[1];
+        inputs[page_capacity] = inputs[5];
+        var expected: [inputs.len]Entry = undefined;
+        var cover = NodeBounds.fromBounds(inputs[0]);
+        for (inputs, 0..) |input, i| {
+            const order = std.math.maxInt(u32) - rng.uintLessThan(u32, 3);
+            const entry: Entry = .{
+                .bounds = NodeBounds.fromBounds(input),
+                .key = makeKey(order, .native_view),
+                .child = .{ .index = @intCast(i), .leaf = true },
+            };
+            cover = cover.unite(entry.bounds);
+            if (i == page_capacity) {
+                expected[i] = entry;
+            } else {
+                pages.items[0].push(entry);
+            }
+        }
+        for (0..page_capacity) |slot| expected[slot] = pages.items[0].entry(slot);
+        const actual = InternalPage.split(&pages, 0, expected[page_capacity]);
+        const vertical = heuristicExtent(cover.min_y, cover.max_y) > heuristicExtent(cover.min_x, cover.max_x);
+        std.mem.sort(Entry, &expected, vertical, Reference.byCenter);
+        for (pages.items, [_]Entry{ actual.left, actual.right }, 0..) |*page, summary, index| {
+            const part: []Entry = if (index == 0) expected[0..split_left_len] else expected[split_left_len..];
+            std.mem.sort(Entry, part, {}, Reference.byKey);
+            try testing.expectEqual(part.len, page.len);
+            try testing.expectEqual(page.summary(index), summary);
+            try Audit.checkKeys(page, split_left_len);
+            for (part, 0..) |entry, slot| try testing.expectEqual(entry, page.entry(slot));
         }
     }
 }
