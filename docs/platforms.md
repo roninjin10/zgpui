@@ -77,11 +77,24 @@ Install the [native build dependencies](../src/linux_native/README.md#build-requ
 printenv GPUI_HEADLESS WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR
 ```
 
-The [default factory](../src/linux_native.zig#L126-L147) selects headless mode if `GPUI_HEADLESS` is present, even with an empty value. Otherwise [display selection](../src/linux_platform/display_connection.zig#L18-L22) prefers a nonempty `WAYLAND_DISPLAY`, then a nonempty `DISPLAY`. With neither, the default factory permits virtual windows. An unreachable Wayland display causes a connection error without a retry on X11. Use a terminal in the intended graphical session. A display name alone does not grant access. In a running app, inspect [`cx.compositorName()` and `cx.graphicalEnvironment()`](../src/app.zig#L523-L537).
+The [default factory](../src/linux_native.zig#L126-L159) selects headless mode if `GPUI_HEADLESS` is present, even with an empty value. Otherwise [display selection](../src/linux_platform/display_connection.zig#L18-L22) prefers a nonempty `WAYLAND_DISPLAY`, then a nonempty `DISPLAY`. With neither, the default factory permits virtual windows. An unreachable Wayland display causes a connection error without a retry on X11. Use a terminal in the intended graphical session. A display name alone does not grant access. In a running app, inspect [`cx.compositorName()` and `cx.graphicalEnvironment()`](../src/app.zig#L523-L537).
 
 **Missing library or service.** For a linker error, install the matching development package. For a runtime text failure, check Fontconfig, FreeType, HarfBuzz, FriBidi and the installed fonts. For file pickers, check the session bus and desktop portal backend. Credential storage uses libsecret and a Secret Service provider. [`gpui.linuxPlatformWithOptions`](../src/linux_native.zig) lets an app set a specific graphics library path or disable keyring integration.
 
 Use the [isolated Linux test](../src/linux_native/README.md#isolated-linux-ci) to exercise Xvfb and Weston. The FreeBSD [cross-target checks](../src/linux_native/README.md#freebsd-checks) analyze the code. Native checks require a FreeBSD guest or host.
+
+### Static Linux without display libraries
+
+For a self-contained virtual window on Linux, build the application with musl. The resulting program uses the timer-driven Unix event loop and fixed-width fallback text. It ignores display variables, and a request that permits only X11 or Wayland returns `error.NoAllowedDisplay`. Use a dynamic desktop build for native text and display support.
+
+```sh
+zig build static-headless -Dstatic-headless -Dtarget=x86_64-linux-musl
+# Run on x86-64 Linux
+zig-out/bin/headless-test
+zig-out/bin/hello_world --headless
+```
+
+In a consumer build, pass `.@"static-headless" = true` to `b.dependency` alongside the Linux musl target and optimization mode. Use a statically linked executable. The [policy test](../examples/headless_test.zig) exercises the public factory without linking any window server.
 
 ## illumos
 

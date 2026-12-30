@@ -71,7 +71,13 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configure(b, gpui);
+    const static_headless = b.option(bool, "static-headless", "Build a Linux musl application without desktop libraries") orelse false;
+    if (static_headless) {
+        if (!target.result.isMuslLibC()) @panic("-Dstatic-headless requires a Linux musl target");
+        @import("build/svg.zig").add(b, gpui);
+        @import("build/image_codec.zig").add(b, gpui);
+        gpui.link_libc = true;
+    } else configure(b, gpui);
     const reference = b.addObject(.{ .name = "zgpui", .root_module = gpui });
     const docs = b.addInstallDirectory(.{
         .source_dir = reference.getEmittedDocs(),
@@ -106,6 +112,13 @@ pub fn build(b: *std.Build) void {
         const compile_tests = b.addTest(.{ .root_module = semantic });
         const check_unix = b.step("check-unix", "Type-check Linux or FreeBSD tests and examples without a display SDK");
         check_unix.dependOn(&compile_tests.step);
+        const downstream = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/consumer.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zgpui", .module = semantic }},
+        }) });
+        check_unix.dependOn(&downstream.step);
         const examples = galleryModule(b, semantic);
         check_unix.dependOn(&b.addExecutable(.{ .name = "gallery", .root_module = examples }).step);
         check_unix.dependOn(&b.addTest(.{ .root_module = examples }).step);
@@ -200,6 +213,17 @@ pub fn build(b: *std.Build) void {
             const capture = b.addRunArtifact(example);
             capture.addPassthruArgs();
             b.step(name, "Render hello_world, with --window or --headless on desktop or a PNG path on macOS").dependOn(&capture.step);
+            if (static_headless) {
+                const verify = b.step("static-headless", "Install the static application and test the virtual-only mode policy");
+                const policy = b.addTest(.{ .root_module = b.createModule(.{
+                    .root_source_file = b.path("examples/headless_test.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "zgpui", .module = gpui }},
+                }) });
+                verify.dependOn(&b.addInstallArtifact(example, .{}).step);
+                verify.dependOn(&b.addInstallFile(policy.getEmittedBin(), "bin/headless-test").step);
+            }
             if (target.result.os.tag == .illumos) {
                 // Zig has no cross libc sysroot for illumos. Cross-compile the
                 // complete program and link it against the guest system libc.

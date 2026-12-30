@@ -93,7 +93,17 @@ jobs:
           zig build bench-test -j2 --summary all
       - run: zig build examples-test install-gallery --summary all -j2
       - run: python3 tools/examples.py
-      - name: Type-check the library and gallery on FreeBSD
+      - name: Exercise the static Linux musl build without desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          zig build static-headless -Dstatic-headless -Dtarget=x86_64-linux-musl -j2 --summary all
+          for program in headless-test hello_world; do
+            if readelf -d "zig-out/bin/$program" | grep -q NEEDED; then exit 1; fi
+          done
+          zig-out/bin/headless-test
+          DISPLAY=:42 WAYLAND_DISPLAY=unused zig-out/bin/hello_world --headless
+      - name: Type-check the library, consumers and gallery on FreeBSD
         if: runner.os == 'Linux'
         run: |
           zig build check-unix -Dtarget=x86_64-freebsd -j2

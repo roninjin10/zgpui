@@ -52,7 +52,7 @@ pub const Desktop = struct {
 
     pub fn create(a: Allocator, io: std.Io, allowed_modes: Modes, options: Options) !*Desktop {
         if (!@import("linux_platform/unix.zig").desktop) return error.LinuxPlatformRequired;
-        if (!builtin.link_libc) return error.DynamicLibcRequired;
+        if (!builtin.link_libc or builtin.link_mode == .static) return error.DynamicLibcRequired;
         const self = try a.create(Desktop);
         errdefer a.destroy(self);
         const graphics = try Graphics.create(a, io, options.graphics);
@@ -124,6 +124,17 @@ pub const Desktop = struct {
 };
 
 pub fn linuxPlatformWithOptions(a: Allocator, io: std.Io, allowed_modes: Modes, options: Options) !p.Platform {
+    // A static Linux process cannot dlopen the desktop's font, renderer
+    // or AT-SPI libraries. Keep a permitted virtual session fully usable.
+    if (builtin.os.tag == .linux and builtin.link_mode == .static) {
+        if (!allowed_modes.headless) return error.NoAllowedDisplay;
+        return linux.linuxPlatform(a, io, .{ .headless = true }, .{
+            .environment = options.environment,
+            .dispatcher = options.dispatcher,
+            .desktop_services = false,
+            .keyring = false,
+        });
+    }
     const desktop = try Desktop.create(a, io, allowed_modes, options);
     errdefer desktop.deinit();
     return desktop.intoPlatform();

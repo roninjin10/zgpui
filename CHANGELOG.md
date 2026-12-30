@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Build static Linux musl applications with virtual windows and no desktop libraries.
+- Reduce style copies during layout and painting and batch large Core Text runs.
+
 - Add platform entry points for background jobs, visual tests, text, offscreen rendering, Unix display modes and browser setup. Add headless illumos builds and an OmniOS guest check.
 - Cover 2,265 public method mappings, 81 free functions and 17 constants and add guides for runtime ownership, keyboard input, accessibility and platform services.
 
