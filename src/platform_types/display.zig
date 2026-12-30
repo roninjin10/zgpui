@@ -44,6 +44,11 @@ pub const DisplayChanges = packed struct(u8) {
     pub const fromBits = Ops.fromBits;
     pub const fromBitsTruncate = Ops.fromBitsTruncate;
     pub const fromBitsRetain = Ops.fromBitsRetain;
+    pub const fromName = Ops.fromName;
+    pub const iter = Ops.iter;
+    pub const iterNames = Ops.iterNames;
+    pub const Iterator = Ops.Iterator;
+    pub const NameIterator = Ops.NameIterator;
     pub const isEmpty = Ops.isEmpty;
     pub const isAll = Ops.isAll;
     pub const containsUnknownBits = Ops.containsUnknownBits;
@@ -204,4 +209,34 @@ test "centered and maximized distinguish full, visible, fallback and absent disp
     try testing.expect(Bounds.init(.init(px(-1768), px(72.5)), DEFAULT_WINDOW_SIZE).eql(a.defaultBounds()));
     try testing.expect(Bounds.init(.{}, requested).eql(centered(a.id, requested, DisplaySet{})));
     try testing.expect(Bounds.init(.{}, .init(px(1024), px(768))).eql(maximized(null, DisplaySet{})));
+}
+
+test "display flags preserve unknown bits across value and named iteration" {
+    const F = DisplayChanges;
+    try testing.expect(F.fromName("bounds") == null);
+    try testing.expect(F.fromName("_RESERVED") == null);
+    try testing.expect(F.fromName("") == null);
+    for (0..256) |word| {
+        const raw: u8 = @intCast(word);
+        const flags = F.fromBitsRetain(raw);
+        var values = flags.iter();
+        var names = flags.iterNames();
+        try testing.expectEqual(raw, names.remaining().bits());
+        inline for (.{ "BOUNDS", "REFRESH_INTERVAL" }, 0..) |name, index| {
+            const bit: u8 = 1 << index;
+            try testing.expectEqual(bit, F.fromName(name).?.bits());
+            if (raw & bit != 0) {
+                const entry = names.next().?;
+                try testing.expectEqualStrings(name, entry.name);
+                try testing.expectEqual(bit, entry.value.bits());
+                try testing.expectEqual(bit, values.next().?.bits());
+            }
+        }
+        try testing.expect(names.next() == null);
+        const unknown = raw & ~F.all().bits();
+        try testing.expectEqual(unknown, names.remaining().bits());
+        if (unknown != 0) try testing.expectEqual(unknown, values.next().?.bits());
+        try testing.expect(values.next() == null);
+        try testing.expect(values.next() == null and names.next() == null);
+    }
 }
