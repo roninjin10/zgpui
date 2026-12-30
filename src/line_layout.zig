@@ -381,6 +381,70 @@ pub const LineLayout = struct {
     pub fn wrapPlan(self: *const LineLayout, allocator: Allocator, text: []const u8, scratch: *WrapScratch) ![]Break {
         if (text.len != self.len) return error.InvalidTextLength;
         var breaks = try wrapper.LineWrapper.breakIndices(text);
+        const ascii = for (text) |byte| {
+            if (byte >= 128) break false;
+        } else true;
+        if (self.isByteOrdered()) return self.orderedPlan(allocator, text, ascii, &breaks);
+        return self.visualPlan(allocator, text, ascii, &breaks, scratch);
+    }
+
+    // In source order we can merge the glyph, grapheme and line-break
+    // streams. Only a glyph at a grapheme start can open a new cluster.
+    // In particular, marks following a ligature may have a glyph even if
+    // the base of their own grapheme has none.
+    fn orderedPlan(self: *const LineLayout, allocator: Allocator, text: []const u8, ascii: bool, breaks: *wrapper.BreakIterator) ![]Break {
+        var count: usize = 0;
+        for (self.runs.items) |*run| count += run.glyphs.items().len;
+        const plan = try allocator.alloc(Break, count);
+        errdefer allocator.free(plan);
+        // BreakIterator.init already validated all the bytes, including
+        // text omitted from the shaping output.
+        var groups = font.GraphemeIterator{ .utf8 = std.unicode.Utf8View.initUnchecked(text).iterator() };
+        var cluster: usize = 0;
+        var previous: ?usize = null;
+        var next_break = breaks.next();
+        var pending = false;
+        var saw_word = false;
+        var i: usize = 0;
+        for (self.runs.items) |*run| {
+            for (run.glyphs.items()) |item| {
+                defer i += 1;
+                const ix = item.index;
+                if (ix >= text.len or text[ix] & 0xc0 == 0x80) return error.InvalidGlyphIndex;
+                if (ascii) {
+                    cluster = ix;
+                } else {
+                    while (groups.offset() <= ix) {
+                        const start = groups.offset();
+                        _ = groups.next().?;
+                        if (start == ix) cluster = ix;
+                    }
+                }
+                if (previous == cluster) {
+                    plan[i] = .continuation;
+                    continue;
+                }
+                previous = cluster;
+                // Ignore opportunities inside ligatures and carry a
+                // boundary on a space forward to the next non-space.
+                while (next_break) |at| {
+                    if (at > cluster) break;
+                    if (at == cluster) pending = true;
+                    next_break = breaks.next();
+                }
+                plan[i] = .emergency;
+                if (text[cluster] == ' ') continue;
+                if (saw_word and pending) plan[i] = .preferred;
+                saw_word = true;
+                pending = false;
+            }
+        }
+        return plan;
+    }
+
+    // Reordered glyphs can revisit earlier source segments. Keep the
+    // random-access map and indexed break opportunities for this case.
+    fn visualPlan(self: *const LineLayout, allocator: Allocator, text: []const u8, ascii: bool, breaks: *wrapper.BreakIterator, scratch: *WrapScratch) ![]Break {
         try scratch.cluster_starts.resize(allocator, text.len);
         const starts = scratch.cluster_starts.items;
         @memset(starts, text.len);
@@ -392,12 +456,9 @@ pub const LineLayout = struct {
                 starts[item.index] = item.index;
             }
         }
-        const ascii = for (text) |byte| {
-            if (byte >= 128) break false;
-        } else true;
         if (!ascii) {
             var start: usize = 0;
-            var iter = try font.GraphemeIterator.init(text);
+            var iter = font.GraphemeIterator{ .utf8 = std.unicode.Utf8View.initUnchecked(text).iterator() };
             while (iter.next()) |group| {
                 const ix = iter.offset() - group.len;
                 if (starts[ix] == ix) start = ix;
@@ -525,6 +586,51 @@ const Cursor = struct {
         return null;
     }
 };
+
+test "ordered wrap plans agree with visual-order lookup across missing and repeated Unicode clusters" {
+    const t = std.testing;
+    const a = t.allocator;
+    var random = std.Random.DefaultPrng.init(0x873c_f03b);
+    const rng = random.random();
+    var indexed: WrapScratch = .{};
+    defer indexed.deinit(a);
+    var scratch: WrapScratch = .{};
+    defer scratch.deinit(a);
+    for ([_][]const u8{
+        "one   two\t$1,234.00 a-bcd",
+        "fi\u{301} e\u{301}\u{302} test\u{a0}word",
+        "🇫🇷 🇯🇵👩‍💻x \u{200d}y",
+        "e\u{301} 中國語  ภาษาไทย",
+        "\u{301} \u{300}a\u{200b} z",
+        "क्‍षि 한글 が",
+    }) |text| {
+        const ascii = for (text) |byte| {
+            if (byte >= 128) break false;
+        } else true;
+        for (0..48) |trial| {
+            var line = LineLayout{ .len = text.len };
+            defer line.deinit(a);
+            try line.runs.append(a, .{ .font_id = .init(0) });
+            for (text, 0..) |byte, index| {
+                if (byte & 0xc0 == 0x80) continue;
+                const copies: usize = if (trial == 0) 1 else rng.uintLessThan(usize, 4);
+                for (0..copies) |_| {
+                    if (rng.uintLessThan(u8, 5) == 0) try line.runs.append(a, .{ .font_id = .init(1) });
+                    try line.runs.items[line.runs.items.len - 1].glyphs.push(a, .{ .index = index });
+                }
+            }
+            try t.expect(line.isByteOrdered());
+            var breaks = try wrapper.LineWrapper.breakIndices(text);
+            const expected = try line.visualPlan(a, text, ascii, &breaks, &indexed);
+            defer a.free(expected);
+            const actual = try line.wrapPlan(a, text, &scratch);
+            defer a.free(actual);
+            try t.expectEqualSlices(Break, expected, actual);
+            try t.expectEqual(0, scratch.cluster_starts.capacity);
+            try t.expectEqual(0, scratch.break_indices.capacity);
+        }
+    }
+}
 
 test {
     _ = @import("line_layout/tests.zig");

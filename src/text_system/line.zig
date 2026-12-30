@@ -277,13 +277,33 @@ pub const WrappedLine = struct {
     text: []const u8,
     decoration_runs: []const DecorationRun,
     owner: *l.WrappedRef,
+    shared_style: ?*SharedStyle = null,
+
+    /// A single immutable decoration can outlive its window, just like
+    /// the layout. The slice remains valid when the line is moved.
+    pub const SharedStyle = struct {
+        refs: std.atomic.Value(usize) = .init(1),
+        runs: [1]DecorationRun,
+
+        pub fn release(self: *SharedStyle, a: Allocator) void {
+            if (self.refs.fetchSub(1, .acq_rel) == 1) a.destroy(self);
+        }
+    };
+
+    pub fn fromSharedStyle(ref: *l.WrappedRef, style: *SharedStyle) WrappedLine {
+        _ = style.refs.fetchAdd(1, .monotonic);
+        var line = fromRef(ref, &style.runs);
+        line.shared_style = style;
+        return line;
+    }
 
     pub fn fromRef(ref: *l.WrappedRef, decorations: []const DecorationRun) WrappedLine {
         return .{ .layout = &ref.layout, .owner = ref, .text = ref.line.text, .decoration_runs = decorations };
     }
 
     pub fn deinit(self: *WrappedLine) void {
-        self.owner.line.allocator.free(self.decoration_runs);
+        const a = self.owner.line.allocator;
+        if (self.shared_style) |style| style.release(a) else a.free(self.decoration_runs);
         self.owner.release();
         self.* = undefined;
     }

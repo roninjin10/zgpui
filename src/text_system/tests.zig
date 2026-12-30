@@ -631,6 +631,61 @@ test "a cached single-style line allocates only its returned slices even without
     try eq(1, backend.layout_calls);
 }
 
+test "uniform lines retain decorations across style changes, font generations and window teardown" {
+    var backend: Backend = .{};
+    var system = try api.TextSystem.init(a, testing.io, .init(&backend));
+    defer system.deinit();
+    var counted = testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const allocator = counted.allocator();
+    const text = "a\u{301} β";
+    const base = f.TextRun{ .len = text.len + 1, .font = .init("Test"), .color = .black() };
+    var held: api.WrappedLine = undefined;
+    {
+        var window = api.WindowTextSystem.init(allocator, &system);
+        defer window.deinit();
+        const first = try window.shapeText(text, px(10), &.{base}, px(12), 2);
+        held = first[0];
+        allocator.free(first);
+        errdefer held.deinit();
+        try eq(text.len, held.decoration_runs[0].len);
+        const before = counted.allocations;
+        const second = try window.shapeText(text, px(10), &.{base}, px(12), 2);
+        defer api.WrappedLine.deinitMany(allocator, second);
+        try eq(1, counted.allocations - before);
+        try expect(held.owner == second[0].owner);
+        try expect(held.decoration_runs.ptr == second[0].decoration_runs.ptr);
+        try eq(2, window.layoutIndex().wrapped_lines_index);
+        var run = base;
+        run.background_color = .white();
+        const background = try window.shapeText(text, px(10), &.{run}, px(12), 2);
+        defer api.WrappedLine.deinitMany(allocator, background);
+        try eq(f.Hsla.white(), background[0].decoration_runs[0].background_color.?);
+        run.underline = .{ .thickness = px(2) };
+        const underlined = try window.shapeText(text, px(10), &.{run}, px(12), 2);
+        defer api.WrappedLine.deinitMany(allocator, underlined);
+        try eq(px(2), underlined[0].decoration_runs[0].underline.?.thickness);
+        try expect(background[0].decoration_runs[0].underline == null);
+        run.strikethrough = .{ .thickness = px(1) };
+        const struck = try window.shapeText(text, px(10), &.{run}, px(12), 2);
+        defer api.WrappedLine.deinitMany(allocator, struck);
+        try expect(held.owner == struck[0].owner);
+        try expect(underlined[0].decoration_runs[0].strikethrough == null);
+        try eq(px(1), struck[0].decoration_runs[0].strikethrough.?.thickness);
+        const shorter = try window.shapeText("a", px(10), &.{run}, px(12), 2);
+        defer api.WrappedLine.deinitMany(allocator, shorter);
+        try eq(1, shorter[0].decoration_runs[0].len);
+        try system.addFonts(&.{});
+        const fresh = try window.shapeText(text, px(10), &.{base}, px(12), 2);
+        defer api.WrappedLine.deinitMany(allocator, fresh);
+        try expect(fresh[0].owner != held.owner);
+    }
+    defer held.deinit();
+    try strEq(text, held.text);
+    try eq(2, held.layout.rowCount());
+    try eq(f.Hsla.black(), held.decoration_runs[0].color);
+    try expect(held.decoration_runs[0].background_color == null);
+}
+
 test "hard lines, empty runs, UTF-8 offsets, trailing newline, partial coverage and soft row clamp" {
     var noop: api.NoopTextSystem = .{};
     var system = try api.TextSystem.init(a, testing.io, .init(&noop));
@@ -692,6 +747,10 @@ fn exerciseAllocationFailures(allocator: Allocator) !void {
     defer cursor.deinit();
     var piece = try cursor.takeUntil(2);
     defer piece.deinit();
+    const uniform = try window.shapeText("alpha", px(10), &runs, px(10), null);
+    defer api.WrappedLine.deinitMany(allocator, uniform);
+    const another = try window.shapeText("alpha", px(10), &runs, px(10), null);
+    defer api.WrappedLine.deinitMany(allocator, another);
     const lines = try window.shapeText("alpha\nβ", px(10), &runs, px(10), null);
     defer api.WrappedLine.deinitMany(allocator, lines);
     var data = try api.GlyphRasterData.init(allocator, 2);

@@ -496,6 +496,7 @@ pub const WindowTextSystem = struct {
     // Borrow the map's owned key, never a caller's transient descriptor.
     // Clear before any insertion or invalidation can move or drop it.
     recent_font: ?FontIds.Entry = null,
+    recent_style: ?*WrappedLine.SharedStyle = null,
     metrics: std.ArrayList(?f.FontMetrics) = .empty,
 
     const Measure = Measurements(@This());
@@ -514,6 +515,7 @@ pub const WindowTextSystem = struct {
 
     pub fn deinit(self: *WindowTextSystem) void {
         self.labels.deinit();
+        if (self.recent_style) |style| style.release(self.allocator);
         self.cache.deinit();
         self.font_runs.deinit(self.allocator);
         clearDescriptors(self.allocator, &self.font_ids);
@@ -608,6 +610,12 @@ pub const WindowTextSystem = struct {
     /// Return a retained layout. The caller must release it. Background color
     /// alone does not affect glyph shaping on this single-line path.
     pub fn layoutLine(self: *WindowTextSystem, text: []const u8, size: Pixels, runs: []const f.TextRun, force_width: ?Pixels) !*l.LineRef {
+        if (runs.len == 1) {
+            const run = &runs[0];
+            if (run.len > std.math.maxInt(u32)) return error.RunTooLong;
+            const id = try self.resolveFont(run.font);
+            return self.cache.layoutLine(text, size, &.{.{ .font_id = id, .len = run.len }}, force_width);
+        }
         self.font_runs.clearRetainingCapacity();
         var previous: ?DecorationRun = null;
         for (runs) |run| {
@@ -633,6 +641,20 @@ pub const WindowTextSystem = struct {
         return .fromRef(ref, try takeSlice(&styles, self.allocator));
     }
 
+    // Paint attributes are independent of the shaping key. Retain just
+    // the most recent uniform style and compare the entire decoration,
+    // including the covered byte length, before borrowing it again.
+    fn uniformStyle(self: *WindowTextSystem, run: DecorationRun) !*WrappedLine.SharedStyle {
+        if (self.recent_style) |style| {
+            if (style.runs[0].len == run.len and style.runs[0].sameStyle(run, true)) return style;
+        }
+        const next = try self.allocator.create(WrappedLine.SharedStyle);
+        next.* = .{ .runs = .{run} };
+        if (self.recent_style) |old| old.release(self.allocator);
+        self.recent_style = next;
+        return next;
+    }
+
     /// Shape hard lines, limiting the combined number of hard and soft rows.
     /// The last row may overflow. Free with WrappedLine.deinitMany using the
     /// window allocator. Each line retains its own text and layout.
@@ -649,6 +671,16 @@ pub const WindowTextSystem = struct {
         var consumed: usize = 0;
         var hard_lines = std.mem.splitScalar(u8, text, '\n');
         while (hard_lines.next()) |line| {
+            if (runs.len == 1 and line.len != 0 and line.len == text.len and runs[0].len >= line.len) {
+                const style = try DecorationRun.fromRun(runs[0].withLen(line.len));
+                const id = try self.resolveFont(runs[0].font);
+                const result = try a.alloc(WrappedLine, 1);
+                errdefer a.free(result);
+                const shared = try self.uniformStyle(style);
+                const ref = try self.cache.layoutWrappedLine(line, size, &.{.{ .font_id = id, .len = line.len }}, wrap_width, line_clamp);
+                result[0] = .fromSharedStyle(ref, shared);
+                return result;
+            }
             self.font_runs.clearRetainingCapacity();
             var styles: std.ArrayList(DecorationRun) = .empty;
             defer styles.deinit(a);
