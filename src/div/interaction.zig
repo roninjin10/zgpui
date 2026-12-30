@@ -614,24 +614,34 @@ pub fn Interactivity(comptime W: type) type {
                 self.tracked_focus_handle == null and self.tracked_scroll_handle == null and self.group_name == null and
                 window.element_states.phase == .drawing)
             {
-                const display = base.display orelse .block;
-                const opacity = base.opacity;
-                const has_cursor = base.mouse_cursor != null;
-                const text = base.text.isSome();
-                if (text) try window.pushTextStyle(&base.text);
-                defer if (text) window.popTextStyle();
-                const mask = if (visibleOverflow(base)) null else base.overflowMask(bounds, window.remSize());
-                if (mask != null) try window.pushContentMask(mask);
-                defer if (mask != null) window.popContentMask();
-                const box: ?p.Hitbox = if (self.needsHitbox(has_cursor, window, cx))
-                    try window.pointer.insertHitbox(bounds, self.hitbox_behavior)
-                else
-                    null;
-                if (opacity != null) try window.pushElementOpacity(opacity);
-                defer if (opacity != null) window.popElementOpacity();
-                return entity.invoke(callback, .{ display, Point{}, box, window, cx });
+                return prepaintBase(self, base, bounds, window, cx, callback);
             }
             return self.prepaintImpl(?p.Hitbox, true, global_id, inspector_id, bounds, content_size, window, cx, callback);
+        }
+
+        /// A null item is a Div with just its stable style initialized.
+        /// It can still request a cursor or a hitbox for inspector picking.
+        pub inline fn prepaintBase(item: ?*const Self, base: *const Patch, bounds: Bounds, window: *W, cx: *App, callback: anytype) anyerror!?p.Hitbox {
+            const display = base.display orelse .block;
+            const opacity = base.opacity;
+            const has_cursor = base.mouse_cursor != null;
+            const text = base.text.isSome();
+            if (text) try window.pushTextStyle(&base.text);
+            defer if (text) window.popTextStyle();
+            const mask = if (visibleOverflow(base)) null else base.overflowMask(bounds, window.remSize());
+            if (mask != null) try window.pushContentMask(mask);
+            defer if (mask != null) window.popContentMask();
+            const needs_box = if (item) |ready|
+                ready.needsHitbox(has_cursor, window, cx)
+            else
+                has_cursor or window.isInspectorPicking(cx);
+            const box: ?p.Hitbox = if (needs_box)
+                try window.pointer.insertHitbox(bounds, if (item) |ready| ready.hitbox_behavior else .normal)
+            else
+                null;
+            if (opacity != null) try window.pushElementOpacity(opacity);
+            defer if (opacity != null) window.popElementOpacity();
+            return entity.invoke(callback, .{ display, Point{}, box, window, cx });
         }
 
         inline fn visibleOverflow(base: *const Patch) bool {
@@ -748,12 +758,15 @@ pub fn Interactivity(comptime W: type) type {
         // style. A hitbox or listeners alone cannot change the style, but
         // dragging over a hitbox can run the user's canDrop predicate.
         fn directPaint(self: *const Self, w: *W, has_hitbox: bool) bool {
-            const base = &self.base_style;
             if (self.hover_style != null or self.group_hover_style != null or
                 self.tracked_focus_handle != null or self.tracked_scroll_handle != null or
-                self.tab_group or self.debug_selector != null or
-                base.visibility == .hidden) return false;
+                self.tab_group or self.debug_selector != null) return false;
             if (has_hitbox and (self.group_name != null or w.pointer.hasActiveDrag())) return false;
+            return canPaintBase(&self.base_style, w);
+        }
+
+        pub inline fn canPaintBase(base: *const Patch, w: *W) bool {
+            if (base.visibility == .hidden) return false;
             return @import("builtin").mode != .debug or
                 (base.debug != true and base.debug_below != true and !@import("../window.zig").DebugBelow.isActive(w));
         }
@@ -827,35 +840,39 @@ pub fn Interactivity(comptime W: type) type {
                 window.element_states.phase == .drawing and self.directPaint(window, hitbox != null))
             {
                 self.hovered = if (hitbox) |hit| hit.isHovered(&window.pointer) else null;
-                const base = &self.base_style;
-                const opacity = base.opacity;
-                if (opacity != null) try window.pushElementOpacity(opacity);
-                defer if (opacity != null) window.popElementOpacity();
-                // An empty ancestor mask already rejects decorations. Still
-                // run every callback with its own text and clipping scopes.
-                if (Decoration.hasPaint(base) and !window.contentMask().bounds.isEmpty())
-                    try self.paintDecorated(inspector_id, bounds, hitbox, window, cx, callback)
-                else
-                    try self.paintBaseContents(inspector_id, bounds, hitbox, window, cx, callback);
+                try paintBase(self, &self.base_style, inspector_id, bounds, hitbox, window, cx, callback);
                 return true;
             }
             return false;
         }
 
+        /// A null item has neither handlers nor a hitbox. In that case
+        /// children may still promote the Div during their own paint.
+        pub inline fn paintBase(item: ?*Self, base: *const Patch, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            const opacity = base.opacity;
+            if (opacity != null) try window.pushElementOpacity(opacity);
+            defer if (opacity != null) window.popElementOpacity();
+            // An empty ancestor mask already rejects decorations. Still
+            // run every callback with its own text and clipping scopes.
+            if (Decoration.hasPaint(base) and !window.contentMask().bounds.isEmpty())
+                try paintDecorated(item, base, inspector_id, bounds, hitbox, window, cx, callback)
+            else
+                try paintBaseContents(item, base, inspector_id, bounds, hitbox, window, cx, callback);
+        }
+
         // Keep the border and radii snapshot off the recursive stack of
         // undecorated boxes. Children can edit this element during paint.
-        noinline fn paintDecorated(self: *Self, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
-            const decoration = Decoration.fromRefinement(&self.base_style);
+        noinline fn paintDecorated(item: ?*Self, base: *const Patch, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            const decoration = Decoration.fromRefinement(base);
             try decoration.paint(window, bounds);
             {
                 errdefer decoration.finish(window, bounds) catch {};
-                try self.paintBaseContents(inspector_id, bounds, hitbox, window, cx, callback);
+                try paintBaseContents(item, base, inspector_id, bounds, hitbox, window, cx, callback);
             }
             try decoration.finish(window, bounds);
         }
 
-        inline fn paintBaseContents(self: *Self, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
-            const base = &self.base_style;
+        inline fn paintBaseContents(item: ?*Self, base: *const Patch, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
             const display = base.display orelse .block;
             const text = base.text.isSome();
             if (text) try window.pushTextStyle(&base.text);
@@ -863,7 +880,9 @@ pub fn Interactivity(comptime W: type) type {
             const mask = if (visibleOverflow(base)) null else base.overflowMask(bounds, window.remSize());
             if (mask != null) try window.pushContentMask(mask);
             defer if (mask != null) window.popContentMask();
-            if (hitbox != null or self.bindings != null) try self.install(null, null, null, hitbox, window, cx);
+            if (item) |ready| {
+                if (hitbox != null or ready.bindings != null) try ready.install(null, null, null, hitbox, window, cx);
+            }
             try unwrap(entity.invoke(callback, .{ display, window, cx }));
             if (hitbox) |hit| try window.insertInspectorHitbox(hit.id, inspector_id, cx);
         }

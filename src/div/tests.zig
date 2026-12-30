@@ -1852,3 +1852,89 @@ test "clipped anonymous Div snapshots its border and scopes across child edits" 
     try t.expectEqual(0, fixture.window.state.masks.items.len);
     try t.expectEqual(0, fixture.window.text_style_stack.items.len);
 }
+
+test "anonymous Div matches an eager interaction across child edits, cursor hitboxes and paint scopes" {
+    const W = @import("../window.zig").Window;
+    const color = @import("../color.zig");
+    const Moment = enum { never, prepare, paint, cursor };
+    const Probe = struct {
+        const Context = @This();
+        moment: Moment,
+        eager: bool,
+        parent: *d.Div(W) = undefined,
+        patch: *styles.StyleRefinement = undefined,
+        calls: usize = 0,
+
+        fn promote(self: *Context) !void {
+            const item = self.parent.interactivity();
+            try t.expect(&item.base_style == self.patch);
+            try t.expect(item.active == null and item.hovered == null);
+            try t.expectEqual(@as(?f32, 0.5), item.base_style.opacity);
+            item.base_style.opacity = 0.25;
+            item.base_style.text.font_family = "After";
+            // A selector installed during prepaint must be visible during
+            // paint even though the Div started without an interaction.
+            item.debug_selector = "promoted";
+        }
+
+        const Prepare = struct {
+            probe: *Context,
+            pub fn call(self: *@This(), bounds: Bounds, w: *W, _: *App) !Bounds {
+                try t.expectEqualStrings("Before", w.textStyle().font_family);
+                try t.expectEqual(@as(f32, 0.5), w.elementOpacity());
+                if (self.probe.moment == .prepare) try self.probe.promote();
+                self.probe.calls += 1;
+                return bounds;
+            }
+        };
+        const Paint = struct {
+            probe: *Context,
+            pub fn call(self: *@This(), bounds: Bounds, before: Bounds, w: *W, _: *App) !void {
+                try t.expectEqual(before, bounds);
+                if (self.probe.moment == .paint) try self.probe.promote();
+                const changed = self.probe.moment == .prepare;
+                try t.expectEqualStrings(if (changed) "After" else "Before", w.textStyle().font_family);
+                try t.expectEqual(@as(f32, if (changed) 0.25 else 0.5), w.elementOpacity());
+                try w.paintQuad(@import("../window.zig").fill(bounds, color.black()));
+                self.probe.calls += 1;
+            }
+        };
+
+        pub fn call(self: *Context, _: *W, _: *App) !e.Elements(W).AnyElement {
+            var row = (try d.div(W, allocator)).w(px(96)).h(px(48)).fontFamily("Before").opacity(0.5)
+                .overflowHidden().border2().borderColor(color.red()).bg(color.blue());
+            self.patch = row.style();
+            if (self.moment == .cursor) row = row.cursorPointer();
+            if (self.eager) _ = row.interactivity();
+            const canvas = try @import("../canvas.zig").canvas(W, allocator, Prepare{ .probe = self }, Paint{ .probe = self });
+            var erased = try row.child(canvas.sizeFull()).intoAny();
+            self.parent = (try erased.downcastMut(d.Div(W))).?;
+            return erased;
+        }
+    };
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(viewport, 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    for ([_]Moment{ .never, .prepare, .paint, .cursor }) |moment| {
+        var eager = Probe{ .moment = moment, .eager = true };
+        const reference = try w.render(&eager);
+        try t.expectEqual(2, eager.calls);
+        const expected = try allocator.dupe(@import("../scene.zig").Quad, reference.quads.items);
+        defer allocator.free(expected);
+        var candidate = Probe{ .moment = moment, .eager = false };
+        const actual = try w.render(&candidate);
+        try t.expectEqual(2, candidate.calls);
+        try t.expect(expected.len > 1);
+        try t.expectEqualDeep(expected, actual.quads.items);
+        try t.expectEqual(moment == .prepare, w.debugBounds("promoted") != null);
+        try t.expectEqual(@as(usize, @intFromBool(moment == .cursor)), w.pointer.recordedHitboxes().len);
+        if (moment == .cursor) {
+            try w.pointer.dispatchMouseMove(inside);
+            try t.expectEqual(.pointing_hand, w.pointer.cursorStyle().?);
+        }
+        try t.expectEqual(0, w.state.masks.items.len);
+        try t.expectEqual(0, w.text_style_stack.items.len);
+        try t.expectEqual(@as(f32, 1), w.elementOpacity());
+    }
+}

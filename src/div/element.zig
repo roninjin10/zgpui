@@ -155,35 +155,126 @@ pub fn Div(comptime W: type) type {
             }
         };
 
-        const Storage = struct {
+        // A style-only Div never reads the optional interaction fields.
+        // Reserve their final addresses now, so promotion cannot fail or
+        // move a StyleRefinement borrowed by a builder or child callback.
+        const deferred = W == @import("../window.zig").Window;
+        const Fields = struct {
             interaction: Interactivity,
-            children: ChildStorage = .{},
+            children: ChildStorage,
+        };
+        const Storage = struct {
+            fields: Fields,
+            ready: bool,
 
             fn init(dst: *Storage, allocator: Allocator) void {
-                dst.interaction = .init(allocator);
-                dst.children = .{};
+                if (deferred) {
+                    dst.fields.interaction.allocator = allocator;
+                    dst.fields.interaction.base_style = .{};
+                    dst.fields.interaction.source_location = if (@import("../inspector.zig").enabled) Interactivity.init(allocator).source_location else null;
+                } else dst.fields.interaction = .init(allocator);
+                dst.fields.children = .{};
+                dst.ready = !deferred;
+            }
+
+            // No user code, allocation, or style copy during promotion.
+            // New Interactivity fields acquire their normal defaults here.
+            noinline fn prepare(self: *Storage) void {
+                const item = &self.fields.interaction;
+                const defaults = Interactivity.init(item.allocator);
+                inline for (@typeInfo(Interactivity).@"struct".field_names) |name| {
+                    if (comptime !std.mem.eql(u8, name, "base_style") and !std.mem.eql(u8, name, "allocator") and !std.mem.eql(u8, name, "source_location"))
+                        @field(item, name) = @field(defaults, name);
+                }
+                self.ready = true;
+            }
+
+            inline fn borrow(self: *Storage) *Fields {
+                if (deferred and !self.ready) self.prepare();
+                return &self.fields;
+            }
+
+            inline fn plain(self: *const Storage, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, window: *W) bool {
+                return deferred and !self.ready and global_id == null and inspector_id == null and window.element_states.phase == .drawing;
             }
 
             pub fn deinit(self: *Storage) void {
-                const allocator = self.interaction.allocator;
-                self.interaction.deinit();
-                self.children.clear(allocator);
+                const allocator = self.fields.interaction.allocator;
+                if (!deferred or self.ready) self.fields.interaction.deinit();
+                self.fields.children.clear(allocator);
+            }
+        };
+
+        // Keep the arena's validity checks and original destructor. Only
+        // Div itself can borrow the unprepared storage. Even a const borrow
+        // of the box must expose a fully initialized Interactivity.
+        const Box = e.ElementBox(Storage);
+        const StorageBox = union(enum) {
+            arena: @FieldType(Box, "arena"),
+            heap: @FieldType(Box, "heap"),
+
+            pub fn isValid(self: *const StorageBox) bool {
+                return self.* == .heap or self.arena.isValid();
+            }
+            inline fn tryStorage(self: *const StorageBox) !*Storage {
+                return switch (self.*) {
+                    .arena => |*box| if (box.isValid()) box.ptr else error.InvalidArenaBox,
+                    .heap => |box| box.ptr,
+                };
+            }
+            inline fn storage(self: *const StorageBox) *Storage {
+                return self.tryStorage() catch @panic("expired GPUI element box");
+            }
+            pub fn tryGet(self: *const StorageBox) !*const Fields {
+                return (try self.tryStorage()).borrow();
+            }
+            pub fn tryGetMut(self: *StorageBox) !*Fields {
+                return (try self.tryStorage()).borrow();
+            }
+            pub fn get(self: *const StorageBox) *const Fields {
+                return self.storage().borrow();
+            }
+            pub fn getMut(self: *StorageBox) *Fields {
+                return self.storage().borrow();
+            }
+            fn take(self: *StorageBox) Box {
+                defer self.* = undefined;
+                return switch (self.*) {
+                    .arena => |b| .{ .arena = b },
+                    .heap => |b| .{ .heap = b },
+                };
+            }
+            pub fn map(self: *StorageBox, comptime U: type, project: *const fn (*Fields) *U) e.ElementBox(U) {
+                var box = self.take();
+                var full = box.map(Fields, struct {
+                    fn expose(data: *Storage) *Fields {
+                        return data.borrow();
+                    }
+                }.expose);
+                return full.map(U, project);
+            }
+            pub fn deinit(self: *StorageBox) void {
+                var box = self.take();
+                box.deinit();
             }
         };
 
         allocator: Allocator,
-        interaction_box: e.ElementBox(Storage),
+        interaction_box: StorageBox,
         items: *ChildStorage,
 
         pub fn init(allocator: Allocator) !Self {
-            var box = try e.ElementBox(Storage).initInPlace(allocator, allocator, Storage.init);
-            return .{ .allocator = allocator, .interaction_box = box, .items = &box.getMut().children };
+            const box: StorageBox = switch (try Box.initInPlace(allocator, allocator, Storage.init)) {
+                .arena => |b| .{ .arena = b },
+                .heap => |b| .{ .heap = b },
+            };
+            return .{ .allocator = allocator, .interaction_box = box, .items = &box.storage().fields.children };
         }
         /// Use @src() to report the construction site to an inspector.
         pub fn initAt(allocator: Allocator, source: std.lang.SourceLocation) !Self {
-            var result = try init(allocator);
+            const result = try init(allocator);
             if (W != @import("../window.zig").Window or @import("../inspector.zig").enabled)
-                result.interactivity().source_location = source;
+                result.interaction_box.storage().fields.interaction.source_location = source;
             return result;
         }
         pub fn deinit(self: *Self) void {
@@ -197,7 +288,8 @@ pub fn Div(comptime W: type) type {
             self.* = undefined;
         }
         pub fn check(self: *const Self) !void {
-            try (try self.interaction_box.tryGet()).interaction.check();
+            const data = try self.interaction_box.tryStorage();
+            if (!deferred or data.ready) try data.fields.interaction.check();
         }
         /// Move this container into an erased element. Conversion consumes
         /// the element even when allocating the erased storage fails.
@@ -208,28 +300,33 @@ pub fn Div(comptime W: type) type {
             return &self.interaction_box.getMut().interaction;
         }
         pub fn style(self: *Self) *styles.StyleRefinement {
-            return &self.interactivity().base_style;
+            return &self.interaction_box.storage().fields.interaction.base_style;
         }
         pub inline fn elementId(self: *const Self) ?e.ElementId {
-            const local = &self.interaction_box.get().interaction.element_id;
+            const data = self.interaction_box.storage();
+            if (deferred and !data.ready) return null;
+            const local = &data.fields.interaction.element_id;
             return if (local.*) |*value| value.* else null;
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
-            return self.interaction_box.get().interaction.sourceLocation();
+            return self.interaction_box.storage().fields.interaction.sourceLocation();
         }
         pub fn a11yRole(self: *const Self) ?accessibility.Role {
-            return accessibility.divRole(self.interaction_box.get().interaction.override_role);
+            const data = self.interaction_box.storage();
+            return accessibility.divRole(if (!deferred or data.ready) data.fields.interaction.override_role else null);
         }
         pub fn writeA11yInfo(self: *const Self, node: *accessibility.Node) void {
-            self.interaction_box.get().interaction.writeA11yInfo(node);
+            const data = self.interaction_box.storage();
+            if (!deferred or data.ready) data.fields.interaction.writeA11yInfo(node);
         }
         pub fn writeA11ySyntheticChildren(self: *Self, _: *PrepaintState, builder: *accessibility.A11ySubtreeBuilder) !void {
-            try self.interactivity().a11ySyntheticChildren(builder);
+            const data = self.interaction_box.storage();
+            if (!deferred or data.ready) try data.fields.interaction.a11ySyntheticChildren(builder);
         }
 
         pub fn extend(self: *Self, values: []const UI.AnyElement) !void {
-            const data = try self.interaction_box.tryGetMut();
-            try data.children.append(self.allocator, values);
+            const data = try self.interaction_box.tryStorage();
+            try data.fields.children.append(self.allocator, values);
         }
         pub fn child(self: Self, value: anytype) Self {
             var result = self;
@@ -294,7 +391,7 @@ pub fn Div(comptime W: type) type {
             value: ?Cache = null,
             inline fn enter(container: *Self, window: *W, cx: *App) !@This() {
                 if (Cache != void) {
-                    if (container.interaction_box.get().children.image_cache) |provider| {
+                    if (container.interaction_box.storage().fields.children.image_cache) |provider| {
                         return push(provider, window, cx, container.allocator);
                     }
                 }
@@ -353,7 +450,11 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var request = Request{ .container = self, .layouts = ids };
-            const layout_id = try self.interactivity().requestProjectedLayout(global_id, inspector_id, window, cx, &request);
+            const data = self.interaction_box.storage();
+            const layout_id = if (deferred and data.plain(global_id, inspector_id, window))
+                try request.project(&data.fields.interaction.base_style, window, cx)
+            else
+                try data.borrow().interaction.requestProjectedLayout(global_id, inspector_id, window, cx, &request);
             return .{ .layout_id = layout_id, .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
         }
 
@@ -367,7 +468,30 @@ pub fn Div(comptime W: type) type {
         }
 
         pub fn prepaint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, request: *RequestLayoutState, window: *W, cx: *App) anyerror!PrepaintState {
-            const i = self.interactivity();
+            const Children = struct {
+                container: *Self,
+                reports: []const Bounds,
+                pub fn call(body: *@This(), display_mode: styles.Display, offset: Point, hitbox: PrepaintState, win: *W, app: *App) anyerror!PrepaintState {
+                    if (display_mode == .none) return hitbox;
+                    const container = body.container;
+                    var cache = try CacheScope.enter(container, win, app);
+                    defer cache.leave(win, container.allocator);
+                    {
+                        const shifted = !offset.isZero();
+                        if (shifted) try common.unwrap(win.pushElementOffset(offset));
+                        defer if (shifted) win.popElementOffset();
+                        try container.prepaintChildren(win, app);
+                    }
+                    if (container.items.prepaint_listener) |listener| try listener.call(.{ body.reports, win, app });
+                    return hitbox;
+                }
+            };
+            const data = self.interaction_box.storage();
+            if (deferred and data.plain(global_id, inspector_id, window) and self.items.prepaint_listener == null) {
+                var plain = Children{ .container = self, .reports = &.{} };
+                return Interactivity.prepaintBase(null, &data.fields.interaction.base_style, bounds, window, cx, &plain);
+            }
+            const i = &data.borrow().interaction;
             i.updateScrollAnchor(bounds.origin, window);
             const ids = request.child_layout_ids;
             const tracked = if (i.implicit_scroll_handle) null else i.tracked_scroll_handle;
@@ -393,24 +517,6 @@ pub fn Div(comptime W: type) type {
             };
             if (tracked) |handle| try handle.setChildren(reports);
             const content = if (!measure or ids.len == 0) g.Size(g.Pixels){} else child_max.sub(child_min).toSize();
-            const Children = struct {
-                container: *Self,
-                reports: []const Bounds,
-                pub fn call(body: *@This(), display_mode: styles.Display, offset: Point, hitbox: PrepaintState, win: *W, app: *App) anyerror!PrepaintState {
-                    if (display_mode == .none) return hitbox;
-                    const container = body.container;
-                    var cache = try CacheScope.enter(container, win, app);
-                    defer cache.leave(win, container.allocator);
-                    {
-                        const shifted = !offset.isZero();
-                        if (shifted) try common.unwrap(win.pushElementOffset(offset));
-                        defer if (shifted) win.popElementOffset();
-                        try container.prepaintChildren(win, app);
-                    }
-                    if (container.items.prepaint_listener) |listener| try listener.call(.{ body.reports, win, app });
-                    return hitbox;
-                }
-            };
             var body = Children{ .container = self, .reports = reports };
             return i.prepaintDisplay(global_id, inspector_id, bounds, content, window, cx, &body);
         }
@@ -426,7 +532,11 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var body = Paint{ .container = self };
-            try self.interactivity().paintDisplay(global_id, inspector_id, bounds, hitbox.*, window, cx, &body);
+            const data = self.interaction_box.storage();
+            const base = &data.fields.interaction.base_style;
+            if (deferred and data.plain(global_id, inspector_id, window) and hitbox.* == null and Interactivity.canPaintBase(base, window))
+                return Interactivity.paintBase(null, base, inspector_id, bounds, null, window, cx, &body);
+            try data.borrow().interaction.paintDisplay(global_id, inspector_id, bounds, hitbox.*, window, cx, &body);
         }
 
         const Fluent = e.FluentBuilder(Self);
@@ -3747,4 +3857,70 @@ pub fn Div(comptime W: type) type {
         pub const borderY32 = StyleMethods.borderY32;
         // END GENERATED ALIASES
     };
+}
+
+test "built-in Div initializes optional interactions on first borrow without moving its style" {
+    const t = std.testing;
+    const W = @import("../window.zig").Window;
+    const location = @src();
+    var row = (try Div(W).initAt(t.allocator, location)).w(g.px(42)).opacity(0.25).fontFamily("Panel");
+    defer row.deinit();
+    const patch = row.style();
+    try row.check();
+    try t.expectEqual(null, row.elementId());
+    try t.expectEqual(accessibility.divRole(null), row.a11yRole());
+    if (@import("../inspector.zig").enabled) try t.expectEqual(location.line, row.sourceLocation().?.line);
+    try t.expect(!row.interaction_box.storage().ready);
+
+    // A read through a box has the same defaults as a mutable borrow.
+    const initial = &(try row.interaction_box.tryGet()).interaction;
+    try t.expect(row.interaction_box.storage().ready);
+    try t.expect(initial == row.interactivity());
+    try t.expect(&initial.base_style == patch);
+    try t.expectEqual(@as(?f32, 0.25), initial.base_style.opacity);
+    try t.expectEqualStrings("Panel", initial.base_style.text.font_family.?);
+    try t.expect(initial.hovered == null and initial.active == null and initial.bindings == null);
+    try t.expectEqual(row.sourceLocation() != null, initial.source_location != null);
+    row.interactivity().hovered = true;
+    patch.opacity = 0.75;
+    try t.expectEqual(@as(?bool, true), (try row.interaction_box.tryGetMut()).interaction.hovered);
+    try t.expectEqual(@as(?f32, 0.75), row.interactivity().base_style.opacity);
+    row.interactivity().fail(error.Rejected);
+    try t.expectError(error.Rejected, row.check());
+}
+
+test "built-in Div keeps arena validity and projection ownership across interaction promotion" {
+    const t = std.testing;
+    const W = @import("../window.zig").Window;
+    const D = Div(W);
+    var arena = try e.ElementArena.init(t.allocator, 32 * 1024);
+    defer arena.deinit();
+    var untouched: D = undefined;
+    var promoted: D = undefined;
+    {
+        var scope = e.ElementArenaScope.enter(&arena);
+        defer scope.deinit();
+        untouched = try D.init(t.allocator);
+        promoted = (try D.init(t.allocator)).id("retained").ariaLabel("button");
+        try t.expect(untouched.interaction_box == .arena and promoted.interaction_box == .arena);
+        try t.expect(!untouched.interaction_box.storage().ready);
+        try t.expect(promoted.interaction_box.storage().ready);
+    }
+    defer untouched.deinit();
+    defer promoted.deinit();
+    try t.expectError(error.InvalidArenaBox, untouched.check());
+    try t.expectError(error.InvalidArenaBox, untouched.interaction_box.tryGet());
+    try t.expectError(error.InvalidArenaBox, promoted.interaction_box.tryGetMut());
+
+    var heap = (try D.init(t.allocator)).opacity(0.625);
+    const patch = heap.style();
+    var mapped = heap.interaction_box.map(styles.StyleRefinement, struct {
+        fn project(fields: *D.Fields) *styles.StyleRefinement {
+            std.debug.assert(fields.interaction.bindings == null);
+            return &fields.interaction.base_style;
+        }
+    }.project);
+    defer mapped.deinit();
+    try t.expect(mapped.get() == patch);
+    try t.expectEqual(@as(?f32, 0.625), mapped.get().opacity);
 }
