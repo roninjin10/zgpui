@@ -67,7 +67,9 @@ fn instanceKind(comptime T: type) PrimitiveKind {
 
 inline fn transformedBounds(comptime kind: PrimitiveKind, p: *const Instance(kind)) Rect {
     return switch (kind) {
-        .monochrome_sprite, .subpixel_sprite => p.transformation.transformBounds(p.bounds),
+        // Let callers constructing untransformed glyphs fold the identity
+        // check before clipping. Use the same four-corner transform otherwise.
+        .monochrome_sprite, .subpixel_sprite => @call(.always_inline, Matrix.transformBounds, .{ p.transformation, p.bounds }),
         else => p.bounds,
     };
 }
@@ -76,25 +78,39 @@ inline fn instanceMask(comptime kind: PrimitiveKind, p: *const Instance(kind)) M
     return if (kind == .path) p.paint.content_mask else p.content_mask;
 }
 
+inline fn retainInstance(comptime kind: PrimitiveKind, p: *const Instance(kind)) Instance(kind) {
+    return switch (kind) {
+        .path, .surface => p.clone(),
+        else => p.*,
+    };
+}
+
+const Pair = @Vector(2, f32);
+
+inline fn finiteCorners(a_end: Pair, b_end: Pair) bool {
+    const ends: @Vector(4, f32) = .{ a_end[0], a_end[1], b_end[0], b_end[1] };
+    return @reduce(.And, @abs(ends) < @as(@Vector(4, f32), @splat(std.math.inf(f32))));
+}
+
+inline fn rectFromAxes(first: Pair, size: Pair) Rect {
+    return .init(.init(.init(first[0]), .init(first[1])), .init(.init(size[0]), .init(size[1])));
+}
+
 /// Clip and discard empty instances in one pass. Finite far corners imply
 /// finite origins and sizes, so ordinary comparisons agree with ScaledPixels.
 /// Preserve the subtraction in Rect.fromCorners even for a fully visible
 /// primitive. A rounded far corner may give a different extent than the input.
 inline fn visibleIntersection(bounds: Rect, mask: Rect) ?Rect {
-    const Pair = @Vector(2, f32);
     const a: Pair = .{ bounds.left().value, bounds.top().value };
     const b: Pair = .{ mask.left().value, mask.top().value };
     const a_end = a + Pair{ bounds.size.width.value, bounds.size.height.value };
     const b_end = b + Pair{ mask.size.width.value, mask.size.height.value };
-    const ends: @Vector(4, f32) = .{ a_end[0], a_end[1], b_end[0], b_end[1] };
-    if (!@reduce(.And, @abs(ends) < @as(@Vector(4, f32), @splat(std.math.inf(f32))))) {
-        return exceptionalIntersection(bounds, mask);
-    }
+    if (!finiteCorners(a_end, b_end)) return exceptionalIntersection(bounds, mask);
     const first = @select(f32, a > b, a, b);
     const last = @select(f32, a_end <= b_end, a_end, b_end);
     const size = last - first;
     if (@reduce(.Or, size <= @as(Pair, @splat(0)))) return null;
-    return .init(.init(.init(first[0]), .init(first[1])), .init(.init(size[0]), .init(size[1])));
+    return rectFromAxes(first, size);
 }
 
 /// Preserve total ordering of NaNs, including their signs and payloads.
@@ -226,12 +242,31 @@ const Summary = struct {
     max_kind: PrimitiveKind = .shadow,
     max_shared_kind: PrimitiveKind = .native_view,
 
-    fn include(self: *Summary, kind: PrimitiveKind, clipped: Rect) void {
-        self.bounds = self.bounds.join(clipped);
+    inline fn include(self: *Summary, kind: PrimitiveKind, clipped: Rect) void {
+        self.bounds = joinVisible(self.bounds, clipped);
         self.max_kind = self.max_kind.max(kind);
         self.max_shared_kind = self.max_shared_kind.min(kind.maxSharedKind());
     }
 };
+
+/// A layer only includes visible rectangles. Compare both axes together on
+/// finite inputs, retaining the tie choices and per-join rounding of Rect.join.
+inline fn joinVisible(bounds: Rect, clipped: Rect) Rect {
+    std.debug.assert(!clipped.isEmpty());
+    const extent: Pair = .{ bounds.size.width.value, bounds.size.height.value };
+    if (@reduce(.Or, extent <= @as(Pair, @splat(0)))) return clipped;
+    const a: Pair = .{ bounds.left().value, bounds.top().value };
+    const b: Pair = .{ clipped.left().value, clipped.top().value };
+    const a_end = a + extent;
+    const b_end = b + Pair{ clipped.size.width.value, clipped.size.height.value };
+    if (!finiteCorners(a_end, b_end)) {
+        @branchHint(.cold);
+        return bounds.join(clipped);
+    }
+    const first = @select(f32, a <= b, a, b);
+    const last = @select(f32, a_end > b_end, a_end, b_end);
+    return rectFromAxes(first, last - first);
+}
 
 /// A recording-time layer. Invalidate it before recording a nested layer,
 /// an animated sprite or a child. A native view invalidates it automatically.
@@ -292,8 +327,8 @@ pub const PrimitiveCounts = struct {
     }
 };
 
-// One index chain per layer lets a parent resume painting after a nested
-// layer without copying the child or allocating a separate list per layer.
+// Children must wait for the rest of their parent. Native views split a
+// layer in paint order. Index chains preserve both across gaps in recording.
 const Pending = struct {
     primitive: Primitive,
     next: ?usize = null,
@@ -316,6 +351,10 @@ pub const Scene = struct {
     layer_primitives: std.ArrayList(Pending) = .empty,
     layer_stack: std.ArrayList(usize) = .empty,
     layers: std.ArrayList(Layer) = .empty,
+    /// The first part of the outermost layer always draws first. Its values
+    /// live just past each output list's visible end until the tree commits.
+    staged_counts: PrimitiveCounts = .{},
+    /// Additional slots reserved for the index chains.
     pending_counts: PrimitiveCounts = .{},
     native_view_paint_order: std.ArrayList(Placement) = .empty,
     shadows: std.ArrayList(Shadow) = .empty,
@@ -368,6 +407,10 @@ pub const Scene = struct {
         self.layer_stack.clearRetainingCapacity();
         self.layers.clearRetainingCapacity();
         self.pending_counts = .{};
+        // Include initialized tails in the release loops below.
+        self.paths.items.len += self.staged_counts.paths;
+        self.surfaces.items.len += self.staged_counts.surfaces;
+        self.staged_counts = .{};
         self.native_view_paint_order.clearRetainingCapacity();
         self.primitive_bounds.clear();
         for (self.paths.items) |*p| p.deinit();
@@ -423,6 +466,7 @@ pub const Scene = struct {
     pub fn popLayer(self: *Scene) InsertError!void {
         if (self.layer_stack.items.len == 0) return;
         if (self.layer_stack.items.len == 1) {
+            if (self.staged_counts.total() != 0) try self.commitStaged(self.layers.items[0].summary);
             for (self.layers.items) |*layer| {
                 while (layer.first != null) try self.insertLayerPart(layer);
             }
@@ -431,6 +475,31 @@ pub const Scene = struct {
             self.pending_counts = .{};
         }
         _ = self.layer_stack.pop();
+    }
+
+    /// Publish the staged ranges in place. A failed tree insert leaves them
+    /// hidden and owned by the layer. A retry after a later failure skips them.
+    fn commitStaged(self: *Scene, summary: Summary) InsertError!void {
+        const order = try self.primitive_bounds.insert(summary.bounds, summary.max_kind, summary.max_shared_kind);
+        inline for (kinds) |k| {
+            const count = @field(self.staged_counts, listName(k));
+            if (count != 0) {
+                const list = &@field(self, listName(k));
+                const start = list.items.len;
+                list.items.len += count;
+                const prefix = &self.sorted_prefix[@backingInt(k)];
+                var sorted = prefix.*;
+                var previous = if (start == 0) 0 else sortKey(k, &list.items[start - 1]);
+                for (list.items[start..], start..) |*p, i| {
+                    p.order = order;
+                    const key = sortKey(k, p);
+                    if (sorted == i and previous <= key) sorted += 1;
+                    previous = key;
+                }
+                prefix.* = sorted;
+            }
+        }
+        self.staged_counts = .{};
     }
 
     /// A native view erases everything below it. Insert it alone, with
@@ -462,11 +531,11 @@ pub const Scene = struct {
 
     /// Insert a borrowed Primitive or concrete instance. A clipped instance
     /// neither affects the draw order nor retains any resources.
-    pub fn insertPrimitive(self: *Scene, value: anytype) InsertError!void {
+    pub inline fn insertPrimitive(self: *Scene, input: anytype) InsertError!void {
+        const value = if (@typeInfo(@TypeOf(input)) == .pointer) input.* else input;
         const T = @TypeOf(value);
-        if (@typeInfo(T) == .pointer) return self.insertPrimitive(value.*);
-        if (T == Primitive) {
-            _ = try self.tryInsertPrimitive(value);
+        if (T == Primitive or @typeInfo(T) == .pointer) {
+            _ = try self.tryInsertPrimitive(.from(value));
         } else {
             _ = try self.insertInstance(comptime instanceKind(T), &value);
         }
@@ -485,9 +554,9 @@ pub const Scene = struct {
         return true;
     }
 
-    /// Keep concrete instances typed through the final copy. Only an open
-    /// layer needs a tagged Primitive in its heterogeneous pending list.
-    fn insertVisible(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
+    /// Keep concrete instances typed through the final copy, including the
+    /// outer layer up to its first native view.
+    inline fn insertVisible(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
         const placement: ?Placement = if (kind == .native_view) blk: {
             for (self.native_view_paint_order.items) |seen| {
                 if (seen.id.eql(p.id)) break :blk null;
@@ -497,43 +566,69 @@ pub const Scene = struct {
         } else null;
 
         if (self.layer_stack.getLastOrNull()) |layer_ix| {
-            try self.queuePrimitive(layer_ix, .from(p.*), clipped);
+            try self.insertInLayer(kind, p, clipped, layer_ix);
         } else {
-            const list = &@field(self, listName(kind));
-            // A caller can borrow an existing instance from this list.
-            // Snapshot it before growth can invalidate the borrow.
-            var saved: Instance(kind) = undefined;
-            const source = if (list.items.len == list.capacity) blk: {
-                saved = p.*;
-                try list.ensureUnusedCapacity(self.allocator, 1);
-                break :blk &saved;
-            } else p;
-            // Only this call site has both kinds at compile time. Specialize
-            // the cached containment check and the search threshold here.
-            const order = try @call(.always_inline, BoundsTree.insert, .{
-                &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
-            });
-            self.appendOwned(kind, switch (kind) {
-                .path, .surface => source.clone(),
-                else => source.*,
-            }, order);
+            try self.insertDirect(kind, p, clipped);
         }
         if (placement) |first| self.native_view_paint_order.appendAssumeCapacity(first);
     }
 
-    fn queuePrimitive(self: *Scene, layer_ix: usize, primitive: Primitive, clipped: Rect) Allocator.Error!void {
+    fn insertDirect(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
+        var saved: Instance(kind) = undefined;
+        const source = try self.reserveInstance(kind, p, &saved, 0);
+        // Only this call site has both kinds at compile time. Specialize
+        // the cached containment check and the search threshold here.
+        const order = try @call(.always_inline, BoundsTree.insert, .{
+            &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
+        });
+        self.appendOwned(kind, retainInstance(kind, source), order);
+    }
+
+    fn insertInLayer(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect, layer_ix: usize) Allocator.Error!void {
+        const layer = &self.layers.items[layer_ix];
+        const staged = &@field(self.staged_counts, listName(kind));
+        const pending = &@field(self.pending_counts, listName(kind));
+        var saved: Instance(kind) = undefined;
+        const source = try self.reserveInstance(kind, p, &saved, staged.* + pending.*);
+        if (kind != .native_view and layer_ix == 0 and !layer.has_native_view) {
+            layer.summary.include(kind, clipped);
+            const list = &@field(self, listName(kind));
+            list.unusedCapacitySlice()[staged.*] = retainInstance(kind, source);
+            staged.* += 1;
+        } else {
+            try self.queuePrimitive(layer, .from(source.*), clipped);
+            pending.* += 1;
+        }
+    }
+
+    /// A caller may borrow an existing instance from this list. Snapshot it
+    /// before growth can invalidate the borrow, retaining only after success.
+    inline fn reserveInstance(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), saved: *Instance(kind), reserved: usize) Allocator.Error!*const Instance(kind) {
+        const list = &@field(self, listName(kind));
+        if (list.capacity - list.items.len > reserved) return p;
+        saved.* = p.*;
+        try self.growInstanceList(kind);
+        return saved;
+    }
+
+    /// ArrayList growth only preserves items. Include the initialized tail
+    /// during relocation, restoring the visible length even on failure.
+    noinline fn growInstanceList(self: *Scene, comptime kind: PrimitiveKind) Allocator.Error!void {
+        const list = &@field(self, listName(kind));
+        const staged = @field(self.staged_counts, listName(kind));
+        const pending = @field(self.pending_counts, listName(kind));
+        list.items.len += staged;
+        defer list.items.len -= staged;
+        try list.ensureUnusedCapacity(self.allocator, pending + 1);
+    }
+
+    fn queuePrimitive(self: *Scene, layer: *Layer, primitive: Primitive, clipped: Rect) Allocator.Error!void {
         const kind = primitive.kind();
         try self.layer_primitives.ensureUnusedCapacity(self.allocator, 1);
-        switch (kind) {
-            inline else => |k| {
-                const pending = &@field(self.pending_counts, listName(k));
-                try @field(self, listName(k)).ensureUnusedCapacity(self.allocator, pending.* + 1);
-                pending.* += 1;
-            },
-        }
-        const layer = &self.layers.items[layer_ix];
-        layer.summary.include(kind, clipped);
         layer.has_native_view = layer.has_native_view or kind == .native_view;
+        // Once split, insertLayerPart computes each remaining part's summary.
+        // The outer layer's summary still describes its staged prefix.
+        if (!layer.has_native_view) layer.summary.include(kind, clipped);
         const ix = self.layer_primitives.items.len;
         self.layer_primitives.appendAssumeCapacity(.{ .primitive = primitive.clone() });
         if (layer.first == null) {
@@ -556,8 +651,7 @@ pub const Scene = struct {
         }
     }
 
-    /// All output paths, including flat replay and layer draining, commit
-    /// here once reservation and draw-order assignment have succeeded.
+    /// Commit a single instance after reservation and draw-order assignment.
     inline fn appendOwned(self: *Scene, comptime kind: PrimitiveKind, instance: Instance(kind), order: DrawOrder) void {
         const list = &@field(self, listName(kind));
         const n = list.items.len;
@@ -975,6 +1069,64 @@ test "scene layers draw in paint order and nested layers above their parents" {
     try expectBatches(&scene, &.{ "underlines (1)", "quads (1)" });
 }
 
+test "scene staged layers match queued layers across random nesting, clipping and native splits" {
+    var staged = Scene.init(testing.allocator);
+    defer staged.deinit();
+    var queued = Scene.init(testing.allocator);
+    defer queued.deinit();
+    var generator = std.Random.DefaultPrng.init(0x2654_8c8f);
+    const rng = generator.random();
+    for (0..24) |_| {
+        staged.clear();
+        queued.clear();
+        for (0..8) |_| {
+            // An empty parent forces the same stream through the index chains
+            // without adding an entry to the bounds tree.
+            try queued.pushLayer();
+            try queued.pushLayer();
+            try staged.pushLayer();
+            const visible = staged.primitiveCounts();
+            var depth: usize = 1;
+            for (0..rng.uintLessThan(usize, 96)) |i| {
+                const x = @as(f32, @floatFromInt(rng.uintLessThan(u16, 128))) + @as(f32, @floatFromInt(i)) / 128;
+                const texture = rng.uintLessThan(u32, 5);
+                const choice = rng.uintLessThan(u8, 16);
+                for ([_]*Scene{ &staged, &queued }) |s| {
+                    switch (choice) {
+                        0 => try s.pushLayer(),
+                        1 => if (depth > 1) try s.popLayer(),
+                        2 => try s.insertPrimitive(viewAt(i % 7, .{ .value = i }, x)),
+                        3 => try s.insertPrimitive(quad(x)),
+                        4 => try s.insertPrimitive(underline(x)),
+                        5 => try s.insertPrimitive(subpixel(x, texture)),
+                        6 => try s.insertPrimitive(polychrome(x, texture)),
+                        7 => try s.insertAnimatedSprite(mono(x, texture), .init(.init(.fromSeconds(1)), .{}, 1)),
+                        else => {
+                            var sprite = mono(x, texture);
+                            sprite.transformation.translation[0] = @floatFromInt(texture * 3);
+                            try s.insertPrimitive(sprite);
+                        },
+                    }
+                }
+                if (choice == 0) depth += 1;
+                if (choice == 1 and depth > 1) depth -= 1;
+            }
+            try testing.expectEqual(visible, staged.primitiveCounts());
+            for (0..depth) |_| {
+                try staged.popLayer();
+                try queued.popLayer();
+            }
+            try queued.popLayer();
+            try testing.expectEqual(queued.sorted_prefix, staged.sorted_prefix);
+        }
+        try staged.finish();
+        try queued.finish();
+        inline for (.{ "quads", "underlines", "monochrome_sprites", "subpixel_sprites", "polychrome_sprites", "native_views", "animations" }) |name| {
+            try testing.expectEqualDeep(@field(queued, name).items, @field(staged, name).items);
+        }
+    }
+}
+
 test "scene splits around each native view, including adjacent views and gaps in the parent" {
     var scene = Scene.init(testing.allocator);
     defer scene.deinit();
@@ -1361,6 +1513,25 @@ test "scene visible intersection agrees with geometry for rounded, clipped and n
     }
 }
 
+test "scene visible joins retain geometry rounding, signed zeros and exceptional coordinates" {
+    const edges = [_]f32{ -0.0, 0, -1, 1, 0x1p24, -0x1p24, std.math.floatMax(f32), -std.math.floatMax(f32), std.math.inf(f32), -std.math.inf(f32), @bitCast(@as(u32, 0x7fc0_0012)), @bitCast(@as(u32, 0xffc0_0034)) };
+    var generator = std.Random.DefaultPrng.init(0x451b_2e69);
+    const rng = generator.random();
+    var bounds: Rect = .{};
+    for (0..4096) |i| {
+        if (i % 16 == 0) bounds = .{};
+        var next = square(rng.float(f32) * 2048 - 1024);
+        next.origin.y.value = rng.float(f32) - 0.5;
+        if (i % 4 == 2) next.origin.x.value = edges[rng.uintLessThan(usize, edges.len)];
+        if (i % 4 == 3) next.size.height.value = edges[rng.uintLessThan(usize, edges.len)];
+        if (next.isEmpty()) continue;
+        const expected = bounds.join(next);
+        const actual = joinVisible(bounds, next);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
+        bounds = actual;
+    }
+}
+
 test "scene animations survive replay and texture sorting, sample original alpha, and choose the fastest interval" {
     const clock = Timed.init(.fromSeconds(2)).to(.{
         .translation = .init(.init(2), .init(6)),
@@ -1631,6 +1802,51 @@ test "scene every allocation failure releases recorded, pending and finished pat
     var path = try paintedSquare(testing.allocator, 0, color.red());
     defer path.deinit();
     try testing.checkAllAllocationFailures(testing.allocator, exerciseSceneAllocations, .{path});
+    try testing.expectEqual(1, path.shared.refs);
+}
+
+test "scene staged paths survive growth from a borrowed instance and a failed tree commit" {
+    var path = try paintedSquare(testing.allocator, 0, color.red());
+    defer path.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var scene = Scene.init(failing.allocator());
+    defer scene.deinit();
+    try scene.paths.ensureTotalCapacityPrecise(scene.allocator, 2);
+    try scene.insertPrimitive(path);
+    try scene.pushLayer();
+    try scene.insertPrimitive(&scene.paths.items[0]);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, scene.insertPrimitive(&scene.paths.items[0]));
+    try testing.expectEqual(1, scene.paths.items.len);
+    try testing.expectEqual(3, path.shared.refs);
+    failing.fail_index = std.math.maxInt(usize);
+    try scene.insertPrimitive(&scene.paths.items[0]);
+    try testing.expectEqual(0, scene.layer_primitives.capacity);
+    try scene.pushLayer();
+    for (0..32) |_| try scene.insertPrimitive(&scene.paths.items[0]);
+    try scene.popLayer();
+    try scene.insertPrimitive(&scene.paths.items[0]);
+    try testing.expectEqual(1, scene.paths.items.len);
+    try scene.popLayer();
+    try testing.expectEqual(36, scene.paths.items.len);
+    for (scene.paths.items) |*p| try testing.expectEqual(path.shared, p.shared);
+    scene.clear();
+    try testing.expectEqual(1, path.shared.refs);
+
+    // Force fresh tree storage while retaining all other buffers.
+    scene.primitive_bounds.deinit();
+    scene.primitive_bounds = .init(scene.allocator);
+    try scene.pushLayer();
+    try scene.insertPrimitive(path);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, scene.popLayer());
+    try testing.expectEqual(0, scene.len());
+    try testing.expectEqual(2, path.shared.refs);
+    failing.fail_index += 1;
+    try scene.popLayer();
+    try testing.expectEqual(1, scene.len());
+    try testing.expectEqual(path.shared, scene.paths.items[0].shared);
+    scene.clear();
     try testing.expectEqual(1, path.shared.refs);
 }
 
