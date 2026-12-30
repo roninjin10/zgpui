@@ -403,6 +403,41 @@ test "Apple four-space tabs, initial face and bounded shared sized fonts" {
     try t.expectEqualSlices(u8, initial.data, later.data);
 }
 
+test "Apple bounds cache agrees with native measurements across collisions and evictions" {
+    var backend = Apple.init(a, t.io);
+    defer backend.deinit();
+    try backend.addFonts(&.{lilex});
+    const api = backend.platform();
+    const faces = [_]f.FontId{ try api.fontId(font("Lilex")), try api.fontId(font("Helvetica")) };
+    var prng = std.Random.DefaultPrng.init(0x874982e2);
+    const rng = prng.random();
+    for (0..2048) |i| {
+        const face = faces[rng.int(u1)];
+        const size: f32 = 9 + @as(f32, @floatFromInt(rng.int(u9))) / 16;
+        const scale = ([_]f32{ 1, 1.5, 2, 3 })[rng.int(u2)];
+        const glyph = (try api.glyphForChar(face, '!' + @as(u21, rng.int(u6)))).?;
+        var key = params(face, glyph, size, scale);
+        const measured = try api.glyphRasterBounds(key);
+        // A numeric hit may outlive its sized font. Construct the oracle
+        // from the registered face without consulting either cache.
+        const native = cf.CTFontCreateCopyWithAttributes((try backend.state.get(face)).native, size, null, null).?;
+        defer cf.CFRelease(native);
+        const expected = try raster.bounds(native, key);
+        try t.expectEqualDeep(expected, measured);
+        key.dilation = @truncate(i);
+        key.subpixel_variant.x = @intCast(i % 4);
+        key.is_emoji = i % 2 != 0;
+        try t.expectEqualDeep(expected, try api.glyphRasterBounds(key));
+        if (face.value == faces[0].value) {
+            key.glyph_id.value += 512;
+            try t.expectEqualDeep(try raster.bounds(native, key), try api.glyphRasterBounds(key));
+            key.glyph_id = glyph;
+            try t.expectEqualDeep(expected, try api.glyphRasterBounds(key));
+        }
+    }
+    try t.expect(backend.sized.measurements != null);
+}
+
 test "Apple round glyphs match padded reference rasters at multiple optical sizes" {
     var backend = Apple.init(a, t.io);
     defer backend.deinit();
@@ -753,6 +788,7 @@ const Worker = struct {
             const size = 12 + @as(f32, @floatFromInt(i * 4 + self.index)) / 32;
             const key = params(self.id, glyph, size, 2);
             const bounds = try self.api.glyphRasterBounds(key);
+            try t.expectEqualDeep(bounds, try self.api.glyphRasterBounds(key));
             if (self.index & 1 == 0) {
                 var line = try layout(self.api, self.id, "a\tשלוםb", size);
                 defer line.deinit(a);

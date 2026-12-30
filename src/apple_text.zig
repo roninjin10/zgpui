@@ -194,16 +194,18 @@ pub const AppleTextSystem = struct {
         try raster.validate(params);
         const key = raster.Key.init(params.font_id, params.font_size);
         if (self.sized.lookup(self.io, key)) |native| return native;
+        return self.rasterFontMiss(key);
+    }
+
+    fn rasterFontMiss(self: *AppleTextSystem, key: raster.Key) !cf.Ref {
         // Layout holds state before taking the sized-cache lock. Resolve a
         // miss with neither lock held to avoid reversing that order.
-        const base = try self.baseFont(params.font_id);
+        const base = try self.baseFont(key.id);
         return self.sized.insert(self.allocator, self.io, key, base);
     }
 
     pub fn glyphRasterBounds(self: *AppleTextSystem, params: f.RenderGlyphParams) !DeviceBounds {
-        const native = try self.rasterFont(params);
-        defer cf.CFRelease(native);
-        return raster.bounds(native, params);
+        return self.sized.measure(self, rasterFontMiss, params);
     }
 
     pub fn rasterizeGlyph(self: *AppleTextSystem, a: Allocator, params: f.RenderGlyphParams, bounds: DeviceBounds) !p.RasterizedGlyph {

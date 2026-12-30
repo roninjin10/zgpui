@@ -22,14 +22,33 @@ pub const Key = struct {
 
 pub const max_sized_fonts = 256;
 
+/// Only the native face, optical size, scale and glyph affect bounds().
+/// The origin variant, dilation and color mode are applied by draw().
+/// Face IDs remain bound to the same font for the backend's lifetime.
+const Measurement = struct {
+    key: Key,
+    scale: u32,
+    glyph: u32,
+    box: Bounds,
+
+    fn index(key: Key, glyph: u32, scale: u32) usize {
+        // Keep consecutive glyphs disjoint within the same sized face.
+        const salt = (key.bits ^ std.math.rotl(u32, scale, 9)) *% 0x9e3779b1;
+        return (glyph ^ (salt >> 23) ^ (key.id.value *% 113)) & 511;
+    }
+};
+const Measurements = [512]?Measurement;
+
 /// All lookups retain the result while holding the cache lock. A concurrent
 /// animation can therefore evict the cache during either layout or drawing.
 pub const SizedFonts = struct {
     lock: std.Io.RwLock = .init,
     fonts: std.AutoHashMapUnmanaged(Key, Ref) = .empty,
+    measurements: ?*Measurements = null,
 
     pub fn deinit(self: *SizedFonts, a: Allocator) void {
         self.clear();
+        if (self.measurements) |table| a.destroy(table);
         self.fonts.deinit(a);
     }
 
@@ -43,6 +62,42 @@ pub const SizedFonts = struct {
         self.lock.lockSharedUncancelable(io);
         defer self.lock.unlockShared(io);
         return cf.CFRetain(self.fonts.get(key) orelse return null);
+    }
+
+    /// A hit has no Core Foundation ownership traffic. A miss borrows
+    /// nothing across the native call or a concurrent sized-font eviction.
+    pub fn measure(self: *SizedFonts, backend: anytype, comptime load: anytype, params: f.RenderGlyphParams) !Bounds {
+        try validate(params);
+        const io = backend.io;
+        const key = Key.init(params.font_id, params.font_size);
+        const glyph = params.glyph_id.value;
+        const scale: u32 = @bitCast(params.scale_factor);
+        const slot = Measurement.index(key, glyph, scale);
+        const cached = blk: {
+            self.lock.lockSharedUncancelable(io);
+            defer self.lock.unlockShared(io);
+            if (self.measurements) |table| {
+                if (table[slot]) |entry| {
+                    if (entry.glyph == glyph and entry.key.id.value == key.id.value and
+                        entry.key.bits == key.bits and entry.scale == scale) return entry.box;
+                }
+            }
+            break :blk if (self.fonts.get(key)) |font| cf.CFRetain(font) else null;
+        };
+        // Never enter the registry while holding the sized-font lock.
+        const native = cached orelse try load(backend, key);
+        defer cf.CFRelease(native);
+        const box = try bounds(native, params);
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const table = self.measurements orelse blk: {
+            const storage = backend.allocator.create(Measurements) catch return box;
+            @memset(storage, null);
+            self.measurements = storage;
+            break :blk storage;
+        };
+        table[slot] = .{ .key = key, .scale = scale, .glyph = glyph, .box = box };
+        return box;
     }
 
     pub fn insert(self: *SizedFonts, a: Allocator, io: std.Io, key: Key, base: Ref) !Ref {
