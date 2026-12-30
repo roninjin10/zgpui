@@ -254,6 +254,38 @@ const Mapping = struct {
     inline fn write(self: *const Mapping, region: m.Region, data: Upload) void {
         var offset = region.y * self.stride + region.x * data.kind.bytesPerPixel();
         var src = data.bytes;
+        // Font and icon rows are often narrower than a cache line. Select
+        // the copy width once per upload, avoiding an out-of-line memcpy on
+        // every short row. No load or store crosses the rectangle's edges.
+        if (data.stride == self.stride) {
+            @memcpy(self.contents[offset..][0..src.len], src);
+            return;
+        }
+        if (data.stride <= 128) {
+            inline for (.{ 1, 2, 4, 8, 16, 32, 64, 128 }) |width| {
+                if (data.stride == width) {
+                    while (src.len != 0) {
+                        @memcpy(self.contents[offset..][0..width], src[0..width]);
+                        offset += self.stride;
+                        src = src[width..];
+                    }
+                    return;
+                }
+                if (width > 1 and data.stride < width) {
+                    // For an intermediate width, first and last half-blocks
+                    // may overlap each other, but copy the same source bytes.
+                    const half = width / 2;
+                    const end = data.stride - half;
+                    while (src.len != 0) {
+                        @memcpy(self.contents[offset..][0..half], src[0..half]);
+                        @memcpy(self.contents[offset + end ..][0..half], src[end..][0..half]);
+                        offset += self.stride;
+                        src = src[data.stride..];
+                    }
+                    return;
+                }
+            }
+        }
         while (src.len != 0) {
             @memcpy(self.contents[offset..][0..data.stride], src[0..data.stride]);
             offset += self.stride;
@@ -728,6 +760,32 @@ test "Metal layout direct-index lookup matches hash map across interleaved gaps,
     layout.remove(a1.id, null);
     layout.remove(a3.id, null);
     try testing.expect(!layout.accepts(t1) and layout.accepts(t2) and !layout.accepts(t3));
+}
+
+test "Metal mapped row copies agree with the bytewise oracle at every short width and alignment" {
+    var storage: [9 * 544]u8 = undefined;
+    var pixels: [5 * 132 * 4]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(0x625878);
+    rng.random().bytes(&pixels);
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        const bpp = kind.bytesPerPixel();
+        for (1..133) |width| {
+            const bytes = width * bpp;
+            const upload = try Upload.init(kind, dims(@intCast(width), 5), pixels[0 .. bytes * 5]);
+            for (0..5) |left| {
+                const stride = if (left == 0) bytes else storage.len / 9;
+                @memset(&storage, 0xa7);
+                var expected = storage;
+                const mapping = Mapping{ .buffer = undefined, .contents = storage[0 .. stride * 9], .stride = stride };
+                const region = try upload.region(kind, dims(@intCast(stride / bpp), 9), .init(.init(@intCast(left)), .init(4)));
+                mapping.write(region, upload);
+                for (0..5) |row| {
+                    for (0..bytes) |column| expected[(row + 4) * stride + left * bpp + column] = pixels[row * bytes + column];
+                }
+                try testing.expectEqualSlices(u8, &expected, &storage);
+            }
+        }
+    }
 }
 
 test "Metal mapped uploads preserve neighbors and row padding at every edge" {

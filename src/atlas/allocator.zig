@@ -190,13 +190,25 @@ pub const AtlasAllocator = struct {
     allocator: Allocator,
     size: Size,
     shelves: std.ArrayList(Shelf) = .empty,
-    allocations: std.AutoHashMapUnmanaged(Id, Record) = .empty,
+    allocations: std.HashMapUnmanaged(Id, Record, Identity, 80) = .empty,
     allocated_area: u64 = 0,
     last_id: u32 = 0,
 
     gpu: bool = false,
 
     const Record = struct { bounds: Bounds, reserved_right: i32, retired: bool = false };
+
+    // IDs are issued sequentially, never chosen by the caller. An odd
+    // multiplier permutes all low-bit buckets for a contiguous range and
+    // supplies the table with a fingerprint in the high bits.
+    const Identity = struct {
+        pub inline fn hash(_: Identity, id: Id) u64 {
+            return @as(u64, id.value) *% 0x9e3779b97f4a7c15;
+        }
+        pub inline fn eql(_: Identity, lhs: Id, rhs: Id) bool {
+            return lhs.value == rhs.value;
+        }
+    };
 
     /// GPU pages use the same tile origins as GPUI's single-column atlas.
     /// Regular init keeps the tight packing used by CPU buffers.
