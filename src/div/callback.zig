@@ -177,3 +177,65 @@ pub fn clear(a: Allocator, list: anytype) void {
     for (list.items) |*item| common.drop(a, item);
     list.deinit(a);
 }
+
+test "retained listener owners, captures and clones can be released in any order" {
+    const t = std.testing;
+    const Listener = Callback(struct { usize }, usize);
+    const Owner = struct { stamp: [47]usize };
+    const Probe = struct {
+        value: usize,
+        drops: *usize,
+
+        pub fn call(self: *const @This(), generation: usize) usize {
+            return self.value + generation;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    const Slot = struct {
+        owner: *Owner,
+        release: *const fn (*Owner) void,
+        copies: [2]Listener,
+        live: usize = 2,
+    };
+    var rng = std.Random.DefaultPrng.init(0x76f9_12ae);
+    const random = rng.random();
+    var arena = try storage.ElementArena.init(t.allocator, 1024);
+    defer arena.deinit();
+    for (0..64) |trial| {
+        var slots: [64]Slot = undefined;
+        var drops: [slots.len]usize = @splat(0);
+        var order: [slots.len * 3]usize = undefined;
+        for (&order, 0..) |*v, i| v.* = i;
+        random.shuffle(usize, &order);
+        var scope = storage.ElementArenaScope.enter(&arena);
+        var open = true;
+        defer if (open) scope.deinit();
+        const close_at = random.uintLessThan(usize, order.len + 1);
+        for (&slots, 0..) |*slot, i| {
+            const pair = try Listener.initBeside(Owner, t.allocator, Probe{ .value = trial + i, .drops = &drops[i] }, invoke);
+            pair.owner.stamp = @splat(trial + i);
+            slot.* = .{ .owner = pair.owner, .release = pair.release_owner, .copies = .{ pair.callback, pair.callback.clone() } };
+        }
+        for (order, 0..) |event, step| {
+            if (step == close_at) {
+                scope.deinit();
+                open = false;
+            }
+            const index = event / 3;
+            const slot = &slots[index];
+            if (event % 3 == 2) {
+                try t.expect(std.mem.allEqual(usize, &slot.owner.stamp, trial + index));
+                slot.release(slot.owner);
+            } else {
+                const listener = &slot.copies[event % 3];
+                try t.expectEqual(trial + index + step, try listener.call(.{step}));
+                listener.deinit();
+                slot.live -= 1;
+            }
+            try t.expectEqual(@as(usize, @intFromBool(slot.live == 0)), drops[index]);
+        }
+        try t.expect(std.mem.allEqual(usize, &drops, 1));
+    }
+}
