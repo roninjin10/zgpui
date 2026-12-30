@@ -283,6 +283,88 @@ pub fn faceInfo(a: Allocator, native: Ref) !f.FontFaceInfo {
     return f.FontFaceInfo.fromTables(a, tables, .{ .colr = .layers_and_paint_graphs, .bitmaps = .drawn });
 }
 
+// AAT morx v2. Only accept default-on canonical composition ligatures.
+// Other enabled substitutions could depend on neighboring characters.
+// Read the chain headers, never interpret the state machines themselves.
+fn canonicalLigatures(bytes: []const u8) bool {
+    const ot = @import("../font/opentype.zig");
+    if (bytes.len < 8 or ot.be32(bytes, 0) != 0x00020000) return false;
+    var rest = bytes[8..];
+    var found = false;
+    for (0..ot.be32(bytes, 4)) |_| {
+        if (rest.len < 16) return false;
+        const length = ot.be32(rest, 4);
+        if (length < 16 or length > rest.len) return false;
+        const chain = rest[0..length];
+        rest = rest[length..];
+        const active = ot.be32(chain, 0);
+        const features = ot.records(chain, 16, ot.be32(chain, 8), 12) orelse return false;
+        var canonical: u32 = 0;
+        for (0..features.len / 12) |i| {
+            const feature = features[i * 12 ..];
+            // kUnicodeDecompositionType, kCanonicalCompositionOnSelector
+            const mask = ot.be32(feature, 4);
+            if (ot.be16(feature, 0) == 27 and ot.be16(feature, 2) == 0) {
+                canonical |= mask;
+            } else if (mask & active != 0) return false;
+        }
+        if (active != canonical) return false;
+        var tables = chain[16 + features.len ..];
+        for (0..ot.be32(chain, 12)) |_| {
+            if (tables.len < 12) return false;
+            const size = ot.be32(tables, 0);
+            if (size < 12 or size > tables.len) return false;
+            const mask = ot.be32(tables, 8);
+            if (mask & active != 0) {
+                if (mask & ~canonical != 0 or ot.be32(tables, 4) & 0xff != 2) return false;
+                found = true;
+            }
+            tables = tables[size..];
+        }
+        if (tables.len != 0) return false;
+    }
+    return found and rest.len == 0;
+}
+
+/// Restrict precomposition to fixed-pitch faces with no contextual
+/// substitution, positioning, tracking, kerning or variation tables.
+/// An unfamiliar shaping model keeps the original Unicode input.
+pub fn supportsLatinComposition(native: Ref) bool {
+    const available = cf.CTFontCopyAvailableTables(native, 0) orelse return false;
+    defer cf.CFRelease(available);
+    for (0..cf.count(available)) |i| {
+        const value: u32 = @truncate(@intFromPtr(cf.CFArrayGetValueAtIndex(available, @intCast(i))));
+        switch (value) {
+            tag("GSUB"), tag("GPOS"), tag("kern"), tag("kerx"), tag("trak"), tag("mort"), tag("fvar"), tag("Silf") => return false,
+            else => {},
+        }
+    }
+    const data = cf.CTFontCopyTable(native, tag("morx"), 0) orelse return false;
+    defer cf.CFRelease(data);
+    if (!canonicalLigatures(cf.dataBytes(data))) return false;
+    // No fallback may be needed for the surrounding printable ASCII.
+    var chars: [95]u16 = undefined;
+    for (&chars, 0x20..) |*ch, ix| ch.* = @intCast(ix);
+    var glyphs: [chars.len]u16 = undefined;
+    return cf.CTFontGetGlyphsForCharacters(native, &chars, &glyphs, chars.len);
+}
+
+test "Apple canonical composition gate rejects malformed and contextual morx chains" {
+    const t = std.testing;
+    var table: [48]u8 = undefined;
+    const words = [_]u32{ 0x00020000, 1, 1, 40, 1, 1, 27 << 16, 1, 0xffffffff, 12, 2, 1 };
+    for (words, 0..) |word, i| put32(table[i * 4 ..], word);
+    try t.expect(canonicalLigatures(&table));
+    for (0..table.len) |n| try t.expect(!canonicalLigatures(table[0..n]));
+    for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11 }) |i| {
+        put32(table[i * 4 ..], 0xffffffff);
+        try t.expect(!canonicalLigatures(&table));
+        put32(table[i * 4 ..], words[i]);
+    }
+    put32(table[40..], 1); // contextual substitutions
+    try t.expect(!canonicalLigatures(&table));
+}
+
 fn put32(bytes: []u8, value: u32) void {
     std.mem.writeInt(u32, bytes[0..4], value, .big);
 }

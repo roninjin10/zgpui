@@ -12,7 +12,9 @@ const no_match = 254;
 const keep = 255;
 const intermediate = 120;
 
-fn property(cp: u21) u8 {
+const fast_limit = 0x400;
+
+fn searchProperty(cp: u21) u8 {
     if (cp < 128) return data.ascii[cp];
     var low: usize = 0;
     var high: usize = data.ranges.len;
@@ -21,6 +23,19 @@ fn property(cp: u21) u8 {
         if (data.ranges[i] >> 8 <= cp) low = i else high = i;
     }
     return @truncate(data.ranges[low]);
+}
+
+const fast_property: [fast_limit]u8 = blk: {
+    @setEvalBranchQuota(200_000);
+    var table: [fast_limit]u8 = undefined;
+    for (0..128) |cp| table[cp] = data.ascii[cp];
+    for (128..fast_limit) |cp| table[cp] = searchProperty(@intCast(cp));
+    break :blk table;
+};
+
+inline fn property(cp: u21) u8 {
+    if (cp < fast_limit) return fast_property[cp];
+    return searchProperty(cp);
 }
 
 fn transition(left: u8, right: u8) u8 {
@@ -63,12 +78,21 @@ const Cursor = struct {
     iter: std.unicode.Utf8Iterator,
     current: ?Symbol = null,
 
-    fn advance(self: *Cursor) ?Symbol {
+    inline fn advance(self: *Cursor) ?Symbol {
         const offset = self.iter.i;
-        const cp = self.iter.nextCodepoint() orelse {
+        if (offset >= self.iter.bytes.len) {
             self.current = null;
             return null;
-        };
+        }
+        const b0 = self.iter.bytes[offset];
+        const cp: u21 = if (b0 < 0x80) blk: {
+            self.iter.i = offset + 1;
+            break :blk b0;
+        } else if (b0 < 0xe0) blk: {
+            const b1 = self.iter.bytes[offset + 1];
+            self.iter.i = offset + 2;
+            break :blk (@as(u21, b0 & 0x1f) << 6) | @as(u21, b1 & 0x3f);
+        } else self.iter.nextCodepoint().?;
         self.current = .{ .offset = offset, .cp = cp, .class = property(cp) };
         return self.current;
     }
@@ -80,6 +104,11 @@ pub const BreakIterator = struct {
 
     pub fn init(text: []const u8) !BreakIterator {
         return .{ .cursor = .{ .iter = (try std.unicode.Utf8View.init(text)).iterator() } };
+    }
+
+    /// Use only when the caller has already validated UTF-8.
+    pub fn initUnchecked(text: []const u8) BreakIterator {
+        return .{ .cursor = .{ .iter = std.unicode.Utf8View.initUnchecked(text).iterator() } };
     }
 
     /// Include both endpoints. The empty string has the sole boundary zero.

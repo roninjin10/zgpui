@@ -87,12 +87,21 @@ pub const ShapedGlyphs = struct {
     pub const Buffer = std.ArrayList(ShapedGlyph);
     buffer: Buffer = .empty,
     order: GlyphIndexOrder = .constant,
+    /// True when every glyph position.x is finite and monotonically non-decreasing.
+    x_ordered: bool = true,
 
     pub fn fromVec(buffer: Buffer) ShapedGlyphs {
         var result = ShapedGlyphs{ .buffer = buffer };
         for (buffer.items, 0..) |glyph, i| {
-            if (i != 0) result.order = result.order.combine(.between(buffer.items[i - 1].index, glyph.index));
-            if (result.order == .unordered) break;
+            const x = glyph.position.x.value;
+            if (!std.math.isFinite(x)) {
+                result.x_ordered = false;
+            } else if (i != 0 and !(buffer.items[i - 1].position.x.value <= x)) {
+                result.x_ordered = false;
+            }
+            if (i != 0 and result.order != .unordered) {
+                result.order = result.order.combine(.between(buffer.items[i - 1].index, glyph.index));
+            }
         }
         return result;
     }
@@ -107,7 +116,7 @@ pub const ShapedGlyphs = struct {
     }
 
     pub fn clone(self: *const ShapedGlyphs, allocator: Allocator) !ShapedGlyphs {
-        return .{ .order = self.order, .buffer = try self.buffer.clone(allocator) };
+        return .{ .order = self.order, .x_ordered = self.x_ordered, .buffer = try self.buffer.clone(allocator) };
     }
 
     pub fn intoVec(self: *ShapedGlyphs) Buffer {
@@ -136,6 +145,8 @@ pub const ShapedGlyphs = struct {
     };
 
     pub fn positionsMut(self: *ShapedGlyphs) Positions {
+        // Callers may write arbitrary positions; conservatively clear x_ordered.
+        self.x_ordered = false;
         return .{ .remaining = self.buffer.items };
     }
 
@@ -146,8 +157,12 @@ pub const ShapedGlyphs = struct {
 
     pub fn push(self: *ShapedGlyphs, allocator: Allocator, glyph: ShapedGlyph) !void {
         const order = self.joinedOrder(glyph.index);
+        const x = glyph.position.x.value;
+        const x_ok = self.x_ordered and std.math.isFinite(x) and
+            (self.buffer.items.len == 0 or self.buffer.items[self.buffer.items.len - 1].position.x.value <= x);
         try self.buffer.append(allocator, glyph);
         self.order = order;
+        self.x_ordered = x_ok;
     }
 
     /// Move the glyphs out of other, retaining its buffer for subsequent use.
@@ -155,17 +170,25 @@ pub const ShapedGlyphs = struct {
         if (other.items().len == 0) return;
         std.debug.assert(self != other);
         const order = self.joinedOrder(other.items()[0].index).combine(other.order);
+        const x_ok = self.x_ordered and other.x_ordered and
+            (self.buffer.items.len == 0 or self.buffer.items[self.buffer.items.len - 1].position.x.value <= other.items()[0].position.x.value);
         try self.buffer.appendSlice(allocator, other.items());
         self.order = order;
+        self.x_ordered = x_ok;
         other.buffer.clearRetainingCapacity();
         other.order = .constant;
+        other.x_ordered = true;
     }
 
     pub fn translate(self: *ShapedGlyphs, text_offset: usize, x_offset: Pixels) void {
+        if (!std.math.isFinite(x_offset.value)) self.x_ordered = false;
+        var all_finite = self.x_ordered;
         for (self.buffer.items) |*glyph| {
             glyph.index += text_offset;
             glyph.position.x.value += x_offset.value;
+            if (all_finite and !std.math.isFinite(glyph.position.x.value)) all_finite = false;
         }
+        self.x_ordered = all_finite;
     }
 
     fn partition(self: *const ShapedGlyphs, index: usize, comptime op: std.math.CompareOperator) usize {
@@ -211,10 +234,14 @@ pub const ShapedGlyphs = struct {
             halves[@intFromBool(descending)] = try fromSlice(allocator, glyphs[0..mid]);
             halves[@intFromBool(!descending)] = try fromSlice(allocator, glyphs[mid..]);
         }
+        if (!std.math.isFinite(offset.value)) halves[1].x_ordered = false;
+        var all_finite = halves[1].x_ordered;
         for (halves[1].buffer.items) |*glyph| {
             glyph.index -= index;
             glyph.position.x.value -= offset.value;
+            if (all_finite and !std.math.isFinite(glyph.position.x.value)) all_finite = false;
         }
+        halves[1].x_ordered = all_finite;
         return halves;
     }
 };
@@ -342,6 +369,7 @@ pub const LineLayout = struct {
                 const line = &result[side];
                 const dest = targets[side].next(line).?;
                 const position = &line.runs.items[dest.run_ix].glyphs.buffer.items[dest.glyph_ix].position;
+                line.runs.items[dest.run_ix].glyphs.x_ordered = false;
                 position.x = px(line.width.value + (original.position.x.value - start));
                 at = source.next(self);
                 if (at) |following| {
@@ -399,7 +427,7 @@ pub const LineLayout = struct {
         errdefer allocator.free(plan);
         // BreakIterator.init already validated all the bytes, including
         // text omitted from the shaping output.
-        var groups = font.GraphemeIterator{ .utf8 = std.unicode.Utf8View.initUnchecked(text).iterator() };
+        var groups = font.GraphemeIterator.initUnchecked(text);
         var cluster: usize = 0;
         var previous: ?usize = null;
         var next_break = breaks.next();
@@ -458,7 +486,7 @@ pub const LineLayout = struct {
         }
         if (!ascii) {
             var start: usize = 0;
-            var iter = font.GraphemeIterator{ .utf8 = std.unicode.Utf8View.initUnchecked(text).iterator() };
+            var iter = font.GraphemeIterator.initUnchecked(text);
             while (iter.next()) |group| {
                 const ix = iter.offset() - group.len;
                 if (starts[ix] == ix) start = ix;

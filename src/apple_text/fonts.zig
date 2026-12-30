@@ -82,6 +82,7 @@ pub const Loaded = struct {
     properties: Properties,
     axis: ?ot.WeightAxis,
     metrics: f.FontMetrics,
+    compose_latin: bool = false,
 
     fn init(a: Allocator, native: Ref, name: []const u8, properties: Properties, axis: ?ot.WeightAxis) !Loaded {
         const owned = try a.dupe(u8, name);
@@ -267,7 +268,10 @@ pub const State = struct {
             // Installed fonts have their own coordinates, e.g. SF Ultralight
             // uses 31. Only app fonts interpret CSS weights as axis values.
             const axis = if (added) try ot.WeightAxis.of(native) else null;
-            self.fonts.appendAssumeCapacity(try Loaded.init(a, native, ps, properties, axis));
+            var face = try Loaded.init(a, native, ps, properties, axis);
+            face.compose_latin = !added and key.features.tagValueList().len == 0 and key.fallbacks == null and
+                face.info.fallbackClass() == .monospace and face.info.color_glyphs.len == 0 and ot.supportsLatinComposition(native);
+            self.fonts.appendAssumeCapacity(face);
         }
         const family = Family{ .first = first, .count = self.fonts.items.len - first };
         if (family.count == 0) return error.FontNotFound;

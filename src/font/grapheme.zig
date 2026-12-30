@@ -5,7 +5,9 @@ const std = @import("std");
 const data = @import("grapheme_data.zig");
 const Category = data.Category;
 
-fn category(cp: u21) Category {
+const fast_limit = 0x400;
+
+fn searchCategory(cp: u21) Category {
     if (cp < 0x7f) return switch (cp) {
         '\r' => .cr,
         '\n' => .lf,
@@ -24,6 +26,33 @@ fn category(cp: u21) Category {
         } else return cat;
     }
     return .any;
+}
+
+const fast_category: [fast_limit]Category = blk: {
+    @setEvalBranchQuota(200_000);
+    var table: [fast_limit]Category = undefined;
+    for (0..fast_limit) |cp| table[cp] = searchCategory(@intCast(cp));
+    break :blk table;
+};
+
+inline fn category(cp: u21) Category {
+    if (cp < fast_limit) return fast_category[cp];
+    return searchCategory(cp);
+}
+
+inline fn nextCp(iter: *std.unicode.Utf8Iterator) ?u21 {
+    if (iter.i >= iter.bytes.len) return null;
+    const b0 = iter.bytes[iter.i];
+    if (b0 < 0x80) {
+        iter.i += 1;
+        return b0;
+    }
+    if (b0 < 0xe0) {
+        const b1 = iter.bytes[iter.i + 1];
+        iter.i += 2;
+        return (@as(u21, b0 & 0x1f) << 6) | @as(u21, b1 & 0x3f);
+    }
+    return iter.nextCodepoint();
 }
 
 fn control(cat: Category) bool {
@@ -76,6 +105,11 @@ pub const GraphemeIterator = struct {
         return .{ .utf8 = (try std.unicode.Utf8View.init(text)).iterator() };
     }
 
+    /// Use only when the caller has already validated UTF-8.
+    pub fn initUnchecked(text: []const u8) GraphemeIterator {
+        return .{ .utf8 = std.unicode.Utf8View.initUnchecked(text).iterator() };
+    }
+
     pub fn offset(self: GraphemeIterator) usize {
         return self.utf8.i;
     }
@@ -89,12 +123,12 @@ pub const GraphemeIterator = struct {
             self.utf8.i += 1;
             return bytes[start..self.utf8.i];
         }
-        const first = self.utf8.nextCodepoint() orelse return null;
+        const first = nextCp(&self.utf8) orelse return null;
         var boundary: Boundary = .{};
         boundary.consume(first, category(first));
         while (self.utf8.i < self.utf8.bytes.len) {
             var lookahead = self.utf8;
-            const cp = lookahead.nextCodepoint().?;
+            const cp = nextCp(&lookahead).?;
             const cat = category(cp);
             if (!boundary.joins(cat)) break;
             self.utf8 = lookahead;

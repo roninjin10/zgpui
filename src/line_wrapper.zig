@@ -238,7 +238,7 @@ pub const LineWrapper = struct {
             .width = width.value,
             .indent = indent,
             .opportunities = try .init(text),
-            .graphemes = try .init(text),
+            .graphemes = .initUnchecked(text),
         };
     }
 
@@ -332,7 +332,7 @@ pub const LineWrapper = struct {
         var wrapping = WrapState(usize).init(0);
         var cut: usize = 0;
         var breaks = try Opportunities.init(text);
-        var graphemes = try GraphemeIterator.init(text);
+        var graphemes = GraphemeIterator.initUnchecked(text);
         walk: while (graphemes.next()) |g| {
             const ix = graphemes.offset() - g.len;
             const opportunity = breaks.take(ix);

@@ -50,7 +50,10 @@ pub const AppleTextSystem = struct {
         while (files.next()) |file| file.deinit();
         self.serialized.deinit(a);
         var styles = self.tabs.valueIterator();
-        while (styles.next()) |style| cf.CFRelease(style.*);
+        while (styles.next()) |entry| {
+            cf.CFRelease(entry.attrs);
+            cf.CFRelease(entry.style);
+        }
         self.tabs.deinit(a);
         self.short_lines.clear(a);
         self.sized.deinit(a);

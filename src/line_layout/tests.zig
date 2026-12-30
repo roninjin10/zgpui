@@ -512,3 +512,89 @@ test "invalid shaping indices and inconsistent text sizes fail safely" {
     try t.expectError(error.InvalidGlyphIndex, line.wrapPlan(a, "é", &scratch));
     try t.expectError(error.InvalidUtf8, line.wrapPlan(a, "\xffa", &scratch));
 }
+
+test "binary-searched row hit testing matches linear scan across duplicate clusters, ties, multi-run and RTL" {
+    const Linear = struct {
+        fn indexForX(row: l.PlacedRow, x: g.Pixels) usize {
+            var fragments = row.row.runs();
+            while (fragments.nextBack()) |run| {
+                var i = run.glyphs.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (row.glyphX(&run.glyphs[i]).value <= x.value) return run.glyphs[i].index;
+                }
+            }
+            return if (row.row.start) |at| row.row.line.glyph(at).index else 0;
+        }
+        fn closestIndexForX(row: l.PlacedRow, x: g.Pixels) usize {
+            var previous: ?usize = null;
+            var previous_x: f32 = 0;
+            var fragments = row.row.runs();
+            while (fragments.next()) |run| {
+                for (run.glyphs) |*item| {
+                    const next_x = row.glyphX(item).value;
+                    if (previous) |ix| {
+                        if (ix == item.index) continue;
+                        if (next_x >= x.value) return if (next_x - x.value < x.value - previous_x) item.index else ix;
+                    }
+                    previous = item.index;
+                    previous_x = next_x;
+                }
+            }
+            if (previous) |ix| {
+                if (row.endX().value - x.value >= x.value - previous_x) return ix;
+            }
+            return row.row.endIndex();
+        }
+    };
+    var prng = std.Random.DefaultPrng.init(0x7e57_b5ea);
+    const rng = prng.random();
+    for (0..32) |trial| {
+        var line = l.LineLayout{ .len = 256, .font_size = px(14), .ascent = px(10), .descent = px(2) };
+        defer line.deinit(a);
+        const run_count = rng.intRangeAtMost(usize, 1, 3);
+        var x_pos: f32 = 0;
+        var byte_ix: usize = 0;
+        for (0..run_count) |ri| {
+            try line.runs.append(a, .{ .font_id = .init(ri + 1) });
+            const dest = &line.runs.items[ri].glyphs;
+            const n = rng.intRangeAtMost(usize, 1, 40);
+            for (0..n) |gi| {
+                // Mix duplicate cluster indices (including across run boundaries),
+                // tied x positions, occasional combining-mark negative offsets, and RTL.
+                const dup = rng.uintLessThan(u8, 4) == 0;
+                if (!dup and (ri != 0 or gi != 0)) byte_ix += rng.intRangeAtMost(usize, 1, 3);
+                const idx = if (trial % 4 == 3) 255 -| byte_ix else @min(byte_ix, 255);
+                const step: f32 = if (trial % 5 == 4 and gi == 5) -1.5 else @floatFromInt(rng.uintLessThan(u8, 12));
+                x_pos += step;
+                try dest.push(a, glyph(x_pos, idx));
+            }
+        }
+        line.width = px(@max(0, x_pos + 8));
+        // Verify O(1) fits agrees with full scan.
+        for ([_]f32{ -1, 0, x_pos - 0.5, x_pos, line.width.value, line.width.value + 10 }) |w| {
+            var expected_fits = line.width.value <= w;
+            if (expected_fits) {
+                outer: for (line.runs.items) |*run| {
+                    for (run.glyphs.items()) |item| {
+                        if (!(item.position.x.value <= w)) {
+                            expected_fits = false;
+                            break :outer;
+                        }
+                    }
+                }
+            }
+            try t.expectEqual(expected_fits, line.fits(px(w)));
+        }
+        const row = l.PlacedRow.unwrapped(&line, point(px(12.5), px(4)));
+        for ([_]f32{ -10, 0, 12.5, 13, 25.5, 100, x_pos + 12.5, x_pos + 16.5, x_pos + 30, std.math.nan(f32) }) |qx| {
+            try t.expectEqual(Linear.indexForX(row, px(qx)), row.indexForX(px(qx)));
+            try t.expectEqual(Linear.closestIndexForX(row, px(qx)), row.closestIndexForX(px(qx)));
+        }
+        for (0..64) |_| {
+            const qx = rng.float(f32) * (line.width.value + 30) - 5;
+            try t.expectEqual(Linear.indexForX(row, px(qx)), row.indexForX(px(qx)));
+            try t.expectEqual(Linear.closestIndexForX(row, px(qx)), row.closestIndexForX(px(qx)));
+        }
+    }
+}

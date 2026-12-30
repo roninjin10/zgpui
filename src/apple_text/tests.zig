@@ -841,6 +841,59 @@ test "Apple RTL words keep visual order through changes of script and face" {
     }
 }
 
+// Missing-glyph reporting always shapes the original, unmodified Unicode.
+fn compareComposition(api: p.PlatformTextSystem, system: *@import("../text_system.zig").TextSystem, text: []const u8, runs: []const l.FontRun, size: f32) !void {
+    var shaped = try api.layoutLine(a, text, px(size), runs);
+    defer shaped.deinit(a);
+    system.enableMissingGlyphReporting();
+    defer system.disableMissingGlyphReporting();
+    var original = try api.layoutLine(a, text, px(size), runs);
+    defer original.deinit(a);
+    try t.expectEqual(original.len, shaped.len);
+    try t.expectEqual(original.width, shaped.width);
+    try t.expectEqual(original.ascent, shaped.ascent);
+    try t.expectEqual(original.descent, shaped.descent);
+    try t.expectEqual(original.runs.items.len, shaped.runs.items.len);
+    for (original.runs.items, shaped.runs.items) |*expected, *actual| {
+        try t.expectEqual(expected.font_id, actual.font_id);
+        try t.expectEqualSlices(l.ShapedGlyph, expected.glyphs.items(), actual.glyphs.items());
+    }
+    for ([_]f32{ 7, 93.5, 377 }) |width| {
+        var expected = try original.wrapped(a, text, px(width), null);
+        defer expected.deinit(a);
+        var actual = try shaped.wrapped(a, text, px(width), null);
+        defer actual.deinit(a);
+        try t.expectEqualSlices(l.WrapBoundary, expected.wrapBoundaries(), actual.wrapBoundaries());
+    }
+}
+
+test "Apple canonical composition agrees with original Core Text glyphs, positioning, fallback runs and wraps" {
+    var backend = Apple.init(a, t.io);
+    defer backend.deinit();
+    const api = backend.platform();
+    var system = try @import("../text_system.zig").TextSystem.init(a, t.io, api);
+    defer system.deinit();
+    try system.addFonts(&.{lilex});
+    const mono = try api.fontId(font("Menlo"));
+    const proportional = try api.fontId(font("Helvetica"));
+    const custom = try api.fontId(font("Lilex"));
+    try t.expect(!(try backend.state.get(custom)).compose_latin);
+    const words = "fi fl ffi AV To! E\u{301}te\u{301} n\u{303} a\u{308} C\u{327}u\u{300} ";
+    const group = words ++ words ++ words ++ words;
+    const text = group ++ group ++ group ++ group;
+    for ([_]f.FontId{ mono, proportional, custom }) |id| {
+        for ([_]f32{ 12, 17.25 }) |size| try compareComposition(api, &system, text, &.{run(id, text.len)}, size);
+    }
+    for ([_][]const u8{
+        text ++ " e\u{301}\u{327}",
+        text ++ " v\u{304}x\u{301}",
+        text ++ " مرحبا 👩‍💻 🇫🇷",
+        text ++ "\t漢字",
+    }) |mixed| try compareComposition(api, &system, mixed, &.{run(mono, mixed.len)}, 15);
+    const split = std.mem.findScalar(u8, text, 0xcc).?;
+    try compareComposition(api, &system, text, &.{ run(mono, split), run(proportional, text.len - split) }, 14);
+}
+
 test "Apple combining marks sit above their base and raised accents have negative y" {
     var backend = Apple.init(a, t.io);
     defer backend.deinit();

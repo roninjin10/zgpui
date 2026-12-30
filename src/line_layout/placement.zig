@@ -36,6 +36,7 @@ pub const RunFragment = struct {
     /// Slicing a monotone run preserves its direction. A slice of a mixed
     /// run conservatively keeps the unordered classification.
     order: layout.GlyphIndexOrder = .unordered,
+    x_ordered: bool = false,
 };
 
 pub const RunIterator = struct {
@@ -55,7 +56,7 @@ pub const RunIterator = struct {
             if (at.run_ix == i) end = at.glyph_ix;
         }
         if (start >= end) return null;
-        return .{ .font_id = run.font_id, .glyphs = glyphs[start..end], .order = run.glyphs.order };
+        return .{ .font_id = run.font_id, .glyphs = glyphs[start..end], .order = run.glyphs.order, .x_ordered = run.glyphs.x_ordered };
     }
 
     pub fn next(self: *RunIterator) ?RunFragment {
@@ -131,8 +132,19 @@ pub const PlacedRow = struct {
     }
 
     pub fn indexForX(self: PlacedRow, x: Pixels) usize {
+        const can_bsearch = !std.math.isNan(x.value) and std.math.isFinite(self.origin.x.value) and std.math.isFinite(self.start_x.value);
         var fragments = self.row.runs();
         while (fragments.nextBack()) |run| {
+            if (can_bsearch and run.x_ordered and run.glyphs.len >= 8) {
+                var lo: usize = 0;
+                var hi = run.glyphs.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (self.glyphX(&run.glyphs[mid]).value <= x.value) lo = mid + 1 else hi = mid;
+                }
+                if (lo > 0) return run.glyphs[lo - 1].index;
+                continue;
+            }
             var i = run.glyphs.len;
             while (i > 0) {
                 i -= 1;
@@ -146,11 +158,42 @@ pub const PlacedRow = struct {
     /// Ties choose the earlier paint-order stop. Repeated glyphs of a
     /// cluster do not introduce extra caret stops, even across font runs.
     pub fn closestIndexForX(self: PlacedRow, x: Pixels) usize {
+        const can_bsearch = std.math.isFinite(x.value) and std.math.isFinite(self.origin.x.value) and std.math.isFinite(self.start_x.value);
         var previous: ?usize = null;
         var previous_x: f32 = 0;
         var fragments = self.row.runs();
         while (fragments.next()) |run| {
-            for (run.glyphs) |*glyph| {
+            var tail = run.glyphs;
+            if (can_bsearch and run.x_ordered and tail.len >= 16) {
+                const last_x = self.glyphX(&tail[tail.len - 1]).value;
+                if (last_x < x.value) {
+                    const last_ix = tail[tail.len - 1].index;
+                    var k = tail.len - 1;
+                    while (k > 0 and tail[k - 1].index == last_ix) k -= 1;
+                    if (k > 0 or previous != last_ix) {
+                        previous = last_ix;
+                        previous_x = self.glyphX(&tail[k]).value;
+                    }
+                    continue;
+                }
+                var lo: usize = 0;
+                var hi = tail.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (self.glyphX(&tail[mid]).value < x.value) lo = mid + 1 else hi = mid;
+                }
+                if (lo > 0) {
+                    const prev_ix = tail[lo - 1].index;
+                    var k = lo - 1;
+                    while (k > 0 and tail[k - 1].index == prev_ix) k -= 1;
+                    if (k > 0 or previous != prev_ix) {
+                        previous = prev_ix;
+                        previous_x = self.glyphX(&tail[k]).value;
+                    }
+                    tail = tail[lo..];
+                }
+            }
+            for (tail) |*glyph| {
                 const next_x = self.glyphX(glyph).value;
                 if (previous) |ix| {
                     if (ix == glyph.index) continue;
