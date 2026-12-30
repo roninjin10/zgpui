@@ -120,8 +120,14 @@ const Privacy = struct {
 };
 pub const Bridge = struct {
     allocator: Allocator,
+    // COM can retain a provider or a text range past WM_DESTROY. Only
+    // the interfaces and their disconnected bridge can outlive the app.
+    com_allocator: ?Allocator = null,
     hwnd: ?H,
     refs: std.atomic.Value(u32) = .init(1),
+    // One window owner plus any operations that may pump messages. These
+    // run on the window STA (ProviderOptions_UseComThreading).
+    owners: usize = 1,
     callbacks: p.A11yCallbacks,
     tree: ?ax.TreeUpdate = null,
     privacy: Privacy = .{},
@@ -129,20 +135,31 @@ pub const Bridge = struct {
     activating: bool = false,
     pending_focus: ?bool = null,
     pub fn init(a: Allocator, h: H, callbacks: p.A11yCallbacks) !*Bridge {
-        const self = try a.create(Bridge);
-        self.* = .{ .allocator = a, .hwnd = h, .callbacks = callbacks, .focused = w.GetForegroundWindow() == h };
+        const com = std.heap.smp_allocator;
+        const self = try com.create(Bridge);
+        self.* = .{ .allocator = a, .com_allocator = com, .hwnd = h, .callbacks = callbacks, .focused = w.GetForegroundWindow() == h };
         return self;
     }
+    pub fn comAllocator(self: *const Bridge) Allocator {
+        return self.com_allocator orelse self.allocator;
+    }
+    fn dropRef(self: *Bridge) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.comAllocator().destroy(self);
+    }
     fn retain(self: *Bridge) void {
-        _ = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(self.owners != 0);
+        self.owners += 1;
     }
     pub fn release(self: *Bridge) void {
-        if (self.refs.fetchSub(1, .acq_rel) == 1) {
-            if (self.tree) |*tree| tree.deinit();
-            self.privacy.deinit(self.allocator);
-            self.callbacks.deinit();
-            self.allocator.destroy(self);
-        }
+        self.owners -= 1;
+        if (self.owners != 0) return;
+        self.hwnd = null;
+        if (self.tree) |*tree| tree.deinit();
+        self.tree = null;
+        self.privacy.deinit(self.allocator);
+        self.privacy = .{};
+        self.callbacks.deinit();
+        self.dropRef();
     }
     pub fn disconnect(self: *Bridge) void {
         const h = self.hwnd orelse return;
@@ -333,8 +350,8 @@ pub const Provider = struct {
     selection: Interface,
     text: Interface,
     pub fn create(b: *Bridge, id: Id) !*Provider {
-        const self = try b.allocator.create(Provider);
-        b.retain();
+        const self = try b.comAllocator().create(Provider);
+        _ = b.refs.fetchAdd(1, .monotonic);
         self.* = .{
             .bridge = b,
             .id = id,
@@ -407,6 +424,10 @@ pub const Provider = struct {
         const n = self.node() orelse return unavailable;
         if (n.disabled) return disabled;
         if (!n.actions.contains(kind)) return unsupported;
+        // A synchronous action may destroy its own window. Keep the
+        // capture alive until it returns, independently of the COM ref.
+        self.bridge.retain();
+        defer self.bridge.release();
         const cb = self.bridge.callbacks;
         cb.action(cb.context, .{ .action = kind, .target_node = self.id, .target_tree = self.bridge.tree.?.tree_id, .data = data });
         return 0;
@@ -466,8 +487,8 @@ pub const Interface = extern struct {
         const count = o.refs.fetchSub(1, .acq_rel) - 1;
         if (count == 0) {
             const b = o.bridge;
-            b.allocator.destroy(o);
-            b.release();
+            b.comAllocator().destroy(o);
+            b.dropRef();
         }
         return count;
     }
@@ -510,7 +531,9 @@ pub const Interface = extern struct {
         return 0;
     }
     fn navigate(self: *Interface, dir: i32, out: *?H) callconv(cc) i32 {
-        return self.provide(relative(self.owner.bridge.tree.?, self.owner.id, dir), false, out);
+        out.* = null;
+        const tree = self.owner.bridge.tree orelse return unavailable;
+        return self.provide(relative(tree, self.owner.id, dir), false, out);
     }
     fn runtimeId(self: *Interface, out: *?H) callconv(cc) i32 {
         out.* = null;
@@ -546,7 +569,9 @@ pub const Interface = extern struct {
         return self.owner.action(.focus, null);
     }
     fn fragmentRoot(self: *Interface, out: *?H) callconv(cc) i32 {
-        return self.provide(self.owner.bridge.tree.?.tree.root, true, out);
+        out.* = null;
+        const tree = self.owner.bridge.tree orelse return unavailable;
+        return self.provide(tree.tree.root, true, out);
     }
     fn fromPoint(self: *Interface, x: f64, y: f64, out: *?H) callconv(cc) i32 {
         out.* = null;
@@ -554,7 +579,7 @@ pub const Interface = extern struct {
         if (w.ClientToScreen(self.owner.bridge.hwnd orelse return unavailable, &pt) == 0) return unavailable;
         const cx = x - @as(f64, @floatFromInt(pt.x));
         const cy = y - @as(f64, @floatFromInt(pt.y));
-        const tree = self.owner.bridge.tree.?;
+        const tree = self.owner.bridge.tree orelse return unavailable;
         // GPUI stores nodes in postorder, so a descendant precedes its container.
         for (tree.nodes) |entry| if (entry.node.bounds) |r| {
             if (self.owner.bridge.privacy.hidden(tree, entry.id)) continue;
@@ -563,8 +588,10 @@ pub const Interface = extern struct {
         return 0;
     }
     fn getFocus(self: *Interface, out: *?H) callconv(cc) i32 {
+        out.* = null;
         const b = self.owner.bridge;
-        return self.provide(if (b.focused) b.tree.?.focus else null, false, out);
+        const tree = b.tree orelse return unavailable;
+        return self.provide(if (b.focused) tree.focus else null, false, out);
     }
     fn invoke(self: *Interface) callconv(cc) i32 {
         return self.owner.action(.click, null);
@@ -586,6 +613,7 @@ pub const Interface = extern struct {
         return 0;
     }
     fn setValue(self: *Interface, text: ?[*:0]const u16) callconv(cc) i32 {
+        if (self.owner.node() == null) return unavailable;
         const a = self.owner.bridge.allocator;
         const utf8 = std.unicode.utf16LeToUtf8Alloc(a, std.mem.span(text orelse return w.pointer_error)) catch return w.out_of_memory;
         defer a.free(utf8);
@@ -717,6 +745,58 @@ test "fragment navigation follows GPUI ancestry, siblings and immutable snapshot
     try std.testing.expectEqualStrings("Label", (try semantics.name(a, tree, tree.get(3).?)).?);
     try std.testing.expect(try semantics.name(a, tree, &.{ .role = .password_input, .value = "synthetic" }) == null);
 }
+test "UIA action can release the last window owner before the final COM reference" {
+    const t = std.testing;
+    const Probe = struct {
+        bridge: *Bridge,
+        destroyed: usize = 0,
+        retired_early: bool = false,
+
+        fn activate(_: H) ?ax.TreeUpdate {
+            return null;
+        }
+        fn deactivate(_: H) void {}
+        fn click(ctx: H, _: ax.ActionRequest) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx));
+            // Model the window side of disconnect without calling Win32.
+            probe.bridge.hwnd = null;
+            probe.bridge.release();
+            probe.retired_early = probe.destroyed != 0 or probe.bridge.tree == null;
+        }
+        fn destroy(ctx: H) void {
+            const probe: *@This() = @ptrCast(@alignCast(ctx));
+            probe.destroyed += 1;
+        }
+    };
+    var builder = ax.A11yNodeBuilder.init(t.allocator);
+    defer builder.deinit();
+    try builder.beginFrame("close", null);
+    _ = try builder.pushLeaf(1, .{ .role = .button, .actions = .initOne(.click) });
+    const bridge = try t.allocator.create(Bridge);
+    var probe = Probe{ .bridge = bridge };
+    bridge.* = .{ .allocator = t.allocator, .hwnd = &probe, .callbacks = .{
+        .context = &probe,
+        .activation = Probe.activate,
+        .deactivation = Probe.deactivate,
+        .action = Probe.click,
+        .destroy = Probe.destroy,
+    } };
+    // Hold a provider reference without constructing a Win32 vtable.
+    _ = bridge.refs.fetchAdd(1, .monotonic);
+    defer bridge.dropRef();
+    defer if (bridge.hwnd != null) bridge.release();
+    bridge.tree = try builder.finalize();
+    var provider: Provider = undefined;
+    provider.bridge = bridge;
+    provider.id = 1;
+    try t.expectEqual(0, provider.action(.click, null));
+    try t.expect(!probe.retired_early);
+    try t.expectEqual(1, probe.destroyed);
+    try t.expect(bridge.tree == null);
+    try t.expectEqual(unavailable, provider.action(.click, null));
+    try t.expectEqual(1, bridge.refs.load(.acquire));
+}
+
 test "Windows UIA COM identity and retained providers disconnect safely" {
     if (!w.windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -747,7 +827,8 @@ test "Windows UIA COM identity and retained providers disconnect safely" {
     var number: f64 = 0;
     const bridge = try a.create(Bridge);
     bridge.* = .{ .allocator = a, .hwnd = &number, .callbacks = .{ .context = &number, .activation = Listener.activation, .deactivation = Listener.deactivation, .action = Listener.action } };
-    defer bridge.release();
+    var connected = true;
+    defer if (connected) bridge.release();
     bridge.tree = try builder.finalize();
     // Identical snapshots must not emit notifications for derived properties.
     bridge.update(bridge.tree.?.clone());
@@ -789,9 +870,22 @@ test "Windows UIA COM identity and retained providers disconnect safely" {
     try w.check(Interface.setNumber(&provider.range, 31));
     try std.testing.expectEqual(31, number);
     try std.testing.expect(Interface.setNumber(&provider.range, 80) < 0);
-    bridge.hwnd = null;
+    // Release the owner's tree while provider, selection, and fragment
+    // interfaces still exist. The synthetic handle must never reach Win32.
+    connected = false;
+    bridge.release();
+    try std.testing.expect(bridge.tree == null);
     try std.testing.expectEqual(unavailable, Interface.setNumber(&provider.range, 30));
-    var disconnected: ?H = null;
+    var disconnected: ?H = &number;
+    try std.testing.expectEqual(unavailable, Interface.navigate(&provider.fragment, 0, &disconnected));
+    try std.testing.expect(disconnected == null);
+    disconnected = &number;
+    try std.testing.expectEqual(unavailable, Interface.fragmentRoot(&provider.fragment, &disconnected));
+    try std.testing.expect(disconnected == null);
+    disconnected = &number;
+    try std.testing.expectEqual(unavailable, Interface.getFocus(&provider.root, &disconnected));
+    try std.testing.expect(disconnected == null);
+    try std.testing.expectEqual(unavailable, Interface.setValue(&provider.value, w.wide("invalid")));
     try std.testing.expectEqual(unavailable, Interface.getSelection(&list.selection, &disconnected));
     try std.testing.expect(disconnected == null);
 }

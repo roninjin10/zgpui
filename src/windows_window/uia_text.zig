@@ -137,7 +137,7 @@ const Range = extern struct {
     };
     fn create(p: *Provider, s: Span, out: *?*Range) i32 {
         out.* = null;
-        const self = p.bridge.allocator.create(Range) catch return w.out_of_memory;
+        const self = p.bridge.comAllocator().create(Range) catch return w.out_of_memory;
         _ = Interface.add(&p.simple);
         self.* = .{ .provider = p, .start = s.start, .end = s.end };
         out.* = self;
@@ -157,7 +157,7 @@ const Range = extern struct {
         const n = @atomicRmw(u32, &self.refs, .Sub, 1, .acq_rel) - 1;
         if (n == 0) {
             const p = self.provider;
-            p.bridge.allocator.destroy(self);
+            p.bridge.comAllocator().destroy(self);
             _ = Interface.drop(&p.simple);
         }
         return n;
@@ -413,7 +413,8 @@ test "Windows UIA TextRange retains the provider, selects editor units and rejec
         .hwnd = &capture,
         .callbacks = .{ .context = &capture, .activation = Capture.activation, .deactivation = Capture.deactivation, .action = Capture.action },
     };
-    defer bridge.release();
+    var connected = true;
+    defer if (connected) bridge.release();
     bridge.tree = try builder.finalize();
     var result: ?*Range = null;
     {
@@ -442,6 +443,8 @@ test "Windows UIA TextRange retains the provider, selects editor units and rejec
     var equal: i32 = 0;
     try w.check(Range.compare(range, other, &equal));
     try std.testing.expectEqual(1, equal);
-    bridge.hwnd = null;
+    connected = false;
+    bridge.release();
+    try std.testing.expect(bridge.tree == null);
     try std.testing.expectEqual(u.unavailable, Range.select(range));
 }

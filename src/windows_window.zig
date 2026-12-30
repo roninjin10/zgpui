@@ -1409,6 +1409,53 @@ test "Windows WM_GETOBJECT balances activation when nested destruction closes th
     }
 }
 
+test "Windows WM_DESTROY releases accessibility state with a retained UIA provider" {
+    if (!w.windows) return error.SkipZigTest;
+    const testing = std.testing;
+    try w.check(w.OleInitialize(null));
+    defer w.OleUninitialize();
+    var registry = WindowRegistry.init(testing.allocator, testing.io, 0xbeef);
+    defer registry.deinit();
+    var params = hiddenParams();
+    defer params.deinit();
+    const Probe = struct {
+        stops: usize = 0,
+        drops: usize = 0,
+        fn activate(_: H) ?a11y.TreeUpdate {
+            return null;
+        }
+        fn action(_: H, _: a11y.ActionRequest) void {}
+        fn deactivate(raw: H) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.stops += 1;
+        }
+        fn drop(raw: H) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.drops += 1;
+        }
+    };
+    var probe: Probe = .{};
+    var handle = try create(testing.allocator, @fromBackingInt(58), params, .{ .registry = &registry }, true);
+    defer handle.deinit();
+    const hwnd = (try handle.windowHandle()).win32.hwnd;
+    handle.a11yInit(.{ .context = &probe, .activation = Probe.activate, .deactivation = Probe.deactivate, .action = Probe.action, .destroy = Probe.drop });
+    const bridge = registry.get(@intFromPtr(hwnd)).?.access.?;
+    var builder = a11y.A11yNodeBuilder.init(testing.allocator);
+    defer builder.deinit();
+    try builder.beginFrame("retained", null);
+    _ = try builder.pushLeaf(1, .{ .role = .button, .actions = .initOne(.click) });
+    bridge.tree = try builder.finalize();
+    const provider = try accessibility.Provider.create(bridge, 1);
+    defer _ = accessibility.Interface.drop(&provider.simple);
+    try testing.expect(provider.node() != null);
+    try testing.expect(w.DestroyWindow(hwnd) != 0);
+    try testing.expectEqual(1, probe.stops);
+    try testing.expectEqual(1, probe.drops);
+    try testing.expect(bridge.tree == null);
+    try testing.expect(provider.node() == null);
+    try testing.expectEqual(accessibility.unavailable, provider.action(.click, null));
+}
+
 test "Windows worker frame wake disconnects at WM_DESTROY before the final adapter release" {
     if (!w.windows) return error.SkipZigTest;
     const testing = std.testing;
