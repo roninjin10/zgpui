@@ -49,16 +49,40 @@ pub const Entry = struct {
     title: ?[]const u8 = null,
     doc: ?*const Document = null,
 
+    // accesskit_macos 0.27.3 node.rs (The AccessKit Authors, Apache-2.0)
+    // gives these elements their spoken text through AXValue, without an
+    // additional AXTitle. AXLabel is a distinct selector for Voice Control.
+    fn labelInValue(self: *const Entry) bool {
+        return switch (self.node.role) {
+            .label, .list_box_option, .list_marker, .menu_list_option, .title_bar => true,
+            else => false,
+        };
+    }
+
+    fn stringValue(self: *const Entry) ?[]const u8 {
+        if (self.secure) return null;
+        if (self.node.value) |v| return v;
+        if (self.node.role != .multiline_text_input) {
+            if (self.doc) |doc| return doc.bytes;
+        }
+        return null;
+    }
+
+    pub fn label(self: *const Entry) ?[]const u8 {
+        if (self.node.role == .label) return self.stringValue();
+        return self.node.label orelse self.title;
+    }
+
     pub fn value(self: *const Entry) Value {
         const n = self.node;
         if (n.toggled) |t| return .{ .boolean = t != .false };
         if (n.role == .tab) return .{ .boolean = n.selected orelse false };
         // Never vend cleartext through an AXValue or range on a secure field.
         if (self.secure) return .none;
-        if (n.value) |v| return .{ .string = v };
-        if (self.doc) |doc| {
-            if (n.role != .multiline_text_input) return .{ .string = doc.bytes };
+        if (self.labelInValue()) {
+            if (n.label) |v| return .{ .string = v };
         }
+        if (self.stringValue()) |v| return .{ .string = v };
         if (n.numeric_value) |v| return .{ .number = v };
         return .none;
     }
@@ -211,7 +235,7 @@ pub const Snapshot = struct {
     }
 
     fn title(self: *const Snapshot, arena: Allocator, e: *const Entry) !?[]const u8 {
-        if (e.id == self.update.tree.root and e.node.role == .window) return null;
+        if (e.labelInValue() or (e.id == self.update.tree.root and e.node.role == .window)) return null;
         if (e.node.label) |label| return label;
         if (!roles.takesLabel(e.node.role)) return null;
         var buffer: std.ArrayList(u8) = .empty;
@@ -221,10 +245,7 @@ pub const Snapshot = struct {
             const child = &self.entries[self.order[i]];
             i = if (child.node.role == .generic_container) i + 1 else child.end;
             const text = switch (child.node.role) {
-                .label => switch (child.value()) {
-                    .string => |v| v,
-                    else => continue,
-                },
+                .label => child.stringValue() orelse continue,
                 .image => child.node.label orelse continue,
                 else => continue,
             };
@@ -260,3 +281,24 @@ pub const Snapshot = struct {
         return array;
     }
 };
+
+test "AX portable list options and static labels carry text in AXValue" {
+    const t = std.testing;
+    const option = a.Node{ .role = .list_box_option, .label = "文件", .value = "ID-8" };
+    var entry = Entry{ .node = &option, .id = 1, .first = 0, .end = 1, .parent = null, .container = null, .secure = false };
+    try t.expect(entry.value().eql(.{ .string = "文件" }));
+    try t.expectEqualStrings("文件", entry.label().?);
+    try t.expect(entry.labelInValue());
+    const static_text = a.Node.text("Čaj");
+    entry.node = &static_text;
+    try t.expectEqualStrings("Čaj", entry.label().?);
+    try t.expect(entry.value().eql(.{ .string = "Čaj" }));
+    entry.secure = true;
+    try t.expect(entry.value().eql(.none));
+    try t.expect(entry.label() == null);
+    const counter = a.Node{ .role = .spin_button, .label = "Counter", .numeric_value = 42 };
+    entry.node = &counter;
+    entry.secure = false;
+    try t.expect(!entry.labelInValue());
+    try t.expect(entry.value().eql(.{ .number = 42 }));
+}

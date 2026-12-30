@@ -370,7 +370,12 @@ pub const Service = struct {
                 }
                 return &.{};
             }
-            const v = try self.property(a, t, iface, prop.name);
+            const v = self.property(a, t, iface, prop.name) catch |err| {
+                // GetAll only contains readable properties. A direct Get must
+                // still tell the client why a declared property is absent.
+                if (all and err == error.NotSupported) continue;
+                return err;
+            };
             const boxed = try v.boxed(a, prop.sig);
             if (!all) return w.values(a, &.{boxed});
             try list.append(a, .{ .entry = try w.values(a, &.{ V.string(prop.name), boxed }) });
@@ -396,6 +401,12 @@ pub const Service = struct {
         }
         const e = t.entry orelse return error.UnknownProperty;
         const n = e.node;
+        if (iface == .image) {
+            if (eq(key, "ImageDescription")) return V.string(t.description());
+            // GPUI has no per-image locale. Match the upstream D-Bus error
+            // instead of substituting the application's language.
+            if (eq(key, "ImageLocale")) return error.NotSupported;
+        }
         if (iface == .action) return V.int(roles.actionCount(n));
         if (iface == .selection) {
             var count: usize = 0;

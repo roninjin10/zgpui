@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Expose item selection and inherited list metadata through UI Automation. Correct macOS label and value reporting and AT-SPI roles, states and image geometry.
 - Use fractional font weights for primary face selection on Linux and match Core Text trait weights to the pinned font-kit version.
 - Embed GPUI’s PerMonitorV2 DPI and Common Controls v6 manifest on Windows. Set the `windows-manifest` dependency option to `false` if the application supplies its own.
 - Shrink `ElementBox`, including the style and ARIA fields on `Interactivity`. Heap values now store the allocator and destructor in an owner shared by projections. The `map` API is unchanged. Use the box accessors for the underlying value.

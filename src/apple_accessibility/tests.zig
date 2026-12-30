@@ -324,10 +324,12 @@ test "native role state and action selectors gate dispatch, preserve data and fl
     _ = try b.pushLeaf(2, n);
     _ = try b.push(3, .{ .role = .list_box, .row_count = 2 });
     var option = a.Node{ .role = .list_box_option, .selected = true, .expanded = false, .position_in_set = 0, .size_of_set = 2, .level = 2 };
+    option.label = "First";
     option.addAction(.expand);
     option.addAction(.click);
     _ = try b.pushLeaf(4, option);
     option.selected = false;
+    option.label = "Second";
     _ = try b.pushLeaf(5, option);
     try b.pop();
     _ = try b.push(6, .init(.tab_list));
@@ -339,6 +341,7 @@ test "native role state and action selectors gate dispatch, preserve data and fl
     _ = try b.pushLeaf(11, .{ .role = .image, .label = "File" });
     try b.pop();
     try b.pop();
+    _ = try b.pushLeaf(12, .{ .role = .application });
     var update = try b.finalize();
     defer update.deinit();
     update.tree_id = @fromBackingInt(@intCast(77));
@@ -380,6 +383,9 @@ test "native role state and action selectors gate dispatch, preserve data and fl
     try t.expectEqual(1, count(rows));
     const row = at(rows, 0);
     try t.expect(objc.flag(row, "isAccessibilitySelected", .{}));
+    try t.expect(send(?Id, row, "accessibilityTitle", .{}) == null);
+    try expectString("First", send(?Id, row, "accessibilityLabel", .{}));
+    try expectString("First", send(?Id, row, "accessibilityValue", .{}));
     try t.expectEqual(1, send(isize, row, "accessibilityDisclosureLevel", .{}));
     try t.expect(objc.flag(row, "accessibilityPerformPick", .{}));
     send(void, row, "setAccessibilitySelected:", .{objc.fromBool(true)});
@@ -390,8 +396,11 @@ test "native role state and action selectors gate dispatch, preserve data and fl
     try t.expect(!allowed(tab, "isAccessibilitySelected"));
     try t.expect(objc.flag(send(Id, tab, "accessibilityValue", .{}), "boolValue", .{}));
     const toggle = child(root, 4);
+    try expectString("AXWebApplication", send(?Id, child(root, 5), "accessibilitySubrole", .{}));
     try expectString("AXCheckBox", send(?Id, toggle, "accessibilityRole", .{}));
     try expectString("Save File", send(?Id, toggle, "accessibilityTitle", .{}));
+    try expectString("Save File", send(?Id, toggle, "accessibilityLabel", .{}));
+    try expectString("Save", send(?Id, child(toggle, 0), "accessibilityLabel", .{}));
     try t.expectEqual(2, count(send(Id, toggle, "accessibilityChildrenInNavigationOrder", .{})));
     try t.expectEqual(toggle, send(Id, child(toggle, 1), "accessibilityParent", .{}));
     var queue = f.ui.adapter.?.take();

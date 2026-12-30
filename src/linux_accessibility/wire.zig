@@ -108,6 +108,7 @@ pub const Interface = enum {
     accessible,
     application,
     component,
+    image,
     action,
     value,
     text,
@@ -119,6 +120,7 @@ pub const Interface = enum {
             .accessible => "org.a11y.atspi.Accessible",
             .application => "org.a11y.atspi.Application",
             .component => "org.a11y.atspi.Component",
+            .image => "org.a11y.atspi.Image",
             .action => "org.a11y.atspi.Action",
             .value => "org.a11y.atspi.Value",
             .text => "org.a11y.atspi.Text",
@@ -148,6 +150,11 @@ pub const Interface = enum {
                 m("GetMDIZOrder", "", "n"),    m("GrabFocus", "", "b"),                  m("GetAlpha", "", "d"),
                 m("SetExtents", "iiiiu", "b"), m("SetPosition", "iiu", "b"),             m("SetSize", "ii", "b"),
                 m("ScrollTo", "u", "b"),       m("ScrollToPoint", "uii", "b"),
+            },
+            // accesskit_unix 0.24.2, interfaces/image.rs (The AccessKit Authors,
+            // Apache-2.0). Extents return one struct, position and size two ints.
+            .image => comptime &.{
+                m("GetImageExtents", "u", "(iiii)"), m("GetImagePosition", "u", "ii"), m("GetImageSize", "", "ii"),
             },
             .action => comptime &.{
                 m("GetDescription", "i", "s"), m("GetName", "i", "s"),        m("GetLocalizedName", "i", "s"),
@@ -179,6 +186,7 @@ pub const Interface = enum {
             .application => comptime &.{ p("ToolkitName", "s"), p("Version", "s"), p("AtspiVersion", "s"), rw("Id", "i") },
             .action => comptime &.{p("NActions", "i")},
             .value => comptime &.{ p("MinimumValue", "d"), p("MaximumValue", "d"), p("MinimumIncrement", "d"), rw("CurrentValue", "d"), p("Text", "s") },
+            .image => comptime &.{ p("ImageDescription", "s"), p("ImageLocale", "s") },
             .text => comptime &.{ p("CharacterCount", "i"), p("CaretOffset", "i") },
             .selection => comptime &.{p("NSelectedChildren", "i")},
             else => comptime &.{},

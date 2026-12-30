@@ -140,6 +140,7 @@ fn frame(a: Allocator, label: w.Str, focus: u64) !ax.TreeUpdate {
     _ = try builder.pushLeaf(11, .{ .role = .list_box_option, .selected = true, .label = "One", .position_in_set = 0, .actions = .initOne(.click) });
     _ = try builder.pushLeaf(12, .{ .role = .list_box_option, .selected = false, .label = "Two", .position_in_set = 1, .actions = .initOne(.click) });
     try builder.pop();
+    _ = try builder.pushLeaf(13, .{ .role = .svg_root, .description = "Symbol" });
     try builder.setFocus(focus);
     return builder.finalize();
 }
@@ -203,12 +204,12 @@ test "AT-SPI X11 remote activation, initial tree, cache, screen bounds, actions 
     try t.expectEqualStrings("push button", (try c.call(button, .accessible, "GetRoleName", &.{}))[0].s);
     try t.expectEqual(43, (try c.call(button, .accessible, "GetRole", &.{}))[0].u);
     const children = (try c.call(root, .accessible, "GetChildren", &.{}))[0].array.items;
-    try t.expectEqual(6, children.len);
+    try t.expectEqual(7, children.len);
     try t.expectEqualStrings(button, children[0].record[1].o);
     try t.expectEqualStrings(w.null_path, (try c.call(root, .accessible, "GetChildAtIndex", &.{V.int(-1)}))[0].record[1].o);
     const cache_items = (try c.call(w.cache, .cache, "GetItems", &.{}))[0].array.items;
-    try t.expectEqual(11, cache_items.len);
-    try t.expectEqual(10, bus.added);
+    try t.expectEqual(12, cache_items.len);
+    try t.expectEqual(11, bus.added);
     const state = (try c.call(button, .accessible, "GetState", &.{}))[0].array.items;
     try t.expect(state[0].u & roles.State.focused.bit() != 0);
     try expectRect((try c.call(root, .component, "GetExtents", &.{.{ .u = 0 }}))[0].record, .{ -102, 20, 220, 150 });
@@ -386,6 +387,7 @@ test "AT-SPI every advertised method, properties and malformed remote calls" {
             .accessible, .component, .action => button,
             .application => w.root,
             .value => slider,
+            .image => w.prefix ++ "1/13",
             .selection => list,
             .text, .editable_text => field,
             .cache => w.cache,
@@ -394,7 +396,8 @@ test "AT-SPI every advertised method, properties and malformed remote calls" {
         try t.expect(std.mem.find(u8, xml, iface.name()) != null);
         const all = try svc.call(a, path, w.properties, "GetAll", &.{V.string(iface.name())});
         try t.expect(w.check(all, "a{sv}"));
-        try t.expectEqual(iface.props().len, all[0].array.items.len);
+        const unsupported_properties = @as(usize, @intFromBool(iface == .image)); // ImageLocale
+        try t.expectEqual(iface.props().len - unsupported_properties, all[0].array.items.len);
         for (iface.methods()) |method| {
             try t.expect(std.mem.find(u8, xml, method.name) != null);
             var args: [8]V = undefined;
@@ -772,4 +775,89 @@ test "AT-SPI consecutive frames retain intermediate notifications and XID reuse 
     try t.expectError(error.UnknownObject, c.get(button, .accessible, "Name"));
     try t.expectEqualStrings("a", (try c.get(w.prefix ++ "2/2", .accessible, "Name")).s);
     try t.expect(!bus.invalid);
+}
+
+test "AT-SPI Image exposes description and geometry on the simulated bus" {
+    var probe: Probe = .{};
+    defer probe.deinit();
+    const f = try Factory.initSynthetic(gpa, t.io, .{}, null);
+    defer f.deinit();
+    const x = f.x11As(X11);
+    x.init(x.context, 123, probe.callbacks());
+    const svc = Bus.enable(f, .{ .enabled = true });
+    var builder = ax.A11yNodeBuilder.init(gpa);
+    defer builder.deinit();
+    try builder.beginFrame("Gallery", null);
+    _ = try builder.pushLeaf(1, .{ .role = .image, .label = "Map", .description = "Central station", .bounds = button_rect });
+    x.bounds(x.context, 123, .{ -102, 20, 118, 170 }, .{ -100, 30, 100, 150 });
+    x.update(x.context, 123, try builder.finalize());
+    _ = f.pump();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = w.prefix ++ "1/1";
+    const iface = "org.a11y.atspi.Image";
+    const response = try svc.call(a, path, w.properties, "Get", &.{ V.string(iface), V.string("ImageDescription") });
+    try t.expectEqualStrings("Central station", response[0].variant.value.s);
+    try t.expectError(error.NotSupported, svc.call(a, path, w.properties, "Get", &.{ V.string(iface), V.string("ImageLocale") }));
+    try expectRect((try svc.call(a, path, iface, "GetImageExtents", &.{.{ .u = 0 }}))[0].record, .{ -90, 42, 70, 28 });
+    const pos = try svc.call(a, path, iface, "GetImagePosition", &.{.{ .u = 1 }});
+    const size = try svc.call(a, path, iface, "GetImageSize", &.{});
+    try expectRect(&.{ pos[0], pos[1], size[0], size[1] }, .{ 12, 22, 70, 28 });
+    try t.expectError(error.InvalidArgs, svc.call(a, path, iface, "GetImagePosition", &.{.{ .u = 9 }}));
+    try t.expectError(error.UnknownInterface, svc.call(a, root, iface, "GetImageSize", &.{}));
+}
+
+test "AT-SPI GPUI demo counter, toggle, list context and custom roles" {
+    var probe: Probe = .{};
+    defer probe.deinit();
+    const factory = try Factory.initSynthetic(gpa, t.io, .{}, null);
+    defer factory.deinit();
+    const x = factory.x11As(X11);
+    x.init(x.context, 1, probe.callbacks());
+    const svc = Bus.enable(factory, .{ .enabled = true });
+    var builder = ax.A11yNodeBuilder.init(gpa);
+    defer builder.deinit();
+    try builder.beginFrame("Accessibility Demo", null);
+    _ = try builder.pushLeaf(1, .{ .role = .spin_button, .numeric_value = 1, .min_numeric_value = 0, .actions = .initMany(&.{ .increment, .decrement }) });
+    _ = try builder.pushLeaf(2, .{ .role = .@"switch", .label = "Enable feature", .toggled = .true, .actions = .initOne(.click) });
+    _ = try builder.push(3, .{ .role = .list, .size_of_set = 3 });
+    _ = try builder.pushLeaf(4, .{ .role = .list_item, .position_in_set = 0, .label = "Write code" });
+    try builder.pop();
+    _ = try builder.pushLeaf(5, .{ .role = .button, .role_description = "Timeline marker" });
+    _ = try builder.pushLeaf(6, .{ .role = .progress_indicator });
+    _ = try builder.pushLeaf(7, .{ .role = .label, .label = "Label", .value = "Spoken text" });
+    x.update(x.context, 1, try builder.finalize());
+    _ = factory.pump();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const c = Client{ .svc = svc, .a = arena.allocator() };
+    const counter = w.prefix ++ "1/1";
+    const toggle = w.prefix ++ "1/2";
+    const task = w.prefix ++ "1/4";
+    const custom = w.prefix ++ "1/5";
+    try t.expectEqual(52, (try c.call(counter, .accessible, "GetRole", &.{}))[0].u);
+    try t.expectEqual(1, (try c.get(counter, .value, "CurrentValue")).d);
+    try t.expect((try c.call(counter, .action, "DoAction", &.{V.int(0)}))[0].b);
+    try t.expectEqual(ax.Action.increment, probe.last.?.action);
+    try t.expectEqual(62, (try c.call(toggle, .accessible, "GetRole", &.{}))[0].u);
+    const states = (try c.call(toggle, .accessible, "GetState", &.{}))[0].array.items;
+    try t.expect(states[0].u & roles.State.pressed.bit() != 0);
+    try t.expect(states[0].u & roles.State.checked.bit() == 0);
+    try t.expect((try c.call(toggle, .action, "DoAction", &.{V.int(0)}))[0].b);
+    try t.expectEqual(ax.Action.click, probe.last.?.action);
+    const attrs = (try c.call(task, .accessible, "GetAttributes", &.{}))[0].array.items;
+    var position = false;
+    var size = false;
+    for (attrs) |attr| {
+        if (w.eq(attr.entry[0].s, "posinset")) position = w.eq(attr.entry[1].s, "1");
+        if (w.eq(attr.entry[0].s, "setsize")) size = w.eq(attr.entry[1].s, "3");
+    }
+    try t.expect(position and size);
+    try t.expectEqual(70, (try c.call(custom, .accessible, "GetRole", &.{}))[0].u);
+    try t.expectEqualStrings("Timeline marker", (try c.call(custom, .accessible, "GetLocalizedRoleName", &.{}))[0].s);
+    const progress = (try c.call(w.prefix ++ "1/6", .accessible, "GetState", &.{}))[0].array.items;
+    try t.expect(progress[1].u & (roles.State.indeterminate.bit() >> 32) != 0);
+    try t.expect(roles.selection(.menu) and roles.selection(.editable_combo_box));
+    try t.expectEqualStrings("Spoken text", (try c.get(w.prefix ++ "1/7", .accessible, "Name")).s);
 }

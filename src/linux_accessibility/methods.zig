@@ -28,17 +28,17 @@ pub fn attributes(a: Allocator, entry: ?*Entry) !V {
         if (e.doc == null or e.doc.?.len() == 0) try attr(a, &list, "placeholder-text", n.placeholder);
         if (n.role == .@"switch") try attr(a, &list, "xml-roles", "switch");
         if (roles.role(n) == .landmark) try attr(a, &list, "xml-roles", switch (n.role) {
-            .content_info => "contentinfo",
-            .doc_toc => "doc-toc",
-            .doc_index => "doc-index",
-            .doc_bibliography => "doc-bibliography",
-            else => @tagName(n.role),
+            .content_info, .footer => "contentinfo",
+            .header => "banner",
+            else => blk: {
+                const tag = @tagName(n.role);
+                if (std.mem.startsWith(u8, tag, "doc_")) break :blk try std.fmt.allocPrint(a, "doc-{s}", .{tag[4..]});
+                break :blk tag;
+            },
         });
         var size = n.size_of_set;
-        if (n.position_in_set != null) {
-            var p = e.parent;
-            while (size == null and p != null) : (p = p.?.parent) size = p.?.node.size_of_set;
-        }
+        var p = e.parent;
+        while (size == null and p != null) : (p = p.?.parent) size = p.?.node.size_of_set;
         inline for (.{ "level", "posinset", "setsize", "rowindex", "colindex", "rowcount", "colcount" }, .{ n.level, n.position_in_set, size, n.row_index, n.column_index, n.row_count, n.column_count }, 0..) |name, v, i| {
             if (v) |number| try attr(a, &list, name, try std.fmt.allocPrint(a, "{d}", .{number +| @as(usize, if (i == 1 or i == 3 or i == 4) 1 else 0)}));
         }
@@ -75,7 +75,7 @@ pub fn invoke(svc: *service.Service, a: Allocator, target: service.Target, iface
     const win = target.window.?;
     const e = target.entry.?;
     return switch (iface) {
-        .component => component(svc, a, win, e, member, args),
+        .component, .image => component(svc, a, win, e, member, args),
         .action => action(a, win, e, member, args),
         .selection => selection(svc, a, win, e, member, args),
         .text => textMethod(a, win, e, member, args),
@@ -158,10 +158,13 @@ fn component(svc: *service.Service, a: Allocator, win: *Window, e: *Entry, m: St
         if (eq(m, "Contains")) return boolResult(a, if (try snap.bounds(e, args[2].u)) |r| text.contains(r, x, y) else false);
         return one(a, try svc.entryRef(a, try snap.hit(e, x, y, args[2].u)));
     }
-    if (eq(m, "GetExtents") or eq(m, "GetPosition") or eq(m, "GetSize")) {
-        const rect = try rectArgs(a, try snap.bounds(e, if (args.len > 0) args[0].u else 0));
-        if (eq(m, "GetExtents")) return one(a, .{ .record = rect });
-        return if (eq(m, "GetPosition")) rect[0..2] else rect[2..4];
+    const extents = eq(m, "GetExtents") or eq(m, "GetImageExtents");
+    const position = eq(m, "GetPosition") or eq(m, "GetImagePosition");
+    if (extents or position or eq(m, "GetSize") or eq(m, "GetImageSize")) {
+        const coord: u32 = if (args.len > 0) args[0].u else if (eq(m, "GetImageSize")) 1 else 0;
+        const rect = try rectArgs(a, try snap.bounds(e, coord));
+        if (extents) return one(a, .{ .record = rect });
+        return if (position) rect[0..2] else rect[2..4];
     }
     if (eq(m, "GetLayer")) return one(a, .{ .u = if (e.parent == null) 7 else if (e.node.role == .menu_list_popup or e.node.role == .tooltip) 5 else 3 });
     if (eq(m, "GetMDIZOrder")) return one(a, .{ .n = 0 });

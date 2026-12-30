@@ -5,6 +5,7 @@
 //! identities and resolve them against the current immutable TreeUpdate.
 const std = @import("std");
 const text_provider = @import("uia_text.zig");
+const semantics = @import("uia_semantics.zig");
 const ax = @import("../a11y.zig");
 const p = @import("../platform.zig");
 const w = @import("win32.zig");
@@ -26,6 +27,7 @@ const toggle_id = guid("{56d00bd0-c4f4-433c-a836-1a52a57e0892}");
 const expand_id = guid("{d847d3a5-cab0-4a98-8c32-ecb45c59ad24}");
 const range_id = guid("{36dc7aef-33e6-4691-afe1-2be7274b3d33}");
 const scroll_item_id = guid("{2360c714-4bf1-4b26-ba65-9b21316127eb}");
+const selection_id = guid("{fb8b03af-3bdf-48d4-bd36-1a65793be168}");
 const selection_item_id = guid("{2acad808-b2d4-452d-a407-91ff1ad167b2}");
 extern "uiautomationcore" fn UiaReturnRawElementProvider(H, usize, isize, ?*Interface) callconv(cc) isize;
 extern "uiautomationcore" fn UiaHostProviderFromHwnd(H, *?H) callconv(cc) i32;
@@ -61,46 +63,7 @@ pub const Variant = extern struct {
         if (self.kind == 8) SysFreeString(self.data.string);
     }
 };
-fn roleId(role: ax.Role) i32 {
-    return switch (role) {
-        .button, .default_button => 50000,
-        .check_box, .@"switch" => 50002,
-        .combo_box, .editable_combo_box => 50003,
-        .text_input, .multiline_text_input, .search_input, .password_input, .phone_number_input, .email_input, .url_input, .number_input, .date_input, .date_time_input, .month_input, .time_input, .week_input => 50004,
-        .link => 50005,
-        .image => 50006,
-        .list_item, .list_box_option, .menu_list_option => 50007,
-        .list, .list_box => 50008,
-        .menu => 50009,
-        .menu_bar => 50010,
-        .menu_item, .menu_item_check_box, .menu_item_radio => 50011,
-        .progress_indicator, .meter => 50012,
-        .radio_button => 50013,
-        .scroll_bar => 50014,
-        .slider => 50015,
-        .spin_button => 50016,
-        .status => 50017,
-        .tab_list => 50018,
-        .tab => 50019,
-        .label, .text_run, .heading, .paragraph, .caption => 50020,
-        .toolbar => 50021,
-        .tooltip => 50022,
-        .tree => 50023,
-        .tree_item => 50024,
-        .group, .radio_group, .generic_container => 50026,
-        .splitter => 50027,
-        .grid, .tree_grid => 50028,
-        .row, .cell, .grid_cell => 50029,
-        .document, .web_view, .root_web_area, .pdf_root => 50030,
-        .window, .dialog, .alert_dialog => 50032,
-        .pane, .scroll_view => 50033,
-        .header => 50034,
-        .column_header, .row_header => 50035,
-        .table => 50036,
-        .title_bar => 50037,
-        else => 50025,
-    };
-}
+const roleId = semantics.controlType;
 fn relative(tree: ax.TreeUpdate, id: Id, direction: i32) ?Id {
     const node = tree.get(id) orelse return null;
     switch (direction) {
@@ -253,7 +216,10 @@ pub const Bridge = struct {
         var snapshot = next.clone();
         defer snapshot.deinit();
         var structure = old.nodes.len != next.nodes.len;
-        for (snapshot.nodes) |entry| {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        for (snapshot.nodes) |*entry| {
+            _ = scratch.reset(.retain_capacity);
             if (self.hwnd == null or self.tree.?.storage != snapshot.storage) return;
             const prev = old.get(entry.id) orelse {
                 structure = true;
@@ -271,19 +237,34 @@ pub const Bridge = struct {
                 if (self.hwnd == null or self.tree.?.storage != snapshot.storage) return;
                 if (selection_changed) _ = UiaRaiseAutomationEvent(&source.simple, 20014);
             }
-            if (sameText(nameOf(node), nameOf(prev)) and sameText(node.value, prev.value) and
+            // A button's name can change with no local node edits. Resolve
+            // old and new names against their own pinned descendants.
+            const before_name = semantics.name(scratch.allocator(), old, prev) catch continue;
+            const after_name = semantics.name(scratch.allocator(), snapshot, node) catch continue;
+            const same_name = sameText(before_name, after_name);
+            if (same_name and !text_changed and node.role == prev.role and
                 node.disabled == prev.disabled and node.toggled == prev.toggled and
                 node.expanded == prev.expanded and node.selected == prev.selected and
-                node.numeric_value == prev.numeric_value) continue;
-            const provider = Provider.create(self, entry.id) catch continue;
-            defer _ = Interface.drop(&provider.simple);
-            for ([_]i32{ 30005, 30010, 30045, 30047, 30086, 30070, 30079 }) |id| {
+                node.position_in_set == prev.position_in_set and node.level == prev.level and
+                node.numeric_value == prev.numeric_value and node.min_numeric_value == prev.min_numeric_value and
+                node.max_numeric_value == prev.max_numeric_value and node.numeric_value_step == prev.numeric_value_step) continue;
+            var source: ?*Provider = null;
+            defer if (source) |provider| {
+                _ = Interface.drop(&provider.simple);
+            };
+            for ([_]i32{ 30005, 30010, 30045, 30047, 30049, 30050, 30051, 30052, 30086, 30070, 30079, 30152, 30154 }) |id| {
                 if (self.hwnd == null or self.tree.?.storage != snapshot.storage) return;
-                if (sameProperty(id, prev, node)) continue;
-                const before = provider.property(id, prev) catch continue;
+                if (sameProperty(id, prev, node, same_name)) continue;
+                if (source == null) source = Provider.create(self, entry.id) catch break;
+                const provider = source.?;
+                const before = provider.property(id, prev, before_name) catch continue;
                 defer before.clear();
-                const after = provider.property(id, node) catch continue;
+                const after = provider.property(id, node, after_name) catch continue;
                 defer after.clear();
+                if (id == 30079 and semantics.selected(node) == true) {
+                    _ = UiaRaiseAutomationEvent(&provider.simple, 20012);
+                    if (self.hwnd == null or self.tree.?.storage != snapshot.storage) return;
+                }
                 _ = UiaRaiseAutomationPropertyChangedEvent(&provider.simple, id, before, after);
             }
         }
@@ -296,27 +277,42 @@ pub const Bridge = struct {
         if (old.focus != snapshot.focus) self.raiseFocus();
     }
 };
-fn nameOf(node: *const ax.Node) ?[]const u8 {
-    // A text box's editable value is a separate property. In particular a
-    // password must never become an accessible name or a change notification.
-    return node.label orelse switch (node.role) {
-        .text_run, .label, .paragraph, .heading, .caption, .list_marker => node.value,
-        else => null,
+fn textValue(node: *const ax.Node) ?[]const u8 {
+    return switch (node.role) {
+        .password_input, .label, .text_run => null,
+        else => node.value,
+    };
+}
+fn supportsTextValue(node: *const ax.Node) bool {
+    if (node.role == .password_input or node.role == .label or node.role == .text_run) return false;
+    return node.value != null or (node.numeric_value == null and node.actions.contains(.set_value));
+}
+fn rangeValue(node: *const ax.Node, id: i32) ?f64 {
+    if (node.numeric_value == null) return null;
+    return switch (id) {
+        30047 => node.numeric_value,
+        30049 => node.min_numeric_value orelse 0,
+        30050 => node.max_numeric_value orelse 0,
+        // GPUI exposes a step and no separate large jump.
+        30051, 30052 => node.numeric_value_step orelse 0,
+        else => unreachable,
     };
 }
 fn sameText(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a orelse "", b orelse "");
 }
-fn sameProperty(id: i32, a: *const ax.Node, b: *const ax.Node) bool {
+fn sameProperty(id: i32, a: *const ax.Node, b: *const ax.Node, same_name: bool) bool {
     return switch (id) {
-        30005 => sameText(nameOf(a), nameOf(b)),
+        30005 => same_name,
         30010 => a.disabled == b.disabled,
-        30045 => sameText(a.value, b.value) or (a.role == .password_input and b.role == .password_input),
-        30047 => a.numeric_value == b.numeric_value,
-        30079 => a.selected == b.selected,
-        30086 => a.toggled == b.toggled,
+        30045 => sameText(textValue(a), textValue(b)),
+        30047, 30049...30052 => rangeValue(a, id) == rangeValue(b, id),
+        30079 => semantics.selected(a) == semantics.selected(b),
+        30086 => semantics.toggle(a) == semantics.toggle(b),
         30070 => a.expanded == b.expanded,
-        else => false,
+        30152 => a.position_in_set == b.position_in_set,
+        30154 => a.level == b.level,
+        else => unreachable,
     };
 }
 pub const Provider = struct {
@@ -334,6 +330,7 @@ pub const Provider = struct {
     range: Interface,
     scroll_item: Interface,
     selection_item: Interface,
+    selection: Interface,
     text: Interface,
     pub fn create(b: *Bridge, id: Id) !*Provider {
         const self = try b.allocator.create(Provider);
@@ -350,7 +347,8 @@ pub const Provider = struct {
             .expand = .{ .table = &Interface.expand_table, .owner = self },
             .range = .{ .table = &Interface.range_table, .owner = self },
             .scroll_item = .{ .table = &Interface.scroll_table, .owner = self },
-            .selection_item = .{ .table = &Interface.selection_table, .owner = self },
+            .selection_item = .{ .table = &Interface.selection_item_table, .owner = self },
+            .selection = .{ .table = &Interface.selection_table, .owner = self },
             .text = .{ .table = &text_table, .owner = self },
         };
         return self;
@@ -364,34 +362,43 @@ pub const Provider = struct {
     fn isRoot(self: *Provider) bool {
         return self.id == (self.bridge.tree orelse return false).tree.root;
     }
-    fn property(self: *Provider, id: i32, n: *const ax.Node) !Variant {
+    fn property(self: *Provider, id: i32, n: *const ax.Node, name: ?[]const u8) !Variant {
         const s: ?[]const u8 = switch (id) {
             30003 => return .integer(roleId(n.role)),
             30004 => n.role_description,
-            30005 => nameOf(n),
+            30005 => name,
             30006 => n.keyboard_shortcut,
             30007 => n.access_key,
             30008 => return .boolean(self.bridge.focused and self.bridge.tree.?.focus == self.id),
-            30009 => return .boolean(n.actions.contains(.focus)),
+            30009 => return .boolean(n.actions.contains(.focus) or self.bridge.tree.?.focus == self.id),
             30010 => return .boolean(!n.disabled),
             30011 => n.author_id,
             30013 => n.description orelse n.tooltip,
-            30016, 30017 => return .boolean(n.role != .generic_container and n.role != .unknown),
+            30016, 30017 => return .boolean((n.role != .generic_container and n.role != .text_run) or (self.bridge.focused and self.bridge.tree.?.focus == self.id)),
             30019 => return .boolean(n.role == .password_input),
             30023 => return .integer(if (n.orientation) |o| if (o == .horizontal) 1 else 2 else 0),
             30024 => "GPUI",
-            30045 => if (n.role == .password_input) null else n.value,
+            30028 => return .boolean(self.pattern(10005) != null),
+            30031 => return .boolean(self.pattern(10000) != null),
+            30033 => return .boolean(self.pattern(10003) != null),
+            30035 => return .boolean(self.pattern(10017) != null),
+            30036 => return .boolean(self.pattern(10010) != null),
+            30037 => return .boolean(self.pattern(10001) != null),
+            30040 => return .boolean(self.pattern(10014) != null),
+            30041 => return .boolean(self.pattern(10015) != null),
+            30043 => return .boolean(self.pattern(10002) != null),
+            30045 => textValue(n),
             30046, 30048 => return .boolean(!n.actions.contains(.set_value)),
-            30047 => return .real(n.numeric_value),
-            30049 => return .real(n.min_numeric_value),
-            30050 => return .real(n.max_numeric_value),
-            30052 => return .real(n.numeric_value_step),
+            30047, 30049...30052 => return .real(rangeValue(n, id)),
+            30060, 30061 => return if (semantics.selectionContainer(n.role)) .boolean(false) else .{},
             30070 => return .integer(if (n.expanded) |v| @intFromBool(v) else 3),
-            30079 => return .boolean(n.selected orelse false),
-            30086 => return .integer(if (n.toggled) |v| @intCast(@backingInt(v)) else 0),
-            30152 => return .integer(std.math.cast(i32, n.position_in_set orelse return .{}) orelse return .{}),
-            30153 => return .integer(std.math.cast(i32, n.size_of_set orelse return .{}) orelse return .{}),
-            30154 => return .integer(std.math.cast(i32, n.level orelse return .{}) orelse return .{}),
+            30079 => return .boolean(semantics.selected(n) orelse return .{}),
+            30086 => return .integer(@intCast(@backingInt(semantics.toggle(n) orelse return .{}))),
+            30101 => semantics.ariaRole(n.role),
+            30152 => return .integer(semantics.oneBased(n.position_in_set) orelse return .{}),
+            30153 => return .integer(std.math.cast(i32, semantics.sizeOfSet(self.bridge.tree.?, self.id) orelse return .{}) orelse return .{}),
+            30154 => return .integer(semantics.oneBased(n.level) orelse return .{}),
+            30174 => return .boolean(n.role == .dialog or n.role == .alert_dialog),
             else => null,
         };
         return if (s) |text| try .text(self.bridge.allocator, text) else .{};
@@ -407,13 +414,14 @@ pub const Provider = struct {
     fn pattern(self: *Provider, id: i32) ?*Interface {
         const n = self.node() orelse return null;
         return switch (id) {
-            10000 => if (n.actions.contains(.click)) &self.invoke else null,
-            10002 => if (n.role != .password_input and (n.value != null or n.actions.contains(.set_value))) &self.value else null,
+            10000 => if (semantics.invocable(n)) &self.invoke else null,
+            10001 => if (semantics.selectionContainer(n.role)) &self.selection else null,
+            10002 => if (supportsTextValue(n)) &self.value else null,
             10003 => if (n.numeric_value != null) &self.range else null,
-            10005 => if (n.expanded != null) &self.expand else null,
-            10010 => if (n.selected != null) &self.selection_item else null,
+            10005 => if (semantics.expandable(n)) &self.expand else null,
+            10010 => if (semantics.selected(n) != null) &self.selection_item else null,
             10014 => if (text_provider.supports(self.bridge.tree.?, self.id)) &self.text else null,
-            10015 => if (n.toggled != null) &self.toggle else null,
+            10015 => if (semantics.toggle(n) != null) &self.toggle else null,
             10017 => if (n.actions.contains(.scroll_into_view)) &self.scroll_item else null,
             else => null,
         };
@@ -431,15 +439,16 @@ pub const Interface = extern struct {
     const expand_table = [_]*const anyopaque{ &query, &add, &drop, &expand, &collapse, &expanded };
     const range_table = [_]*const anyopaque{ &query, &add, &drop, &setNumber, &getNumber, &readOnly, &maximum, &minimum, &largeChange, &smallChange };
     const scroll_table = [_]*const anyopaque{ &query, &add, &drop, &scrollIntoView };
-    const selection_table = [_]*const anyopaque{ &query, &add, &drop, &select, &select, &deselect, &selected, &selectionContainer };
+    const selection_table = [_]*const anyopaque{ &query, &add, &drop, &getSelection, &selectionFlag, &selectionFlag };
+    const selection_item_table = [_]*const anyopaque{ &query, &add, &drop, &select, &select, &deselect, &selected, &selectionContainer };
     fn query(self: *Interface, id: *const Guid, out: *?H) callconv(cc) i32 {
         const o = self.owner;
         const found: ?*Interface = blk: {
             if (w.is(id, w.unknown) or w.is(id, simple_id)) break :blk &o.simple;
             if (w.is(id, fragment_id)) break :blk &o.fragment;
             if (w.is(id, root_id) and o.isRoot()) break :blk &o.root;
-            const ids = [_]Guid{ invoke_id, value_id, range_id, expand_id, selection_item_id, text_provider.iid, toggle_id, scroll_item_id };
-            for (ids, [_]i32{ 10000, 10002, 10003, 10005, 10010, 10014, 10015, 10017 }) |iid, code| {
+            const ids = [_]Guid{ invoke_id, selection_id, value_id, range_id, expand_id, selection_item_id, text_provider.iid, toggle_id, scroll_item_id };
+            for (ids, [_]i32{ 10000, 10001, 10002, 10003, 10005, 10010, 10014, 10015, 10017 }) |iid, code| {
                 if (w.is(id, iid)) break :blk o.pattern(code);
             }
             break :blk null;
@@ -473,7 +482,11 @@ pub const Interface = extern struct {
     }
     fn property(self: *Interface, id: i32, out: *Variant) callconv(cc) i32 {
         out.* = .{};
-        out.* = self.owner.property(id, self.owner.node() orelse return unavailable) catch return w.out_of_memory;
+        const n = self.owner.node() orelse return unavailable;
+        var scratch = std.heap.ArenaAllocator.init(self.owner.bridge.allocator);
+        defer scratch.deinit();
+        const name = if (id == 30005) semantics.name(scratch.allocator(), self.owner.bridge.tree.?, n) catch return w.out_of_memory else null;
+        out.* = self.owner.property(id, n, name) catch return w.out_of_memory;
         return 0;
     }
     fn host(self: *Interface, out: *?H) callconv(cc) i32 {
@@ -558,7 +571,7 @@ pub const Interface = extern struct {
     }
     fn toggleState(self: *Interface, out: *i32) callconv(cc) i32 {
         const node = self.owner.node() orelse return unavailable;
-        out.* = @intCast(@backingInt(node.toggled orelse return unsupported));
+        out.* = @intCast(@backingInt(semantics.toggle(node) orelse return unsupported));
         return 0;
     }
     fn expand(self: *Interface) callconv(cc) i32 {
@@ -582,7 +595,7 @@ pub const Interface = extern struct {
         out.* = null;
         const n = self.owner.node() orelse return unavailable;
         if (n.role == .password_input) return unsupported;
-        const v = Variant.text(self.owner.bridge.allocator, n.value orelse "") catch return w.out_of_memory;
+        const v = Variant.text(self.owner.bridge.allocator, textValue(n) orelse "") catch return w.out_of_memory;
         out.* = v.data.string;
         return 0;
     }
@@ -594,25 +607,61 @@ pub const Interface = extern struct {
         return self.owner.action(.scroll_into_view, null);
     }
     fn select(self: *Interface) callconv(cc) i32 {
-        const n = self.owner.node() orelse return unavailable;
-        return if (n.selected orelse false) 0 else self.owner.action(.click, null);
+        return self.setSelected(true);
     }
     fn deselect(self: *Interface) callconv(cc) i32 {
+        return self.setSelected(false);
+    }
+    fn setSelected(self: *Interface, desired: bool) i32 {
         const n = self.owner.node() orelse return unavailable;
-        return if (n.selected orelse false) self.owner.action(.click, null) else 0;
+        if (n.disabled) return disabled;
+        const current = semantics.selected(n) orelse return unsupported;
+        return if (current == desired) 0 else self.owner.action(.click, null);
     }
     fn selected(self: *Interface, out: *i32) callconv(cc) i32 {
         const n = self.owner.node() orelse return unavailable;
-        out.* = @intFromBool(n.selected orelse false);
+        out.* = @intFromBool(semantics.selected(n) orelse return unsupported);
         return 0;
     }
     fn selectionContainer(self: *Interface, out: *?H) callconv(cc) i32 {
         out.* = null;
-        const tree = self.owner.bridge.tree orelse return unavailable;
-        const id = relative(tree, self.owner.id, 0) orelse return 0;
-        if (self.owner.bridge.hwnd == null) return unavailable;
+        const n = self.owner.node() orelse return unavailable;
+        if (semantics.selected(n) == null) return unsupported;
+        const tree = self.owner.bridge.tree.?;
+        const id = semantics.ancestor(tree, self.owner.id, .selection) orelse return @bitCast(@as(u32, 0x80004005));
         const parent = Provider.create(self.owner.bridge, id) catch return w.out_of_memory;
         out.* = &parent.simple;
+        return 0;
+    }
+    fn selectionFlag(self: *Interface, out: *i32) callconv(cc) i32 {
+        const n = self.owner.node() orelse return unavailable;
+        if (!semantics.selectionContainer(n.role)) return unsupported;
+        // GPUI nodes have neither a multi-select nor a selection-required flag.
+        out.* = 0;
+        return 0;
+    }
+    fn getSelection(self: *Interface, out: *?H) callconv(cc) i32 {
+        out.* = null;
+        const n = self.owner.node() orelse return unavailable;
+        if (!semantics.selectionContainer(n.role)) return unsupported;
+        const b = self.owner.bridge;
+        var arena = std.heap.ArenaAllocator.init(b.allocator);
+        defer arena.deinit();
+        const ids = semantics.selectedItems(arena.allocator(), b.tree.?, n) catch return w.out_of_memory;
+        if (ids.len > std.math.maxInt(i32)) return w.out_of_memory;
+        const array = SafeArrayCreateVector(13, 0, @intCast(ids.len)) orelse return w.out_of_memory;
+        defer if (out.* == null) {
+            _ = SafeArrayDestroy(array);
+        };
+        for (ids, 0..) |id, index| {
+            if (b.privacy.hidden(b.tree.?, id)) return unavailable;
+            const item = Provider.create(b, id) catch return w.out_of_memory;
+            defer _ = drop(&item.simple);
+            // VT_UNKNOWN retains the supplied interface until SafeArrayDestroy.
+            const hr = SafeArrayPutElement(array, &@as(i32, @intCast(index)), &item.simple);
+            if (hr < 0) return hr;
+        }
+        out.* = array;
         return 0;
     }
     fn setNumber(self: *Interface, n: f64) callconv(cc) i32 {
@@ -626,20 +675,19 @@ pub const Interface = extern struct {
         return 0;
     }
     fn minimum(self: *Interface, out: *f64) callconv(cc) i32 {
-        out.* = (self.owner.node() orelse return unavailable).min_numeric_value orelse 0;
+        out.* = rangeValue(self.owner.node() orelse return unavailable, 30049) orelse return unsupported;
         return 0;
     }
     fn maximum(self: *Interface, out: *f64) callconv(cc) i32 {
-        out.* = (self.owner.node() orelse return unavailable).max_numeric_value orelse 100;
+        out.* = rangeValue(self.owner.node() orelse return unavailable, 30050) orelse return unsupported;
         return 0;
     }
     fn largeChange(self: *Interface, out: *f64) callconv(cc) i32 {
-        if (self.owner.node() == null) return unavailable;
-        out.* = std.math.nan(f64);
+        out.* = rangeValue(self.owner.node() orelse return unavailable, 30051) orelse return unsupported;
         return 0;
     }
     fn smallChange(self: *Interface, out: *f64) callconv(cc) i32 {
-        out.* = (self.owner.node() orelse return unavailable).numeric_value_step orelse std.math.nan(f64);
+        out.* = rangeValue(self.owner.node() orelse return unavailable, 30052) orelse return unsupported;
         return 0;
     }
 };
@@ -666,8 +714,8 @@ test "fragment navigation follows GPUI ancestry, siblings and immutable snapshot
     try std.testing.expectEqual(@as(?Id, 2), relative(tree, 1, 3));
     try std.testing.expectEqual(@as(?Id, 3), relative(tree, 1, 4));
     try std.testing.expect(relative(tree, 2, 2) == null and relative(tree, 3, 1) == null);
-    try std.testing.expectEqualStrings("Label", nameOf(tree.get(3).?).?);
-    try std.testing.expect(nameOf(&.{ .role = .password_input, .value = "synthetic" }) == null);
+    try std.testing.expectEqualStrings("Label", (try semantics.name(a, tree, tree.get(3).?)).?);
+    try std.testing.expect(try semantics.name(a, tree, &.{ .role = .password_input, .value = "synthetic" }) == null);
 }
 test "Windows UIA COM identity and retained providers disconnect safely" {
     if (!w.windows) return error.SkipZigTest;
@@ -681,6 +729,11 @@ test "Windows UIA COM identity and retained providers disconnect safely" {
     node.min_numeric_value = 0;
     node.max_numeric_value = 50;
     _ = try builder.pushLeaf(1, node);
+    _ = try builder.push(2, .{ .role = .list_box, .size_of_set = 50 });
+    _ = try builder.push(3, .{ .role = .generic_container });
+    _ = try builder.pushLeaf(4, .{ .role = .list_box_option, .selected = true, .position_in_set = 0 });
+    try builder.pop();
+    try builder.pop();
     const Listener = struct {
         fn activation(_: H) ?ax.TreeUpdate {
             return null;
@@ -696,6 +749,35 @@ test "Windows UIA COM identity and retained providers disconnect safely" {
     bridge.* = .{ .allocator = a, .hwnd = &number, .callbacks = .{ .context = &number, .activation = Listener.activation, .deactivation = Listener.deactivation, .action = Listener.action } };
     defer bridge.release();
     bridge.tree = try builder.finalize();
+    // Identical snapshots must not emit notifications for derived properties.
+    bridge.update(bridge.tree.?.clone());
+    const list = try Provider.create(bridge, 2);
+    defer _ = Interface.drop(&list.simple);
+    var selection: ?H = null;
+    try w.check(Interface.query(&list.simple, &selection_id, &selection));
+    defer w.release(selection.?);
+    try std.testing.expect(selection.? == @as(H, @ptrCast(&list.selection)));
+    var array: ?H = null;
+    try w.check(Interface.getSelection(&list.selection, &array));
+    defer _ = SafeArrayDestroy(array.?);
+    const Ole = struct {
+        extern "oleaut32" fn SafeArrayGetElement(H, *const i32, *?H) callconv(cc) i32;
+    };
+    var result: ?H = null;
+    try w.check(Ole.SafeArrayGetElement(array.?, &@as(i32, 0), &result));
+    defer w.release(result.?);
+    const option: *Interface = @ptrCast(@alignCast(result.?));
+    try std.testing.expectEqual(4, option.owner.id);
+    var container: ?H = null;
+    try w.check(Interface.selectionContainer(&option.owner.selection_item, &container));
+    defer w.release(container.?);
+    const parent: *Interface = @ptrCast(@alignCast(container.?));
+    try std.testing.expectEqual(2, parent.owner.id);
+    var prop: Variant = .{};
+    try w.check(Interface.property(option, 30152, &prop));
+    try std.testing.expectEqual(1, prop.data.number);
+    try w.check(Interface.property(option, 30153, &prop));
+    try std.testing.expectEqual(50, prop.data.number);
     const provider = try Provider.create(bridge, 1);
     defer _ = Interface.drop(&provider.simple);
     var out: ?H = null;
@@ -709,6 +791,9 @@ test "Windows UIA COM identity and retained providers disconnect safely" {
     try std.testing.expect(Interface.setNumber(&provider.range, 80) < 0);
     bridge.hwnd = null;
     try std.testing.expectEqual(unavailable, Interface.setNumber(&provider.range, 30));
+    var disconnected: ?H = null;
+    try std.testing.expectEqual(unavailable, Interface.getSelection(&list.selection, &disconnected));
+    try std.testing.expect(disconnected == null);
 }
 
 test "password descendants stay private through navigation, reparenting and low memory" {
@@ -733,4 +818,157 @@ test "password descendants stay private through navigation, reparenting and low 
     var failure = Privacy.init(failing.allocator(), tree);
     defer failure.deinit(failing.allocator());
     try std.testing.expect(failure.hidden(tree, 4));
+}
+
+test "UIA portable control roles for switches, menu choices and graphics" {
+    const t = std.testing;
+    try t.expectEqual(50000, roleId(.@"switch"));
+    try t.expectEqual(50013, roleId(.menu_item_radio));
+    try t.expectEqual(50002, roleId(.menu_item_check_box));
+    try t.expectEqual(50006, roleId(.canvas));
+    try t.expectEqual(50028, roleId(.list_grid));
+    try t.expectEqual(50029, roleId(.column_header));
+    try t.expectEqual(50030, roleId(.terminal));
+}
+
+test "UIA portable GPUI controls expose state-specific patterns, actions and range defaults" {
+    const t = std.testing;
+    const a = t.allocator;
+    var b = ax.A11yNodeBuilder.init(a);
+    defer b.deinit();
+    try b.beginFrame("Controls", null);
+    _ = try b.push(1, .{ .role = .radio_group });
+    _ = try b.pushLeaf(2, .{ .role = .radio_button, .toggled = .true, .actions = .initOne(.click) });
+    _ = try b.pushLeaf(3, .{ .role = .radio_button, .toggled = .false, .actions = .initOne(.click) });
+    _ = try b.pushLeaf(4, .{ .role = .menu_item_radio, .toggled = .false, .disabled = true });
+    try b.pop();
+    _ = try b.pushLeaf(5, .{ .role = .@"switch", .toggled = .true, .actions = .initOne(.click) });
+    _ = try b.pushLeaf(6, .{ .role = .button, .actions = .initOne(.click) });
+    _ = try b.pushLeaf(7, .{ .role = .spin_button, .numeric_value = 42, .actions = .initMany(&.{ .click, .increment, .decrement }) });
+    _ = try b.pushLeaf(8, .text("Static text"));
+    _ = try b.pushLeaf(9, .{ .role = .combo_box, .actions = .initOne(.click) });
+    var tree = try b.finalize();
+    defer tree.deinit();
+
+    const Capture = struct {
+        clicked: ?Id = null,
+        fn activation(_: H) ?ax.TreeUpdate {
+            return null;
+        }
+        fn deactivation(_: H) void {}
+        fn action(context: H, request: ax.ActionRequest) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (request.action == .click) self.clicked = request.target_node;
+        }
+    };
+    var capture: Capture = .{};
+    var bridge = Bridge{ .allocator = a, .tree = tree, .hwnd = &capture, .callbacks = .{
+        .context = &capture,
+        .activation = Capture.activation,
+        .deactivation = Capture.deactivation,
+        .action = Capture.action,
+    } };
+    // Exercise the real provider and action logic without COM or a window.
+    // Pattern lookup only returns pointers to the interface slots.
+    var provider: Provider = undefined;
+    provider.bridge = &bridge;
+    provider.id = 1;
+    var slot = Interface{ .owner = &provider, .table = &capture };
+    try t.expect(provider.pattern(10001) == &provider.selection);
+    provider.id = 2;
+    try t.expect(provider.pattern(10010) == &provider.selection_item);
+    try t.expect(provider.pattern(10015) == null and provider.pattern(10000) == null);
+    var state: i32 = -1;
+    try t.expectEqual(0, Interface.selected(&slot, &state));
+    try t.expectEqual(1, state);
+    try t.expectEqual(0, Interface.select(&slot));
+    try t.expect(capture.clicked == null);
+    provider.id = 3;
+    try t.expectEqual(0, Interface.select(&slot));
+    try t.expectEqual(3, capture.clicked.?);
+    try t.expect(!sameProperty(30079, tree.get(2).?, tree.get(3).?, true));
+    try t.expect(sameProperty(30086, tree.get(2).?, tree.get(3).?, true));
+    provider.id = 4;
+    try t.expectEqual(disabled, Interface.select(&slot));
+    provider.id = 5;
+    try t.expect(provider.pattern(10015) == &provider.toggle and provider.pattern(10000) == null);
+    try t.expectEqualStrings("switch", semantics.ariaRole(.@"switch").?);
+    provider.id = 6;
+    try t.expect(provider.pattern(10000) == &provider.invoke);
+    provider.id = 7;
+    try t.expect(provider.pattern(10003) == &provider.range and provider.pattern(10000) == null);
+    var change: f64 = 1;
+    try t.expectEqual(0, Interface.maximum(&slot, &change));
+    try t.expectEqual(0, change);
+    try t.expectEqual(0, Interface.largeChange(&slot, &change));
+    try t.expectEqual(0, change);
+    const slider = ax.Node{ .role = .slider, .numeric_value = 10, .numeric_value_step = 0.25 };
+    try t.expectEqual(0.25, rangeValue(&slider, 30051).?);
+    try t.expectEqual(0.25, rangeValue(&slider, 30052).?);
+    provider.id = 8;
+    try t.expect(provider.pattern(10002) == null);
+    provider.id = 9;
+    try t.expect(provider.pattern(10005) == &provider.expand and provider.pattern(10000) == null);
+    bridge.hwnd = null;
+    try t.expectEqual(unavailable, Interface.select(&slot));
+}
+
+fn namedControls(a: Allocator, label: []const u8) !ax.TreeUpdate {
+    var b = ax.A11yNodeBuilder.init(a);
+    defer b.deinit();
+    try b.beginFrame("Demo", null);
+    _ = try b.push(1, .{ .role = .button });
+    _ = try b.push(2, .{ .role = .generic_container });
+    _ = try b.pushLeaf(3, .text(label));
+    _ = try b.pushLeaf(4, .{ .role = .image, .label = "File" });
+    try b.pop();
+    _ = try b.push(5, .{ .role = .password_input });
+    _ = try b.pushLeaf(6, .text("private"));
+    try b.pop();
+    _ = try b.push(7, .{ .role = .label });
+    _ = try b.pushLeaf(8, try .textRun("é", .{ .character_lengths = &.{2} }));
+    _ = try b.pushLeaf(9, try .textRun("!", .{ .character_lengths = &.{1} }));
+    try b.pop();
+    try b.pop();
+    _ = try b.push(10, .{ .role = .list_box, .size_of_set = 12 });
+    _ = try b.push(11, .{ .role = .generic_container });
+    _ = try b.pushLeaf(12, .{ .role = .list_box_option, .selected = true, .position_in_set = 0 });
+    _ = try b.pushLeaf(13, .{ .role = .list_box_option, .selected = false, .position_in_set = 1 });
+    try b.pop();
+    try b.pop();
+    return b.finalize();
+}
+
+fn inspectControls(allocator: Allocator, before: ax.TreeUpdate, after: ax.TreeUpdate) !void {
+    const t = std.testing;
+    var temp = std.heap.ArenaAllocator.init(allocator);
+    defer temp.deinit();
+    const a = temp.allocator();
+    const old = before.get(1).?;
+    const new = after.get(1).?;
+    try t.expect(old.eql(new));
+    const first = try semantics.name(a, before, old);
+    const second = try semantics.name(a, after, new);
+    try t.expectEqualStrings("Open File é!", first.?);
+    try t.expectEqualStrings("Save File é!", second.?);
+    try t.expect(!sameProperty(30005, old, new, sameText(first, second)));
+    var explicit = new.*;
+    explicit.label = "Override";
+    try t.expectEqualStrings("Override", (try semantics.name(a, after, &explicit)).?);
+    try t.expectEqualSlices(Id, &.{12}, try semantics.selectedItems(a, after, after.get(10).?));
+    try t.expectEqual(10, semantics.ancestor(after, 12, .selection).?);
+    try t.expectEqual(12, semantics.sizeOfSet(after, 12).?);
+    try t.expect(semantics.sizeOfSet(after, 10) == null);
+    try t.expectEqual(1, semantics.oneBased(after.get(12).?.position_in_set).?);
+    try t.expectEqual(2, semantics.oneBased(after.get(13).?.position_in_set).?);
+    try t.expect(semantics.oneBased(std.math.maxInt(usize)) == null);
+}
+
+test "UIA portable derived names and inherited set size survive frame changes and allocation failure" {
+    const t = std.testing;
+    var before = try namedControls(t.allocator, "Open");
+    defer before.deinit();
+    var after = try namedControls(t.allocator, "Save");
+    defer after.deinit();
+    try t.checkAllAllocationFailures(t.allocator, inspectControls, .{ before, after });
 }

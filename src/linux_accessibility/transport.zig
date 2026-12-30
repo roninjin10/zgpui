@@ -133,6 +133,7 @@ fn errorName(err: anyerror) Z {
     return switch (err) {
         error.UnknownObject => prefix ++ "UnknownObject",
         error.UnknownProperty => prefix ++ "UnknownProperty",
+        error.NotSupported => prefix ++ "NotSupported",
         error.PropertyReadOnly => prefix ++ "PropertyReadOnly",
         error.UnknownMethod => prefix ++ "UnknownMethod",
         error.UnknownInterface => prefix ++ "UnknownInterface",

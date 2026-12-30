@@ -44,7 +44,7 @@ For buttons, `onClick` registers the click behavior used by pointer and accessib
 
 The [handlers](../examples/a11y.zig#L39-L57) receive optional action data, update the view and call `cx.notify()`. A click uses the same increment handler. Decrement enforces the lower bound. Publishing the minimum alone cannot enforce it.
 
-Some tools request an absolute value. For example, [Windows UI Automation](../src/windows_window/accessibility.zig#L383-L388) reports a numeric range as read-only unless the node advertises `.set_value`. To make the range editable, register a handler for that action too. Check for [`.numeric_value` data](../src/windows_window/accessibility.zig#L618-L623), validate the number against your control’s bounds and update the view.
+Some tools request an absolute value. For example, [Windows UI Automation](../src/windows_window/accessibility.zig#L602-L605) reports a numeric range as read-only unless the node advertises `.set_value`. To make the range editable, register a handler for that action too. Check for [`.numeric_value` data](../src/windows_window/accessibility.zig#L667-L672), validate the number against your control’s bounds and update the view.
 
 Make the control focusable and include it in tab order. Keep a focus handle on the view, track it on the root and [bind Tab and Shift-Tab](../examples/a11y.zig#L127-L135) to handlers that call [`focusNext` and `focusPrev`](../examples/a11y.zig#L33-L38). Give keyboard focus a visible style. Check text contrast at larger sizes and check [`cx.app.reduceMotion()`](../src/app.zig#L995-L1003) when animating a state change.
 
@@ -60,6 +60,20 @@ fn addSummary(builder: *gpui.A11ySubtreeBuilder) !void {
 ```
 
 Use a stable key for each child. [`parentNode()`](../src/a11y/tree.zig#L420-L432) gives access to the parent during construction, for example to set text selection using the IDs of synthetic text runs. A custom element can implement `a11yRole`, `writeA11yInfo` and `a11ySyntheticChildren`. The last hook also receives the prepaint state. See the [element trait test](../src/element_traits/tests.zig#L497-L545) and [text-run and selection test](../src/a11y/tests.zig#L546-L589).
+
+## Inspect desktop roles and values
+
+The GPUI tree is the common input to the native adapters. Verify the result with
+the platform’s accessibility tools, including the actual controls in your app.
+
+- On macOS, check the label, title and value separately. A list option or
+  static label can expose its text through the value.
+- On Windows, check the control pattern and selection container. Radio buttons
+  use the SelectionItem pattern. A zero-based list position becomes one-based
+  in UI Automation. List items can inherit their set size from a parent.
+- On Linux, inspect the AT-SPI role and states together. A switch exposes the
+  toggle button role and pressed state. Images expose their description and
+  screen or window coordinates through the Image interface.
 
 ## Test the tree and the desktop adapter
 

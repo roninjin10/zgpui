@@ -60,10 +60,12 @@ pub const Entry = struct {
             };
             if (has_text) self.doc = try text.Document.init(arena, subtree, self.secure);
         }
-        if (n.label) |label| {
+        if (n.role == .label) {
+            // Static text names come from the value, including text runs.
+            // Suppress both strings when this is inside a password subtree.
+            if (!self.secure) self.name = n.value orelse if (self.doc) |doc| doc.bytes else n.label orelse "";
+        } else if (n.label) |label| {
             self.name = label;
-        } else if (n.role == .label and !self.secure) {
-            self.name = if (self.doc) |doc| doc.bytes else "";
         } else if (roles.takesLabel(n.role)) {
             var label: std.ArrayList(u8) = .empty;
             for (self.children.items) |child| {
@@ -76,6 +78,10 @@ pub const Entry = struct {
         }
         self.states = roles.states(n, self.parent == null, active, focus, self.doc != null);
         self.interfaces = .initMany(&.{ .accessible, .component });
+        switch (n.role) {
+            .canvas, .doc_cover, .graphics_symbol, .image, .svg_root => if (!self.secure) self.interfaces.insert(.image),
+            else => {},
+        }
         if (roles.actionCount(n) != 0) self.interfaces.insert(.action);
         if (n.numeric_value != null and !self.secure) self.interfaces.insert(.value);
         if (self.doc != null) {

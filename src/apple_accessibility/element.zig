@@ -145,7 +145,7 @@ const methods = blk: {
         method("accessibilityRoleDescription", roleDescription, .general),
         method("accessibilityIdentifier", identifier, .general),
         method("accessibilityTitle", title, .general),
-        method("accessibilityLabel", title, .general),
+        method("accessibilityLabel", label, .general),
         method("accessibilityHelp", help, .general),
         method("accessibilityPlaceholderValue", placeholder, .general),
         method("accessibilityValue", value, .general),
@@ -285,6 +285,12 @@ fn title(this: Id, _: Sel) callconv(.c) ?Id {
     const read = Read.resolve(this) orelse return null;
     defer read.deinit();
     return ns.string(read.entry.title);
+}
+
+fn label(this: Id, _: Sel) callconv(.c) ?Id {
+    const read = Read.resolve(this) orelse return null;
+    defer read.deinit();
+    return ns.string(read.entry.label());
 }
 
 fn help(this: Id, _: Sel) callconv(.c) ?Id {

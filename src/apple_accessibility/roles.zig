@@ -156,6 +156,7 @@ pub fn nativeRole(n: *const a.Node) ?Id {
 pub fn subrole(n: *const a.Node) ?Id {
     return switch (n.role) {
         .alert => ns.string("AXApplicationAlert"),
+        .application => ns.string("AXWebApplication"),
         .dialog, .alert_dialog => constant("DialogSubrole"),
         .article => ns.string("AXDocumentArticle"),
         .banner, .header => ns.string("AXLandmarkBanner"),
