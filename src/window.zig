@@ -836,6 +836,29 @@ pub const Window = struct {
         try self.rendered_frame.records.pushLayoutScope(scope);
         return self.engine.requestLayout(scope.value, style.*, self.remSize(), self.scaleFactor(), children);
     }
+    /// Snapshot a refinement before invoking child callbacks. Keeping the
+    /// common defaults implicit avoids resolving the same lengths again on
+    /// every cache hit. Both forms register one scope after their children.
+    pub const LayoutProjection = union(enum) {
+        compact: layout.LayoutStyle.DefaultBox,
+        full: layout.LayoutStyle,
+
+        pub inline fn init(base: *const s.StyleRefinement) LayoutProjection {
+            if (layout.LayoutStyle.projectDefaultBox(base)) |fields| return .{ .compact = fields };
+            return .{ .full = layout.LayoutStyle.fromRefinement(base) };
+        }
+
+        pub inline fn request(self: *const LayoutProjection, window: *Window, children: []const LayoutId) !LayoutId {
+            switch (self.*) {
+                .full => |*style| return window.requestProjectedLayout(style, children),
+                .compact => |*fields| {
+                    const scope = window.element_id_stack.hash();
+                    try window.rendered_frame.records.pushLayoutScope(scope);
+                    return window.engine.requestDefaultBoxLayout(scope.value, fields, window.remSize(), window.scaleFactor(), children);
+                },
+            }
+        }
+    };
     /// Request a measured leaf whose layout style is always the default.
     pub fn requestDefaultKeyedMeasure(self: *Window, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
         const scope = self.element_id_stack.hash();

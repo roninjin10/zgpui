@@ -433,12 +433,12 @@ pub fn Div(comptime W: type) type {
                 pub inline fn project(body: *@This(), base: *const styles.StyleRefinement, win: *W, app: *App) anyerror!W.LayoutId {
                     // Snapshot layout before invoking children. A child may
                     // update the parent while its request is in progress.
-                    const projected = @import("../layout.zig").LayoutStyle.fromRefinement(base);
+                    const projected = W.LayoutProjection.init(base);
                     const text = base.text.isSome();
                     if (text) try win.pushTextStyle(&base.text);
                     defer if (text) win.popTextStyle();
                     for (body.container.items.items, body.layouts) |*item, *layout| layout.* = try item.requestLayout(win, app);
-                    return win.requestProjectedLayout(&projected, body.layouts);
+                    return projected.request(win, body.layouts);
                 }
 
                 pub fn call(body: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!W.LayoutId {

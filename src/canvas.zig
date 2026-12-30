@@ -148,13 +148,13 @@ pub fn Canvas(comptime W: type, comptime T: type) type {
             pub const Request = ?Decoration;
 
             pub fn requestLayout(self: *Self, _: GlobalId, _: Inspector, window: *W, _: *App) anyerror!UI.LayoutRequest(Request) {
-                const projected = @import("layout.zig").LayoutStyle.fromRefinement(&self.refinement);
+                const projected = W.LayoutProjection.init(&self.refinement);
                 // An ancestor may enable DebugBelow after layout.
                 const decoration = if (@import("builtin").mode == .debug or Decoration.hasPaint(&self.refinement))
                     Decoration.fromRefinement(&self.refinement)
                 else
                     null;
-                return .{ .layout_id = try window.requestProjectedLayout(&projected, &.{}), .state = decoration };
+                return .{ .layout_id = try projected.request(window, &.{}), .state = decoration };
             }
 
             pub fn prepaint(self: *Self, _: GlobalId, _: Inspector, bounds: Bounds, _: *Request, window: *W, cx: *App) anyerror!PrepaintState {

@@ -57,6 +57,23 @@ pub const LayoutStyle = struct {
         return projected;
     }
 
+    /// Unmodified edges, gaps, maximum size and scrollbar width can stay
+    /// implicit until a cache miss. Flex children often override minimum
+    /// width for truncation, so keep that constraint with the main size.
+    pub const DefaultBox = Snapshot.Fields;
+
+    pub fn projectDefaultBox(patch: *const style_types.StyleRefinement) ?DefaultBox {
+        inline for (Snapshot.box_fields) |name| {
+            const value = &@field(patch, name);
+            if (@typeInfo(@TypeOf(value.*)) == .optional) {
+                if (value.* != null) return null;
+            } else if (value.isSome()) return null;
+        }
+        var fields: DefaultBox = undefined;
+        patch.resolveFields(&fields);
+        return fields;
+    }
+
     /// Accepts a Style value or pointer. Enum tags and nested records are
     /// matched by name, independent of the declaring module and field order.
     /// A partial record inherits the layout defaults for omitted fields.
@@ -194,8 +211,8 @@ pub const Snapshot = struct {
     };
 
     // Keep the scalar and fast comparisons in the same component order.
-    const box_fields = .{ "inset", "min_size", "max_size", "margin", "padding", "border_widths", "gap", "scrollbar_width" };
-    const auto_count = 8; // inset, min_size, max_size
+    const box_fields = .{ "inset", "max_size", "padding", "border_widths", "gap", "margin", "scrollbar_width" };
+    const auto_count = 6; // inset, max_size
     const pixel_count = 15; // margin, padding, borders, gap, scrollbar
     const pixel_start = auto_count - 1; // include a zero lane for a full vector
     const Component = struct {
@@ -311,6 +328,12 @@ pub const Snapshot = struct {
 
     pub noinline fn matches(self: *const Snapshot, style: anytype) bool {
         @setEvalBranchQuota(8000);
+        if (@TypeOf(style) == *const Fields or @TypeOf(style) == *Fields) {
+            if (!self.standard_box) return false;
+            const V = @Vector(pixel_count + 1, f32);
+            const cached: V = self.values[pixel_start..].*;
+            return @reduce(.And, cached == @as(V, @splat(0))) and LayoutStyle.matchesFields(&self.fields, style);
+        }
         if (self.standard_box) {
             if (!self.matchesStandard(style)) return false;
         } else if (!self.matchesOther(style)) return false;
@@ -506,6 +529,7 @@ test "direct layout projection matches resolving full styles for mixed units and
         if (random.boolean()) patch.flex_basis = .from(g.px(0));
         if (random.boolean()) patch.flex_shrink = 0;
         if (random.boolean()) patch.size.width = .from(g.px(random.float(f32)));
+        if (random.boolean()) patch.min_size.width = .from(g.px(0));
         if (random.boolean()) patch.max_size.height = .from(g.rems(19));
         if (random.boolean()) patch.overflow.y = .scroll;
         if (random.boolean()) patch.aspect_ratio = 1.25;
@@ -516,6 +540,42 @@ test "direct layout projection matches resolving full styles for mixed units and
         const projected = LayoutStyle.fromRefinement(&patch);
         try std.testing.expect(projected.matches(&full));
         try std.testing.expect(Snapshot.init(&projected).matches(&full));
+        if (LayoutStyle.projectDefaultBox(&patch)) |fields| {
+            try std.testing.expect(LayoutStyle.fromStyle(&fields).matches(&full));
+            try std.testing.expect(Snapshot.init(&projected).matches(&fields));
+        }
+    }
+}
+
+test "default box projection rejects every explicit box component and compares previous units" {
+    @setEvalBranchQuota(20000);
+    const t = std.testing;
+    const patch = style_types.StyleRefinement{
+        .display = .grid,
+        .grid_location = .{},
+        .flex_basis = .from(g.rems(2)),
+        .size = .{ .width = .from(g.px(42)) },
+        .min_size = .{ .width = .from(g.px(0)), .height = .from(g.rems(3)) },
+    };
+    const fields = LayoutStyle.projectDefaultBox(&patch).?;
+    const expected = LayoutStyle.fromRefinement(&patch);
+    try t.expect(expected.eql(&LayoutStyle.fromStyle(&fields)));
+    var previous_min = expected;
+    previous_min.min_size.width = .auto;
+    try t.expect(!Snapshot.init(&previous_min).matches(&fields));
+    previous_min.min_size.width = .from(g.rems(0));
+    try t.expect(!Snapshot.init(&previous_min).matches(&fields));
+    try t.expect(!Snapshot.init(&.{}).matches(&fields));
+    inline for (Snapshot.components) |c| {
+        var changed = patch;
+        const field = &@field(changed, c.field);
+        const component = if (c.part) |part| &@field(field, part) else field;
+        for ([_]c.Type(){ .from(g.px(-0.0)), .from(g.px(7)), .from(g.rems(0)), .from(g.px(std.math.nan(f32))) }) |length| {
+            component.* = length;
+            try t.expect(LayoutStyle.projectDefaultBox(&changed) == null);
+            const previous = LayoutStyle.fromRefinement(&changed);
+            try t.expectEqual(previous.eql(&expected), Snapshot.init(&previous).matches(&fields));
+        }
     }
 }
 

@@ -30,6 +30,76 @@ fn bounds(x: f32, y: f32, w: f32, h: f32) Bounds {
     return .init(.init(px(x), px(y)), size(w, h));
 }
 
+test "default box projection restores child geometry across repeated cache hits and padding changes" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    var patch = @import("../style.zig").StyleRefinement{
+        .size = .{ .width = .from(px(100)), .height = .from(px(50)) },
+    };
+    var prior: ?Id = null;
+    for ([_]f32{ 0, 0, 7, 0, 4, 4, 0 }) |pad| {
+        const leaf = try engine.requestLayout(2, fixed(5, 5), rem, 1, &.{});
+        patch.padding.left = if (pad == 0) null else .from(px(pad));
+        const root = if (Style.projectDefaultBox(&patch)) |fields|
+            try engine.requestDefaultBoxLayout(1, &fields, rem, 1, &.{leaf})
+        else
+            try engine.requestLayout(1, Style.fromRefinement(&patch), rem, 1, &.{leaf});
+        if (prior) |id| try t.expectEqual(id, root);
+        prior = root;
+        try engine.computeLayout(root, max_space, 1, {});
+        try t.expectEqual(bounds(0, 0, 100, 50), try engine.layoutBounds(root, 1));
+        try t.expectEqual(bounds(pad, 0, 5, 5), try engine.layoutBounds(leaf, 1));
+        engine.clear();
+    }
+}
+
+test "cached compact projections match fresh resolved block, flex and grid trees" {
+    const s = @import("../style.zig");
+    const Tree = struct {
+        fn draw(engine: *Engine, patch: *const s.StyleRefinement, scale: f32, em: g.Pixels, compact: bool) ![3]Bounds {
+            engine.clearIfScaleFactorChanged(scale);
+            const first = try engine.requestLayout(2, fixed(11, 9), em, scale, &.{});
+            const second = try engine.requestLayout(3, fixed(21, 13), em, scale, &.{});
+            const children = [_]Id{ first, second };
+            const fields = if (compact) Style.projectDefaultBox(patch) else null;
+            const root = if (fields) |*projected|
+                try engine.requestDefaultBoxLayout(1, projected, em, scale, &children)
+            else
+                try engine.requestStyledLayout(1, &(s.Style{}).refined(patch.*), em, scale, &children);
+            try engine.computeLayout(root, available(300, 160), scale, {});
+            defer engine.clear();
+            return .{ try engine.layoutBounds(root, scale), try engine.layoutBounds(first, scale), try engine.layoutBounds(second, scale) };
+        }
+    };
+    var gen = std.Random.DefaultPrng.init(0x623bf31);
+    const random = gen.random();
+    var retained = Engine.init(t.allocator);
+    defer retained.deinit();
+    var patch: s.StyleRefinement = .{};
+    for (0..256) |frame| {
+        // Reuse each request twice, then alternate compact and full boxes.
+        if (frame % 2 == 0) {
+            patch = .{
+                .display = ([_]l.Display{ .block, .flex, .grid })[random.uintLessThan(usize, 3)],
+                .flex_direction = random.enumValue(l.FlexDirection),
+                .align_items = random.enumValue(l.AlignItems),
+                .size = .{ .width = .from(px(80.5)), .height = .from(px(60.25)) },
+                .min_size = .{ .width = if (random.boolean()) .from(g.rems(6)) else .from(px(0)) },
+            };
+            if (patch.display == .grid) patch.grid_cols = .{ .repeat = random.intRangeLessThan(u16, 1, 4) };
+            if (frame % 4 == 2) patch.padding.left = .from(g.relative(0.125));
+        }
+        const scale: f32 = if (frame % 32 < 16) 1.25 else 2;
+        const em = px(if (frame % 16 < 8) 16 else 13);
+        var fresh = Engine.init(t.allocator);
+        defer fresh.deinit();
+        const expected = try Tree.draw(&fresh, &patch, scale, em, false);
+        const actual = try Tree.draw(&retained, &patch, scale, em, true);
+        errdefer std.debug.print("layout projection mismatch at frame {d}\n", .{frame});
+        try t.expectEqualDeep(expected, actual);
+    }
+}
+
 test "a stretched root restored as a child and an explicit axis preserved" {
     var engine = Engine.init(t.allocator);
     defer engine.deinit();

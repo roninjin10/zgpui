@@ -148,8 +148,8 @@ pub fn Svg(comptime W: type) type {
             try self.check();
             const Request = struct {
                 pub fn project(_: *@This(), base: *const styles.StyleRefinement, win: *W, _: *App) anyerror!W.LayoutId {
-                    const projected = @import("../layout.zig").LayoutStyle.fromRefinement(base);
-                    return win.requestProjectedLayout(&projected, &.{});
+                    const projected = W.LayoutProjection.init(base);
+                    return projected.request(win, &.{});
                 }
                 pub fn call(_: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
                     if (W == Window) return win.requestLayoutRef(resolved, &.{}, app);

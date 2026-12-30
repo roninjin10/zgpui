@@ -363,6 +363,10 @@ pub fn LayoutEngine(comptime Context: type) type {
             return self.requestContainer(scope, style, rem_size, scale_factor, children);
         }
 
+        pub fn requestDefaultBoxLayout(self: *Self, scope: PathHash, style: *const LayoutStyle.DefaultBox, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+            return self.requestContainer(scope, style, rem_size, scale_factor, children);
+        }
+
         fn requestContainer(self: *Self, scope: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
             const pending = try self.nextRequest(scope, children);
             const id = try self.acquireNode(&pending, scope, style, rem_size, scale_factor, children);
