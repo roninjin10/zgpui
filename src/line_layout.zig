@@ -548,6 +548,75 @@ pub const LineLayout = struct {
     /// Apply a plan produced by this layout. A limited layout retains all
     /// remaining glyphs in the final row even if they overflow.
     pub fn wrap(self: *const LineLayout, allocator: Allocator, plan: []const Break, width: Pixels, max_lines: ?usize) ![]WrapBoundary {
+        // A long monotone run already provides an index of possible row
+        // ends. Reflow can search it without another per-glyph allocation.
+        if (self.runs.items.len == 1 and plan.len >= 64 and plan[0] != .continuation) {
+            const run = &self.runs.items[0].glyphs;
+            if (run.x_ordered and run.items().len == plan.len)
+                return self.wrapMonotone(allocator, run.items(), plan, width.value, max_lines);
+        }
+        return self.wrapSequential(allocator, plan, width, max_lines);
+    }
+
+    // Find the first glyph whose x is past the available row width. Keep
+    // the subtraction in the same order as WrapState, including at f32
+    // rounding boundaries. A preceding row's span is only a search hint.
+    fn firstPast(glyphs: []const ShapedGlyph, start: usize, hint: usize, origin: f32, width: f32) usize {
+        if (hint >= start and hint < glyphs.len and glyphs[hint].position.x.value - origin > width and
+            (hint == start or !(glyphs[hint - 1].position.x.value - origin > width))) return hint;
+
+        // Exponential search costs little even for many very short rows.
+        var low = start;
+        var high = start;
+        var step: usize = 1;
+        while (high < glyphs.len and !(glyphs[high].position.x.value - origin > width)) {
+            low = high + 1;
+            high = @min(high +| step, glyphs.len);
+            step *|= 2;
+        }
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (glyphs[mid].position.x.value - origin > width) high = mid else low = mid + 1;
+        }
+        return low;
+    }
+
+    fn wrapMonotone(self: *const LineLayout, allocator: Allocator, glyphs: []const ShapedGlyph, plan: []const Break, width: f32, max_lines: ?usize) ![]WrapBoundary {
+        var result: std.ArrayList(WrapBoundary) = .empty;
+        defer result.deinit(allocator);
+        var wrapping = wrapper.WrapState(usize).init(0);
+        // The first cluster cannot break before itself, even if oversized.
+        var scan: usize = 1;
+        while (scan < plan.len and plan[scan] == .continuation) scan += 1;
+        var hint: usize = 0;
+        while (scan < plan.len) {
+            var end = firstPast(glyphs, scan + 1, hint, wrapping.start.x, width);
+            // A glyph inside a shaping or grapheme cluster cannot end a row.
+            while (end < plan.len and plan[end] == .continuation) end += 1;
+            const x = if (end < plan.len) glyphs[end].position.x.value else self.width.value;
+            // The layout width need not lie beyond the last glyph's origin.
+            if (!(x - wrapping.start.x > width)) break;
+            var item = end - 1;
+            while (plan[item] == .continuation) item -= 1;
+            // The last preference since the preceding overflow is the only
+            // one WrapState could retain. These search ranges are disjoint.
+            if (std.mem.findScalarLast(Break, plan[scan..end], .preferred)) |offset| {
+                const at = scan + offset;
+                wrapping.prefer(.{ .at = at, .x = glyphs[at].position.x.value });
+            }
+            while (wrapping.nextBreak(.{ .at = item, .x = glyphs[item].position.x.value }, x, width)) |boundary| {
+                if (max_lines) |limit| {
+                    if (result.items.len >= limit -| 1) return result.toOwnedSlice(allocator);
+                }
+                try result.append(allocator, .{ .run_ix = 0, .glyph_ix = boundary.at });
+            }
+            hint = end +| (end - scan);
+            scan = end;
+        }
+        return result.toOwnedSlice(allocator);
+    }
+
+    fn wrapSequential(self: *const LineLayout, allocator: Allocator, plan: []const Break, width: Pixels, max_lines: ?usize) ![]WrapBoundary {
         var result: std.ArrayList(WrapBoundary) = .empty;
         defer result.deinit(allocator);
         var wrapping = wrapper.WrapState(WrapBoundary).init(.{});
@@ -662,4 +731,108 @@ test "ordered wrap plans agree with visual-order lookup across missing and repea
 
 test {
     _ = @import("line_layout/tests.zig");
+}
+
+test "monotone row searches agree with sequential cluster wrapping across signed positions, rounding and limits" {
+    const t = std.testing;
+    var random = std.Random.DefaultPrng.init(0xace7_1093_b007_4f53);
+    const rng = random.random();
+    var storage: [257]ShapedGlyph = undefined;
+    var choices: [storage.len]Break = undefined;
+    for (0..128) |trial| {
+        const count = rng.intRangeLessThan(usize, 64, storage.len + 1);
+        const glyphs = storage[0..count];
+        const plan = choices[0..count];
+        var x: f32 = switch (trial % 5) {
+            0 => -1001.125,
+            1 => 16777216,
+            2 => -7.5,
+            else => 0,
+        };
+        for (glyphs, plan, 0..) |*glyph, *choice, i| {
+            glyph.* = .{ .index = i, .position = .init(px(x), px(0)) };
+            choice.* = if (i == 0) .emergency else switch (trial % 6) {
+                0 => .preferred,
+                1 => .emergency,
+                2 => if (i % 27 == 0) .preferred else .continuation,
+                3 => if (i % 17 == 0) .preferred else .emergency,
+                else => rng.enumValue(Break),
+            };
+            const step: f32 = if (trial % 6 == 0) 12.25 else @as(f32, @floatFromInt(rng.uintLessThan(u8, 51))) / 5;
+            x += step;
+        }
+        var runs = [_]ShapedRun{.{ .font_id = .init(7), .glyphs = .fromVec(.fromOwnedSlice(glyphs)) }};
+        const line = LineLayout{
+            .runs = .fromOwnedSlice(&runs),
+            .len = count,
+            .width = px(switch (trial % 9) {
+                0 => x - 41,
+                1 => std.math.nan(f32),
+                2 => std.math.inf(f32),
+                else => x,
+            }),
+        };
+        try t.expect(runs[0].glyphs.x_ordered);
+        const exact = glyphs[33].position.x.value - glyphs[15].position.x.value;
+        const widths = [_]f32{
+            -1,
+            0,
+            std.math.nextAfter(f32, exact, -std.math.inf(f32)),
+            exact,
+            std.math.nextAfter(f32, exact, std.math.inf(f32)),
+            19.375,
+            73.5,
+            std.math.inf(f32),
+            std.math.nan(f32),
+        };
+        for (widths, 0..) |width, i| {
+            const limit: ?usize = if (trial % 3 == 0) (trial + i) % 8 else null;
+            const expected = try line.wrapSequential(t.allocator, plan, px(width), limit);
+            defer t.allocator.free(expected);
+            const actual = try line.wrap(t.allocator, plan, px(width), limit);
+            defer t.allocator.free(actual);
+            try t.expectEqualSlices(WrapBoundary, expected, actual);
+        }
+    }
+}
+
+fn exerciseMonotoneWrap(a: Allocator) !void {
+    const t = std.testing;
+    const part = "石柱 e\u{301} きゃ! ";
+    const group = part ++ part ++ part ++ part;
+    const bytes = group ++ group ++ group;
+    var line = LineLayout{ .len = bytes.len };
+    defer line.deinit(a);
+    try line.runs.append(a, .{ .font_id = .init(2) });
+    const glyphs = &line.runs.items[0].glyphs;
+    for (bytes, 0..) |byte, i| {
+        if (byte & 0xc0 == 0x80) continue;
+        try glyphs.push(a, .{ .index = i, .position = .init(line.width, px(0)) });
+        line.width.value += 7.25;
+    }
+    var scratch: WrapScratch = .{};
+    defer scratch.deinit(a);
+    const plan = try line.wrapPlan(a, bytes, &scratch);
+    defer a.free(plan);
+    try t.expect(plan.len >= 64 and std.mem.findScalar(Break, plan, .continuation) != null);
+    const expected = try line.wrapSequential(a, plan, px(44), null);
+    defer a.free(expected);
+    const actual = try line.wrap(a, plan, px(44), null);
+    defer a.free(actual);
+    try t.expectEqualSlices(WrapBoundary, expected, actual);
+    // Editing coordinates disables the monotone invariant. A late backward
+    // jump must not be missed by the indexed path.
+    var positions = glyphs.positionsMut();
+    for (0..80) |_| _ = positions.next().?;
+    positions.next().?.x = px(-400);
+    try t.expect(!glyphs.x_ordered);
+    const after = try line.wrap(a, plan, px(44), null);
+    defer a.free(after);
+    const sequential = try line.wrapSequential(a, plan, px(44), null);
+    defer a.free(sequential);
+    try t.expectEqualSlices(WrapBoundary, sequential, after);
+}
+
+test "mixed-script reflow, mutable coordinates and every failed allocation preserve the original line" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseMonotoneWrap, .{});
 }

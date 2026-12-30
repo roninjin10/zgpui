@@ -35,8 +35,22 @@ const fast_category: [fast_limit]Category = blk: {
     break :blk table;
 };
 
+// Mark only pages that can contain a non-default grapheme category.
+// The generated table excludes algorithmic Hangul syllables. Keep those
+// pages on the full classifier too. No script-specific rules are inferred.
+const classified_pages = blk: {
+    @setEvalBranchQuota(100_000);
+    var pages: [0x1100]bool = @splat(false);
+    for (data.ranges) |range| {
+        @memset(pages[range[0] >> 8 .. (range[1] >> 8) + 1], true);
+    }
+    @memset(pages[0xac .. 0xd7 + 1], true);
+    break :blk pages;
+};
+
 inline fn category(cp: u21) Category {
     if (cp < fast_limit) return fast_category[cp];
+    if (!classified_pages[cp >> 8]) return .any;
     return searchCategory(cp);
 }
 
@@ -51,6 +65,12 @@ inline fn nextCp(iter: *std.unicode.Utf8Iterator) ?u21 {
         const b1 = iter.bytes[iter.i + 1];
         iter.i += 2;
         return (@as(u21, b0 & 0x1f) << 6) | @as(u21, b1 & 0x3f);
+    }
+    if (b0 < 0xf0) {
+        const b1 = iter.bytes[iter.i + 1];
+        const b2 = iter.bytes[iter.i + 2];
+        iter.i += 3;
+        return (@as(u21, b0 & 0xf) << 12) | (@as(u21, b1 & 0x3f) << 6) | @as(u21, b2 & 0x3f);
     }
     return iter.nextCodepoint();
 }
@@ -173,4 +193,20 @@ fn checkBreaks(input: []const u8, expected: usize) !void {
         count += 1;
     }
     try std.testing.expectEqual(expected, count);
+}
+
+test "grapheme page summary matches the full Unicode classifier and every three-byte UTF-8 scalar" {
+    const t = std.testing;
+    for (0..0x110000) |value| {
+        if (value >= 0xd800 and value < 0xe000) continue;
+        const cp: u21 = @intCast(value);
+        try t.expectEqual(searchCategory(cp), category(cp));
+        if (value < 0x800 or value >= 0x10000) continue;
+        var bytes: [3]u8 = undefined;
+        const len = try std.unicode.utf8Encode(cp, &bytes);
+        var iter = std.unicode.Utf8View.initUnchecked(bytes[0..len]).iterator();
+        try t.expectEqual(cp, nextCp(&iter).?);
+        try t.expectEqual(3, iter.i);
+        try t.expect(nextCp(&iter) == null);
+    }
 }
