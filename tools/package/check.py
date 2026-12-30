@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from smoke import launch
 
 
 HERE = Path(__file__).resolve().parent
@@ -100,6 +101,13 @@ def main():
         verify_package(archive, package)
         archive.unlink()
         zig("build", "test", "-j2", "--summary", "all")
+        # Run the installed executable directly so an expired launch
+        # deadline cannot leave a grandchild or a blocked build runner.
+        executable = consumer / "zig-out/bin" / ("hello.exe" if os.name == "nt" else "hello")
+        for mode in ("Debug", "ReleaseSafe"):
+            zig("build", "install-starter", "-Doptimize=" + mode, "-j2", "--summary", "all")
+            print(f"Checking packaged starter in {mode}", flush=True)
+            launch([executable, "--headless"], timeout=30, env=env)
 
         def manifests(target=None):
             # Always link both variants. Run only programs built for this host.

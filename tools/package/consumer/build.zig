@@ -47,7 +47,5 @@ pub fn build(b: *std.Build) void {
         }),
     });
     hello.root_module.addImport("zgpui", dep.module("zgpui"));
-    const launch = b.addRunArtifact(hello);
-    launch.addArg("--headless");
-    test_step.dependOn(&launch.step);
+    b.step("install-starter", "Build the packaged virtual window probe").dependOn(&b.addInstallArtifact(hello, .{}).step);
 }
