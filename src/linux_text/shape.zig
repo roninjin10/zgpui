@@ -291,7 +291,10 @@ const Layout = struct {
             if (info.cluster >= run.bytes.len or run.bytes[info.cluster] & 0xc0 == 0x80) return error.InvalidCluster;
             glyph.* = .{
                 .font = font,
-                .index = self.clusterStart(run.start + info.cluster),
+                // Graphemes delimit font selection, but one grapheme can
+                // contain several shaped clusters (e.g. an Indic conjunct).
+                // Keep their UTF-8 offsets for fallback and hit testing.
+                .index = run.start + info.cluster,
                 .id = .init(info.codepoint),
                 .advance = @as(f32, @floatFromInt(pos.x_advance)) / em,
                 .y_advance = @as(f32, @floatFromInt(pos.y_advance)) / em,

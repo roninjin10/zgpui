@@ -439,6 +439,38 @@ test "Linux separators clip straddling font runs and preserve absolute indices a
     }
 }
 
+test "Linux preserves Indic shaping clusters inside a single extended grapheme" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, devanagari });
+    const id = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{"Noto Sans Devanagari"}) });
+
+    // The half form and following consonant share one extended grapheme.
+    // GPUI's shaper gives the latter and its vowel sign a separate cluster.
+    for ([_][]const u8{ "नमस्ते", "हिन्दी" }, [_]usize{ 3, 0 }) |word, second| {
+        const prefix = "x ";
+        var storage: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&storage, "{s}{s} y", .{ prefix, word });
+        var line = try layout(api, id, text, 16);
+        defer line.deinit(a);
+        try t.expectEqual(3, line.runs.items.len);
+        const part = line.runs.items[1];
+        try t.expect(!part.font_id.eql(id));
+        const glyphs = part.glyphs.items();
+        try t.expectEqual(5, glyphs.len);
+        for (glyphs, [_]usize{ 0, second, 6, 12, 12 }) |glyph, offset|
+            try t.expectEqual(prefix.len + offset, glyph.index);
+        const x = glyphs[3].position.x;
+        for ([_]usize{ 9, 12 }) |offset| {
+            try t.expectEqual(part.font_id, line.fontIdForIndex(prefix.len + offset).?);
+            try t.expectEqual(x, line.xForIndex(prefix.len + offset));
+        }
+        try t.expectEqual(prefix.len + 12, line.indexForX(x).?);
+        try t.expectEqual(prefix.len + 12, line.closestIndexForX(x));
+    }
+}
+
 test "Linux combining marks retain base indices and signed offsets, extended graphemes never split across styles" {
     var backend = try init();
     defer backend.deinit();
