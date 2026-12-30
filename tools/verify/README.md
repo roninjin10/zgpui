@@ -27,6 +27,8 @@ The model assumes monotone conversion of encoded corners to cells, valid cell li
 
 The Lean program also computes expected orders using a linear scan of all earlier rectangles, independent of the index. It sends 16 frames of 256 insertions to the verifier's `orders` command. The command calls the production `BoundsTree.insert` and checks every order, input sequence number and frame length. Quarter-pixel positions and extents keep all additions exact. When changing these files, check the assumptions against the code before updating their entries in [the source manifest](hits.sha256).
 
+The verifier also checks each frame on the [scene order cache](../../src/scene/orders.zig), first after a different frame and then after an exact repeat. Only an unbroken prefix of identical ordering inputs can reuse results. Separate unit tests change positions, sharing limits, and kinds, shorten frames, exceed the cache capacity, and force allocation failure after replay.
+
 ## Stateful list testing
 
 [scroll.zig](../../src/verification/scroll.zig) compares the production list and its persistent tree with an independent flat array using integer quarter-pixels. Operations edit, measure, invalidate, resize, navigate, scroll, drag, follow and reset state through shared handles. The checks include retained snapshots, invalid ranges, anchor offsets, scrollbar extent, bounds, visibility and end detection. The fixture supplies measurements. The [dashboard tests](../../src/bench_workloads/real/dashboard_table.zig) exercise public input, layout, hit testing and scene generation separately in a virtual window. Native GPU rendering is covered by the visual workflow.

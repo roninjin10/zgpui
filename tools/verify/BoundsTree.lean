@@ -344,6 +344,37 @@ theorem draw_order_exact (h : Indexed g d es) (spill : Plan) (valid : spill.Vali
   rw [search_exact h spill valid, repr.exact]
   exact floor_safe byte (winner_range q history keys)
 
+structure Command where
+  rect : Rect
+  kind : Nat
+  limit : Nat
+
+/-- Evaluate a stream of ordering requests. The result contains all assigned
+keys, newest first. Failure includes an overflowing draw order. -/
+def assign (history : List Entry) : List Command → Option (List Entry)
+  | [] => some history
+  | c :: cs => do
+    let order ← nextOrder c.limit (maxHit c.rect history)
+    assign (⟨c.rect, order * 256 + c.kind⟩ :: history) cs
+
+/-- A successfully recorded prefix can be reused across arbitrary edits
+of the remaining commands. Equality includes all output keys and failures.
+The caller must establish exact prefix equality and reconstruct a faithful
+index of the accepted history before evaluating a changed suffix. -/
+theorem reuse_prefix (prefixCmds suffix : List Command) (initial cached : List Entry)
+    (recorded : assign initial prefixCmds = some cached) :
+    assign initial (prefixCmds ++ suffix) = assign cached suffix := by
+  induction prefixCmds generalizing initial with
+  | nil =>
+    simp [assign] at recorded
+    simp [recorded]
+  | cons c cs ih =>
+    cases step : nextOrder c.limit (maxHit c.rect initial) with
+    | none => simp [assign, step] at recorded
+    | some order =>
+      simp [assign, step] at recorded ⊢
+      exact ih _ recorded
+
 end BoundsTree
 
 open BoundsTree

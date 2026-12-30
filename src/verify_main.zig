@@ -66,6 +66,15 @@ fn verifyOrders(init: std.process.Init) !void {
     const bounds = @import("bounds_tree.zig");
     var tree = bounds.BoundsTree.init(init.gpa);
     defer tree.deinit();
+    var retained = @import("scene/orders.zig").Orders.init(init.gpa);
+    defer retained.deinit();
+    const Input = struct {
+        rect: g.Bounds(g.ScaledPixels),
+        kind: bounds.PrimitiveKind,
+        limit: bounds.PrimitiveKind,
+        order: u32,
+    };
+    var frame: [256]Input = undefined;
     var buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
     var rows: usize = 0;
@@ -75,17 +84,35 @@ fn verifyOrders(init: std.process.Init) !void {
         for (&v) |*value| value.* = try std.fmt.parseInt(i32, fields.next() orelse return error.ShortRow, 10);
         if (fields.next() != null or v[0] != rows / 256 or v[1] != rows % 256 or rows >= 4096)
             return error.InvalidOrderTrace;
-        if (v[1] == 0) tree.clear();
+        if (v[1] == 0) {
+            tree.clear();
+            retained.clear();
+        }
         var coords: [4]g.ScaledPixels = undefined;
         for (&coords, v[2..6]) |*to, from| {
             if (from < -32768 or from > 32768) return error.InvalidCoordinate;
             to.* = .init(@as(f32, @floatFromInt(from)) * 0.25);
         }
         if (v[6] < 0 or v[6] > 8 or v[7] < 0 or v[7] > 8) return error.InvalidKind;
-        const order = try tree.insert(.init(.init(coords[0], coords[1]), .init(coords[2], coords[3])), @fromBackingInt(@intCast(v[6])), @fromBackingInt(@intCast(v[7])));
+        const item = &frame[rows % frame.len];
+        item.* = .{
+            .rect = .init(.init(coords[0], coords[1]), .init(coords[2], coords[3])),
+            .kind = @fromBackingInt(@intCast(v[6])),
+            .limit = @fromBackingInt(@intCast(v[7])),
+            .order = std.math.cast(u32, v[8]) orelse return error.InvalidOrder,
+        };
+        const order = try tree.insert(item.rect, item.kind, item.limit);
         if (order != v[8]) {
             std.debug.print("frame {d}, insertion {d}, Lean {d}, Zig {d}\n", .{ v[0], v[1], v[8], order });
             return error.DrawOrderMismatch;
+        }
+        if (try retained.insert(item.rect, item.kind, item.limit) != order) return error.ChangedFrameMismatch;
+        if (v[1] == 255) {
+            retained.clear();
+            for (&frame) |*prior| {
+                if (try retained.insert(prior.rect, prior.kind, prior.limit) != prior.order)
+                    return error.RepeatedFrameMismatch;
+            }
         }
     }
     if (rows != 4096) return error.IncompleteOrderTrace;

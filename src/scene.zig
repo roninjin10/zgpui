@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
 const Rect = g.Bounds(g.ScaledPixels);
 const Mask = ContentMask(g.ScaledPixels);
-const BoundsTree = tree.BoundsTree;
+const BoundsTree = @import("scene/orders.zig").Orders;
 pub const PrimitiveKind = tree.PrimitiveKind;
 pub const ContentMask = style.ContentMask;
 pub const BorderStyle = style.BorderStyle;
@@ -614,8 +614,8 @@ pub const Scene = struct {
     fn insertDirect(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
         var saved: Instance(kind) = undefined;
         const source = try self.reserveInstance(kind, p, &saved, 0);
-        // Only this call site has both kinds at compile time. Specialize
-        // the cached containment check and the search threshold here.
+        // Both kinds are known here. Specialize the prefix comparison
+        // while keeping spatial indexing on the out-of-line miss path.
         const order = try @call(.always_inline, BoundsTree.insert, .{
             &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
         });
@@ -1651,6 +1651,33 @@ test "scene sprite overlap enforces order, while batches span orders until the f
         "polychrome sprites (1) on atlas 7", "polychrome sprites (1) on atlas 4",
         "subpixel sprites (1) on atlas 4",   "subpixel sprites (1) on atlas 3",
     });
+}
+
+test "scene reuses ordering across frames without retaining colors, atlas IDs or batch boundaries" {
+    var scene = Scene.init(testing.allocator);
+    defer scene.deinit();
+    try scene.insertPrimitive(mono(0, 5));
+    try scene.insertPrimitive(mono(1, 5));
+    try scene.insertPrimitive(mono(2, 5));
+    try expectBatches(&scene, &.{"monochrome sprites (3) on atlas 5"});
+
+    scene.clear();
+    var first = mono(0, 8);
+    first.color.a = 0.125;
+    try scene.insertPrimitive(first);
+    try scene.insertPrimitive(mono(1, 3));
+    try scene.insertPrimitive(mono(2, 3));
+    try expectBatches(&scene, &.{ "monochrome sprites (1) on atlas 8", "monochrome sprites (2) on atlas 3" });
+    try testing.expectEqual(@as(f32, 0.125), scene.monochrome_sprites.items[0].color.a);
+    for (scene.monochrome_sprites.items, 1..) |sprite, i| try testing.expectEqual(i, sprite.order);
+
+    scene.clear();
+    try scene.insertPrimitive(first);
+    try scene.insertPrimitive(quad(1));
+    try scene.insertPrimitive(mono(2, 3));
+    try scene.finish();
+    try testing.expectEqual(2, scene.quads.items[0].order);
+    try testing.expectEqual(2, scene.monochrome_sprites.items[1].order);
 }
 
 test "scene transforms before clipping and uses clipped bounds for ordering" {
