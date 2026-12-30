@@ -191,6 +191,7 @@ async function run(backend,errors,threads){
     let losingDevice=false,lossReports=0,frameEvents=0;
     const canvas=document.createElement("canvas");
     document.querySelector("canvas").replaceWith(canvas);
+    document.title="Before GPUI startup";
     const requestThreads=threads||(!crossOriginIsolated&&backend==="webgl2");
     const app=await start({backend,canvas,threads:requestThreads,workerCount:2,onFrame:surface=>snapshots.push(counts(surface)),
         onEvent:(code,result,flags)=>{
@@ -208,6 +209,7 @@ async function run(backend,errors,threads){
         first:snapshots[0],last:snapshots.at(-1),errors});
     const {ime}=app;
     try{
+        assert(document.title==="GPUI browser","opening title was not applied");
         assert(app.threaded===threads,"unexpected worker fallback");
         assert(app.liveWorkers()===(threads?2:0),"incorrect worker count");
         if(threads)assert(wasm.memory.buffer instanceof SharedArrayBuffer,"expected shared memory");

@@ -25,7 +25,6 @@ var request: ?ui.scheduler.Task(ui.http_client.Response) = null;
 
 const Demo = struct {
     fn create(window: *W, cx: *ui.App) !ui.Entity(Demo) {
-        try window.setWindowTitle("GPUI browser");
         editor = .{ .focus = try cx.focusHandle() };
         try window.focus(&editor.?.focus, cx);
         return cx.create(Demo{});
@@ -68,7 +67,7 @@ fn launch(cx: *ui.App) !void {
     var client = try backend.?.fetchHttpClient().httpClient();
     defer client.deinit();
     try cx.setHttpClient(client);
-    _ = try cx.openWindow(.{}, Demo.create);
+    _ = try cx.openWindow(.{ .titlebar = .{ .title = .newStatic("GPUI browser") } }, Demo.create);
 }
 fn start(preference: u32) !void {
     if (backend != null) return error.AlreadyStarted;

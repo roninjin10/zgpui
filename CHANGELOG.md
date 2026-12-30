@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Apply browser titlebar options on startup and request fullscreen without assuming the browser grants it.
 - Probe both texture usages for native WebGPU color atlases. Prefer BGRA8, fall back to RGBA8 and skip devices that cannot use either format.
 - Read and clear the shared AppKit appearance override even when rendering to virtual macOS windows.
 - Fix repeated crops of one image in WebGL2 and stop animation requests when a browser device is lost during resize, transparency changes or draw. A restored WebGL context requests a fresh frame.

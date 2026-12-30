@@ -21,11 +21,30 @@ const Mock = struct {
     lost: bool = false,
     gamma_bytes: usize = 0,
     launched: bool = false,
+    title_writes: usize = 0,
+    title_buffer: [64]u8 = undefined,
+    title_len: usize = 0,
+    fullscreen_requests: usize = 0,
+    reject_fullscreen: bool = false,
     fn invoke(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
         const self: *Mock = @ptrCast(@alignCast(raw.?));
         switch (op) {
             .snapshot => @memcpy(packet.out, std.mem.asBytes(&self.sample.sample)),
             .raf => self.scheduled += 1,
+            .title => switch (packet.flags) {
+                0 => {
+                    self.title_writes += 1;
+                    self.title_len = packet.text.len;
+                    @memcpy(self.title_buffer[0..self.title_len], packet.text);
+                },
+                1 => return @floatFromInt(self.title_len),
+                2 => @memcpy(packet.out, self.title_buffer[0..self.title_len]),
+                else => unreachable,
+            },
+            .fullscreen => {
+                self.fullscreen_requests += 1;
+                if (self.reject_fullscreen) return 0;
+            },
             .render_begin => {
                 if (self.lost) return 0;
                 self.opaque_canvas = packet.flags != 0;
@@ -80,6 +99,8 @@ test "web: typed platform and window own callbacks, coalesce frames and reject a
     {
         defer window.deinit();
         try t.expectEqual(id, platform.activeWindow().?);
+        try t.expectEqual(0, mock.title_writes);
+        try t.expectEqual(0, mock.fullscreen_requests);
         try t.expectError(error.AlreadyOpen, platform.openWindow(id, params));
         window.onRequestFrame(.init(&mock, Mock.frame));
         try waker.invoke(.{});
@@ -114,6 +135,34 @@ test "web: typed platform and window own callbacks, coalesce frames and reject a
     try t.expectEqual(1, mock.scheduled);
     try t.expectEqual(null, platform.activeWindow());
     try t.expectError(error.ReopeningUnsupported, platform.openWindow(id, params));
+}
+
+test "web: opening applies the document title and waits for a confirmed fullscreen change" {
+    for ([_]bool{ false, true }) |reject| {
+        var mock = Mock{ .reject_fullscreen = reject };
+        const backend = try mock.backend();
+        defer backend.destroy();
+        const platform = backend.platform();
+        platform.run(.init(&mock, Mock.launch));
+        const options = p.types.WindowOptions{
+            .titlebar = .{ .title = .newStatic("Résumé – GPUI") },
+            .window_bounds = .{ .fullscreen = .{} },
+        };
+        var params = options.toParams(null, p.types.DisplaySet{});
+        defer params.deinit();
+        var window = try platform.openWindow(@fromBackingInt(1), params);
+        defer window.deinit();
+        try t.expectEqual(1, mock.title_writes);
+        try t.expectEqualStrings("Résumé – GPUI", window.getTitle());
+        try t.expectEqual(1, mock.fullscreen_requests);
+        try t.expect(!window.isFullscreen());
+        if (!reject) {
+            _ = try backend.deliver(.fullscreen, .{ .flags = 1 });
+            try t.expect(window.isFullscreen());
+            _ = try backend.deliver(.fullscreen, .{ .flags = 0 });
+            try t.expect(!window.isFullscreen());
+        }
+    }
 }
 
 test "web: browser dispatcher routes ordinary, idle and timer jobs and closes retained executors" {

@@ -150,12 +150,24 @@ pub const WebPlatform = struct {
             .available => {},
         }
         self.lifecycle = .unavailable;
-        const window = W.open(self, id) catch |err| {
+        var window = W.open(self, id) catch |err| {
             self.host.send(.alert, .{ .text = @errorName(err) });
             return err;
         };
+        errdefer {
+            window.deinit();
+            self.lifecycle = .unavailable;
+        }
+        if (params.titlebar) |bar| if (bar.title) |title| try window.setTitle(title.asStr());
         self.window = window;
         self.lifecycle = .open;
+        // A browser can deny this request without user activation. The
+        // fullscreenchange event, not this request, owns the observed state.
+        switch (params.window_bounds) {
+            .fullscreen => window.toggleFullscreen() catch {},
+            .maximized => window.zoom() catch {},
+            .windowed => {},
+        }
         return window;
     }
     pub fn windowAppearance(self: *T) t.WindowAppearance {

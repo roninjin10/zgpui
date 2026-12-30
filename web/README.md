@@ -13,6 +13,8 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory zig-out/web
 
 Open [the local example](http://127.0.0.1:8000/). It prefers WebGPU and falls back to WebGL2 if the browser cannot prepare a GPU device. Use `?backend=webgl2` or `?backend=webgpu` to require one backend. Use HTTPS or a loopback address for browser APIs that require a secure context.
 
+Set `WindowOptions.titlebar.title` when opening the window to change the document title. Omitting it keeps the existing title. Opening in fullscreen requests a browser transition. Browsers may deny it without user activation. Read `isFullscreen()` after the browser confirms the transition.
+
 The tests use an installed Chromium or Chrome with WebGL2 and WebGPU. The default lookup includes Chromium and Google Chrome on PATH and the conventional macOS Chrome application. To select a different installation, pass its executable path after `--`.
 
 ```sh
