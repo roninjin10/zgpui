@@ -242,8 +242,14 @@ test "bench metrics environment modes keep the requested primary and only skip o
         defer measure.deinit();
         var report = m.MetricReport.init(t.allocator);
         defer report.deinit();
-        var b = m.Bencher.init(&measure, 3);
+        // A few atomic updates can finish within one monotonic clock
+        // tick on Apple Silicon. Exercise a measurable interval even when
+        // the primary measures allocations and reports a true zero.
+        const iterations = 4096;
+        const before = work.primary.load(.monotonic);
+        var b = m.Bencher.init(&measure, iterations);
         try report.iter(&b, &work);
+        try t.expectEqual(before + iterations, work.primary.load(.monotonic));
         try t.expectEqual(i == 0, report.isEmpty());
         if (i != 0) {
             try t.expect(report.values("wall time").?[0] > 0);
