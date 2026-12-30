@@ -87,6 +87,7 @@ pub fn Div(comptime W: type) type {
     return struct {
         const Self = @This();
         pub const RequestLayoutState = DivFrameState(W);
+        pub const ElementStateKey = interaction.InteractiveElementState(W);
         pub const PrepaintState = ?pointer_types.Hitbox;
         const inline_count = 2;
         pub const RequestLayoutScratch = [inline_count]W.LayoutId;

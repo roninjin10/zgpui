@@ -28,6 +28,18 @@ const Key = struct {
             return a.token == b.token and a.path.eql(b.path);
         }
     };
+
+    const SnapshotContext = struct {
+        pub fn hash(_: SnapshotContext, key: Key) u64 {
+            return (Context{}).hash(key);
+        }
+        pub fn eql(_: SnapshotContext, probe: Key, stored: Key) bool {
+            if (probe.token != stored.token or probe.path.hash() != stored.path.hash() or
+                probe.path.ids.len != stored.path.ids.len or stored.path.storage == null) return false;
+            for (probe.path.ids, stored.path.ids) |id, prior| if (!id.sameSnapshot(prior)) return false;
+            return true;
+        }
+    };
 };
 
 const Owner = struct { record: FrameRecordId, frame: u64 };
@@ -187,6 +199,17 @@ pub const ElementStates = struct {
             }
         }
         self.record = point.record;
+    }
+
+    /// Reuse the immutable ID only. Do not touch the slot, its owner, or
+    /// the rollback log. The caller holds its own reference across callbacks.
+    pub fn snapshotId(self: *const ElementStates, comptime S: type, stack: *const @import("id.zig").ElementIdStack) !GlobalElementId {
+        const probe = Key{
+            .path = .{ .ids = stack.ids.items, .path_hash = stack.hash() },
+            .token = entity.TypeId.of(S).token,
+        };
+        if (self.entries.getAdapted(probe, Key.SnapshotContext{})) |entry| return entry.key.path.clone();
+        return stack.globalId();
     }
 
     fn checkout(self: *ElementStates, comptime S: type, id: *const GlobalElementId) !*Slot(S) {
@@ -394,6 +417,74 @@ const TestWindow = struct {
 fn increment(value: *?usize, _: *TestWindow) usize {
     value.* = (value.* orelse 0) + 1;
     return value.*.?;
+}
+
+test "element state snapshots reuse owned IDs without borrowing state or retaining a frame" {
+    var w = TestWindow{};
+    defer w.deinit();
+    const stack = &w.element_id_stack;
+    const states = &w.element_states;
+    var name = "cell".*;
+    try stack.push(.{ .name = &name });
+    try stack.push(.{ .integer = 42 });
+    try states.beginFrame();
+    var id = try states.snapshotId(usize, stack);
+    defer id.deinit();
+    try t.expectEqual(1, try w.withElementStateMut(usize, &id, increment));
+    try states.endFrame();
+    try states.beginFrame();
+
+    // An exact hit must still work when no more snapshots can be allocated.
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const original = stack.allocator;
+    stack.allocator = failing.allocator();
+    defer stack.allocator = original;
+    var same = try states.snapshotId(usize, stack);
+    defer same.deinit();
+    try t.expectEqual(id.ids.ptr, same.ids.ptr);
+    try t.expectError(error.OutOfMemory, states.snapshotId(bool, stack));
+    name[0] = 'b';
+    // Simulate a collision without passing a forged hash to withHash.
+    const probe = Key{
+        .path = .{ .ids = stack.ids.items, .path_hash = id.path_hash },
+        .token = entity.TypeId.of(usize).token,
+    };
+    try t.expect(states.entries.getAdapted(probe, Key.SnapshotContext{}) == null);
+    try states.endFrame();
+    try t.expectEqual(0, states.count());
+    id.deinit();
+    try t.expectEqualStrings("cell", same.ids[0].name);
+}
+
+test "element state snapshot preserves raw nested path spelling and outlives rollback" {
+    var w = TestWindow{};
+    defer w.deinit();
+    const stack = &w.element_id_stack;
+    const states = &w.element_states;
+    var parent: ElementId = .{ .path = "/ui//row" };
+    const child: ElementId = .{ .named_child = .{ .parent = &parent, .name = "label" } };
+    try stack.push(child);
+    try states.beginFrame();
+    const point = states.checkpoint();
+    var id = try stack.globalId();
+    defer id.deinit();
+    try t.expectEqual(1, try w.withElementStateMut(usize, &id, increment));
+    var copy = try states.snapshotId(usize, stack);
+    defer copy.deinit();
+    try t.expectEqual(id.ids.ptr, copy.ids.ptr);
+    _ = stack.pop();
+    parent = .{ .path = "/ui/./row" };
+    try stack.push(child);
+    var other = try states.snapshotId(usize, stack);
+    defer other.deinit();
+    try t.expect(other.eql(id));
+    try t.expectEqualStrings("/ui/./row", other.ids[0].named_child.parent.path);
+    try t.expectEqual(2, try w.withElementStateMut(usize, &other, increment));
+    try states.rollback(point);
+    try t.expectEqual(0, states.count());
+    try states.endFrame();
+    id.deinit();
+    try t.expectEqualStrings("/ui//row", copy.ids[0].named_child.parent.path);
 }
 
 test "element state by value and borrowed share a slot, nested namespaces recover after errors" {

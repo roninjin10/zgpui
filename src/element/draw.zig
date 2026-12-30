@@ -141,7 +141,10 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             try stack.push(local.*);
             errdefer _ = stack.pop();
             if (first) {
-                self.global_id = try stack.globalId();
+                self.global_id = if (comptime @hasDecl(E, "ElementStateKey") and @hasField(W, "element_states"))
+                    try window.element_states.snapshotId(E.ElementStateKey, stack)
+                else
+                    try stack.globalId();
             } else if (self.global_id == null or !stack.matches(self.global_id.?)) {
                 return error.ChangedElementId;
             }

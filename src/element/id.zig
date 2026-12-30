@@ -116,6 +116,16 @@ pub const ElementId = union(enum) {
     }
 
     pub fn eql(self: ElementId, other: ElementId) bool {
+        return self.compare(other, false);
+    }
+
+    // State lookup normalizes file paths. Sharing a snapshot also exposes
+    // the stored spelling to element callbacks, so compare those bytes too.
+    pub fn sameSnapshot(self: ElementId, other: ElementId) bool {
+        return self.compare(other, true);
+    }
+
+    fn compare(self: ElementId, other: ElementId, comptime exact: bool) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
         return switch (self) {
             .view => |id| id.eql(other.view),
@@ -124,9 +134,9 @@ pub const ElementId = union(enum) {
             .uuid => |id| std.mem.eql(u8, &id, &other.uuid),
             .focus_handle => |id| id == other.focus_handle,
             .named_integer => |pair| pair.integer == other.named_integer.integer and std.mem.eql(u8, pair.name, other.named_integer.name),
-            .path => |path| Components.eql(path, other.path),
+            .path => |path| if (exact) std.mem.eql(u8, path, other.path) else Components.eql(path, other.path),
             .code_location => |loc| loc.line == other.code_location.line and loc.column == other.code_location.column and std.mem.eql(u8, loc.file, other.code_location.file),
-            .named_child => |child| std.mem.eql(u8, child.name, other.named_child.name) and child.parent.eql(other.named_child.parent.*),
+            .named_child => |child| std.mem.eql(u8, child.name, other.named_child.name) and child.parent.compare(other.named_child.parent.*, exact),
             .opaque_id => |id| std.mem.eql(u8, &id, &other.opaque_id),
         };
     }
