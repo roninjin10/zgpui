@@ -6,9 +6,10 @@ Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
 | `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing, draw order, glyph substitution and reflow checks |
-| `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 traces each for production lists and the atlas with seed 200111698 |
+| `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 traces each for production lists, the atlas and the scene order cache with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
-| `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 list operations with the shipping tree fan-out and 12,800,000 atlas operations |
+| `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 operations each on the list with its shipping tree fan-out, the atlas and the scene order cache |
+| `zig build verify-run -- scene-replay 00190d0d0d811e101c8d` | Shorten a frame, move a mask, restore hidden slots and change the ordering inputs |
 | `zig build verify-run -- atlas-replay 0c151617b515b656b777f1` | Rebuild retired SVG keys with short and long paths, empty results and builder errors |
 | `zig build verify-run -- replay 2406190302870000141100241481040c00210c10284204000003810000800b0e06080414000b100000` | One exact scroll trace |
 
@@ -71,6 +72,12 @@ The verifier checks the production `Baseline.axisX` at all 16,385 sixteenth-pixe
 [Atlas.lean](Atlas.lean) proves that a zero bucket count excludes any key in the bucket after arbitrary insertion, removal and reset sequences. Once a counter saturates it stays at 255 until reset. The model assumes that inserts and removals are recorded in the correct bucket, with removals restricted to present keys.
 
 The Zig verifier drives the production headless cache with 2,564 transitions from Lean. It uses 254, 255, 256 and 511 colliding keys, alternating removals from the two ends, repeated hits, duplicate removals, reuse of an empty bucket and device loss. After every step it compares the entire counter table, key count and live backend texture count with the expected state. The proof covers the counter invariant. Pixel upload and GPU lifetime are tested separately.
+
+## Stateful scene testing
+
+The [scene model](../../src/verification/scene.zig) starts with 16 overlapping draws. Each edit replays the next frame through the same production order cache. A flat scan recomputes every visible order from scratch in signed integer quarter-pixels. It clips independently and compares each previous draw's kind against the current sharing limit. The test also checks for cache hits on invisible draws and compares the final cursor with the visible count.
+
+Each of up to 128 bytes represents one frame. Its low three bits select repeat, resize, move, change kind, change limit, move clip, toggle raw input or copy a neighbor. For resize, the upper five bits give the new length modulo 17. Other edits use bits 3–6 as the slot and the high bit for direction. Edits to hidden slots persist when the frame grows. Reproduce a failure with the printed `scene-replay` command. Remove bytes to minimize it, then save the failing input in the Smith corpus. This campaign targets repeated frame edits. Separate tests in `bounds_tree.zig` cover large scenes and promotion.
 
 ## Stateful atlas testing
 
