@@ -5,6 +5,8 @@ const e = @import("../element.zig");
 const g = @import("../geometry.zig");
 const App = @import("../app.zig").App;
 const styles = @import("../style.zig");
+const Hsla = @import("../color.zig").Hsla;
+const Window = @import("../window.zig").Window;
 const ax = @import("../a11y.zig");
 const pointer_types = @import("../window_pointer.zig");
 const builders = @import("../div.zig");
@@ -72,8 +74,9 @@ pub fn Svg(comptime W: type) type {
         pub fn style(self: *Self) *styles.StyleRefinement {
             return &self.interactivity().base_style;
         }
-        pub fn elementId(self: *const Self) ?e.ElementId {
-            return self.interaction_box.get().element_id;
+        pub inline fn elementId(self: *const Self) ?e.ElementId {
+            const local = &self.interaction_box.get().element_id;
+            return if (local.*) |*value| value.* else null;
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
             return self.interaction_box.get().sourceLocation();
@@ -144,21 +147,27 @@ pub fn Svg(comptime W: type) type {
         pub fn requestLayout(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, window: *W, cx: *App) anyerror!UI.LayoutRequest(RequestLayoutState) {
             try self.check();
             const Request = struct {
-                pub fn call(_: *@This(), resolved: styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
-                    return win.requestLayout(resolved, &.{}, app);
+                pub fn project(_: *@This(), base: *const styles.StyleRefinement, win: *W, _: *App) anyerror!W.LayoutId {
+                    const projected = @import("../layout.zig").LayoutStyle.fromRefinement(base);
+                    return win.requestProjectedLayout(&projected, &.{});
+                }
+                pub fn call(_: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
+                    if (W == Window) return win.requestLayoutRef(resolved, &.{}, app);
+                    return win.requestLayout(resolved.*, &.{}, app);
                 }
             };
             var request: Request = .{};
-            return .{ .layout_id = try self.interactivity().requestLayout(global_id, inspector_id, window, cx, &request), .state = {} };
+            return .{ .layout_id = try self.interactivity().requestProjectedLayout(global_id, inspector_id, window, cx, &request), .state = {} };
         }
 
         pub fn prepaint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, _: *RequestLayoutState, window: *W, cx: *App) anyerror!PrepaintState {
             const Content = struct {
-                pub fn call(_: *@This(), _: *const styles.Style, _: Point, hitbox: PrepaintState, _: *W, _: *App) anyerror!PrepaintState {
+                pub fn call(_: *@This(), _: if (W == Window) styles.Display else *const styles.Style, _: Point, hitbox: PrepaintState, _: *W, _: *App) anyerror!PrepaintState {
                     return hitbox;
                 }
             };
             var content: Content = .{};
+            if (W == Window) return self.interactivity().prepaintDisplay(global_id, inspector_id, bounds, .{}, window, cx, &content);
             return self.interactivity().prepaint(global_id, inspector_id, bounds, .{}, window, cx, &content);
         }
 
@@ -167,8 +176,12 @@ pub fn Svg(comptime W: type) type {
             bounds: Bounds,
 
             pub fn call(body: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!void {
-                const color = resolved.text.color orelse return;
-                if (resolved.display == .none) return;
+                return body.draw(resolved.display, resolved.text.color, win, app);
+            }
+
+            fn draw(body: *@This(), display: styles.Display, explicit: ?Hsla, win: *W, app: *App) anyerror!void {
+                const color = explicit orelse return;
+                if (display == .none) return;
                 const item = body.element;
                 const services = app.tryGlobal(SvgServices);
                 var local = render.SvgRenderer.init(app.allocator, .empty, win.textSystem().text_system);
@@ -199,7 +212,21 @@ pub fn Svg(comptime W: type) type {
 
         pub fn paint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, _: *RequestLayoutState, hitbox: *PrepaintState, window: *W, cx: *App) anyerror!void {
             var body = Paint{ .element = self, .bounds = bounds };
-            try self.interactivity().paint(global_id, inspector_id, bounds, hitbox.*, window, cx, &body);
+            const interaction = self.interactivity();
+            if (W == Window) {
+                // SVGs require an explicit color. Reading the inherited
+                // text style would incorrectly tint an uncolored icon.
+                const Base = struct {
+                    paint: *Paint,
+                    color: ?Hsla,
+                    pub fn call(base: *@This(), display: styles.Display, win: *W, app: *App) anyerror!void {
+                        return base.paint.draw(display, base.color, win, app);
+                    }
+                };
+                var base = Base{ .paint = &body, .color = interaction.base_style.text.color };
+                if (try interaction.tryPaintBase(global_id, inspector_id, bounds, hitbox.*, window, cx, &base)) return;
+            }
+            try interaction.paint(global_id, inspector_id, bounds, hitbox.*, window, cx, &body);
         }
 
         const Fluent = e.FluentBuilder(Self);

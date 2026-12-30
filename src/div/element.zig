@@ -353,13 +353,7 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var request = Request{ .container = self, .layouts = ids };
-            const item = self.interactivity();
-            const layout_id = if (W != @import("../window.zig").Window)
-                try item.requestLayoutRef(global_id, inspector_id, window, cx, &request)
-            else if (item.usesBaseLayout(global_id, inspector_id, window)) blk: {
-                try item.check();
-                break :blk try request.project(&item.base_style, window, cx);
-            } else try item.requestDivLayout(global_id, inspector_id, window, cx, &request);
+            const layout_id = try self.interactivity().requestProjectedLayout(global_id, inspector_id, window, cx, &request);
             return .{ .layout_id = layout_id, .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
         }
 

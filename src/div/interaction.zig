@@ -279,7 +279,11 @@ pub fn Interactivity(comptime W: type) type {
             };
         }
         pub fn boxed(allocator: Allocator) !e.ElementBox(Self) {
-            return .init(allocator, init(allocator));
+            return .initInPlace(allocator, allocator, struct {
+                fn initialize(dst: *Self, owner: Allocator) void {
+                    dst.* = Self.init(owner);
+                }
+            }.initialize);
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
             return if (@import("../inspector.zig").enabled) self.source_location else null;
@@ -546,9 +550,19 @@ pub fn Interactivity(comptime W: type) type {
                 data.clicked.group and self.group_active_style != null);
         }
 
-        /// The built-in Div can consume a base refinement directly. Even
+        /// Built-in elements can project a base refinement directly. Even
         /// on this path, identified elements must initialize and borrow
-        /// their persistent state throughout the child requests.
+        /// their persistent state throughout the request.
+        pub inline fn requestProjectedLayout(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+            if (W != @import("../window.zig").Window)
+                return self.requestLayoutRef(global_id, inspector_id, window, cx, callback);
+            if (self.usesBaseLayout(global_id, inspector_id, window)) {
+                try self.check();
+                return callback.project(&self.base_style, window, cx);
+            }
+            return self.requestDivLayout(global_id, inspector_id, window, cx, callback);
+        }
+
         pub fn requestDivLayout(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
             return self.requestLayoutImpl(.project, global_id, inspector_id, window, cx, callback);
         }
@@ -801,6 +815,14 @@ pub fn Interactivity(comptime W: type) type {
         /// A custom host may inspect layout fields in paintStyle or
         /// finishStyle. Only the built-in painter can skip them.
         pub fn paintDisplay(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            if (try self.tryPaintBase(global_id, inspector_id, bounds, hitbox, window, cx, callback)) return;
+            return self.paintImpl(true, global_id, inspector_id, bounds, hitbox, window, cx, callback);
+        }
+
+        /// False means no state was changed and the caller must paint
+        /// through the full style path. The callback sees the unmodified
+        /// display mode and can snapshot any additional base fields.
+        pub inline fn tryPaintBase(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!bool {
             if (W == @import("../window.zig").Window and global_id == null and
                 window.element_states.phase == .drawing and self.directPaint(window, hitbox != null))
             {
@@ -812,10 +834,12 @@ pub fn Interactivity(comptime W: type) type {
                 // An empty ancestor mask already rejects decorations. Still
                 // run every callback with its own text and clipping scopes.
                 if (Decoration.hasPaint(base) and !window.contentMask().bounds.isEmpty())
-                    return self.paintDecorated(inspector_id, bounds, hitbox, window, cx, callback);
-                return self.paintBaseContents(inspector_id, bounds, hitbox, window, cx, callback);
+                    try self.paintDecorated(inspector_id, bounds, hitbox, window, cx, callback)
+                else
+                    try self.paintBaseContents(inspector_id, bounds, hitbox, window, cx, callback);
+                return true;
             }
-            return self.paintImpl(true, global_id, inspector_id, bounds, hitbox, window, cx, callback);
+            return false;
         }
 
         // Keep the border and radii snapshot off the recursive stack of
@@ -1094,6 +1118,6 @@ test "identified Div projects the base only while no remembered layer can overri
         try e.WindowMethods(W).withOptionalStateMut(w, State, &id, &update);
         const expected = try item.computeStyle(&id, null, w, cx);
         var probe = Probe{ .expected = &expected, .item = &item, .id = &id, .flags = flags };
-        try t.expectError(if (flags == 0) error.Projected else error.Resolved, item.requestDivLayout(&id, null, w, cx, &probe));
+        try t.expectError(if (flags == 0) error.Projected else error.Resolved, item.requestProjectedLayout(&id, null, w, cx, &probe));
     }
 }

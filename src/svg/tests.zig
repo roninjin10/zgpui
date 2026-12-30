@@ -176,3 +176,35 @@ test "SVG scene animation advances without rerendering and reduced motion uses i
     try t.expectEqual(c.red().opacity(0.35), reduced.monochrome_sprites.items[0].color);
     try t.expect(reduced.monochrome_sprites.items[0].transformation.eql(initial.transformation));
 }
+
+test "anonymous SVG projection matches identified icons and preserves clipping, tint and interaction" {
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(g.size(px(96), px(80)), 1);
+    defer fixture.deinit();
+    const win = fixture.window;
+    const Icon = struct {
+        fn make() !api.Svg(W) {
+            return (try api.svg(W, a)).size(px(32)).overflowHidden().border2().borderColor(c.black())
+                .cursorPointer().textColor(c.blue()).data(root);
+        }
+    };
+    const named = try win.draw((try Icon.make()).id("icon"));
+    try t.expectEqual(1, named.monochrome_sprites.items.len);
+    const expected = named.monochrome_sprites.items[0];
+    const direct = try win.draw(try Icon.make());
+    try t.expectEqual(1, direct.monochrome_sprites.items.len);
+    const actual = direct.monochrome_sprites.items[0];
+    try t.expectEqual(expected.bounds, actual.bounds);
+    try t.expectEqual(expected.content_mask, actual.content_mask);
+    try t.expectEqual(c.blue(), actual.color);
+    try win.pointer.dispatchMouseMove(.init(px(10), px(10)));
+    try t.expectEqual(.pointing_hand, win.pointer.cursorStyle().?);
+    const hover = @import("../style.zig").StyleRefinement{ .text = .{ .color = c.red() } };
+    const highlighted = try win.draw((try Icon.make()).hover(hover));
+    try t.expectEqual(1, highlighted.monochrome_sprites.items.len);
+    try t.expectEqual(c.red(), highlighted.monochrome_sprites.items[0].color);
+
+    const inherited = (try @import("../div.zig").div(W, a)).sizeFull().textColor(c.green());
+    const uncolored = (try api.svg(W, a)).size(px(32)).data(root);
+    try t.expectEqual(0, (try win.draw(inherited.child(uncolored))).monochrome_sprites.items.len);
+}
