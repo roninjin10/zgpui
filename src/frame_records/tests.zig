@@ -1114,6 +1114,48 @@ test "glyph journal matches generic insertion for clipping, sprite modes and lay
     };
 }
 
+test "frame records release pooled paths and animations independently of the replayed scene" {
+    var builder = try @import("../path.zig").PathBuilder.fromSvg(a, "M0 0H10V10H0Z");
+    defer builder.deinit();
+    var shape = try builder.build();
+    defer shape.deinit();
+    const mask = scene.ContentMask(g.Pixels){ .bounds = .init(.{}, .init(g.px(12), g.px(12))) };
+    var path = try scene.PaintedPath.init(a, shape, 1, mask, .from(@import("../color.zig").blue()));
+    defer path.deinit();
+    var r = try Records.init(a);
+    defer r.deinit();
+    var freed: f.FreedRecords = .{};
+    defer freed.deinit(a);
+    const q = quad(0);
+    const tile: atlas.AtlasTile = .{ .texture_id = .{ .kind = .monochrome, .index = 1 }, .tile_id = .deserialize(3), .bounds = .{} };
+    const sprite = scene.MonochromeSprite{ .tile = tile, .bounds = q.bounds, .content_mask = q.content_mask };
+    const timed = @import("../transformation.zig").TimedTransformation.init(std.Io.Duration.fromSeconds(2));
+    var output = scene.Scene.init(a);
+    defer output.deinit();
+    for (0..24) |i| {
+        try testing.expectEqual(0, r.current().paint_operations.items.len);
+        try r.pushLayer();
+        for (0..32) |_| try r.insertPrimitive(sprite);
+        if (i % 3 == 1) try r.insertPrimitive(path);
+        if (i % 3 == 2) try r.insertAnimatedSprite(sprite, .init(timed, .{}, 1));
+        try r.popLayer();
+        const paths: usize = @intFromBool(i % 3 == 1);
+        const animations: usize = @intFromBool(i % 3 == 2);
+        try testing.expectEqual(1 + paths, path.shared.refs);
+        try r.flattenRecord(r.root(), &output);
+        try output.finish();
+        try testing.expectEqual(1 + 2 * paths, path.shared.refs);
+        freed.clear();
+        try r.finishFrame(try r.beginFrame(), &freed);
+        try testing.expectEqual(1 + paths, path.shared.refs);
+        try testing.expectEqual(paths, output.paths.items.len);
+        try testing.expectEqual(animations, output.animations.items.len);
+        try testing.expectEqual(32 + animations, output.monochrome_sprites.items.len);
+        output.clear();
+        try testing.expectEqual(1, path.shared.refs);
+    }
+}
+
 test "frame records animated sprite invalidates flat layer and receives a new scene animation on replay" {
     var r = try Records.init(a);
     defer r.deinit();

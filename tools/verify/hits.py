@@ -94,6 +94,16 @@ def check(binary):
     actual = subprocess.check_output([binary, "hits"], text=True, timeout=60).splitlines()
     compare(spec, actual)
     print(f"Lean 4.35.0 and Zig agree on all {CASES} hit stacks")
+    dispatch = vectors(HERE / "Dispatch.lean")
+    subprocess.run([binary, "dispatch"], input=dispatch, text=True, timeout=60, check=True)
+    # Recursive retirement of slot zero must leave exactly one free slot.
+    rows = dispatch.splitlines()
+    rows[rows.index("1,3,1,0,0")] = "1,3,10,0,0"
+    mutant = subprocess.run([binary, "dispatch"], input="\n".join(rows) + "\n", text=True,
+                            timeout=60, stderr=subprocess.PIPE)
+    if mutant.returncode <= 0 or "error: DispatchStateMismatch" not in mutant.stderr:
+        raise ValueError("The compiled verifier failed to reject a duplicate free slot")
+    print(f"Lean 4.35.0 and Zig agree on all {CASES} dispatch sequences")
     orders = vectors(HERE / "BoundsTree.lean")
     subprocess.run([binary, "orders"], input=orders, text=True, timeout=60, check=True)
     print("Lean 4.35.0 and Zig agree on 4096 draw orders across 16 frames with 128 prefix rebuilds and 153 duplicate and masked replay checks")

@@ -302,7 +302,7 @@ Open [Actions](https://github.com/roninjin10/zgpui/actions) and select the run f
 
 | Workflow | Coverage |
 | --- | --- |
-| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean proofs and Zig comparisons for hit testing, draw order, glyph substitution and placement, caret lookup, row overflow, atlas counters and retirement, and sprite runs. Seeded campaigns cover scrolling, both atlas lookup paths and retained scenes. |
+| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean proofs and Zig comparisons for hit testing, dispatch slot reuse, draw order, glyph substitution and placement, caret lookup, row overflow, atlas counters and retirement, and sprite runs. Seeded campaigns cover scrolling, both atlas lookup paths, retained scenes and reentrant keyboard listeners. |
 | [CI](.github/workflows/ci.yml) | Desktop tests, reference fixtures, packaged consumers, examples, API docs, native window and accessibility checks, Chrome with WebGL2 and WebGPU, single-threaded and threaded Wasm |
 | [Visual comparison](.github/workflows/visual.yml) | Rendered scenes and native text shaping on macOS, Windows and Linux, plus application and input callback traces on Linux |
 | [Benchmark comparison](.github/workflows/performance.yml) | 16 paired Zig and Rust workloads on the same macOS runner. Enable the additional panel for 21 more. Balanced runs test both execution orders. The artifact contains measured times for each workload. |

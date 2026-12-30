@@ -1479,5 +1479,6 @@ test {
     _ = @import("verification/scroll.zig");
     _ = @import("verification/atlas.zig");
     _ = @import("verification/scene.zig");
+    _ = @import("verification/dispatch.zig");
     _ = property_test;
 }

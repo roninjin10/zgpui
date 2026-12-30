@@ -5,10 +5,11 @@ Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.
 | Command | What it checks |
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
-| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and compiled checks for hit testing, draw order, text, atlas state and sprite runs |
-| `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 traces each for production lists, the atlas and the scene order cache with seed 200111698 |
+| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and compiled checks for hit testing, keyboard dispatch, draw order, text, atlas state and sprite runs |
+| `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 traces each for production lists, the atlas, scene orders and keyboard dispatch with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
-| `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 operations each on the list with its shipping tree fan-out, the atlas and the scene order cache |
+| `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 operations each on the list with its shipping tree fan-out, both atlas backends, scene orders and dispatch |
+| `zig build verify-run -- dispatch-replay 00000705070607040a030301` | Register and deliver keys, replace a listener, recycle a slot during release, then retire and restore two slots |
 | `zig build verify-run -- scene-replay 00190d0d0d811e101c8d` | Shorten a frame, move a mask, restore hidden slots and change the ordering inputs |
 | `zig build verify-run -- atlas-replay 0c151617b515b656b777f1` | Rebuild retired SVG keys with short and long paths, empty results and builder errors |
 | `zig build verify-run -- replay 2406190302870000141100241481040c00210c10284204000003810000800b0e06080414000b100000` | One exact scroll trace |
@@ -97,10 +98,20 @@ The [atlas model](../../src/verification/atlas.zig) stores up to 32 live tiles i
 
 The verifier uses a separate random stream so the same seed still yields the previous list traces. It checks each trace against both cache configurations. The Smith corpus includes repeated hits followed by independent eviction for image, SVG and glyph keys. To reproduce a failure use the printed `atlas-replay` command. Reduce a trace by removing whole bytes and add it to the Smith corpus with the four-byte length prefix.
 
+## Keyboard dispatch
+
+[Dispatch.lean](Dispatch.lean) models a pool of issued slots with an ordered free list. It proves that recursive retirement is idempotent, immediate reuse of a live slot increments only its generation and every finite stream preserves uniqueness from a duplicate-free list. The model assumes successful allocation, completion of retirement before callback entry and no generation wrap. It does not prove the Zig storage or callback implementation.
+
+The verifier runs all 9,331 sequences of up to five events on two slots. It compares free-list order and both generation counters after each sequence. The six events are retirement of either slot, allocation, recursive retirement of either slot and retirement of the second slot with reuse from its listener destructor. A deliberately duplicated free index checks the comparison itself.
+
+[dispatch.zig](../../src/verification/dispatch.zig) starts with eight live roots. After every byte it compares the production free list with a separate stack of reusable indices. It checks slot generations, live links, listener counts, capture and bubble delivery counts and release counts. A release callback can retire the same slot recursively, replace a listener during paint cleanup or reuse a retired index before cleanup returns. A final sweep checks that every listener was released.
+
+The low three bits of each byte select register, clear paint, retire, allocate, recursive retirement, replacement, immediate reuse or delivery. The next three bits select the slot. Allocation takes the most recently retired slot. Operations on a retired slot check that an additional retirement does nothing. The campaign accepts up to 128 bytes per trace and uses a separate random stream so seeds still replay the earlier list, atlas and scene inputs.
+
 ## Stateful list testing
 
 [scroll.zig](../../src/verification/scroll.zig) compares the production list and its persistent tree with an independent flat array using integer quarter-pixels. Operations edit, measure, invalidate, resize, navigate, scroll, drag, follow and reset state through shared handles. The checks include retained snapshots, invalid ranges, anchor offsets, scrollbar extent, bounds, visibility and end detection. The fixture supplies measurements. The [dashboard tests](../../src/bench_workloads/real/dashboard_table.zig) exercise public input, layout, hit testing and scene generation separately in a virtual window. Native GPU rendering is covered by the visual workflow.
 
 A trace starts with seven bits of row count and one bit of bottom alignment. Each subsequent four-byte word has an action in the low nibble and action-specific modifiers and operands. Partial words are zero-padded. There are at most 128 steps per trace. Replay accepts raw hex without the length word used by Zig's Smith corpus. Keep the first failing prefix, seed and build mode. Remove complete action words only when the same assertion still fails. Check the independent model against the upstream behavior before changing production code. Add the reduced trace to the fixed tests and the Smith corpus.
 
-Scheduled and manually dispatched checks use the workflow run ID as the seed. The executable checks that a campaign exercised all 16 list actions and all eight atlas actions. The test build uses smaller tree nodes to force splits earlier. A successful finite campaign gives no guarantee about all possible sequences.
+Scheduled and manually dispatched checks use the workflow run ID as the seed. The executable checks that a campaign included all 16 list opcodes and all eight opcodes for each of the atlas, scene and dispatch models. The test build uses smaller tree nodes to force splits earlier. A successful finite campaign gives no guarantee about all possible sequences.

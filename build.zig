@@ -155,13 +155,13 @@ pub fn build(b: *std.Build) void {
     const verifier = b.addExecutable(.{ .name = "zgpui-verify", .root_module = verify_mod });
     const verify_run = b.addRunArtifact(verifier);
     verify_run.addPassthruArgs();
-    b.step("verify-run", "Compare Lean traces or replay list, atlas and scene operations").dependOn(&verify_run.step);
+    b.step("verify-run", "Compare Lean traces or replay list, atlas, scene and dispatch operations").dependOn(&verify_run.step);
     const campaign = b.addRunArtifact(verifier);
     campaign.addArgs(&.{ "campaign", "0xbed7652", "512" });
-    b.step("verify-fuzz", "Check 65536 operations each against the list, atlas and scene models").dependOn(&campaign.step);
+    b.step("verify-fuzz", "Check 65536 operations each against the list, atlas, scene and dispatch models").dependOn(&campaign.step);
     const hits = b.addSystemCommand(&.{ "python3", "tools/verify/hits.py" });
     hits.addArtifactArg(verifier);
-    b.step("verify-lean", "Prove hit-test, draw-order, font, placement, atlas and reflow invariants and compare Lean with Zig").dependOn(&hits.step);
+    b.step("verify-lean", "Check hit testing, dispatch, draw order, font, placement, atlas, sprites and reflow against Lean").dependOn(&hits.step);
     const quality = b.step("verify", "Run tests, Lean proofs and stateful campaigns");
     quality.dependOn(tests);
     quality.dependOn(&hits.step);

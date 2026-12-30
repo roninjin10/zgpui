@@ -7,6 +7,7 @@ const native = @import("native_view.zig");
 const scroll = @import("verification/scroll.zig");
 const atlas_trace = @import("verification/atlas.zig");
 const scene_trace = @import("verification/scene.zig");
+const dispatch_trace = @import("verification/dispatch.zig");
 
 fn verifyHits(init: std.process.Init) !void {
     const cursor = g.point(g.px(5), g.px(5));
@@ -309,6 +310,35 @@ fn verifyReflow(init: std.process.Init) !void {
     if (rows != 15370) return error.IncompleteReflowTrace;
 }
 
+fn verifyDispatch(init: std.process.Init) !void {
+    // Release either root, acquire the next slot, recursively release
+    // root 0, immediately reuse root 1, or recursively release root 1.
+    const commands = [_]u8{ 2, 10, 3, 4, 14, 12 };
+    var bytes: [5]u8 = undefined;
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var patterns: usize = 1;
+    for (0..bytes.len + 1) |len| {
+        for (0..patterns) |pattern| {
+            const line = try input.interface.takeDelimiter('\n') orelse return error.IncompleteDispatchTrace;
+            var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+            var row: [5]usize = undefined;
+            for (&row) |*field| field.* = try std.fmt.parseInt(usize, fields.next() orelse return error.ShortRow, 10);
+            if (fields.next() != null or row[0] != len or row[1] != pattern) return error.InvalidDispatchTrace;
+            var digits = pattern;
+            for (bytes[0..len]) |*byte| {
+                byte.* = commands[digits % commands.len];
+                digits /= commands.len;
+            }
+            const actual = try dispatch_trace.run(bytes[0..len]);
+            if (actual.free_code != row[2] or actual.generation[0] != row[3] or actual.generation[1] != row[4])
+                return error.DispatchStateMismatch;
+        }
+        patterns *= commands.len;
+    }
+    if (try input.interface.takeDelimiter('\n') != null) return error.InvalidDispatchTrace;
+}
+
 fn campaign(seed: u64, traces: usize) !void {
     if (traces == 0) return error.EmptyCampaign;
     var random = std.Random.DefaultPrng.init(seed);
@@ -347,6 +377,18 @@ fn campaign(seed: u64, traces: usize) !void {
     }
     if (edited != 0xff) return error.IncompleteSceneCoverage;
     std.debug.print("scene seed {d}, {d} traces, {d} frame edits, all 8 opcodes\n", .{ seed, traces, traces * edits.len });
+
+    var dispatch_random = std.Random.DefaultPrng.init(seed ^ 0x879b_f0c6);
+    var dispatched: u8 = 0;
+    var events: [dispatch_trace.trace_limit]u8 = undefined;
+    for (0..traces) |i| {
+        dispatch_random.random().bytes(&events);
+        for (events) |event| dispatched |= @as(u8, 1) << @truncate(event);
+        errdefer std.debug.print("dispatch seed {d}, trace {d}\n", .{ seed, i });
+        try dispatch_trace.replay(&events);
+    }
+    if (dispatched != 0xff) return error.IncompleteDispatchCoverage;
+    std.debug.print("dispatch seed {d}, {d} traces, {d} slot operations, all 8 opcodes\n", .{ seed, traces, traces * events.len });
 }
 
 /// Compare a single collision bucket with the Lean counter after every
@@ -506,6 +548,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "hits")) return verifyHits(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "orders")) return verifyOrders(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "dispatch")) return verifyDispatch(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "fixed-latin")) return verifyFixedLatin(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "reflow")) return verifyReflow(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "grid")) return verifyGrid(init);
@@ -527,6 +570,11 @@ pub fn main(init: std.process.Init) !void {
         var bytes: [scene_trace.trace_limit]u8 = undefined;
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scene_trace.replay(try std.fmt.hexToBytes(&bytes, args[2]));
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "dispatch-replay")) {
+        var bytes: [dispatch_trace.trace_limit]u8 = undefined;
+        if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
+        return dispatch_trace.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
     return error.ExpectedHitsOrdersFixedLatinReflowGridAtlasSpritesCampaignOrReplay;
 }
