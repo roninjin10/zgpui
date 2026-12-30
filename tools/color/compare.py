@@ -94,13 +94,8 @@ def main():
         with (directory / "cases.bin").open("wb") as output:
             subprocess.run([rust], stdout=output, cwd=directory, check=True)
         shutil.copyfile(HERE / "compare.zig", directory / "compare.zig")
-        shutil.copytree(ROOT / "src/geometry", directory / "geometry")
-        # SpringElementState shares the element cleanup helper.
-        (directory / "element").mkdir()
-        shutil.copyfile(ROOT / "src/element/common.zig", directory / "element/common.zig")
-        for name in DIGESTS:
-            dest = directory / f"{name}.zig"
-            shutil.copyfile(ROOT / "src" / f"{name}.zig", dest)
+        # Keep transitive imports, including the Hsla property strategies.
+        shutil.copytree(ROOT / "src", directory, dirs_exist_ok=True)
         subprocess.run(
             ["zig", "test", "compare.zig", "--test-filter", "GPUI numerical comparison"],
             cwd=directory, check=True,

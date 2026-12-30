@@ -224,6 +224,43 @@ pub const Hsla = extern struct {
 
     pub const json_schema = Rgba.json_schema;
 
+    /// Property generators from crates/gpui/src/color.rs. All generated
+    /// channels are finite and remain in the closed unit interval.
+    pub fn opaqueStrategy() Strategy {
+        return .{ .opaque_only = true };
+    }
+
+    /// Used by property_test.arbitrary(Hsla) to vary alpha as well.
+    pub fn arbitrary() Strategy {
+        return .{ .opaque_only = false };
+    }
+
+    pub const Strategy = struct {
+        pub const Value = Hsla;
+        opaque_only: bool,
+
+        const property = @import("property_test/strategy.zig");
+        // The generator accepts half-open ranges. Advance by one f32 ULP
+        // so that 1.0 is a valid endpoint for each generated channel.
+        const component_strategy = property.range(f32, 0, std.math.nextAfter(f32, 1, 2));
+
+        pub fn generate(self: Strategy, generator: *property.Generator) !Hsla {
+            return .{
+                .h = try generator.draw(component_strategy),
+                .s = try generator.draw(component_strategy),
+                .l = try generator.draw(component_strategy),
+                .a = if (self.opaque_only) 1 else try generator.draw(component_strategy),
+            };
+        }
+
+        pub fn shrink(self: Strategy, shrinker: *property.Shrinker, value: *Hsla) !void {
+            try shrinker.reduce(component_strategy, &value.h);
+            try shrinker.reduce(component_strategy, &value.s);
+            try shrinker.reduce(component_strategy, &value.l);
+            if (!self.opaque_only) try shrinker.reduce(component_strategy, &value.a);
+        }
+    };
+
     pub fn red() Hsla {
         return hsla(0, 1, 0.5, 1);
     }
@@ -769,4 +806,44 @@ test "background JSON names, schema and round trips" {
     const again = try json.parseFromSlice(Background, testing.allocator, buffer, .{});
     defer again.deinit();
     try testing.expect(again.value.eql(b));
+}
+
+test "Hsla.opaqueStrategy and arbitrary respect color bounds, replay and shrinking" {
+    const property = @import("property_test/strategy.zig");
+    const Check = struct {
+        fn accepts(_: *anyopaque) !bool {
+            return true;
+        }
+    };
+    var generator = property.Generator.init(testing.allocator, 29);
+    var replay = property.Generator.init(testing.allocator, 29);
+    var translucent = false;
+    for (0..128) |_| {
+        const solid_sample = try generator.draw(Hsla.opaqueStrategy());
+        const value = try generator.draw(property.arbitrary(Hsla));
+        try testing.expectEqual(solid_sample, try replay.draw(Hsla.opaqueStrategy()));
+        try testing.expectEqual(value, try replay.draw(property.arbitrary(Hsla)));
+        try testing.expectEqual(1, solid_sample.a);
+        for ([_]f32{ solid_sample.h, solid_sample.s, solid_sample.l, value.h, value.s, value.l, value.a }) |component|
+            try testing.expect(component >= 0 and component <= 1);
+        translucent = translucent or (value.a > 0 and value.a < 1);
+    }
+    try testing.expect(translucent);
+
+    var candidate = hsla(0.25, 0.5, 0.75, 1);
+    var shrinker = property.Shrinker{
+        .arena = testing.allocator,
+        .io = testing.io,
+        .budget = 4,
+        .timeout = .zero,
+        .started = .now(testing.io, .awake),
+        .context = &candidate,
+        .evaluate = Check.accepts,
+    };
+    try shrinker.reduce(Hsla.opaqueStrategy(), &candidate);
+    try testing.expectEqual(Hsla.black(), candidate);
+    try testing.expectEqual(3, shrinker.accepted);
+    try shrinker.reduce(property.arbitrary(Hsla), &candidate);
+    try testing.expectEqual(Hsla{}, candidate);
+    try testing.expectEqual(4, shrinker.accepted);
 }

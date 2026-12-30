@@ -83,10 +83,8 @@ def run(directory, wrapper, offline):
         if sha256((directory / filename).read_bytes()).hexdigest() != expected:
             raise SystemExit(f"Reference vectors changed in {filename}")
     print("Verified ICU4X tables and both reference vector digests", flush=True)
-    for name in ("line_wrapper", "font", "geometry"):
-        shutil.copytree(ROOT / "src" / name, directory / name)
-    for name in ("line_wrapper.zig", "font.zig", "geometry.zig", "color.zig"):
-        shutil.copyfile(ROOT / "src" / name, directory / name)
+    # Keep transitive imports, including the Hsla property strategies.
+    shutil.copytree(ROOT / "src", directory, dirs_exist_ok=True)
     shutil.copyfile(HERE / "compare.zig", directory / "compare.zig")
     subprocess.run(
         ["zig", "test", "compare.zig", "--test-filter", "line differential"],
