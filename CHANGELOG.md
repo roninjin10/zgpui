@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Avoid per-row iteration for single-style labels while preserving mixed direction glyphs, partial decoration runs and clipping.
 - Reduce retained layout node storage from 488 to 304 bytes on 64-bit Apple builds. Preserve unit tags, pixel equality and grid cache invalidation.
 - Store each global element ID in one allocation and keep the first click listener inside its binding bundle.
 - Expose item selection and inherited list metadata through UI Automation. Correct macOS label and value reporting and AT-SPI roles, states and image geometry.

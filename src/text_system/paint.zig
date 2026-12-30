@@ -109,6 +109,22 @@ const Strike = struct {
     }
 };
 
+// Synchronize clip and opacity once per span. Decoration callbacks can
+// change either at boundaries, so each span reacquires its own painter.
+noinline fn paintSpan(placed: l.PlacedRow, baseline: Pixels, glyphs: []const l.ShapedGlyph, font_id: f.FontId, size: Pixels, color: f.Hsla, window: anytype, state: anytype) !void {
+    const painter = if (comptime std.meta.hasMethod(@TypeOf(window), "spritePainter")) window.spritePainter() else window;
+    const run = try painter.prepareGlyphRun(state, font_id, size, color);
+    const y = placed.origin.y.value + baseline.value;
+    for (glyphs) |*glyph| {
+        // Anchor every position to the row to avoid drift on long lines.
+        const origin = point(placed.glyphX(glyph), px(y + glyph.position.y.value));
+        if (glyph.is_emoji)
+            try painter.paintEmojiWithState(state, origin, font_id, glyph.id, size)
+        else
+            try painter.paintGlyphWithState(&run, origin, glyph.id);
+    }
+}
+
 /// The custom underline handler receives the merged source range, origin,
 /// width, resolved style and window. Use a function or an object exposing
 /// paintUnderline with those arguments and an error-union void result.
@@ -116,11 +132,31 @@ pub fn paintLine(line: l.PlacedLine, runs: []const DecorationRun, window: anytyp
     try window.beginTextLayer();
     defer window.endTextLayer();
     const layout = line.line;
-    const size = layout.font_size;
     const baseline = layout.baselineOffset(line.line_height);
+    var state = window.glyphPaintState();
+
+    // One uniformly styled row already describes a complete paint span.
+    // Check the actual cluster indices: a partial decoration can leave an
+    // unstyled suffix, and the logical length may have been adjusted.
+    if (line.boundaries.len == 0 and runs.len == 1 and layout.runs.items.len == 1) {
+        const style = &runs[0];
+        const run = &layout.runs.items[0];
+        const glyphs = run.glyphs.items();
+        if (style.underline == null and style.strikethrough == null and glyphs.len != 0 and
+            run.glyphs.order != .unordered and glyphs[0].index < style.len and glyphs[glyphs.len - 1].index < style.len)
+        {
+            const placed = @call(.always_inline, l.PlacedLine.row, .{ line, 0 });
+            return paintSpan(placed, baseline, glyphs, run.font_id, layout.font_size, style.color, window, &state);
+        }
+    }
+    return paintStyledRows(line, runs, baseline, window, &state, handler);
+}
+
+noinline fn paintStyledRows(line: l.PlacedLine, runs: []const DecorationRun, baseline: Pixels, window: anytype, state: anytype, handler: anytype) !void {
+    const layout = line.line;
+    const size = layout.font_size;
     const underline_offset = f.underlineYOffset(line.line_height, layout.ascent, layout.descent);
     var cursor: DecorationCursor = .{};
-    var state = window.glyphPaintState();
     var rows = line.rows();
     while (rows.next()) |placed| {
         const y = placed.origin.y.value;
@@ -166,20 +202,7 @@ pub fn paintLine(line: l.PlacedLine, runs: []const DecorationRun, window: anytyp
                     }
                 }
                 const count = active.spanLen(glyphs, fragment.order);
-                // Window synchronizes the painter's clip and opacity on
-                // access. No decoration callback can change them inside a
-                // span. Reacquire after any callback at the next boundary.
-                const painter = if (comptime std.meta.hasMethod(@TypeOf(window), "spritePainter")) window.spritePainter() else window;
-                const run = try painter.prepareGlyphRun(&state, fragment.font_id, size, color);
-                for (glyphs[0..count]) |*glyph| {
-                    // Anchor to the row each time. Accumulating small advances
-                    // can drift by pixels on long lines.
-                    const origin = point(placed.glyphX(glyph), px(y + baseline.value + glyph.position.y.value));
-                    if (glyph.is_emoji)
-                        try painter.paintEmojiWithState(&state, origin, fragment.font_id, glyph.id, size)
-                    else
-                        try painter.paintGlyphWithState(&run, origin, glyph.id);
-                }
+                try paintSpan(placed, baseline, glyphs[0..count], fragment.font_id, size, color, window, state);
                 glyphs = glyphs[count..];
             }
         }
@@ -232,5 +255,86 @@ pub fn paintLineBackground(line: l.PlacedLine, runs: []const DecorationRun, wind
             }
         }
         if (background) |bg| try bg.finish(placed.endX(), placed.origin.y, line, window);
+    }
+}
+
+test "single-span paint matches row traversal and rejects partially styled clusters" {
+    const t = std.testing;
+    const Recorder = struct {
+        const Glyph = struct { at: Point, id: f.GlyphId, color: ?f.Hsla };
+        active: bool = false,
+        fail: bool = false,
+        prepared: usize = 0,
+        len: usize = 0,
+        glyphs: [3]Glyph = undefined,
+
+        pub fn beginTextLayer(self: *@This()) !void {
+            try t.expect(!self.active);
+            self.active = true;
+        }
+        pub fn endTextLayer(self: *@This()) void {
+            self.active = false;
+        }
+        pub fn glyphPaintState(_: *@This()) usize {
+            return 0;
+        }
+        pub fn prepareGlyphRun(self: *@This(), state: *usize, _: f.FontId, _: Pixels, color: f.Hsla) !f.Hsla {
+            try t.expect(self.active);
+            state.* += 1;
+            self.prepared += 1;
+            return color;
+        }
+        pub fn paintGlyphWithState(self: *@This(), run: *const f.Hsla, at: Point, id: f.GlyphId) !void {
+            if (self.fail) return error.GlyphFailed;
+            self.glyphs[self.len] = .{ .at = at, .id = id, .color = run.* };
+            self.len += 1;
+        }
+        pub fn paintEmojiWithState(self: *@This(), state: *const usize, at: Point, _: f.FontId, id: f.GlyphId, _: Pixels) !void {
+            try t.expect(state.* != 0);
+            self.glyphs[self.len] = .{ .at = at, .id = id, .color = null };
+            self.len += 1;
+        }
+        pub fn paintUnderline(_: *@This(), _: Point, _: Pixels, _: f.UnderlineStyle) !void {
+            return error.UnexpectedUnderline;
+        }
+        pub fn paintStrikethrough(_: *@This(), _: Point, _: Pixels, _: f.StrikethroughStyle) !void {
+            return error.UnexpectedStrikethrough;
+        }
+    };
+
+    var layout = l.LineLayout{ .len = 1, .font_size = px(15), .ascent = px(11), .descent = px(4), .width = px(23.5) };
+    defer layout.deinit(t.allocator);
+    try layout.runs.append(t.allocator, .{ .font_id = .init(2) });
+    const style = DecorationRun{ .len = 5, .color = .blue(), .background_color = .white() };
+    const origin = point(px(-100.25), px(-13.125));
+    for ([_][3]usize{ .{ 0, 1, 4 }, .{ 4, 1, 0 }, .{ 0, 0, 0 }, .{ 0, 4, 1 }, .{ 0, 4, 0 } }) |indices| {
+        const glyphs = &layout.runs.items[0].glyphs;
+        glyphs.deinit(t.allocator);
+        glyphs.* = .{};
+        for (indices, [_]f32{ -0.25, 6.0625, 11.875 }, 0..) |index, x, i| {
+            try glyphs.push(t.allocator, .{ .index = index, .id = .init(@intCast(i)), .position = point(px(x), px(-1.5)), .is_emoji = i == 1 and index != 4 });
+        }
+        for ([_]f.TextAlign{ .left, .center, .right }) |alignment| {
+            var actual = Recorder{};
+            try paintLayout(&layout, origin, px(19.5), alignment, px(39), &.{style}, &actual);
+            var reference = Recorder{};
+            // A trailing empty run forces the general decoration traversal.
+            try paintLayout(&layout, origin, px(19.5), alignment, px(39), &.{ style, .{ .len = 0, .color = .white() } }, &reference);
+            try t.expectEqual(3, actual.len);
+            try t.expectEqual(1, actual.prepared);
+            try t.expectEqualDeep(reference, actual);
+        }
+        var fail = Recorder{ .fail = true };
+        try t.expectError(error.GlyphFailed, paintLayout(&layout, origin, px(19.5), .left, null, &.{style}, &fail));
+        try t.expect(!fail.active);
+        var partial = Recorder{};
+        try paintLayout(&layout, origin, px(19.5), .left, null, &.{.{ .len = 1, .color = .blue() }}, &partial);
+        for (indices, partial.glyphs, 0..) |index, glyph, i| {
+            if (i == 1 and index != 4) {
+                try t.expect(glyph.color == null);
+                continue;
+            }
+            try t.expectEqual(if (index == 0) f.Hsla.blue() else f.Hsla.black(), glyph.color.?);
+        }
     }
 }
