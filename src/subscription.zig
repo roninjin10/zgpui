@@ -453,6 +453,28 @@ fn Registry(comptime Key: type, comptime Callback: type, comptime single: bool) 
             state.acquire();
             defer state.release();
             bucket.dispatch_depth += 1;
+
+            // A single infallible visitor needs no batch or restoration
+            // scan. Detach exactly as takeBatch does. Recursive dispatch
+            // must only see new registrations, and cancellation must defer
+            // destruction until the call has returned.
+            if (comptime @typeInfo(@TypeOf(visit(context, @as(*Callback, undefined)))) == .bool) {
+                if (bucket.list.first) |link| {
+                    const sub = Subscriber.fromLink(link);
+                    if (link.next == null and sub.status == .active) {
+                        bucket.list = .{};
+                        sub.bucket = null;
+                        if (visit(context, &sub.callback) and sub.status != .dropped) {
+                            sub.bucket = bucket;
+                            bucket.list.prepend(link);
+                        } else sub.discard();
+                        bucket.dispatch_depth -= 1;
+                        bucket.prune();
+                        return;
+                    }
+                }
+            }
+
             var batch = bucket.takeBatch();
             defer bucket.restore(&batch);
 

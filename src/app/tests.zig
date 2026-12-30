@@ -477,3 +477,206 @@ test "lifetime parity: a reserved listener survives a retry and retires at final
     try app.flush();
     try trace.expect("RDD");
 }
+
+test "creation effects keep the queued owner through release, focus retirement and slot reuse" {
+    const e = @import("../entity.zig");
+    const focus = @import("../focus.zig");
+    const Batch = struct {
+        const Self = @This();
+        const max = 24;
+        ids: [max]e.EntityId = undefined,
+        focus_ids: [max]focus.FocusId = undefined,
+        log: Trace = .{},
+
+        const Release = struct {
+            batch: *Self,
+            pub fn call(self: *@This(), value: *u8, _: *App) void {
+                self.batch.log.add('a' + value.*);
+            }
+        };
+
+        pub fn call(self: *Self, value: *u8, _: ?*anyopaque, cx: *Context(u8)) !void {
+            try testing.expectEqual(self.ids[value.*], cx.entityId());
+            try testing.expect(cx.app.focus_registry.isRetired(self.focus_ids[value.*]));
+            try testing.expectError(error.AlreadyLeased, cx.app.entities.tryRead(cx.handle));
+            var subscription = try cx.onRelease(Release{ .batch = self });
+            subscription.detach();
+            self.log.add('A' + value.*);
+        }
+
+        const Builder = struct {
+            value: u8,
+            pub fn call(self: *const @This(), cx: *Context(u8)) !u8 {
+                var owner = try cx.entity();
+                defer owner.deinit();
+                try testing.expectError(error.NotInserted, cx.app.entities.tryRead(&owner));
+                return self.value;
+            }
+        };
+    };
+
+    for ([_]bool{ false, true }) |detect| {
+        var rng = std.Random.DefaultPrng.init(0x6b5d_288a_efa9_940e);
+        const random = rng.random();
+        var batch = Batch{};
+        var app = try App.initWithOptions(testing.allocator, testing.io, .{ .leak_detection = detect });
+        defer app.deinit();
+        var observer = try app.observeNew(u8, &batch);
+        defer observer.deinit();
+        for (0..48) |_| {
+            batch.log.n = 0;
+            var expected = Trace{};
+            var handles: [Batch.max]Entity(u8) = undefined;
+            var weak: [Batch.max]e.WeakEntity(u8) = undefined;
+            var live: [Batch.max]bool = undefined;
+            var initialized: usize = 0;
+            defer for (handles[0..initialized], weak[0..initialized]) |*item, *w| {
+                item.deinit();
+                w.deinit();
+            };
+            const count = 1 + random.uintLessThan(usize, Batch.max);
+            {
+                app.startUpdate();
+                defer app.finishUpdate();
+                for (0..count) |i| {
+                    var handle = try app.focusHandle();
+                    batch.focus_ids[i] = handle.id;
+                    handle.deinit();
+                    const n: u8 = @intCast(i);
+                    var builder = Batch.Builder{ .value = n };
+                    handles[i] = switch (random.uintLessThan(u8, 3)) {
+                        0 => try app.create(n),
+                        1 => try app.new(u8, &builder),
+                        else => blk: {
+                            var slot = try app.reserveEntity(u8);
+                            defer slot.deinit();
+                            break :blk try app.insertEntity(&slot, &builder);
+                        },
+                    };
+                    batch.ids[i] = handles[i].entityId();
+                    weak[i] = handles[i].downgrade();
+                    initialized += 1;
+                    expected.add('A' + n);
+                    live[i] = random.boolean();
+                    if (!live[i]) {
+                        handles[i].deinit();
+                        expected.add('a' + n);
+                    }
+                    try testing.expect(weak[i].isUpgradable());
+                }
+                if (random.boolean()) app.entities.clearAccessed();
+                try batch.log.expect("");
+            }
+            try app.checkEffects();
+            try batch.log.expect(expected.data[0..expected.n]);
+            var accesses = app.entities.takeAccessed();
+            defer accesses.deinit(testing.allocator);
+            for (handles[0..count], weak[0..count], 0..) |*item, *w, i| {
+                const alive = live[i];
+                try testing.expectEqual(alive, w.isUpgradable());
+                try testing.expectEqual(alive, accesses.contains(batch.ids[i]));
+                if (alive) {
+                    expected.add('a' + @as(u8, @intCast(i)));
+                    item.deinit();
+                }
+            }
+            try app.flush();
+            try batch.log.expect(expected.data[0..expected.n]);
+            for (weak[0..count]) |*w| w.assertReleased();
+        }
+    }
+}
+
+test "single creation observer can replace itself and queue a nested effect before failing" {
+    const Subscription = @import("../subscription.zig").Subscription;
+    const Replacement = struct {
+        trace: *Trace,
+        pub fn call(self: *@This(), value: *u32, _: ?*anyopaque, _: *Context(u32)) !void {
+            try testing.expectEqual(2, value.*);
+            self.trace.add('N');
+        }
+    };
+    const Initial = struct {
+        trace: *Trace,
+        subscription: *Subscription,
+        pub fn call(self: *@This(), value: *u32, _: ?*anyopaque, cx: *Context(u32)) !void {
+            try testing.expectEqual(1, value.*);
+            self.trace.add('A');
+            self.subscription.deinit();
+            self.subscription.* = try cx.app.observeNew(u32, Replacement{ .trace = self.trace });
+            var nested = try cx.app.create(@as(u32, 2));
+            nested.deinit();
+            self.trace.add('B');
+            return error.ObserverFailed;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.trace.add('D');
+        }
+    };
+
+    var trace = Trace{};
+    var app = try App.initWithOptions(testing.allocator, testing.io, .{ .leak_detection = false });
+    defer app.deinit();
+    var subscription = Subscription{};
+    subscription = try app.observeNew(u32, Initial{ .trace = &trace, .subscription = &subscription });
+    defer subscription.deinit();
+    var handle = try app.create(@as(u32, 1));
+    defer handle.deinit();
+    try testing.expectError(error.ObserverFailed, app.checkEffects());
+    try app.checkEffects();
+    try trace.expect("ABDN");
+}
+
+test "paired creation ownership unwinds at each allocation failure" {
+    const Scenario = struct {
+        fn build(_: *Context(u32)) u32 {
+            return 42;
+        }
+
+        fn reject(_: *Context(u32)) error{Rejected}!u32 {
+            return error.Rejected;
+        }
+
+        fn run(a: std.mem.Allocator) !void {
+            var app = try App.initWithOptions(a, testing.io, .{ .leak_detection = false });
+            defer app.deinit();
+            app.startUpdate();
+            defer app.finishUpdate();
+            var first = try app.create(@as(u32, 1));
+            defer first.deinit();
+            var second = try app.new(u32, build);
+            defer second.deinit();
+            if (app.new(u32, reject)) |item| {
+                var unexpected = item;
+                unexpected.deinit();
+                return error.UnexpectedSuccess;
+            } else |err| if (err != error.Rejected) return err;
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Scenario.run, .{});
+}
+
+test "frame membership is invalidated on wrap, take, failed insertion and restore" {
+    const e = @import("../entity.zig");
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    var map = try e.EntityMap.init(fail.allocator(), testing.io);
+    defer map.deinit();
+    var handle = try map.create(u32, 1);
+    defer handle.deinit();
+    map.accessed_entities.frame_epoch = std.math.maxInt(u64);
+    map.clearAccessed();
+    _ = try map.tryRead(&handle);
+    var saved = map.takeAccessed();
+    defer saved.deinit(fail.allocator());
+    try testing.expect(saved.contains(handle.entityId()));
+    fail.fail_index = fail.alloc_index;
+    try testing.expectError(error.OutOfMemory, map.tryLease(&handle));
+    try testing.expectEqual(0, map.active_leases);
+    fail.fail_index = std.math.maxInt(usize);
+    var lease = try map.tryLease(&handle);
+    map.endLease(&lease);
+    try testing.expect(map.accessed_entities.frame.contains(handle.entityId()));
+    map.restoreAccessed(.empty);
+    _ = try map.tryRead(&handle);
+    try testing.expect(map.accessed_entities.frame.contains(handle.entityId()));
+}

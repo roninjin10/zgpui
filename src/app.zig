@@ -1067,8 +1067,7 @@ pub const App = struct {
     /// replaces the temporary list of dropped IDs and survives reuse
     /// during synchronous blur callbacks. Never keep a map iterator or
     /// slice across an update. Hosts can close, open or refocus windows.
-    fn releaseDroppedFocusHandles(self: *App) bool {
-        if (!self.focus_registry.retireDropped()) return false;
+    fn blurRetiredFocusHandles(self: *App) bool {
         const runtime = self.runtime orelse return false;
         var cursor: usize = 0;
         var blurred = false;
@@ -1105,8 +1104,8 @@ pub const App = struct {
             while (true) {
                 // Never clear the arena on allocation failure here. A later
                 // retry still owns any queued payloads.
-                try self.releaseDropped();
-                const blurred = self.releaseDroppedFocusHandles();
+                if (self.entities.hasReleased()) try self.releaseDropped();
+                const blurred = self.focus_registry.retireDropped() and self.blurRetiredFocusHandles();
                 // A blur can drop another handle or entity even if no
                 // observer queued an effect. Finish that work as well.
                 var item = self.pending.popFront() orelse if (blurred) continue else break;
@@ -1272,14 +1271,18 @@ pub const App = struct {
     /// Build with access to the entity's final identity. The constructor
     /// owns any resources it has acquired until it returns successfully.
     pub fn insertEntity(self: *App, slot: anytype, build: anytype) !Entity(@TypeOf(slot.*).Value) {
-        const T = @TypeOf(slot.*).Value;
         const target = if (slot.handle) |*h| h else return error.SlotConsumed;
         try self.validate(target);
+        return self.insertReserved(slot, build, null);
+    }
+
+    inline fn insertReserved(self: *App, slot: anytype, build: anytype, notification: ?Entity(@TypeOf(slot.*).Value)) !Entity(@TypeOf(slot.*).Value) {
+        const T = @TypeOf(slot.*).Value;
         self.startUpdate();
         defer self.finishUpdate();
-        var copy = try slot.clone();
+        var copy = notification orelse try slot.clone();
         defer copy.deinit();
-        var cx = Context(T){ .app = self, .handle = target };
+        var cx = Context(T){ .app = self, .handle = &slot.handle.? };
         var value: T = try unwrap(invoke(build, .{&cx}));
         errdefer drop(self.allocator, &value);
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
@@ -1291,9 +1294,10 @@ pub const App = struct {
     }
 
     pub fn new(self: *App, comptime T: type, build: anytype) !Entity(T) {
-        var slot = try self.reserveEntity(T);
+        var notification: ?Entity(T) = null;
+        var slot = try self.entities.reserveForCreation(T, &notification);
         defer slot.deinit();
-        return self.insertEntity(&slot, build);
+        return self.insertReserved(&slot, build, notification);
     }
 
     /// Takes ownership on success. Use new for context-dependent initialization.
@@ -1301,9 +1305,10 @@ pub const App = struct {
         const T = @TypeOf(value);
         self.startUpdate();
         defer self.finishUpdate();
-        var slot = try self.reserveEntity(T);
+        var notification: ?Entity(T) = null;
+        var slot = try self.entities.reserveForCreation(T, &notification);
         defer slot.deinit();
-        var copy = try slot.clone();
+        var copy = notification orelse try slot.clone();
         defer copy.deinit();
         try self.pending.ensureUnusedCapacity(self.allocator, 1);
         try routes.prepareInsertion(self);

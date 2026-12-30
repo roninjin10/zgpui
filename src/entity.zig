@@ -457,6 +457,7 @@ pub const DroppedEntities = struct {
 const AccessedEntities = struct {
     frame: EntitySet = .empty,
     frame_removals: u32 = 0,
+    frame_epoch: u64 = 1,
     scopes: std.ArrayList(EntitySet) = .empty,
 
     fn innermost(self: *AccessedEntities) *EntitySet {
@@ -552,6 +553,9 @@ pub fn Lease(comptime T: type) type {
 
 const Entry = struct {
     id: EntityId,
+    // Only a positive cache. Scope merges and restored frames can also
+    // contain an ID we have not yet recorded through this entry.
+    frame_epoch: u64 = 0,
     state: union(enum) { reserved, stored: EntityValue, leased, free } = .reserved,
 };
 
@@ -653,6 +657,14 @@ pub const EntityMap = struct {
     /// Reserve an identity before constructing its value. The generation
     /// changes only when a previously drained slot is reused.
     pub fn reserve(self: *EntityMap, comptime T: type) !Slot(T) {
+        return self.reserveForCreation(T, null);
+    }
+
+    /// App.new and App.create need a second strong owner for the creation
+    /// effect. Acquire both under the reservation lock when a clone cannot
+    /// fail. With leak tracking the caller must clone inside its update so
+    /// allocation failures and stack traces still follow the ordinary path.
+    pub fn reserveForCreation(self: *EntityMap, comptime T: type, notification: ?*?Entity(T)) !Slot(T) {
         const refs = self.ref_counts;
         refs.lock();
         defer refs.unlock();
@@ -668,13 +680,22 @@ pub const EntityMap = struct {
 
         // Do all fallible work before making the slot visible.
         const handle = try refs.makeHandle(id, TypeId.of(T));
+        var initial = RefSlot{ .generation = id.generationOf() };
+        if (notification) |out| {
+            out.* = null;
+            if (refs.detector == null) {
+                EntityRefCounts.increment(&refs.pins);
+                initial.count = 2;
+                out.* = .{ .any_entity = handle };
+            }
+        }
         if (free != 0) {
             const slot = &refs.slots.items[free - 1];
             refs.first_free = slot.next;
-            slot.* = .{ .generation = id.generationOf() };
+            slot.* = initial;
             self.entities.items[free - 1] = .{ .id = id };
         } else {
-            refs.slots.appendAssumeCapacity(.{});
+            refs.slots.appendAssumeCapacity(initial);
             self.entities.appendAssumeCapacity(.{ .id = id });
         }
         return .{ .handle = .{ .any_entity = handle } };
@@ -690,6 +711,7 @@ pub const EntityMap = struct {
         try set.ensureUnusedCapacity(self.allocator, 1);
         const box = try EntityValue.init(self.allocator, T, value);
         set.putAssumeCapacity(entry.id, {});
+        if (set == &self.accessed_entities.frame) entry.frame_epoch = self.accessed_entities.frame_epoch;
         entry.state = .{ .stored = box };
         slot.handle = null;
         return handle;
@@ -714,7 +736,13 @@ pub const EntityMap = struct {
 
     fn access(self: *const EntityMap, handle: *const AnyEntity) AccessError!*Entry {
         const entry = try self.lookup(handle);
-        try self.accessed_entities.innermost().put(self.allocator, entry.id, {});
+        const accessed = self.accessed_entities;
+        if (accessed.scopes.items.len != 0) {
+            try accessed.innermost().put(self.allocator, entry.id, {});
+        } else if (entry.frame_epoch != accessed.frame_epoch) {
+            try accessed.frame.put(self.allocator, entry.id, {});
+            entry.frame_epoch = accessed.frame_epoch;
+        }
         switch (entry.state) {
             .leased => return error.AlreadyLeased,
             .reserved => return error.NotInserted,
@@ -790,7 +818,17 @@ pub const EntityMap = struct {
         }
     }
 
+    fn invalidateFrameCache(self: *EntityMap) void {
+        const accessed = self.accessed_entities;
+        accessed.frame_epoch +%= 1;
+        if (accessed.frame_epoch == 0) {
+            for (self.entities.items) |*entry| entry.frame_epoch = 0;
+            accessed.frame_epoch = 1;
+        }
+    }
+
     pub fn clearAccessed(self: *EntityMap) void {
+        self.invalidateFrameCache();
         self.accessed_entities.clear(self.allocator);
     }
 
@@ -818,6 +856,7 @@ pub const EntityMap = struct {
         if (builtin.mode.runtimeSafety() and self.accessed_entities.scopes.items.len != 0)
             @panic("access scope left open");
         const result = self.accessed_entities.frame;
+        self.invalidateFrameCache();
         self.accessed_entities.frame = .empty;
         self.accessed_entities.frame_removals = 0;
         return result;
@@ -825,6 +864,7 @@ pub const EntityMap = struct {
 
     /// Consumes a set from takeAccessed, replacing any intervening frame.
     pub fn restoreAccessed(self: *EntityMap, entities: EntitySet) void {
+        self.invalidateFrameCache();
         self.accessed_entities.frame.deinit(self.allocator);
         self.accessed_entities.frame = entities;
         self.accessed_entities.frame_removals = 0;
@@ -860,6 +900,12 @@ pub const EntityMap = struct {
         return self.drainPrefix(storage);
     }
 
+    /// Acquire the same publication as drainPrefix without entering the
+    /// release callback loop or reserving its stack batch on an empty queue.
+    pub inline fn hasReleased(self: *const EntityMap) bool {
+        return self.ref_counts.dropped_head.load(.acquire) != 0;
+    }
+
     /// Unlike takeDroppedInto, include a record for every expired reservation.
     /// Callers must release captured user state only after this returns.
     pub fn takeReleasedInto(self: *EntityMap, storage: []ReleasedSlot) ![]ReleasedSlot {
@@ -869,7 +915,7 @@ pub const EntityMap = struct {
     fn drainPrefix(self: *EntityMap, storage: anytype) !@TypeOf(storage) {
         std.debug.assert(storage.len != 0);
         const refs = self.ref_counts;
-        if (refs.dropped_head.load(.acquire) == 0) return storage[0..0];
+        if (!self.hasReleased()) return storage[0..0];
         refs.lock();
         defer refs.unlock();
         var index = refs.dropped_head.load(.monotonic);

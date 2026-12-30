@@ -217,9 +217,13 @@ pub const FocusRegistry = struct {
     /// App's allocation-free alternative to reclaimDropped. Windows carry
     /// generational IDs, so the slots themselves record which handles were
     /// retired. No registry lock is held while calling window hooks.
-    pub fn retireDropped(self: *const FocusRegistry) bool {
+    pub inline fn retireDropped(self: *const FocusRegistry) bool {
+        if (self.state.dropped_head.load(.acquire) == 0) return false;
+        return self.retirePending();
+    }
+
+    fn retirePending(self: *const FocusRegistry) bool {
         const state = self.state;
-        if (state.dropped_head.load(.acquire) == 0) return false;
         state.lock();
         defer state.unlock();
         if (state.dropped_count == 0) return false;
