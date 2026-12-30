@@ -3,10 +3,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
 import time
+import zlib
 
 HERE = Path(__file__).resolve().parent
 DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
@@ -39,6 +41,16 @@ def stop_browser(proc, timeout=15):
         time.sleep(0.02)
 
 
+def badge_png():
+    """Opaque orange square for the public URI image loader and GPU atlas."""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    header = struct.pack(">IIBBBBB", 16, 16, 8, 2, 0, 0, 0)
+    pixels = (bytes([0]) + bytes([241, 93, 37]) * 16) * 16
+    return (bytes.fromhex("89504e470d0a1a0a") + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
 def main(binary, browser=None, *, threads=None):
     page = "/?test&threads" if threads else "/?test"
     browser = browser or shutil.which("chromium") or shutil.which("google-chrome") or DEFAULT
@@ -46,6 +58,7 @@ def main(binary, browser=None, *, threads=None):
         page: ("text/html; charset=utf-8", (HERE / "index.html").read_bytes()),
         "/hello_web.wasm": ("application/wasm", Path(binary).read_bytes()),
         "/wgpu.mjs": ("text/javascript", (HERE.parent / "src/wgpu/web.mjs").read_bytes()),
+        "/badge.png": ("image/png", badge_png()),
         "/payload": ("text/plain", "hello, GPUI 🌐".encode()),
         "/slow": ("text/plain", b"delayed"),
     }

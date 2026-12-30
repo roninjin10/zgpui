@@ -3,7 +3,8 @@
 //!
 //! Register Services via App.setGlobal. A load takes an independent snapshot
 //! of the providers on the UI thread. The executor runs provider calls on
-//! blocking workers. HTTP transports enforce the request-wide deadline.
+//! blocking workers or polls a streaming HTTP transport cooperatively.
+//! HTTP transports enforce the request-wide deadline.
 //! Only path-backed SVGs receive a base path and a FileSystem. All providers
 //! and their allocators must support concurrent use until the final release.
 
@@ -14,6 +15,7 @@ const assets = @import("assets.zig");
 const cache = @import("asset_cache.zig");
 const Capture = @import("asset_cache/capture.zig").Capture;
 const Cancellation = cache.Cancellation;
+const scheduler = @import("scheduler.zig");
 const http = @import("http_client.zig");
 const fs = @import("file_system.zig");
 const SharedString = @import("shared_string.zig").SharedString;
@@ -242,11 +244,84 @@ fn cancelled(token: ?*const Cancellation) bool {
     return if (token) |v| v.isCancelled() else false;
 }
 
+fn badStatus(a: Allocator, uri: *const SharedUri, status: http.StatusCode, raw: []const u8) RemoteResult {
+    const line = firstLine(a, raw) catch |e| return .{ .err = .{ .other = .{ .cause = e } } };
+    return .{ .err = .{ .bad_status = .{ .uri = uri.clone(), .status = status, .body = line } } };
+}
+
+fn exceedsLimit(value: ?[]const u8, limit: u64) bool {
+    const header = value orelse return false;
+    const digits = if (std.mem.startsWith(u8, header, "+")) header[1..] else header;
+    if (std.mem.findNone(u8, digits, "0123456789") != null) return false;
+    return (std.fmt.parseInt(u64, digits, 10) catch return false) > limit;
+}
+
+fn remoteRequest(a: Allocator, uri: *const SharedUri) !http.Request {
+    return http.Request.get(a, uri.asStr()).followRedirects(.follow_all).timeout(remote_image_timeout).body(.empty());
+}
+
+/// Keeps partial data across wakeups. Dropping an unfinished stream cancels
+/// the producer, including an oversized response rejected from headers.
+const RemoteRead = struct {
+    stream: ?http.ResponseStream = null,
+    status: ?http.StatusCode = null,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *RemoteRead, a: Allocator) void {
+        if (self.stream) |*stream| stream.deinit();
+        self.bytes.deinit(a);
+    }
+
+    fn poll(self: *RemoteRead, a: Allocator, client: http.HttpClient, uri: *const SharedUri, limit: u64, w: scheduler.Waker, token: *const Cancellation) scheduler.Poll(RemoteResult) {
+        if (token.isCancelled()) return .cancelled;
+        if (self.stream == null) {
+            const req = remoteRequest(a, uri) catch |e|
+                return .{ .ready = .{ .err = .{ .other = .{ .cause = e, .operation = .build_request, .uri = uri.clone() } } } };
+            self.stream = client.openStream(req) catch |e|
+                return .{ .ready = .{ .err = .{ .other = .{ .cause = e, .operation = .send_request, .uri = uri.clone() } } } };
+        }
+        const stream = self.stream.?;
+        if (self.status == null) {
+            self.status = switch (stream.pollHeaders(w)) {
+                .ready => |status| status,
+                .failed => |e| return .{ .ready = .{ .err = .{ .other = .{ .cause = e, .operation = .send_request, .uri = uri.clone() } } } },
+                .pending => return .pending,
+                .cancelled => return .cancelled,
+            };
+            if (self.status.?.class() == .success and exceedsLimit(stream.header("content-length"), limit)) return .{ .ready = .tooLarge(uri, limit) };
+        }
+        const success = self.status.?.class() == .success;
+        var buf: [http.Frame.capacity]u8 = undefined;
+        // Yield periodically even for a provider that is always readable.
+        for (0..32) |_| {
+            if (token.isCancelled()) return .cancelled;
+            const left = if (success) limit - self.bytes.items.len else max_error_body_bytes - self.bytes.items.len;
+            const capacity = @min(buf.len, left +| @as(u64, @intFromBool(success)));
+            const n = if (capacity == 0) 0 else switch (stream.pollRead(w, buf[0..capacity])) {
+                .ready => |count| count,
+                .failed => |e| return .{ .ready = .{ .err = .{ .io = e } } },
+                .pending => return .pending,
+                .cancelled => return .cancelled,
+            };
+            if (n > capacity) return .{ .ready = .{ .err = .{ .io = error.InvalidReadLength } } };
+            if (n > left) return .{ .ready = .tooLarge(uri, limit) };
+            if (n == 0) {
+                if (!success) return .{ .ready = badStatus(a, uri, self.status.?, self.bytes.items) };
+                const bytes = self.bytes.toOwnedSlice(a) catch |e| return .{ .ready = .{ .err = .{ .other = .{ .cause = e } } } };
+                return .{ .ready = .{ .ok = bytes } };
+            }
+            self.bytes.appendSlice(a, buf[0..n]) catch |e| return .{ .ready = .{ .err = .{ .other = .{ .cause = e } } } };
+        }
+        w.wakeByRef();
+        return .pending;
+    }
+};
+
 /// Synchronous worker entry point. Never reads more than one byte past an
 /// inclusive success limit, or more than 1 KiB for a failure response.
 pub fn fetchRemoteImage(a: Allocator, client: http.HttpClient, uri: *const SharedUri, limit: u64, token: ?*const Cancellation) RemoteResult {
     if (cancelled(token)) return .{ .err = .{ .io = error.Canceled } };
-    const req = http.Request.get(a, uri.asStr()).followRedirects(.follow_all).timeout(remote_image_timeout).body(.empty()) catch |e|
+    const req = remoteRequest(a, uri) catch |e|
         return .{ .err = .{ .other = .{ .cause = e, .operation = .build_request, .uri = uri.clone() } } };
     var response = client.send(req) catch |e|
         return .{ .err = .{ .other = .{ .cause = e, .operation = .send_request, .uri = uri.clone() } } };
@@ -261,16 +336,9 @@ pub fn fetchRemoteImage(a: Allocator, client: http.HttpClient, uri: *const Share
             if (n == 0) break;
             len += n;
         }
-        const line = firstLine(a, raw[0..len]) catch |e| return .{ .err = .{ .other = .{ .cause = e } } };
-        return .{ .err = .{ .bad_status = .{ .uri = uri.clone(), .status = response.status, .body = line } } };
+        return badStatus(a, uri, response.status, raw[0..len]);
     }
-    if (response.headers.get("content-length")) |header| {
-        const digits = if (std.mem.startsWith(u8, header, "+")) header[1..] else header;
-        if (std.mem.findNone(u8, digits, "0123456789") == null) {
-            const length = std.fmt.parseInt(u64, digits, 10) catch 0;
-            if (length > limit) return .tooLarge(uri, limit);
-        }
-    }
+    if (exceedsLimit(response.headers.get("content-length"), limit)) return .tooLarge(uri, limit);
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(a);
     var buf: [http.Frame.capacity]u8 = undefined;
@@ -328,9 +396,26 @@ fn Loader(comptime S: type) type {
         pub const Future = struct {
             pub const Output = ImageResult;
             pub const blocking = true;
+            pub const pollable = S == Resource;
             allocator: Allocator,
             services: Services,
             source: S,
+            remote: if (pollable) RemoteRead else void = if (pollable) .{} else {},
+
+            pub fn wantsPolling(self: *const @This()) bool {
+                return self.source == .uri and self.services.http_client != null and self.services.http_client.?.supportsStreaming();
+            }
+            pub fn pollWithCancellation(self: *@This(), w: scheduler.Waker, token: *const Cancellation) scheduler.Poll(ImageResult) {
+                const remote = switch (self.remote.poll(self.allocator, self.services.http_client.?, &self.source.uri, max_remote_image_bytes, w, token)) {
+                    .ready => |result| result,
+                    .failed => |e| return .{ .failed = e },
+                    .cancelled => return .cancelled,
+                    .pending => return .pending,
+                };
+                if (remote == .err) return .{ .ready = .{ .err = remote.err } };
+                defer self.allocator.free(remote.ok);
+                return .{ .ready = decodeResource(&self.services, &self.source, remote.ok, token) };
+            }
 
             pub fn run(self: *@This(), token: *const Cancellation) ImageResult {
                 if (token.isCancelled()) return .failure(error.Canceled);
@@ -342,6 +427,7 @@ fn Loader(comptime S: type) type {
                 if (result.* == .err) self.services.log(&result.err);
             }
             pub fn deinit(self: *@This()) void {
+                if (pollable) self.remote.deinit(self.allocator);
                 self.source.deinit();
                 self.services.deinit();
             }
@@ -631,4 +717,130 @@ test "image loader running read survives App shutdown but cancellation suppresse
     gate.proceed.set(t.io);
     queue.joinBlocking();
     try t.expectEqual(1, gate.releases.load(.acquire));
+}
+
+const StreamingProbe = struct {
+    response: ResponseProbe,
+    drops: usize = 0,
+    waiting: bool = true,
+    stall: bool = false,
+    fail_headers: bool = false,
+
+    pub fn openStream(self: *@This(), req: http.Request) !http.ResponseStream {
+        var owned = req;
+        defer owned.deinit();
+        try t.expectEqual(http.Method.GET, req.method);
+        try t.expectEqualStrings(test_uri.asStr(), req.uri);
+        try t.expect(req.redirect_policy.? == .follow_all);
+        try t.expectEqual(remote_image_timeout, req.request_timeout.?.duration);
+        self.response.attempts += 1;
+        return .init(self);
+    }
+
+    pub fn pollHeaders(self: *@This(), waker: scheduler.Waker) scheduler.Poll(http.StatusCode) {
+        if (self.fail_headers) return .{ .failed = error.Timeout };
+        if (self.waiting) {
+            self.waiting = false;
+            waker.wakeByRef();
+            return .pending;
+        }
+        return .{ .ready = @fromBackingInt(@as(u10, @intCast(self.response.status))) };
+    }
+
+    pub fn header(self: *const @This(), name: []const u8) ?[]const u8 {
+        return if (std.ascii.eqlIgnoreCase(name, "content-length")) self.response.length else null;
+    }
+
+    pub fn pollRead(self: *@This(), waker: scheduler.Waker, out: []u8) scheduler.Poll(usize) {
+        if (self.stall) return .pending;
+        if (self.waiting) {
+            self.waiting = false;
+            waker.wakeByRef();
+            return .pending;
+        }
+        self.waiting = true;
+        return .{ .ready = self.response.read(out) catch |e| return .{ .failed = e } };
+    }
+
+    pub fn deinit(self: *@This()) void {
+        self.drops += 1;
+    }
+
+    fn fetch(self: *@This(), limit: u64) !RemoteResult {
+        var state = RemoteRead{};
+        defer state.deinit(t.allocator);
+        const cancel = Cancellation{ .allocator = t.allocator };
+        for (0..3000) |_| {
+            switch (state.poll(t.allocator, .init(self), &test_uri, limit, .noop, &cancel)) {
+                .pending => continue,
+                .ready => |result| return result,
+                else => return error.UnexpectedPoll,
+            }
+        }
+        return error.NeverReady;
+    }
+};
+
+test "streaming images preserve short reads, limits, status diagnostics and failure phase" {
+    const body = "bad request  \n" ++ @as([1100]u8, @splat('z'));
+    const cases = [_]ResponseProbe{
+        .{ .bytes = "raster", .chunk = 1 },
+        .{ .bytes = "raster!", .length = "0", .chunk = 2 },
+        .{ .bytes = "raster", .length = "+7", .read_cap = 0 },
+        .{ .bytes = body, .status = 403, .length = "8000", .read_cap = 1024 },
+        .{ .bytes = "", .fail = error.Timeout },
+        .{ .bytes = "" },
+    };
+    for (cases, 0..) |item, i| {
+        var probe = StreamingProbe{ .response = item, .fail_headers = i == 5 };
+        var result = try probe.fetch(6);
+        defer result.deinit(t.allocator);
+        try t.expectEqual(1, probe.response.attempts);
+        try t.expectEqual(1, probe.drops);
+        switch (i) {
+            0 => try t.expectEqualStrings("raster", result.ok),
+            1, 2 => {
+                try t.expectEqual(error.ImageTooLarge, result.err.other.cause);
+                try t.expectEqual(@as(usize, if (i == 1) 7 else 0), probe.response.pos);
+            },
+            3 => {
+                try t.expectEqual(1024, probe.response.pos);
+                try t.expectEqualStrings("bad request", result.err.bad_status.body.asStr());
+                try t.expectEqual(http.StatusCode.forbidden, result.err.bad_status.status);
+            },
+            4 => try t.expectEqual(error.Timeout, result.err.io),
+            5 => {
+                try t.expectEqual(error.Timeout, result.err.other.cause);
+                try t.expect(result.err.other.operation == .send_request);
+            },
+            else => unreachable,
+        }
+    }
+}
+
+test "cached URI images poll across wakeups and release an evicted pending response" {
+    for ([_]bool{ false, true }) |stall| {
+        var providers: Providers = .{};
+        var probe = StreamingProbe{ .response = .{ .bytes = "raster", .chunk = 1 }, .stall = stall };
+        var h = try Harness.init();
+        defer h.deinit();
+        try h.cx.setGlobal(Services{ .http_client = .init(&probe), .decoder = .init(&providers) });
+        const key = Resource{ .uri = test_uri };
+        try t.expect(try cache.fetchAsset(ImgResourceLoader, &key, h.cx) == null);
+        try h.cx.setGlobal(Services{});
+        try h.queue.run();
+        try t.expectEqual(1, probe.response.attempts);
+        if (stall) {
+            try t.expectEqual(0, probe.drops);
+            try cache.removeAsset(ImgResourceLoader, &key, h.cx);
+            try h.queue.run();
+            try t.expectEqual(0, providers.decoded);
+        } else {
+            var result = (try cache.fetchAsset(ImgResourceLoader, &key, h.cx)).?;
+            defer result.deinit();
+            try t.expect(result == .ok);
+            try t.expectEqual(1, providers.decoded);
+        }
+        try t.expectEqual(1, probe.drops);
+    }
 }

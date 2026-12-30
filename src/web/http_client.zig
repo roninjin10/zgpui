@@ -33,6 +33,31 @@ pub const FetchHttpClient = struct {
     pub fn proxy(_: FetchHttpClient) ?*const http.Url {
         return null;
     }
+    /// Create an application HTTP client for App.setHttpClient or
+    /// ApplicationOptions.http_client. It borrows the platform and owns
+    /// a copy of the user agent. Use openStream for nonblocking access.
+    pub fn httpClient(self: FetchHttpClient) !http.HttpClient {
+        const a = self.hub.a;
+        var client = self;
+        if (self.agent) |agent| client.agent = try a.dupe(u8, agent);
+        errdefer if (client.agent) |agent| a.free(agent);
+        return http.HttpClient.initOwned(a, Transport{ .a = a, .client = client });
+    }
+
+    const Transport = struct {
+        a: A,
+        client: FetchHttpClient,
+        pub fn openStream(self: *Transport, request: http.Request) !http.ResponseStream {
+            return .init(try self.client.send(request));
+        }
+        pub fn userAgent(self: *const Transport) ?Str {
+            return self.client.userAgent();
+        }
+        pub fn deinit(self: *Transport) void {
+            if (self.client.agent) |agent| self.a.free(agent);
+        }
+    };
+
     /// Consumes request even on error. The client borrows its platform.
     pub fn send(self: FetchHttpClient, request: http.Request) !*Stream {
         var req = request;
@@ -81,9 +106,9 @@ pub const Stream = struct {
                 if (packet.flags < 100 or packet.flags > 599 or self.status != null) return error.InvalidStatus;
                 self.status = @fromBackingInt(@as(u10, @intCast(packet.flags)));
                 var it = std.mem.tokenizeScalar(u8, packet.text, '\n');
-                while (it.next()) |header| {
-                    const i = std.mem.findScalar(u8, header, ':') orelse continue;
-                    try self.headers.append(header[0..i], header[i + 1 ..]);
+                while (it.next()) |field| {
+                    const i = std.mem.findScalar(u8, field, ':') orelse continue;
+                    try self.headers.append(field[0..i], field[i + 1 ..]);
                 }
             },
             .chunk => {
@@ -111,6 +136,12 @@ pub const Stream = struct {
         self.pending.wait(w);
         return .pending;
     }
+    pub fn header(self: *const Stream, name: Str) ?Str {
+        // The document completes the header block under the hub lock
+        // before pollHeaders succeeds. It never mutates the block again.
+        return self.headers.get(name);
+    }
+
     pub fn pollRead(self: *Stream, w: s.Waker, out: []u8) s.Poll(usize) {
         if (out.len == 0) return .{ .ready = 0 };
         const owner = self.pending.owner;

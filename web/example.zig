@@ -18,6 +18,7 @@ const Editor = @import("editor.zig");
 var editor: ?Editor = null;
 var backend: ?*web.WebPlatform = null;
 var application: ?ui.Application = null;
+var show_image = false;
 var clicks: u32 = 0;
 var renders: u32 = 0;
 var request: ?ui.scheduler.Task(ui.http_client.Response) = null;
@@ -47,11 +48,19 @@ const Demo = struct {
         const prompt = (try ui.div(W, a)).textColor(ui.rgb(0xbac8db)).textBase()
             .child(ui.text(@src(), try ui.SharedString.init(a, content)))
             .child((try ui.canvas(W, a, Editor.prepare, field)).absolute().sizeFull());
-        return (try ui.div(W, a)).sizeFull().flex().flexCol().gap4().itemsCenter().justifyCenter()
+        var root = (try ui.div(W, a)).sizeFull().flex().flexCol().gap4().itemsCenter().justifyCenter()
             .id("browser").bg(ui.rgb(0x172238)).onClick(clicked).child(title).child(hint).child(button).child(prompt);
+        if (show_image) {
+            const image = try ui.img(W, a, ui.SharedUri.newStatic("/badge.png"));
+            root = root.child(image.absolute().top2().left2().size12());
+        }
+        return root;
     }
 };
 fn launch(cx: *ui.App) !void {
+    var client = try backend.?.fetchHttpClient().httpClient();
+    defer client.deinit();
+    try cx.setHttpClient(client);
     _ = try cx.openWindow(.{}, Demo.create);
 }
 fn start(preference: u32) !void {
@@ -142,10 +151,18 @@ export fn gpui_stop() void {
         application = null;
     }
     backend = null;
+    show_image = false;
 }
 
 // The integration runner supplies same-origin endpoints. No request is
 // issued until a caller explicitly starts one.
+export fn gpui_fetch_image() u32 {
+    const app = if (application) |*value| value else return 1;
+    show_image = true;
+    app.update(ui.App.refreshWindows) catch return 2;
+    return 0;
+}
+
 export fn gpui_fetch(mode: u32) u32 {
     const platform = backend orelse return 1;
     if (request != null) return 2;

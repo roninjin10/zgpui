@@ -259,3 +259,39 @@ test "web: resize presents before paint, preserves rAF and suspends a zero-sized
     try t.expect(mock.last_frame.require_presentation and mock.last_frame.force_render);
     try t.expectEqual(.presented, window.draw(&frame));
 }
+
+test "web: application HTTP client owns its metadata and exposes a pollable body through proxy wrappers" {
+    const http = @import("../http_client.zig");
+    var mock = Mock{};
+    const backend = try mock.backend();
+    defer backend.destroy();
+    var agent = "WebGPUI".*;
+    const fetch = try backend.fetchHttpClientWithUserAgent(&agent);
+    var proxy = blk: {
+        var owned = try fetch.httpClient();
+        defer owned.deinit();
+        break :blk http.HttpClientWithProxy.initUrl(owned, null);
+    };
+    defer proxy.deinit();
+    @memset(&agent, 'x');
+    const client = proxy.httpClient();
+    try t.expect(client.supportsStreaming());
+    try t.expectEqualStrings("WebGPUI", client.userAgent().?);
+    try t.expectError(error.AsyncTransportRequired, client.send(try http.Request.get(t.allocator, "/payload").body(.{})));
+    var stream = try client.openStream(try http.Request.get(t.allocator, "/payload").body(.{}));
+    defer stream.deinit();
+    try t.expect(stream.pollHeaders(.noop) == .pending);
+    const id = mock.fetch_id;
+    try t.expect(try backend.deliver(.headers, .{ .id = id, .flags = 200, .text = "Content-Length:3\n" }));
+    try t.expectEqual(http.StatusCode.ok, stream.pollHeaders(.noop).ready);
+    try t.expectEqualStrings("3", stream.header("content-length").?);
+    var buf: [2]u8 = undefined;
+    try t.expect(stream.pollRead(.noop, &buf) == .pending);
+    try t.expect(try backend.deliver(.chunk, .{ .id = id, .data = "abc" }));
+    try t.expect(try backend.deliver(.fetch_end, .{ .id = id }));
+    try t.expectEqual(2, stream.pollRead(.noop, &buf).ready);
+    try t.expectEqualStrings("ab", &buf);
+    try t.expectEqual(1, stream.pollRead(.noop, &buf).ready);
+    try t.expectEqual('c', buf[0]);
+    try t.expectEqual(0, stream.pollRead(.noop, &buf).ready);
+}

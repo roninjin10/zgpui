@@ -4,13 +4,16 @@
 //!
 //! Supply an application transport with HttpClient.init or initOwned.
 //! Build requests with Request.get(allocator, uri).followRedirects(...)
-//! .timeout(...).body(...), then send or sendAsync. The transport receives
-//! a borrowed request and returns an owned Response. As in the source
+//! .timeout(...).body(...), then send or sendAsync. Synchronous transports
+//! receive a borrowed request and return an owned Response. A nonblocking
+//! transport consumes the request in openStream and returns a ResponseStream.
+//! Keep the client alive until the stream is released. As in the source
 //! crate, this module does not select a network backend for the application.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const scheduler = @import("scheduler.zig");
 const Arc = @import("arc_cow.zig").Arc;
 const testing = std.testing;
 const body_mod = @import("http_client/async_body.zig");
@@ -77,6 +80,63 @@ const Context = struct {
     }
 };
 
+/// Move-only response from a nonblocking transport. Wait for headers
+/// before reading them or polling the body. Dropping the stream cancels
+/// outstanding reads. The stream owns its provider independently of the
+/// request. The platform itself must outlive pending operations.
+pub const ResponseStream = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+    const VTable = struct {
+        headers: *const fn (*anyopaque, scheduler.Waker) scheduler.Poll(StatusCode),
+        header: *const fn (*anyopaque, []const u8) ?[]const u8,
+        read: *const fn (*anyopaque, scheduler.Waker, []u8) scheduler.Poll(usize),
+        drop: *const fn (*anyopaque) void,
+    };
+
+    /// Adopt a stable pointer whose deinit releases its storage.
+    pub fn init(stream: anytype) ResponseStream {
+        const Provider = @TypeOf(stream);
+        const Adapter = struct {
+            fn get(raw: *anyopaque) Provider {
+                return @ptrCast(@alignCast(raw));
+            }
+            fn headers(raw: *anyopaque, w: scheduler.Waker) scheduler.Poll(StatusCode) {
+                return get(raw).pollHeaders(w);
+            }
+            fn header(raw: *anyopaque, name: []const u8) ?[]const u8 {
+                return get(raw).header(name);
+            }
+            fn read(raw: *anyopaque, w: scheduler.Waker, out: []u8) scheduler.Poll(usize) {
+                return get(raw).pollRead(w, out);
+            }
+            fn drop(raw: *anyopaque) void {
+                get(raw).deinit();
+            }
+        };
+        return .{ .ptr = stream, .vtable = &.{
+            .headers = Adapter.headers,
+            .header = Adapter.header,
+            .read = Adapter.read,
+            .drop = Adapter.drop,
+        } };
+    }
+    pub fn pollHeaders(self: ResponseStream, w: scheduler.Waker) scheduler.Poll(StatusCode) {
+        return self.vtable.headers(self.ptr, w);
+    }
+    /// Header bytes remain borrowed until deinit.
+    pub fn header(self: ResponseStream, name: []const u8) ?[]const u8 {
+        return self.vtable.header(self.ptr, name);
+    }
+    pub fn pollRead(self: ResponseStream, w: scheduler.Waker, out: []u8) scheduler.Poll(usize) {
+        return self.vtable.read(self.ptr, w, out);
+    }
+    pub fn deinit(self: *ResponseStream) void {
+        self.vtable.drop(self.ptr);
+        self.* = undefined;
+    }
+};
+
 /// Application-supplied, thread-safe transport. send and sendAsync move
 /// requests, including on error. Implementations borrow *Request during
 /// dispatch and own their returned response. Take any fields needed later
@@ -91,12 +151,15 @@ pub const HttpClient = struct {
 
     const VTable = struct {
         send: *const fn (*anyopaque, *Request) anyerror!Response,
+        streaming: *const fn (*anyopaque) bool,
+        open: *const fn (*anyopaque, Request) anyerror!ResponseStream,
         userAgent: *const fn (*anyopaque) ?[]const u8,
         proxy: *const fn (*anyopaque) ?*const Url,
         asFake: *const fn (*anyopaque) *FakeHttpClient,
     };
 
-    /// Borrow a pointer to a provider with send(*Request) !Response.
+    /// Borrow a provider with send(*Request) !Response, openStream(Request)
+    /// !ResponseStream, or both. openStream takes ownership even on error.
     /// Optional userAgent(), proxy() and asFake() supply client metadata.
     /// Keep it alive for every cloned handle and outstanding operation.
     pub fn init(provider: anytype) HttpClient {
@@ -107,7 +170,19 @@ pub const HttpClient = struct {
                 return @ptrCast(@alignCast(ctx));
             }
             fn send(ctx: *anyopaque, req: *Request) anyerror!Response {
-                return ptr(ctx).send(req);
+                if (comptime std.meta.hasFn(T, "send")) return ptr(ctx).send(req);
+                if (comptime !std.meta.hasFn(T, "openStream")) @compileError("expected send or openStream");
+                return error.AsyncTransportRequired;
+            }
+            fn streaming(ctx: *anyopaque) bool {
+                if (comptime std.meta.hasFn(T, "supportsStreaming")) return ptr(ctx).supportsStreaming();
+                return std.meta.hasFn(T, "openStream");
+            }
+            fn open(ctx: *anyopaque, request: Request) anyerror!ResponseStream {
+                if (comptime std.meta.hasFn(T, "openStream")) return ptr(ctx).openStream(request);
+                var owned = request;
+                owned.deinit();
+                return error.StreamingUnavailable;
             }
             fn userAgent(ctx: *anyopaque) ?[]const u8 {
                 if (comptime std.meta.hasFn(T, "userAgent")) return ptr(ctx).userAgent();
@@ -124,7 +199,7 @@ pub const HttpClient = struct {
         };
         return .{
             .context = provider,
-            .vtable = &.{ .send = Adapter.send, .userAgent = Adapter.userAgent, .proxy = Adapter.proxy, .asFake = Adapter.asFake },
+            .vtable = &.{ .send = Adapter.send, .streaming = Adapter.streaming, .open = Adapter.open, .userAgent = Adapter.userAgent, .proxy = Adapter.proxy, .asFake = Adapter.asFake },
         };
     }
 
@@ -160,6 +235,15 @@ pub const HttpClient = struct {
 
     pub fn asFake(self: HttpClient) *FakeHttpClient {
         return self.vtable.asFake(self.context);
+    }
+
+    pub fn supportsStreaming(self: HttpClient) bool {
+        return self.vtable.streaming(self.context);
+    }
+
+    /// Consumes the request even when the backend cannot stream.
+    pub fn openStream(self: HttpClient, request: Request) anyerror!ResponseStream {
+        return self.vtable.open(self.context, request);
     }
 
     /// Forward a borrowed request without taking its ownership.
@@ -238,6 +322,14 @@ pub const HttpClientWithProxy = struct {
         return self.client.userAgent();
     }
 
+    pub fn supportsStreaming(self: *const HttpClientWithProxy) bool {
+        return self.client.supportsStreaming();
+    }
+
+    pub fn openStream(self: *HttpClientWithProxy, request: Request) anyerror!ResponseStream {
+        return self.client.openStream(request);
+    }
+
     pub fn send(self: *HttpClientWithProxy, request: *Request) anyerror!Response {
         return self.client.dispatch(request);
     }
@@ -310,6 +402,14 @@ pub const HttpClientWithUrl = struct {
 
     pub fn proxy(self: *const HttpClientWithUrl) ?*const Url {
         return self.client.proxy();
+    }
+
+    pub fn supportsStreaming(self: *const HttpClientWithUrl) bool {
+        return self.client.supportsStreaming();
+    }
+
+    pub fn openStream(self: *HttpClientWithUrl, request: Request) anyerror!ResponseStream {
+        return self.client.openStream(request);
     }
 
     pub fn send(self: *HttpClientWithUrl, request: *Request) anyerror!Response {

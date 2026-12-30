@@ -7,6 +7,8 @@
 //! Future and load(*const Source, *App) !Future. It snapshots all worker inputs
 //! before returning. A regular Future follows scheduler.zig. A blocking one
 //! declares blocking = true and run(*Self, *const Cancellation) Output.
+//! With pollable = true, wantsPolling() may instead select
+//! pollWithCancellation(waker, token) for asynchronous sources.
 //! The allocator and worker captures must be thread-safe. Heap-owning sources
 //! and results implement infallible clone and deinit. Returned results belong
 //! to the caller. Null denotes a pending load, including a worker result that
@@ -160,6 +162,12 @@ fn isBlocking(comptime F: type) bool {
     return @hasDecl(F, "blocking") and F.blocking;
 }
 
+// A blocking loader can opt into cooperative polling for sources such as
+// browser URLs. Keep the same cancellation contract for both paths.
+fn canPollBlocking(comptime F: type) bool {
+    return isBlocking(F) and @hasDecl(F, "pollable") and F.pollable;
+}
+
 fn dropFuture(f: anytype) void {
     if (comptime std.meta.hasFn(@TypeOf(f.*), "deinit")) f.deinit();
 }
@@ -174,6 +182,16 @@ pub fn AssetLogger(comptime A: type) type {
             inner: A.Future,
             pub const Output = A.Output;
             pub const blocking = isBlocking(A.Future);
+            pub const pollable = canPollBlocking(A.Future);
+
+            pub fn wantsPolling(self: *const @This()) bool {
+                return self.inner.wantsPolling();
+            }
+            pub fn pollWithCancellation(self: *@This(), w: scheduler.Waker, cancel: *const Cancellation) scheduler.Poll(A.Output) {
+                const result = self.inner.pollWithCancellation(w, cancel);
+                if (result == .ready and !cancel.isCancelled()) self.inspect(&result.ready);
+                return result;
+            }
 
             fn inspect(self: *@This(), result: *const A.Output) void {
                 if (comptime @hasDecl(A.Future, "logFailure")) return self.inner.logFailure(result);
@@ -291,7 +309,8 @@ pub fn CachedLoad(comptime T: type) type {
                 cancel: ?*Cancellation,
                 pub const Output = Result;
                 pub fn poll(self: *@This(), w: scheduler.Waker) scheduler.Poll(Result) {
-                    return switch (self.inner.poll(w)) {
+                    const result = if (comptime canPollBlocking(F)) self.inner.pollWithCancellation(w, self.cancel.?) else self.inner.poll(w);
+                    return switch (result) {
                         .ready => |v| .{ .ready = .{ .value = v } },
                         .pending => .pending,
                         .failed => |err| .{ .failed = err },
@@ -328,7 +347,12 @@ pub fn CachedLoad(comptime T: type) type {
                 }
                 errdefer if (work.cancel) |c| c.release();
                 s.* = .{
-                    .worker = if (comptime isBlocking(F)) try bg.spawnBlocking(work) else try bg.spawn(work),
+                    .worker = if (comptime isBlocking(F)) select: {
+                        if (comptime canPollBlocking(F)) {
+                            if (work.inner.wantsPolling()) break :select try bg.spawn(work);
+                        }
+                        break :select try bg.spawnBlocking(work);
+                    } else try bg.spawn(work),
                     .cancel = work.cancel,
                     .views = .{ .allocator = a },
                 };

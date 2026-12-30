@@ -86,6 +86,25 @@ Set a CSS width and height for the canvas. Its drawing buffer follows the measur
 
 For direct configuration, `WebPlatform.create(allocator, web.entry.io(), options)` returns a pinned backend. Its `platform()` method borrows it. Destroy the backend after the application and all window owners release it. A platform produced with `Platform.initPinned` takes over that lifetime on success. Window callbacks and retained frame wakers can outlive individual dispatches. The host aborts listeners, timers and pending reads on shutdown. Browser promise callbacks reference numbered operations. All packet byte slices are borrowed for a single call.
 
+## Remote images
+
+Install the platform’s Fetch transport during launch to use HTTP images with
+the ordinary image element, cache and decoder. The platform must outlive
+the application and any outstanding requests.
+
+```zig
+var client = try platform.fetchHttpClient().httpClient();
+defer client.deinit();
+try cx.setHttpClient(client);
+```
+
+An explicit `gpui.SharedUri.newStatic("/badge.png")` also accepts a relative
+same-origin URL. The [browser example](example.zig) shows the complete setup.
+The loader streams up to 32 MiB, rejects oversized successful responses and
+keeps at most the first KiB of an error body for diagnostics. Dropping a
+pending load cancels Fetch. A streaming client exposes `openStream` and
+returns `error.AsyncTransportRequired` from synchronous `send`.
+
 ## Services and constraints
 
 * The default browser scheduler uses foreground tasks, timers and idle callbacks on the main event loop. Dedicated threads require the optional threaded build. `web.entry.io()` supplies clocks and randomness. The WASI adapter exposes no local files, environment variables or blocking network calls.

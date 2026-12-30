@@ -15,15 +15,16 @@ function counts(canvas){
     const ctx=copy.getContext("2d");
     ctx.drawImage(canvas,0,0);
     const rgba=ctx.getImageData(0,0,w,h).data;
-    let navy=0,white=0,mint=0,purple=0;
+    let navy=0,white=0,mint=0,purple=0,orange=0;
     for(let i=0;i<rgba.length;i+=4){
         const r=rgba[i],g=rgba[i+1],b=rgba[i+2];
         if(r===23&&g===34&&b===56)navy++;
         if(r>220&&g>220&&b>220)white++;
         if(r===131&&g===228&&b===182)mint++;
         if(r===176&&g===181&&b===255)purple++;
+        if(r===241&&g===93&&b===37)orange++;
     }
-    return {navy,white,mint,purple,width:w,height:h,first:rgba.slice(0,4).join()};
+    return {navy,white,mint,purple,orange,width:w,height:h,first:rgba.slice(0,4).join()};
 }
 function checkShape(wasm){
     const encoder=new TextEncoder();
@@ -260,6 +261,9 @@ async function run(backend,errors,threads){
             await until(()=>!!(result=wasm.gpui_poll()),()=> "pending fetch "+state());
             assert(result===status,"fetch returned "+result+" expected "+status+" "+state());
         }
+        assert(snapshots.at(-1).orange===0,"unexpected image before request");
+        assert(wasm.gpui_fetch_image()===0,"failed to show image");
+        await until(()=>snapshots.at(-1).orange>400,()=>"missing decoded URI image "+state());
         // Stop with an active request to cover cancellation and stale callbacks.
         assert(wasm.gpui_fetch(2)===0,"failed to start pending request");
         await tick();
@@ -533,5 +537,5 @@ export async function check(){
     }catch(err){
         throw Error(err.stack+"\n"+errors.join("\n"));
     }
-    await fetch("/result",{method:"POST",body:"PASS "+lines.join(", ")+", contextual text at 3 scales, bidi, font loading, pointer, keyboard, UTF-16 composition and selection, resize, clipboard formats, fetch, timeout and shutdown"});
+    await fetch("/result",{method:"POST",body:"PASS "+lines.join(", ")+", contextual text at 3 scales, bidi, font loading, pointer, keyboard, UTF-16 composition and selection, resize, clipboard formats, fetch, URI image, timeout and shutdown"});
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Connect browser Fetch to `App.setHttpClient` and `img`. Image loads can yield while waiting for headers or body chunks.
 - Match the pinned Core Text backend’s rounding for advances and glyph and font bounds.
 - Preserve HarfBuzz byte offsets for caret placement and hit testing inside Indic graphemes on Linux.
 - Retain mutable byte keys in the asset cache. Loaders may request other assets or replace the cache. A cycle returns `error.RecursiveAssetLoad`.
