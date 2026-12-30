@@ -41,7 +41,17 @@ const RunSource = union(enum) {
     runs: ?[]const f.TextRun,
     highlights: []const style.HighlightSpan,
 };
+// The initial measurement of an ordinary label usually has one run and
+// no feature list or fallback stack. Keep that run and the family's bytes
+// beside the stable placement. Styled text keeps the smaller state.
+const Label = struct {
+    state: State,
+    single: [1]f.TextRun,
+    family: [32]u8,
+};
+
 const State = struct {
+    label: enum { none, available, borrowed } = .none,
     allocator: Allocator,
     refs: usize = 1,
     next_key: u64 = 0,
@@ -69,6 +79,14 @@ pub const TextLayout = struct {
         return .{ .state = state };
     }
 
+    /// Use inline storage for a single, unstyled run. Additional measures
+    /// can coexist with the first and retain independent snapshots.
+    pub fn initLabel(allocator: Allocator) !TextLayout {
+        const label = try allocator.create(Label);
+        label.state = .{ .allocator = allocator, .label = .available };
+        return .{ .state = &label.state };
+    }
+
     pub fn clone(self: TextLayout) TextLayout {
         self.state.refs += 1;
         return self;
@@ -80,7 +98,13 @@ pub const TextLayout = struct {
         state.refs -= 1;
         if (state.refs != 0) return;
         if (state.measured) |m| m.release();
-        state.allocator.destroy(state);
+        if (state.label == .none) {
+            state.allocator.destroy(state);
+        } else {
+            std.debug.assert(state.label == .available);
+            const label: *Label = @fieldParentPtr("state", state);
+            state.allocator.destroy(label);
+        }
     }
 
     /// Snapshot all layout inputs, including inherited styles and fallbacks.
@@ -279,6 +303,7 @@ pub const TextMeasure = struct {
     // Highlighted runs typically change only color, weight and style. The
     // key already owns a deep copy of all the inherited font slices.
     runs_borrow_font: bool = false,
+    inline_label: bool = false,
 
     fn inheritFontData(runs: []const f.TextRun, base: f.Font) bool {
         for (runs) |*run| {
@@ -297,6 +322,32 @@ pub const TextMeasure = struct {
     fn initSource(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
         const a = layout.state.allocator;
         var owned_style = inherited;
+        if (layout.state.label == .available and source == .runs and source.runs == null and
+            inherited.font_features.items.len == 0 and inherited.font_fallbacks == null and
+            inherited.text_overflow == null and inherited.font_family.len <= @sizeOf(@FieldType(Label, "family")))
+        {
+            const label: *Label = @fieldParentPtr("state", layout.state);
+            const family = label.family[0..inherited.font_family.len];
+            @memcpy(family, inherited.font_family);
+            owned_style.font_family = family;
+            owned_style.font_features = .{};
+            label.single[0] = owned_style.toRun(input.asStr().len);
+            layout.state.label = .borrowed;
+            layout.state.next_key +%= 1;
+            return .{
+                .text = input.clone(),
+                .runs = &label.single,
+                .text_style = owned_style,
+                .font_size = size,
+                .line_height = height,
+                .scale_factor = scale,
+                .font_generation = generation,
+                .element_state = layout.clone(),
+                .key = layout.state.next_key,
+                .inline_label = true,
+                .runs_borrow_font = true,
+            };
+        }
         var descriptor = try inherited.font().clone(a);
         errdefer descriptor.deinit(a);
         owned_style.font_family = descriptor.family;
@@ -349,12 +400,17 @@ pub const TextMeasure = struct {
 
     pub fn deinit(self: *TextMeasure) void {
         const a = self.element_state.state.allocator;
+        if (self.inline_label) {
+            std.debug.assert(self.element_state.state.label == .borrowed);
+            self.element_state.state.label = .available;
+        } else {
+            if (self.runs_borrow_font) a.free(self.runs) else freeRuns(a, self.runs);
+            var descriptor = self.text_style.font();
+            descriptor.deinit(a);
+            freeOverflow(a, self.text_style);
+        }
         self.element_state.deinit();
         self.text.deinit();
-        if (self.runs_borrow_font) a.free(self.runs) else freeRuns(a, self.runs);
-        var descriptor = self.text_style.font();
-        descriptor.deinit(a);
-        freeOverflow(a, self.text_style);
         self.* = undefined;
     }
 
@@ -592,4 +648,63 @@ fn exerciseHighlights(a: Allocator) !void {
 
 test "highlighted measurement owns its descriptor through allocation failures and UTF-8 gaps" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseHighlights, .{});
+}
+
+fn exerciseLabel(a: Allocator) !void {
+    const t = std.testing;
+    var layout = try TextLayout.initLabel(a);
+    var held = true;
+    defer if (held) layout.deinit();
+    var family = "A temporary family".*;
+    const input = SharedString.newStatic("Wi");
+    const base = style.TextStyle{ .font_family = &family, .underline = .{} };
+    {
+        var first = try TextMeasure.init(layout, &input, null, base, px(12), px(17), 1, 0);
+        defer first.deinit();
+        try t.expect(first.inline_label);
+        family[0] = 'B';
+        var second = try TextMeasure.init(layout, &input, null, base, px(12), px(17), 1, 0);
+        defer second.deinit();
+        try t.expect(!second.inline_label);
+        family[0] = 'C';
+        try t.expectEqualStrings("A temporary family", first.text_style.font_family);
+        try t.expectEqualStrings("A temporary family", first.runs[0].font.family);
+        try t.expectEqualStrings("B temporary family", second.runs[0].font.family);
+        try t.expect(first.runs[0].underline != null);
+    }
+    const cases = [_]style.TextStyle{
+        .{ .font_family = "a font name with more than thirty two bytes" },
+        .{ .text_overflow = .{ .truncate = "…" } },
+        .{ .font_features = .disableLigatures() },
+        .{ .font_fallbacks = .fromFonts(&.{"Emoji"}) },
+    };
+    for (cases) |s| {
+        var key = try TextMeasure.init(layout, &input, null, s, px(12), px(17), 1, 0);
+        defer key.deinit();
+        try t.expect(!key.inline_label);
+        try t.expect(key.text_style.eql(s));
+    }
+    // A cached key can outlive the element that initiated the request.
+    var last = try TextMeasure.init(layout, &input, null, base, px(12), px(17), 1, 0);
+    defer last.deinit();
+    layout.deinit();
+    held = false;
+    try t.expect(last.inline_label);
+    try t.expectEqualStrings("C temporary family", last.runs[0].font.family);
+}
+
+test "plain text snapshots stay independent across shared layouts and failed allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseLabel, .{});
+}
+
+test "one allocation holds the layout and a plain label snapshot" {
+    const t = std.testing;
+    var counted = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    var layout = try TextLayout.initLabel(counted.allocator());
+    defer layout.deinit();
+    const input = SharedString.newStatic("One run");
+    var key = try TextMeasure.init(layout, &input, null, .{}, px(12), px(17), 1, 0);
+    defer key.deinit();
+    try t.expectEqual(1, counted.allocations);
+    try t.expectEqual(input.asStr().len, key.runs[0].len);
 }
