@@ -290,6 +290,7 @@ pub const MetalAtlasTextures = struct {
     storage: m.Storage,
     pages: [2]List = @splat(.{}),
     last_tile: u32 = 0,
+    highest_retired: u32 = 0,
     frames: *Frames,
     last_oldest: ?u64 = null,
     has_pending: bool = false,
@@ -308,6 +309,7 @@ pub const MetalAtlasTextures = struct {
     }
 
     pub fn reset(self: *MetalAtlasTextures) void {
+        self.highest_retired = self.last_tile;
         for (&self.pages) |*list| {
             var it = list.iterMut();
             while (it.next()) |page| page.deinit();
@@ -334,6 +336,13 @@ pub const MetalAtlasTextures = struct {
 
     pub fn isTileLive(self: *const MetalAtlasTextures, tile: Tile) bool {
         return (self.texture(tile.texture_id) orelse return false).layout.accepts(tile);
+    }
+
+    /// IDs are monotonic across pages and never wrap. Retirement, including
+    /// removal during an active frame, is visible before reclaiming space.
+    /// Completion threads only update Frames, never the set of live IDs.
+    pub inline fn highestRetiredId(self: *const MetalAtlasTextures) u32 {
+        return self.highest_retired;
     }
 
     fn reclaim(self: *MetalAtlasTextures) void {
@@ -408,6 +417,7 @@ pub const MetalAtlasTextures = struct {
     pub fn remove(self: *MetalAtlasTextures, tile: Tile) void {
         const id = tile.texture_id;
         const page = self.texture(id) orelse return;
+        if (tile.tile_id.value <= self.last_tile) self.highest_retired = @max(self.highest_retired, tile.tile_id.value);
         const newest = self.frames.frontier().newest;
         page.layout.remove(tile.tile_id, newest);
         if (page.layout.live == 0) {
@@ -820,4 +830,47 @@ test "Metal packed page allocation rolls back on allocation failures" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Exercise.run, .{device});
+}
+
+test "Metal cache checks retired IDs across out-of-order removals, live frames and resets" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    const atlas = try MetalAtlas.init(testing.allocator, device, m.ios or m.appleGpu(device));
+    defer atlas.deinit();
+    const cache = atlas.platform();
+    const b = &atlas.state.backend;
+    const data = a.AtlasData{ .size = dims(1, 1), .bytes = &.{ 0, 1, 2, 255 } };
+    var keys: [4]a.AtlasKey = undefined;
+    var tiles: [keys.len]Tile = undefined;
+    for (&keys, &tiles) |*key, *tile| {
+        key.* = .{ .image = .{ .image_id = .next() } };
+        tile.* = (try cache.getOrInsertWith(key.*, .borrowed(&data))).?;
+    }
+    // Even a fresh ID must undergo geometry validation on a draw.
+    var forged = tiles[3];
+    forged.bounds.size.width = .init(2);
+    try testing.expect(!atlas.isTileLive(forged));
+    {
+        var frame = try atlas.beginFrame();
+        defer frame.deinit();
+        b.remove(tiles[2]);
+        b.remove(tiles[0]);
+        try testing.expectEqual(tiles[2].tile_id.value, b.highestRetiredId());
+        try testing.expectEqual(tiles[1], (try cache.getOrInsertWith(keys[1], .none)).?);
+        try testing.expect(try cache.getOrInsertWith(keys[2], .none) == null);
+        try testing.expect(!cache.contains(keys[0]));
+        try testing.expectEqual(tiles[3], (try cache.getOrInsertWith(keys[3], .none)).?);
+        const replacement = (try cache.getOrInsertWith(keys[2], .borrowed(&data))).?;
+        try testing.expect(replacement.tile_id.value > b.highestRetiredId());
+    }
+    b.reset();
+    for (keys) |key| {
+        try testing.expect(!cache.contains(key));
+        try testing.expect(try cache.getOrInsertWith(key, .none) == null);
+    }
+    const fresh = (try cache.getOrInsertWith(keys[0], .borrowed(&data))).?;
+    try testing.expect(fresh.tile_id.value > b.highestRetiredId());
+    try testing.expectEqual(fresh, (try cache.getOrInsertWith(keys[0], .none)).?);
 }

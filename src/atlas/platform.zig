@@ -335,6 +335,9 @@ const Paths = struct {
 /// must roll back on failure. remove must be infallible and release one tile.
 /// Optional methods are init(allocator), deinit(), reset() and maxTextureDimension().
 /// Implement isTileLive(tile) if storage can be evicted independently.
+/// Backends issuing strictly increasing tile IDs may also expose
+/// highestRetiredId(). Every original insertion with an ID above this
+/// bound must still be live, including after independent resets.
 pub fn AtlasBackend(comptime T: type) type {
     inline for (.{ "insert", "remove", "textureBytes" }) |name| {
         if (!@hasDecl(T, name)) @compileError(@typeName(T) ++ " must implement " ++ name);
@@ -353,6 +356,10 @@ pub fn AtlasState(comptime Backend: type) type {
         // Hints are indices, never borrowed keys or pointers. A swap-remove
         // can stale any slot. Recheck bounds, the full key and tile liveness.
         recent: [1024]u16 = @splat(0),
+        // Repainting often follows insertion order, or repeats one tile.
+        // A cursor is only an index hint, never proof of identity or life.
+        previous: usize = std.math.maxInt(usize),
+        cursor: usize = 0,
         glyphs_invalidated: AtlasInvalidationFlag,
         backend: AtlasBackend(Backend),
         busy: bool = false,
@@ -408,7 +415,10 @@ pub fn AtlasState(comptime Backend: type) type {
             return self.live(entry.tile);
         }
 
-        fn live(self: *const Self, tile: Tile) bool {
+        // Only for unmodified tiles returned by this backend. Draw-time
+        // validation of caller-provided IDs and cropped bounds is separate.
+        inline fn live(self: *const Self, tile: Tile) bool {
+            if (@hasDecl(Backend, "highestRetiredId") and tile.tile_id.value > self.backend.highestRetiredId()) return true;
             return !@hasDecl(Backend, "isTileLive") or self.backend.isTileLive(tile);
         }
 
@@ -443,12 +453,33 @@ pub fn AtlasState(comptime Backend: type) type {
         }
 
         pub fn getOrInsertSvgWith(self: *Self, key: a.RenderSvgParams, builder: SvgBuilder) !?Entry {
-            return self.getOrInsertEntry(.{ .svg = key }, builder);
+            const entry = try self.getOrInsertEntry(.{ .svg = key }, builder) orelse return null;
+            return entry.*;
         }
 
-        inline fn getOrInsertEntry(self: *Self, key: Key, builder: anytype) !?Entry {
+        inline fn remember(self: *Self, index: usize) void {
+            self.cursor = if (index == self.previous) index else index + 1;
+            self.previous = index;
+        }
+
+        // The public wrappers copy the requested value immediately. No
+        // borrowed map slot survives another cache operation.
+        inline fn getOrInsertEntry(self: *Self, key: Key, builder: anytype) !?*const Entry {
             self.enter();
             defer self.busy = false;
+            const map = &self.tiles_by_key;
+            const index = self.cursor;
+            if (index < map.count() and @call(.always_inline, Key.eql, .{ key, map.keys()[index] })) {
+                const cached = &map.values()[index];
+                if (self.live(cached.tile)) {
+                    self.remember(index);
+                    return cached;
+                }
+            }
+            return self.lookupOrBuild(key, builder);
+        }
+
+        noinline fn lookupOrBuild(self: *Self, key: Key, builder: anytype) !?*const Entry {
             const digest = Digest{ .value = KeyContext.hash(.{}, key) };
             const slot = &self.recent[digest.value & (self.recent.len - 1)];
             const i = slot.*;
@@ -456,9 +487,10 @@ pub fn AtlasState(comptime Backend: type) type {
             const hit = i < map.count() and key.eql(map.keys()[i]);
             const found = if (hit) @as(?usize, i) else map.getIndexAdapted(key, digest);
             if (found) |index| {
-                const cached = self.tiles_by_key.values()[index];
+                const cached = &self.tiles_by_key.values()[index];
                 if (self.live(cached.tile)) {
                     if (!hit) slot.* = @truncate(index);
+                    self.remember(index);
                     return cached;
                 }
                 // A backend may have reclaimed the underlying page without
@@ -468,7 +500,7 @@ pub fn AtlasState(comptime Backend: type) type {
             return self.buildEntry(key, builder, digest, slot);
         }
 
-        noinline fn buildEntry(self: *Self, key: Key, builder: anytype, digest: Digest, slot: *u16) !?Entry {
+        noinline fn buildEntry(self: *Self, key: Key, builder: anytype, digest: Digest, slot: *u16) !?*const Entry {
             // A builder may reuse its input storage. Snapshot the path
             // before invoking it so the saved hash and key always agree.
             var owned_key = key;
@@ -492,7 +524,8 @@ pub fn AtlasState(comptime Backend: type) type {
             fresh.key_ptr.* = owned_key;
             fresh.value_ptr.* = entry;
             slot.* = @truncate(fresh.index);
-            return entry;
+            self.remember(fresh.index);
+            return fresh.value_ptr;
         }
 
         fn forget(self: *Self, index: usize) void {
@@ -881,4 +914,41 @@ fn exerciseShared(allocator: Allocator) !void {
 
 test "headless window handles share the cache through final release" {
     try testing.checkAllAllocationFailures(testing.allocator, exerciseShared, .{});
+}
+
+test "atlas cursor checks the entire key, SVG metadata and independently retired tiles" {
+    var state = try HeadlessAtlas.init(testing.allocator);
+    defer state.deinit();
+    const view = state.platform();
+    const key = imageKey(4);
+    var frame = key;
+    frame.image.frame_index = 1;
+    const image = (try view.getOrInsertWith(key, .borrowed(&pixel))).?;
+    const second = (try view.getOrInsertWith(frame, .borrowed(&pixel))).?;
+    var path = "mask.svg".*;
+    var params = a.RenderSvgParams{ .path = &path, .size = pixel.size };
+    const mask = SvgAlphaMask{ .intrinsic_size = .init(4, 7), .size = pixel.size, .bytes = &.{255} };
+    const svg = (try view.getOrInsertSvgWith(params, .borrowed(&mask))).?;
+    for (0..3) |_| {
+        try testing.expectEqual(image, (try view.getOrInsertWith(key, .none)).?);
+        try testing.expectEqual(second, (try view.getOrInsertWith(frame, .none)).?);
+        try testing.expectEqual(svg, (try view.getOrInsertSvgWith(params, .none)).?);
+    }
+    // The same caller-owned pointer can carry a different path next time.
+    try testing.expectEqual(svg, (try view.getOrInsertSvgWith(params, .none)).?);
+    path[2] = 'x';
+    try testing.expect(try view.getOrInsertSvgWith(params, .none) == null);
+    path[2] = 's';
+    params.size.width = .init(2);
+    try testing.expect(try view.getOrInsertSvgWith(params, .none) == null);
+    params.size = pixel.size;
+    try testing.expectEqual(svg.tile, (try view.getOrInsertWith(.{ .svg = params }, .none)).?);
+    state.backend.remove(svg.tile);
+    try testing.expect(try view.getOrInsertSvgWith(params, .none) == null);
+
+    try testing.expectEqual(image, (try view.getOrInsertWith(key, .none)).?);
+    try testing.expectEqual(image, (try view.getOrInsertWith(key, .none)).?);
+    view.remove(key);
+    try testing.expect(try view.getOrInsertWith(key, .none) == null);
+    try testing.expectEqual(second, (try view.getOrInsertWith(frame, .none)).?);
 }
