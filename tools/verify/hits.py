@@ -96,7 +96,7 @@ def check(binary):
     print(f"Lean 4.35.0 and Zig agree on all {CASES} hit stacks")
     orders = vectors(HERE / "BoundsTree.lean")
     subprocess.run([binary, "orders"], input=orders, text=True, timeout=60, check=True)
-    print("Lean 4.35.0 and Zig agree on 4096 draw orders across 16 frames with 153 duplicate and masked replay checks")
+    print("Lean 4.35.0 and Zig agree on 4096 draw orders across 16 frames with 128 prefix rebuilds and 153 duplicate and masked replay checks")
     latin = vectors(HERE / "FixedLatin.lean")
     subprocess.run([binary, "fixed-latin"], input=latin, text=True, timeout=60, check=True)
     print("Lean 4.35.0 and Zig agree on 272 AAT table pairs and their permitted strings")

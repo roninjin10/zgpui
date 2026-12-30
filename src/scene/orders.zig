@@ -78,8 +78,7 @@ fn Index(comptime capacity: usize) type {
             while (self.live < self.cursor) : (self.live += 1) {
                 const prior = &history[self.live];
                 const clipped = if (prior.raw) prior.bounds.intersect(self.mask.?) else prior.bounds;
-                const actual = try self.tree.insert(clipped, prior.kind, prior.limit);
-                std.debug.assert(actual == prior.order);
+                try self.tree.replay(clipped, prior.kind, prior.limit, prior.order);
             }
         }
 
@@ -294,4 +293,55 @@ test "scene order cache growth failure after replay preserves the prefix for ret
     failure.fail_index = std.math.maxInt(usize);
     try t.expectEqual(17, try index.insert(r, .path, .quad));
     try t.expectEqual(18, try index.insert(r, .path, .quad));
+}
+
+test "scene orders rebuild a clipped prefix across promotion before a changed suffix" {
+    var index = Orders.init(t.allocator);
+    defer index.deinit();
+    var fresh = Tree.init(t.allocator);
+    defer fresh.deinit();
+    const mask = box(-4, -5, 100, 100);
+    const kinds = [_]Kind{ .quad, .shadow, .monochrome_sprite, .path, .subpixel_sprite };
+    for ([_]usize{ 0, 1031, 1025, 1024, 1023, 513, 65, 8, 1 }, 0..) |prefix, frame| {
+        index.clear();
+        fresh.clear();
+        for (0..1100) |i| {
+            const x: f32 = @floatFromInt(i * 37 % 101);
+            const y: f32 = @floatFromInt(i * 53 % 99);
+            const raw = if (frame != 0 and i == prefix) box(-8, -8, 120, 120) else box(x - 9, y - 9, 13.25, 15.5);
+            const r = raw.intersect(mask);
+            const kind = kinds[i % kinds.len];
+            const expected = try fresh.insert(r, kind, kind.maxSharedKind());
+            const actual = if (i % 2 == 0) switch (kind) {
+                inline else => |k| index.reuseDirect(&raw, &mask, k) orelse try index.insertDirect(r, raw, mask, k),
+            } else try index.insert(r, kind, kind.maxSharedKind());
+            try t.expectEqual(expected, actual);
+            try t.expectEqual(if (i < prefix) 0 else i + 1, index.live);
+        }
+    }
+}
+
+test "scene orders retry from the first missing band without duplicating a restored prefix" {
+    var failure = t.FailingAllocator.init(t.allocator, .{});
+    var index = Orders.init(failure.allocator());
+    defer index.deinit();
+    const r = box(0, 0, 6, 5);
+    for (0..2) |frame| {
+        for (0..37) |_| try t.expectEqual(1, try index.insert(r, .quad, .quad));
+        for (0..17) |i| try t.expectEqual(i + 1, try index.insert(r, .monochrome_sprite, .underline));
+        if (frame == 0) {
+            index.clear();
+            // Drop only the index storage. Preserve the verified order history.
+            index.tree.deinit();
+            index.tree = .init(failure.allocator());
+        }
+    }
+    failure.fail_index = failure.alloc_index + 1;
+    try t.expectError(error.OutOfMemory, index.insert(r, .quad, .quad));
+    try t.expectEqual(37, index.live);
+    try t.expectEqual(54, index.cursor);
+    failure.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(18, try index.insert(r, .quad, .quad));
+    try t.expectEqual(55, index.live);
+    try t.expectEqual(19, try index.insert(r, .quad, .shadow));
 }

@@ -86,6 +86,7 @@ fn verifyOrders(init: std.process.Init) !void {
     // A single mask strictly contains the entire quarter-pixel corpus.
     const mask = g.Bounds(g.ScaledPixels).init(.init(.init(-16384), .init(-16384)), .init(.init(32768), .init(32768)));
     var repeated: usize = 0;
+    var rebuilds: usize = 0;
     var frame: [256]Input = undefined;
     var buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
@@ -126,9 +127,14 @@ fn verifyOrders(init: std.process.Init) !void {
                 return error.DirectDrawMismatch;
             repeated += 1;
         } else if (try retained.insert(item.rect, item.kind, item.limit) != order) return error.ChangedFrameMismatch;
-        if (v[1] == 255) {
+        // End a shorter frame, reuse it in full and force the very
+        // next insertion to rebuild that exact prefix. Exercise both
+        // sides of a block/group boundary and a late divergence.
+        const n = rows % frame.len + 1;
+        if (n > 1 and retained.live != n) return error.OrderHistoryNotRestored;
+        if (n == 1 or n == 7 or n == 8 or n == 9 or n == 63 or n == 64 or n == 65 or n == 255 or n == 256) {
             retained.clear();
-            for (&frame) |*prior| {
+            for (frame[0..n]) |*prior| {
                 if (prior.shareable()) {
                     const reused = switch (prior.kind) {
                         inline .quad, .underline, .shadow => |kind| retained.reuseDirect(&prior.rect, &mask, kind),
@@ -137,9 +143,11 @@ fn verifyOrders(init: std.process.Init) !void {
                     if (reused != prior.order) return error.DirectReplayMismatch;
                 } else if (try retained.insert(prior.rect, prior.kind, prior.limit) != prior.order) return error.RepeatedFrameMismatch;
             }
+            if (retained.live != 0 or retained.cursor != n) return error.OrderPrefixMiss;
+            if (n != frame.len) rebuilds += 1;
         }
     }
-    if (rows != 4096 or repeated != 153) return error.IncompleteOrderTrace;
+    if (rows != 4096 or repeated != 153 or rebuilds != 128) return error.IncompleteOrderTrace;
 }
 
 /// Feed the two matrices in each Lean row through the production AAT

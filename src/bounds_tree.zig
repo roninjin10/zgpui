@@ -1077,10 +1077,29 @@ pub const SceneIndex = struct {
         // quad. This skips background and border groups on most queries.
         if (best < first_quad) best = self.lower.query(b, best);
         const order = (best >> 8) + @as(u32, @intFromBool(@as(u8, @truncate(best)) > @backingInt(max_shared_kind)));
+        try self.appendKey(b, kind, order);
+        return order;
+    }
+
+    /// Only for a bit-exact prefix already evaluated by this index.
+    /// The small bands keep every leaf, so its key is sufficient to
+    /// reconstruct the same groups, envelopes and ceilings without a
+    /// second intersection search. After promotion, normal insertion
+    /// also decides whether a covering leaf makes this one redundant.
+    pub fn replay(self: *SceneIndex, bounds: ScaledBounds, kind: PrimitiveKind, max_shared_kind: PrimitiveKind, order: u32) BoundsTree.InsertError!void {
+        if (self.large or self.lower.count + self.upper.count == limit) {
+            const actual = try self.insert(bounds, kind, max_shared_kind);
+            std.debug.assert(actual == order);
+            return;
+        }
+        std.debug.assert(order > 0 and order <= self.lower.count + self.upper.count + 1);
+        try self.appendKey(NodeBounds.fromBounds(bounds), kind, order);
+    }
+
+    inline fn appendKey(self: *SceneIndex, b: NodeBounds, kind: PrimitiveKind, order: u32) !void {
         const key: u32 = @intCast(makeKey(order, kind));
         const band = if (key <= first_quad) &self.lower else &self.upper;
         try band.append(self.allocator, b, key);
-        return order;
     }
 };
 

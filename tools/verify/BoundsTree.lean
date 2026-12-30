@@ -472,6 +472,55 @@ theorem copy_bands (q : Rect) (source target : List Entry)
     (rep : Represents target source) : maxHit q source = maxHit q target :=
   (rep.exact q).symm
 
+/-- Reinsert the final keys directly, grouping the lower band of order-one
+shadows and quads separately. No intersection search occurs in this step. -/
+def restore (history : List Entry) : List Entry :=
+  history.filter (fun e => decide (257 < e.key)) ++
+  history.filter (fun e => decide (e.key ≤ 257))
+
+theorem restore_exact (history : List Entry) (q : Rect) :
+    maxHit q (restore history) = maxHit q history := by
+  have mem : ∀ e : Entry, e ∈ restore history ↔ e ∈ history := by
+    intro e
+    simp only [restore, List.mem_append, List.mem_filter, decide_eq_true_eq]
+    constructor
+    · rintro (⟨h, _⟩ | ⟨h, _⟩) <;> exact h
+    · intro h
+      rcases Nat.lt_or_ge 257 e.key with high | low
+      · exact Or.inl ⟨h, high⟩
+      · exact Or.inr ⟨h, low⟩
+  apply Nat.le_antisymm
+  · apply maxHit_le.mpr
+    exact fun e h => maxHit_le.mp (Nat.le_refl _) e ((mem e).mp h)
+  · apply maxHit_le.mpr
+    exact fun e h => maxHit_le.mp (Nat.le_refl _) e ((mem e).mpr h)
+
+/-- Matching maxima suffice even when the histories are stored in
+different orders. Every subsequent insertion sees the same winner,
+including any step that overflows. -/
+theorem assign_ext (a b : List Entry) (agree : ∀ q, maxHit q a = maxHit q b)
+    (suffix : List Command) (q : Rect) :
+    (assign a suffix).map (maxHit q) = (assign b suffix).map (maxHit q) := by
+  induction suffix generalizing a b with
+  | nil => simp [assign, agree]
+  | cons c cs ih =>
+    cases step : nextOrder c.limit (maxHit c.rect b) with
+    | none => simp [assign, agree, step]
+    | some order =>
+      simp only [assign, agree, step]
+      apply ih
+      intro r
+      simp only [maxHit, agree]
+
+/-- Compare a search-free reconstruction followed by arbitrary edits with
+a fresh evaluation of the entire command stream. -/
+theorem restore_prefix (prefixCmds suffix : List Command) (initial cached : List Entry)
+    (recorded : assign initial prefixCmds = some cached) (q : Rect) :
+    (assign (restore cached) suffix).map (maxHit q) =
+    (assign initial (prefixCmds ++ suffix)).map (maxHit q) := by
+  rw [reuse_prefix prefixCmds suffix initial cached recorded]
+  exact assign_ext _ _ (restore_exact cached) suffix q
+
 end BoundsTree
 
 open BoundsTree
