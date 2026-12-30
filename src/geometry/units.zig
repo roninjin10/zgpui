@@ -325,6 +325,18 @@ fn Unit(comptime kind: Kind) type {
             return .init(self.scale(factor).round().toI32());
         }
 
+        /// Convert a logical distance using the window's current rem size.
+        /// Mirrors Rems::from_pixels in GPUI window.rs without importing Window.
+        pub fn fromPixels(length: Pixels, window: anytype) Self {
+            if (kind != .rems) @compileError("fromPixels requires Rems");
+            const info = @typeInfo(@TypeOf(window));
+            if (info != .pointer or info.pointer.size != .one)
+                @compileError("expected a pointer to a window");
+            const borrowed: *const info.pointer.child = window;
+            const rem_size: Pixels = borrowed.remSize();
+            return .init(length.div(rem_size));
+        }
+
         pub fn toPixels(self: Self, base: if (kind == .rems) Pixels else f32) Pixels {
             if (kind == .rems) return self.mul(base);
             if (kind == .device or kind == .scaled) return px(self.asF32() / base);
@@ -353,4 +365,19 @@ fn Unit(comptime kind: Kind) type {
             }
         }
     };
+}
+
+test "Rems.fromPixels borrows the current logical rem size" {
+    const Window = struct {
+        size: Pixels,
+        pub fn remSize(self: *const @This()) Pixels {
+            return self.size;
+        }
+    };
+    var window = Window{ .size = px(16) };
+    const same: *const Window = &window;
+    try std.testing.expectEqual(rems(-1.5), Rems.fromPixels(px(-24), &window));
+    window.size = px(12.5);
+    try std.testing.expectEqual(rems(2), Rems.fromPixels(px(25), same));
+    try std.testing.expectEqual(px(6.25), Rems.fromPixels(px(6.25), same).toPixels(window.size));
 }

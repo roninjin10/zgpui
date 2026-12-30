@@ -181,6 +181,20 @@ pub const Style = struct {
         }, patch);
     }
 
+    /// Paint shadows and background, run the children, then paint the
+    /// border. A failed continuation still unwinds the window's style
+    /// scope. Its original error takes precedence over a cleanup failure.
+    pub fn paint(self: *const Style, bounds: g.Bounds(g.Pixels), window: anytype, cx: anytype, continuation: anytype) anyerror!void {
+        const unwrap = @import("element/common.zig").unwrap;
+        const invoke = @import("entity.zig").invoke;
+        try unwrap(window.paintStyle(bounds, self, cx));
+        {
+            errdefer unwrap(window.finishStyle(bounds, self, cx)) catch {};
+            try unwrap(invoke(continuation, .{ window, cx }));
+        }
+        try unwrap(window.finishStyle(bounds, self, cx));
+    }
+
     /// The upstream name is historical. Any non-transparent fill counts.
     pub fn hasOpaqueBackground(self: *const Style) bool {
         const background = self.background orelse return false;
@@ -439,4 +453,43 @@ pub const TextStyleRefinement = struct {
 
 test {
     _ = @import("style/tests.zig");
+}
+
+test "Style.paint surrounds the continuation and finishes exactly once" {
+    const Hooks = struct {
+        const Bounds = g.Bounds(g.Pixels);
+        fail_start: bool = false,
+        fail_end: bool = false,
+        pub fn paintStyle(self: *@This(), _: Bounds, _: *const Style, order: *u16) !void {
+            order.* = order.* * 10 + 1;
+            if (self.fail_start) return error.Start;
+        }
+        pub fn finishStyle(self: *@This(), _: Bounds, _: *const Style, order: *u16) !void {
+            order.* = order.* * 10 + 3;
+            if (self.fail_end) return error.End;
+        }
+        fn children(_: *@This(), order: *u16) void {
+            order.* = order.* * 10 + 2;
+        }
+        pub fn call(_: @This(), window: *@This(), order: *u16) !void {
+            children(window, order);
+            return error.Child;
+        }
+    };
+    const style = Style{};
+    var window = Hooks{};
+    var order: u16 = 0;
+    try style.paint(.{}, &window, &order, Hooks.children);
+    try std.testing.expectEqual(123, order);
+    order = 0;
+    window.fail_end = true;
+    try std.testing.expectError(error.End, style.paint(.{}, &window, &order, Hooks.children));
+    try std.testing.expectEqual(123, order);
+    order = 0;
+    try std.testing.expectError(error.Child, style.paint(.{}, &window, &order, Hooks{}));
+    try std.testing.expectEqual(123, order);
+    order = 0;
+    window.fail_start = true;
+    try std.testing.expectError(error.Start, style.paint(.{}, &window, &order, Hooks.children));
+    try std.testing.expectEqual(1, order);
 }

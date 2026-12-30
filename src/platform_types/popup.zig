@@ -7,7 +7,14 @@ const Flags = @import("flags.zig").Flags;
 
 /// The window registry supplies a generation-aware ID and resolves it
 /// before placement. This value neither retains nor dereferences a window.
-pub const WindowId = enum(u64) { _ };
+pub const WindowId = enum(u64) {
+    _,
+
+    /// Preserve the entire registry key, including its generation.
+    pub fn asU64(self: WindowId) u64 {
+        return @backingInt(self);
+    }
+};
 
 /// Parent-relative placement in logical pixels. The size is supplied in
 /// WindowOptions.window_bounds, whose screen origin the backend ignores.
@@ -117,4 +124,10 @@ test "popup flags are independent and preserve the compositor bit assignments" {
     for (0..64) |i| try t.expectEqual(i, PopupConstraintAdjustment.fromBits(@intCast(i)).?.bits());
     try t.expect(PopupConstraintAdjustment.fromBits(64) == null);
     try t.expectEqual(63, PopupConstraintAdjustment.fromBitsTruncate(127).bits());
+}
+
+test "WindowId.asU64 preserves the full window registry key" {
+    const bits: u64 = 0x89abcdef_76543210;
+    const id: WindowId = @fromBackingInt(bits);
+    try std.testing.expectEqual(bits, id.asU64());
 }
