@@ -18,6 +18,7 @@ const App = @import("app.zig").App;
 const g = @import("geometry.zig");
 const Bounds = g.Bounds(g.Pixels);
 const s = @import("style.zig");
+const Decoration = @import("window/state.zig").Decoration;
 const GlobalId = ?*const e.GlobalElementId;
 
 fn Stored(comptime C: type) type {
@@ -140,25 +141,66 @@ pub fn Canvas(comptime W: type, comptime T: type) type {
             return result;
         }
 
+        // The built-in renderer never reads the layout or text fields
+        // after this leaf's request. Snapshot the decoration now: an erased
+        // element can still be edited by downcast between passes.
+        pub const ErasedLayoutOps = if (W == Window) struct {
+            pub const Request = ?Decoration;
+
+            pub fn requestLayout(self: *Self, _: GlobalId, _: Inspector, window: *W, _: *App) anyerror!UI.LayoutRequest(Request) {
+                const projected = @import("layout.zig").LayoutStyle.fromRefinement(&self.refinement);
+                // An ancestor may enable DebugBelow after layout.
+                const decoration = if (@import("builtin").mode == .debug or Decoration.hasPaint(&self.refinement))
+                    Decoration.fromRefinement(&self.refinement)
+                else
+                    null;
+                return .{ .layout_id = try window.requestProjectedLayout(&projected, &.{}), .state = decoration };
+            }
+
+            pub fn prepaint(self: *Self, _: GlobalId, _: Inspector, bounds: Bounds, _: *Request, window: *W, cx: *App) anyerror!PrepaintState {
+                return self.prepareImpl(bounds, window, cx);
+            }
+
+            pub fn paint(self: *Self, _: GlobalId, _: Inspector, bounds: Bounds, resolved: *Request, prepared: *PrepaintState, window: *W, cx: *App) anyerror!void {
+                return self.paintImpl(bounds, resolved, prepared, window, cx);
+            }
+        } else void;
+
         pub fn prepaint(self: *Self, _: GlobalId, _: Inspector, bounds: Bounds, _: *s.Style, window: *W, cx: *App) anyerror!PrepaintState {
+            return self.prepareImpl(bounds, window, cx);
+        }
+
+        fn prepareImpl(self: *Self, bounds: Bounds, window: *W, cx: *App) anyerror!PrepaintState {
             const callbacks = try self.callbacks.tryGetMut();
             const state = try callbacks.prepare(callbacks, bounds, window, cx);
             return state;
         }
 
         pub fn paint(self: *Self, _: GlobalId, _: Inspector, bounds: Bounds, resolved: *s.Style, prepared: *PrepaintState, window: *W, cx: *App) anyerror!void {
+            return self.paintImpl(bounds, resolved, prepared, window, cx);
+        }
+
+        fn finish(bounds: Bounds, resolved: anytype, window: *W, cx: *App) anyerror!void {
+            if (@TypeOf(resolved) == *?Decoration) return resolved.*.?.finish(window, bounds);
+            return common.unwrap(window.finishStyle(bounds, resolved, cx));
+        }
+
+        fn paintImpl(self: *Self, bounds: Bounds, resolved: anytype, prepared: *PrepaintState, window: *W, cx: *App) anyerror!void {
             const callbacks = try self.callbacks.tryGetMut();
             var state = prepared.* orelse return error.MissingCanvasState;
             prepared.* = null;
-            common.unwrap(window.paintStyle(bounds, resolved, cx)) catch |err| {
+            const compact = @TypeOf(resolved) == *?Decoration;
+            if (compact and resolved.* == null) return callbacks.draw(callbacks, bounds, state, window, cx);
+            const start = if (compact) resolved.*.?.paint(window, bounds) else common.unwrap(window.paintStyle(bounds, resolved, cx));
+            start catch |err| {
                 common.drop(cx.allocator, &state);
                 return err;
             };
             {
-                errdefer common.unwrap(window.finishStyle(bounds, resolved, cx)) catch {};
+                errdefer finish(bounds, resolved, window, cx) catch {};
                 try callbacks.draw(callbacks, bounds, state, window, cx);
             }
-            try common.unwrap(window.finishStyle(bounds, resolved, cx));
+            try finish(bounds, resolved, window, cx);
         }
     };
 }
@@ -321,4 +363,41 @@ test "canvas skips paint on sibling failure and drops prepared state at frame en
     try t.expectEqual(1, drops);
     _ = try fixture.window.draw(Window.E.Empty{});
     try t.expectEqual(1, drops);
+}
+
+test "erased canvas retains its request-time decorations through downcast edits" {
+    const C = Canvas(Window, void);
+    const UI = e.Elements(Window);
+    const Erased = @import("element/draw.zig").Drawable(UI, C, true);
+    try t.expect(@FieldType(UI.Drawable(C), "request") == ?s.Style);
+    try t.expect(@sizeOf(@FieldType(Erased, "request")) < @sizeOf(s.Style) / 2);
+    var fixture: Fixture = undefined;
+    try fixture.init(g.size(px(120), px(80)), 1);
+    defer fixture.deinit();
+    const Body = struct {
+        target: *?*C,
+        pub fn call(self: *@This(), _: Bounds, _: *Window, _: *App) void {
+            self.target.*.?.refinement = .{ .background = .from(color.green()) };
+        }
+        fn draw(bounds: Bounds, _: void, window: *Window, _: *App) !void {
+            try window.paintQuad(win.fill(bounds.inset(px(2)), color.red()));
+        }
+    };
+    var target: ?*C = null;
+    const leaf = (try canvas(Window, t.allocator, Body{ .target = &target }, Body.draw))
+        .sizeFull().bg(color.blue()).border1().borderColor(color.black());
+    var erased = try UI.intoAny(leaf);
+    target = (try erased.downcastMut(C)).?;
+    const scene = try fixture.window.draw(erased);
+    const quads = scene.quads.items;
+    // Background, callback, then four disjoint strips for the solid border.
+    try t.expectEqual(6, quads.len);
+    try t.expectEqual(color.blue(), quads[0].background.solid);
+    try t.expectEqual(color.red(), quads[1].background.solid);
+    for (quads[2..], [_][4]f32{ .{ 0, 0, 120, 1 }, .{ 0, 79, 120, 1 }, .{ 0, 1, 1, 78 }, .{ 119, 1, 1, 78 } }) |quad, edge| {
+        try t.expectEqual(color.black(), quad.border_color);
+        try t.expectEqual(color.black(), quad.background.solid);
+        const rect = Bounds.init(.init(px(edge[0]), px(edge[1])), .init(px(edge[2]), px(edge[3])));
+        try t.expectEqual(rect.scale(1), quad.content_mask.bounds);
+    }
 }

@@ -16,6 +16,38 @@ const Bounds = g.Bounds(P);
 const Mask = style.ContentMask(P);
 const px = g.px;
 
+/// The built-in painter needs only this subset of a resolved Style. Keep
+/// units in logical form: remSize can change between layout and paint or
+/// while drawing the children. Shadow slices borrow the frame as usual.
+pub const Decoration = struct {
+    background: ?style.Fill,
+    box_shadow: []const style.BoxShadow,
+    border_color: ?c.Hsla,
+    border_style: style.BorderStyle,
+    border_widths: g.Edges(g.AbsoluteLength),
+    corner_radii: g.Corners(g.AbsoluteLength),
+    debug: bool,
+    debug_below: bool,
+
+    pub inline fn hasPaint(base: *const style.StyleRefinement) bool {
+        return base.background != null or base.border_color != null or base.box_shadow != null;
+    }
+
+    pub fn fromRefinement(base: *const style.StyleRefinement) Decoration {
+        var box: Decoration = undefined;
+        base.resolveFields(&box);
+        return box;
+    }
+
+    pub fn paint(self: *const Decoration, w: anytype, bounds: Bounds) !void {
+        try Methods(@TypeOf(w.*)).paintBox(w, bounds, self);
+    }
+
+    pub fn finish(self: *const Decoration, w: anytype, bounds: Bounds) !void {
+        try Methods(@TypeOf(w.*)).finishBox(w, bounds, self);
+    }
+};
+
 pub const State = struct {
     allocator: std.mem.Allocator,
     viewport: Size,
@@ -179,6 +211,10 @@ pub fn Methods(comptime W: type) type {
         }
 
         pub fn paintStyle(self: *W, bounds: Bounds, s: *const style.Style, _: *app.App) !void {
+            try paintBox(self, bounds, s);
+        }
+
+        fn paintBox(self: *W, bounds: Bounds, s: anytype) !void {
             const debug = @import("builtin").mode == .debug;
             if (debug and s.debug_below) try DebugBelow.enter(self);
             errdefer if (debug and s.debug_below) DebugBelow.leave(self);
@@ -202,6 +238,10 @@ pub fn Methods(comptime W: type) type {
         }
 
         pub fn finishStyle(self: *W, bounds: Bounds, s: *const style.Style, _: *app.App) !void {
+            try finishBox(self, bounds, s);
+        }
+
+        fn finishBox(self: *W, bounds: Bounds, s: anytype) !void {
             defer if (@import("builtin").mode == .debug and s.debug_below) DebugBelow.leave(self);
             const color = s.border_color orelse return;
             if (color.isTransparent()) return;
@@ -316,4 +356,34 @@ test "window text scope growth handles stack aliases and allocation failure" {
     M.popTextStyle(&host);
     M.popTextStyle(&host);
     try t.expect(host.state.base_text.eql(M.textStyle(&host)));
+}
+
+test "decoration and clipping projections agree with an independently refined style" {
+    const t = std.testing;
+    const bounds = Bounds.init(.init(px(-12), px(5)), .init(px(90), px(40)));
+    const axes = [_]?style.Overflow{ null, .visible, .clip, .hidden, .scroll };
+    const shadows = [_]style.BoxShadow{.init(px(2), px(3), c.black())};
+    for (axes) |x| {
+        for (axes) |y| {
+            for ([_]?c.Hsla{ null, .transparentBlack(), c.red() }) |color| {
+                const patch = style.StyleRefinement{
+                    .overflow = .{ .x = x, .y = y },
+                    .background = if (x == null) null else .from(c.blue()),
+                    .border_color = color,
+                    .border_widths = .{ .left = .from(g.rems(0.5)), .top = .from(px(7)), .bottom = .from(g.rems(1)) },
+                    .corner_radii = .{ .top_left = .from(g.rems(0.125)), .bottom_right = .from(px(3)) },
+                    .border_style = if (y == null) null else .dashed,
+                    .box_shadow = if (x == .hidden) &shadows else null,
+                    .debug = x == .scroll,
+                    .debug_below = y == .clip,
+                };
+                const full = (style.Style{}).refined(patch);
+                const box = Decoration.fromRefinement(&patch);
+                inline for (@typeInfo(Decoration).@"struct".field_names) |name|
+                    try t.expect(@import("../arc_cow.zig").valueEql(@field(full, name), @field(box, name)));
+                for ([_]P{ px(12), px(21) }) |rem|
+                    try t.expectEqual(full.overflowMask(bounds, rem), patch.overflowMask(bounds, rem));
+            }
+        }
+    }
 }

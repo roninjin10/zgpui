@@ -210,27 +210,35 @@ pub const Style = struct {
     /// Match GPUI's single-axis clipping. Only one pair of border widths
     /// affects the mask when exactly one overflow axis is visible.
     pub fn overflowMask(self: *const Style, bounds: g.Bounds(g.Pixels), rem_size: g.Pixels) ?ContentMask(g.Pixels) {
-        const x_visible = self.overflow.x == .visible;
-        const y_visible = self.overflow.y == .visible;
-        if (x_visible and y_visible) return null;
-        var first = bounds.origin;
-        var last = bounds.bottomRight();
-        if (self.border_color) |color| {
-            if (!color.isTransparent()) {
-                const widths = self.border_widths.toPixels(rem_size);
-                if (!y_visible) {
-                    first.x = first.x.add(widths.left);
-                    last.x = last.x.sub(widths.right);
-                }
-                if (!x_visible) {
-                    first.y = first.y.add(widths.top);
-                    last.y = last.y.sub(widths.bottom);
-                }
-            }
-        }
-        return .{ .bounds = .fromCorners(first, last) };
+        return clipBox(self.overflow, self.border_color, &self.border_widths, bounds, rem_size);
     }
 };
+
+fn clipBox(overflow: g.Point(Overflow), border_color: ?c.Hsla, border_widths: anytype, bounds: g.Bounds(g.Pixels), rem_size: g.Pixels) ?ContentMask(g.Pixels) {
+    const x_visible = overflow.x == .visible;
+    const y_visible = overflow.y == .visible;
+    if (x_visible and y_visible) return null;
+    var first = bounds.origin;
+    var last = bounds.bottomRight();
+    if (border_color) |color| {
+        if (!color.isTransparent()) {
+            const edges = if (@TypeOf(border_widths.*) == g.Edges(g.AbsoluteLength))
+                border_widths.*
+            else
+                (g.Edges(g.AbsoluteLength){}).refined(border_widths.*);
+            const widths = edges.toPixels(rem_size);
+            if (!y_visible) {
+                first.x = first.x.add(widths.left);
+                last.x = last.x.sub(widths.right);
+            }
+            if (!x_visible) {
+                first.y = first.y.add(widths.top);
+                last.y = last.y.sub(widths.bottom);
+            }
+        }
+    }
+    return .{ .bounds = .fromCorners(first, last) };
+}
 
 pub const StyleRefinement = struct {
     display: ?Display = null,
@@ -297,6 +305,12 @@ pub const StyleRefinement = struct {
         return self;
     }
 
+    /// Compute the clip for an unmodified base layer. Only a nontransparent
+    /// border on a clipped box needs its individual widths resolved.
+    pub fn overflowMask(self: *const StyleRefinement, bounds: g.Bounds(g.Pixels), rem_size: g.Pixels) ?ContentMask(g.Pixels) {
+        return clipBox(.{ .x = self.overflow.x orelse .visible, .y = self.overflow.y orelse .visible }, self.border_color, &self.border_widths, bounds, rem_size);
+    }
+
     /// Resolve over UI defaults. Use Style.fromRefinement for the separate
     /// field-default conversion defined by the upstream derive macro.
     pub fn resolve(self: StyleRefinement) Style {
@@ -308,11 +322,17 @@ pub const StyleRefinement = struct {
     /// Initialize a distinct destination in the caller's frame. The stage
     /// which applies interactive overrides can then refine it in place.
     pub fn resolveInto(self: *const StyleRefinement, noalias result: *Style) void {
+        self.resolveFields(result);
+    }
+
+    /// Project a subset of Style by field name. The destination must have
+    /// the exact resolved types and must not overlap this refinement.
+    pub inline fn resolveFields(self: *const StyleRefinement, result: anytype) void {
         // A first layer has no prior optional values to preserve. Copy
         // matching fields (including the sparse text patch) directly and
         // apply UI defaults only to the remaining fields.
         const defaults = Style{};
-        inline for (@typeInfo(Style).@"struct".field_names) |field| {
+        inline for (@typeInfo(@TypeOf(result.*)).@"struct".field_names) |field| {
             const value = @field(self.*, field);
             const default = @field(defaults, field);
             if (@TypeOf(value) == @TypeOf(default)) {

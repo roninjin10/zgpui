@@ -49,22 +49,11 @@ pub const LayoutStyle = struct {
     grid_cols: ?GridTemplate = null,
     grid_location: ?g.GridLocation = null,
 
-    /// An anonymous container with no interactive layout overrides can
-    /// project the authored fields directly. UI defaults (not zeroes)
-    /// determine every missing component of an edge or size.
+    /// A container without active interaction overrides and an erased
+    /// canvas can project the authored fields directly over UI defaults.
     pub fn fromRefinement(patch: *const style_types.StyleRefinement) LayoutStyle {
         var projected: LayoutStyle = undefined;
-        const defaults = style_types.Style{};
-        inline for (@typeInfo(LayoutStyle).@"struct".field_names) |field| {
-            const base = @field(defaults, field);
-            const value = @field(patch, field);
-            @field(projected, field) = if (@TypeOf(value) == @TypeOf(base))
-                value
-            else if (@typeInfo(@TypeOf(value)) == .optional)
-                value orelse base
-            else
-                base.refined(value);
-        }
+        patch.resolveFields(&projected);
         return projected;
     }
 
@@ -522,7 +511,8 @@ test "direct layout projection matches resolving full styles for mixed units and
         if (random.boolean()) patch.aspect_ratio = 1.25;
         if (random.boolean()) patch.opacity = 0.5;
         if (random.boolean()) patch.text.line_clamp = 1;
-        const full = patch.resolve();
+        // Keep the oracle independent of the shared projection helper.
+        const full = (style_types.Style{}).refined(patch);
         const projected = LayoutStyle.fromRefinement(&patch);
         try std.testing.expect(projected.matches(&full));
         try std.testing.expect(Snapshot.init(&projected).matches(&full));

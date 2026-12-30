@@ -19,6 +19,7 @@ const tips = @import("tooltip.zig");
 const scroll = @import("scroll.zig");
 const Patch = styles.StyleRefinement;
 const Style = styles.Style;
+const Decoration = @import("../window/state.zig").Decoration;
 const Point = g.Point(g.Pixels);
 const Bounds = g.Bounds(g.Pixels);
 const Size = g.Size(g.Pixels);
@@ -509,7 +510,7 @@ pub fn Interactivity(comptime W: type) type {
         }
 
         pub fn requestLayout(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
-            return self.requestLayoutImpl(false, global_id, inspector_id, window, cx, callback);
+            return self.requestLayoutImpl(.value, global_id, inspector_id, window, cx, callback);
         }
 
         pub inline fn usesBaseLayout(self: *const Self, global_id: Id, inspector_id: Inspector, window: *W) bool {
@@ -529,10 +530,32 @@ pub fn Interactivity(comptime W: type) type {
                 self.base_style.resolveInto(&style);
                 return entity.invoke(callback, .{ &style, window, cx });
             }
-            return self.requestLayoutImpl(true, global_id, inspector_id, window, cx, callback);
+            return self.requestLayoutImpl(.borrow, global_id, inspector_id, window, cx, callback);
         }
 
-        noinline fn requestLayoutImpl(self: *Self, comptime borrow: bool, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+        // Before the hitbox exists drag cannot contribute. Remembered
+        // hover and active flags only matter if their layer is present.
+        // Leave keyboard, touch, group and focus policy to the full path
+        // whenever there is a possible override.
+        inline fn baseBeforeHitbox(self: *const Self, state: ?*State) bool {
+            if (self.tracked_focus_handle != null) return false;
+            const data = (state orelse return true).events orelse return true;
+            return !(data.hover.element and self.hover_style != null or
+                data.hover.group and self.group_hover_style != null or
+                data.clicked.element and self.active_style != null or
+                data.clicked.group and self.group_active_style != null);
+        }
+
+        /// The built-in Div can consume a base refinement directly. Even
+        /// on this path, identified elements must initialize and borrow
+        /// their persistent state throughout the child requests.
+        pub fn requestDivLayout(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+            return self.requestLayoutImpl(.project, global_id, inspector_id, window, cx, callback);
+        }
+
+        const LayoutMode = enum { value, borrow, project };
+
+        noinline fn requestLayoutImpl(self: *Self, comptime mode: LayoutMode, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
             try self.check();
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
                 // An anonymous built-in inspector lookup has no target. Don't
@@ -550,9 +573,11 @@ pub fn Interactivity(comptime W: type) type {
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!W.LayoutId {
                     const item = context.item;
                     if (state) |s| try item.initializeState(s, w, context.app);
+                    if (mode == .project and item.baseBeforeHitbox(state))
+                        return context.body.project(&item.base_style, w, context.app);
                     var style: Style = undefined;
                     try item.resolve(.full, state, null, w, context.app, &style);
-                    return entity.invoke(if (function) callback else context.body, .{ if (borrow) &style else style, w, context.app });
+                    return entity.invoke(if (function) callback else context.body, .{ if (mode == .value) style else &style, w, context.app });
                 }
             };
             var request = Request{ .item = self, .app = cx, .body = if (function) {} else callback };
@@ -573,7 +598,7 @@ pub fn Interactivity(comptime W: type) type {
             const base = &self.base_style;
             if (W == @import("../window.zig").Window and global_id == null and inspector_id == null and
                 self.tracked_focus_handle == null and self.tracked_scroll_handle == null and self.group_name == null and
-                visibleOverflow(base) and window.element_states.phase == .drawing)
+                window.element_states.phase == .drawing)
             {
                 const display = base.display orelse .block;
                 const opacity = base.opacity;
@@ -581,6 +606,9 @@ pub fn Interactivity(comptime W: type) type {
                 const text = base.text.isSome();
                 if (text) try window.pushTextStyle(&base.text);
                 defer if (text) window.popTextStyle();
+                const mask = if (visibleOverflow(base)) null else base.overflowMask(bounds, window.remSize());
+                if (mask != null) try window.pushContentMask(mask);
+                defer if (mask != null) window.popContentMask();
                 const box: ?p.Hitbox = if (self.needsHitbox(has_cursor, window, cx))
                     try window.pointer.insertHitbox(bounds, self.hitbox_behavior)
                 else
@@ -617,20 +645,23 @@ pub fn Interactivity(comptime W: type) type {
                 size: Size,
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!R {
                     const item = context.item;
-                    // Without persistent state, a focus handle or a hitbox
-                    // there are no interaction layers at this phase. Borrow
-                    // the base text while installing its scope and snapshot
-                    // only the values used by the child pass. A clipping
-                    // container still needs the resolved border widths.
+                    // A tooltip destructor can edit the element before
+                    // the text and clipping scopes have been installed.
                     const base = &item.base_style;
-                    const direct = display_only and state == null and item.tracked_focus_handle == null and visibleOverflow(base);
+                    const direct = display_only and if (W == @import("../window.zig").Window)
+                        item.baseBeforeHitbox(state) and (state == null or state.?.active_tooltip == null)
+                    else
+                        state == null and item.tracked_focus_handle == null and visibleOverflow(base);
                     var style: Style = undefined;
                     if (!direct) try item.resolve(if (display_only) .prepaint else .full, state, null, w, context.app, &style);
                     const display = if (direct) base.display orelse .block else style.display;
                     const opacity = if (direct) base.opacity else style.opacity;
                     const text = if (direct) &base.text else &style.text;
                     const has_cursor = if (direct) base.mouse_cursor != null else style.mouse_cursor != null;
-                    const overflow: g.Point(styles.Overflow) = if (direct) .{} else style.overflow;
+                    const overflow: g.Point(styles.Overflow) = if (direct)
+                        .{ .x = base.overflow.x orelse .visible, .y = base.overflow.y orelse .visible }
+                    else
+                        style.overflow;
                     if (state) |s| {
                         item.active = if (s.events) |data| data.clicked.element else false;
                         if (item.tooltip_builder == null) {
@@ -641,7 +672,12 @@ pub fn Interactivity(comptime W: type) type {
                     const text_patch = if (text.isSome()) text else null;
                     if (text_patch != null) try unwrap(w.pushTextStyle(text_patch));
                     defer if (text_patch != null) w.popTextStyle();
-                    const mask = if (direct) null else style.overflowMask(context.rect, w.remSize());
+                    const mask = if (!direct)
+                        style.overflowMask(context.rect, w.remSize())
+                    else if (visibleOverflow(base))
+                        null
+                    else
+                        base.overflowMask(context.rect, w.remSize());
                     if (mask != null) try unwrap(w.pushContentMask(mask));
                     defer if (mask != null) w.popContentMask();
                     const box: ?p.Hitbox = if (item.needsHitbox(has_cursor, w, context.app))
@@ -702,12 +738,8 @@ pub fn Interactivity(comptime W: type) type {
             if (self.hover_style != null or self.group_hover_style != null or
                 self.tracked_focus_handle != null or self.tracked_scroll_handle != null or
                 self.tab_group or self.debug_selector != null or
-                base.visibility == .hidden or !visibleOverflow(base)) return false;
+                base.visibility == .hidden) return false;
             if (has_hitbox and (self.group_name != null or w.pointer.hasActiveDrag())) return false;
-            // A fully clipped ancestor already rejects these decorations.
-            // Keep the child's inherited text and still run every callback.
-            if ((base.background != null or base.border_color != null or base.box_shadow != null) and
-                !w.contentMask().bounds.isEmpty()) return false;
             return @import("builtin").mode != .debug or
                 (base.debug != true and base.debug_below != true and !@import("../window.zig").DebugBelow.isActive(w));
         }
@@ -774,19 +806,42 @@ pub fn Interactivity(comptime W: type) type {
             {
                 self.hovered = if (hitbox) |hit| hit.isHovered(&window.pointer) else null;
                 const base = &self.base_style;
-                const display = base.display orelse .block;
                 const opacity = base.opacity;
                 if (opacity != null) try window.pushElementOpacity(opacity);
                 defer if (opacity != null) window.popElementOpacity();
-                const text = base.text.isSome();
-                if (text) try window.pushTextStyle(&base.text);
-                defer if (text) window.popTextStyle();
-                if (hitbox != null or self.bindings != null) try self.install(null, null, null, hitbox, window, cx);
-                try unwrap(entity.invoke(callback, .{ display, window, cx }));
-                if (hitbox) |hit| try window.insertInspectorHitbox(hit.id, inspector_id, cx);
-                return;
+                // An empty ancestor mask already rejects decorations. Still
+                // run every callback with its own text and clipping scopes.
+                if (Decoration.hasPaint(base) and !window.contentMask().bounds.isEmpty())
+                    return self.paintDecorated(inspector_id, bounds, hitbox, window, cx, callback);
+                return self.paintBaseContents(inspector_id, bounds, hitbox, window, cx, callback);
             }
             return self.paintImpl(true, global_id, inspector_id, bounds, hitbox, window, cx, callback);
+        }
+
+        // Keep the border and radii snapshot off the recursive stack of
+        // undecorated boxes. Children can edit this element during paint.
+        noinline fn paintDecorated(self: *Self, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            const decoration = Decoration.fromRefinement(&self.base_style);
+            try decoration.paint(window, bounds);
+            {
+                errdefer decoration.finish(window, bounds) catch {};
+                try self.paintBaseContents(inspector_id, bounds, hitbox, window, cx, callback);
+            }
+            try decoration.finish(window, bounds);
+        }
+
+        inline fn paintBaseContents(self: *Self, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            const base = &self.base_style;
+            const display = base.display orelse .block;
+            const text = base.text.isSome();
+            if (text) try window.pushTextStyle(&base.text);
+            defer if (text) window.popTextStyle();
+            const mask = if (visibleOverflow(base)) null else base.overflowMask(bounds, window.remSize());
+            if (mask != null) try window.pushContentMask(mask);
+            defer if (mask != null) window.popContentMask();
+            if (hitbox != null or self.bindings != null) try self.install(null, null, null, hitbox, window, cx);
+            try unwrap(entity.invoke(callback, .{ display, window, cx }));
+            if (hitbox) |hit| try window.insertInspectorHitbox(hit.id, inspector_id, cx);
         }
 
         noinline fn paintImpl(self: *Self, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
@@ -970,11 +1025,75 @@ test "anonymous div paint restores text after child failure and respects visibil
     try t.expectEqual(1, child.calls);
     patch.visibility = null;
     patch.overflow.y = .hidden;
-    try t.expect(!container.directPaint(window, false));
+    try t.expect(container.directPaint(window, false));
+    try t.expectError(error.ChildFailed, container.paintDisplay(null, null, .{}, null, window, &app, &child));
+    try t.expectEqual(2, child.calls);
+    try t.expect(window.state.balanced());
+    try t.expect(initial.eql(window.textStyle()));
     patch.overflow.y = null;
     if (@import("builtin").mode == .debug) {
         try @import("../window.zig").DebugBelow.enter(window);
         defer @import("../window.zig").DebugBelow.leave(window);
         try t.expect(!container.directPaint(window, false));
+    }
+}
+
+test "identified Div projects the base only while no remembered layer can override layout" {
+    const t = std.testing;
+    const W = @import("../window.zig").Window;
+    const State = InteractiveElementState(W);
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(.init(g.px(64), g.px(36)), 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const cx = &fixture.app;
+    try w.element_states.beginFrame();
+    defer w.element_states.endFrame() catch unreachable;
+    var id = try e.GlobalElementId.init(t.allocator, &.{.from("row")});
+    defer id.deinit();
+    var item = Interactivity(W).init(t.allocator);
+    defer item.deinit();
+    item.base_style = .{ .size = .{ .width = .from(g.px(40)) }, .text = .{ .font_family = "Normal" } };
+    try item.setConditional("hover_style", Patch{ .size = .{ .width = .from(g.px(45)) } });
+    try item.setConditional("active_style", Patch{ .size = .{ .height = .from(g.px(12)) }, .text = .{ .font_family = "Active" } });
+    try item.setGroupStyle("group_hover_style", "parent", Patch{ .display = .flex });
+    try item.setGroupStyle("group_active_style", "parent", Patch{ .overflow = .{ .x = .hidden } });
+    const Probe = struct {
+        expected: *const Style,
+        item: *Interactivity(W),
+        id: *const e.GlobalElementId,
+        flags: usize,
+
+        pub fn project(self: *@This(), base: *const Patch, win: *W, app: *App) !W.LayoutId {
+            try t.expectEqual(0, self.flags);
+            const projected = @import("../layout.zig").LayoutStyle.fromRefinement(base);
+            try t.expect(projected.matches(self.expected));
+            try t.expect(base.text.eql(self.expected.text));
+            try t.expectError(error.StateInUse, self.item.computeStyle(self.id, null, win, app));
+            return error.Projected;
+        }
+        pub fn call(self: *@This(), resolved: *const Style, win: *W, app: *App) !W.LayoutId {
+            try t.expect(self.flags != 0);
+            try t.expect(resolved.eql(self.expected.*));
+            try t.expectError(error.StateInUse, self.item.computeStyle(self.id, null, win, app));
+            return error.Resolved;
+        }
+
+        const Update = struct {
+            flags: usize,
+            pub fn call(self: *@This(), state: ?*State, _: *W) !void {
+                const s = state.?;
+                if (s.events == null) s.events = try events.Persistent.init(t.allocator);
+                s.events.?.hover = .{ .element = self.flags & 1 != 0, .group = self.flags & 2 != 0 };
+                s.events.?.clicked = .{ .element = self.flags & 4 != 0, .group = self.flags & 8 != 0 };
+            }
+        };
+    };
+    for (0..16) |flags| {
+        var update = Probe.Update{ .flags = flags };
+        try e.WindowMethods(W).withOptionalStateMut(w, State, &id, &update);
+        const expected = try item.computeStyle(&id, null, w, cx);
+        var probe = Probe{ .expected = &expected, .item = &item, .id = &id, .flags = flags };
+        try t.expectError(if (flags == 0) error.Projected else error.Resolved, item.requestDivLayout(&id, null, w, cx, &probe));
     }
 }

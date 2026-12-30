@@ -328,21 +328,21 @@ pub fn Div(comptime W: type) type {
             const borrowed = if (scratch) |buf| self.items.layoutScratch(buf) else null;
             const ids = borrowed orelse try cx.allocator.alloc(W.LayoutId, count);
             errdefer if (borrowed == null) cx.allocator.free(ids);
-            if (W == @import("../window.zig").Window and self.interactivity().usesBaseLayout(global_id, inspector_id, window)) {
-                const item = self.interactivity();
-                try item.check();
-                // Snapshot layout before invoking children. A child may
-                // update the parent while its request is in progress.
-                const projected = @import("../layout.zig").LayoutStyle.fromRefinement(&item.base_style);
-                const text = item.base_style.text.isSome();
-                if (text) try window.pushTextStyle(&item.base_style.text);
-                defer if (text) window.popTextStyle();
-                for (self.items.items, ids) |*item_ref, *layout_id| layout_id.* = try item_ref.requestLayout(window, cx);
-                return .{ .layout_id = try window.requestProjectedLayout(&projected, ids), .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
-            }
             const Request = struct {
                 container: *Self,
                 layouts: []W.LayoutId,
+
+                pub inline fn project(body: *@This(), base: *const styles.StyleRefinement, win: *W, app: *App) anyerror!W.LayoutId {
+                    // Snapshot layout before invoking children. A child may
+                    // update the parent while its request is in progress.
+                    const projected = @import("../layout.zig").LayoutStyle.fromRefinement(base);
+                    const text = base.text.isSome();
+                    if (text) try win.pushTextStyle(&base.text);
+                    defer if (text) win.popTextStyle();
+                    for (body.container.items.items, body.layouts) |*item, *layout| layout.* = try item.requestLayout(win, app);
+                    return win.requestProjectedLayout(&projected, body.layouts);
+                }
+
                 pub fn call(body: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
                     const text_patch = resolved.textStyle();
                     if (text_patch != null) try common.unwrap(win.pushTextStyle(text_patch));
@@ -353,7 +353,14 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var request = Request{ .container = self, .layouts = ids };
-            return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
+            const item = self.interactivity();
+            const layout_id = if (W != @import("../window.zig").Window)
+                try item.requestLayoutRef(global_id, inspector_id, window, cx, &request)
+            else if (item.usesBaseLayout(global_id, inspector_id, window)) blk: {
+                try item.check();
+                break :blk try request.project(&item.base_style, window, cx);
+            } else try item.requestDivLayout(global_id, inspector_id, window, cx, &request);
+            return .{ .layout_id = layout_id, .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
         }
 
         fn prepaintChildren(self: *Self, window: *W, cx: *App) !void {

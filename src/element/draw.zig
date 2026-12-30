@@ -25,7 +25,11 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
     const LayoutId = Family.LayoutId;
     const Space = Family.Space;
     const InspectorId = Family.InspectorElementId;
-    const Req = E.RequestLayoutState;
+    // A typed caller owns the full request state. Erased drawing drops it
+    // internally, so an element can supply matching hooks that retain only
+    // the fields needed by its own prepaint and paint passes.
+    const compact = erased and @hasDecl(E, "ErasedLayoutOps") and E.ErasedLayoutOps != void;
+    const Req = if (compact) E.ErasedLayoutOps.Request else E.RequestLayoutState;
     const Prep = E.PrepaintState;
     // Only the erased handle pins the drawable for the entire request and
     // drops both states itself. A typed caller may move the returned state.
@@ -176,6 +180,8 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             errdefer self.phase = .failed;
             const result: Family.LayoutRequest(Req) = if (E == Family.AnyElement)
                 .{ .layout_id = try self.element.requestLayout(window, cx), .state = {} }
+            else if (compact)
+                try unwrap(E.ErasedLayoutOps.requestLayout(&self.element, self.idPtr(), self.inspectorPtr(), window, cx))
             else if (has_scratch)
                 try unwrap(self.element.requestLayoutWithScratch(self.idPtr(), self.inspectorPtr(), window, cx, &self.request_scratch))
             else
@@ -250,6 +256,7 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
                 try self.element.prepaintChild(window, cx);
                 return {};
             }
+            if (compact) return E.ErasedLayoutOps.prepaint(&self.element, self.idPtr(), self.inspectorPtr(), self.bounds, &self.request.?, window, cx);
             return self.element.prepaint(self.idPtr(), self.inspectorPtr(), self.bounds, &self.request.?, window, cx);
         }
 
@@ -286,6 +293,8 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
                 errdefer self.phase = .failed;
                 if (E == Family.AnyElement) {
                     try self.element.paint(window, cx);
+                } else if (compact) {
+                    try unwrap(E.ErasedLayoutOps.paint(&self.element, self.idPtr(), self.inspectorPtr(), self.bounds, &self.request.?, &self.prepared.?, window, cx));
                 } else {
                     try unwrap(self.element.paint(self.idPtr(), self.inspectorPtr(), self.bounds, &self.request.?, &self.prepared.?, window, cx));
                 }

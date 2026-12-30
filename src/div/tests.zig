@@ -1813,3 +1813,42 @@ test "anonymous built-in Div keeps child observers, debug bounds and mouse liste
         try t.expectEqual(0, w.interactions.debug_depth);
     }
 }
+
+test "clipped anonymous Div snapshots its border and scopes across child edits" {
+    const W = @import("../window.zig").Window;
+    const color = @import("../color.zig");
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(viewport, 1);
+    defer fixture.deinit();
+    const Body = struct {
+        parent: *styles.StyleRefinement,
+        fn prepare(_: Bounds, w: *W, _: *App) !Bounds {
+            const clip = w.contentMask().bounds;
+            try t.expectEqual(Bounds.init(.init(px(2), px(2)), .init(px(92), px(44))), clip);
+            try t.expectEqualStrings("Heading", w.textStyle().font_family);
+            return clip;
+        }
+        pub fn call(self: *@This(), bounds: Bounds, clip: Bounds, w: *W, _: *App) !void {
+            try t.expectEqual(clip, w.contentMask().bounds);
+            self.parent.* = .{};
+            try t.expectEqualStrings("Heading", w.textStyle().font_family);
+            try w.paintQuad(@import("../window.zig").fill(bounds, color.black()));
+        }
+    };
+    var row = (try d.div(W, allocator)).w(px(96)).h(px(48)).overflowHidden().fontFamily("Heading")
+        .bg(color.blue()).border2().borderColor(color.red());
+    const canvas = try @import("../canvas.zig").canvas(W, allocator, Body.prepare, Body{ .parent = row.style() });
+    const scene = try fixture.window.draw(row.child(canvas.sizeFull()));
+    const quads = scene.quads.items;
+    try t.expectEqual(6, quads.len);
+    try t.expectEqual(color.blue(), quads[0].background.solid);
+    try t.expectEqual(color.black(), quads[1].background.solid);
+    for (quads[2..], [_][4]f32{ .{ 0, 0, 96, 2 }, .{ 0, 46, 96, 2 }, .{ 0, 2, 2, 44 }, .{ 94, 2, 2, 44 } }) |quad, edge| {
+        try t.expectEqual(color.red(), quad.border_color);
+        try t.expectEqual(color.red(), quad.background.solid);
+        const rect = Bounds.init(.init(px(edge[0]), px(edge[1])), .init(px(edge[2]), px(edge[3])));
+        try t.expectEqual(rect.scale(1), quad.content_mask.bounds);
+    }
+    try t.expectEqual(0, fixture.window.state.masks.items.len);
+    try t.expectEqual(0, fixture.window.text_style_stack.items.len);
+}
