@@ -26,34 +26,110 @@ pub const Tabs = std.AutoHashMapUnmanaged(raster.Key, TabEntry);
 /// All access, including invalidation, is under the backend's state lock.
 pub const ShortLines = struct {
     const max_bytes = 128;
-    const max_runs = 8;
-    // Separate admission from eviction. A scrolling document can change
-    // the observations without displacing the working set. Each bucket
-    // holds four independent shapes in most-recently-used order.
-    const Bucket = struct {
-        entries: [4]?*Entry = @splat(null),
+    // Decoration boundaries can split a short line into many font runs,
+    // including adjacent runs of the same face. Keep their exact lengths.
+    const max_runs = 32;
+    const bucket_count = 512;
+    const bucket_bytes = 8 * 1024;
+    const Table = [bucket_count]Bucket;
+    const max_retained_bytes = @sizeOf(Table) + bucket_count * bucket_bytes;
 
-        fn promote(self: *Bucket, index: usize, entry: *Entry) void {
-            std.mem.copyBackwards(?*Entry, self.entries[1..][0..index], self.entries[0..index]);
-            self.entries[0] = entry;
+    // Two recent label fingerprints per set. A false positive can only
+    // admit an entry early. A hit always compares the complete shape key.
+    const Observation = struct {
+        recent: u16 = 0,
+        older: u16 = 0,
+
+        fn seen(self: *Observation, label: u64) bool {
+            const tag: u16 = @as(u16, @truncate(label >> 48)) | 1;
+            if (self.recent == tag) return true;
+            const hit = self.older == tag;
+            self.older = self.recent;
+            self.recent = tag;
+            return hit;
         }
     };
-    observed: [256]u64 = @splat(0),
-    buckets: [64]Bucket = @splat(.{}),
+    observed: [1024]Observation = @splat(.{}),
+    table: ?*Table = null,
 
+    // Independent LRU sets bound both the number of entries and actual
+    // allocation sizes. The table is lazy, so a stream of unique inputs
+    // needs no heap storage until the first admission.
+    const Bucket = struct {
+        entries: [4]*Entry = undefined,
+        len: usize = 0,
+        bytes: usize = 0,
+
+        fn promote(self: *Bucket, index: usize, entry: *Entry) void {
+            std.mem.copyBackwards(*Entry, self.entries[1..][0..index], self.entries[0..index]);
+            self.entries[0] = entry;
+        }
+
+        fn insert(self: *Bucket, a: Allocator, entry: *Entry) void {
+            std.debug.assert(entry.byte_len <= bucket_bytes);
+            while (self.len == self.entries.len or self.bytes + entry.byte_len > bucket_bytes) {
+                self.len -= 1;
+                const old = self.entries[self.len];
+                self.bytes -= old.byte_len;
+                old.destroy(a);
+            }
+            self.promote(self.len, entry);
+            self.len += 1;
+            self.bytes += entry.byte_len;
+        }
+    };
+
+    // One allocation holds an immutable layout and its complete key. The
+    // ArrayLists below are views over exact-length storage. Only clones
+    // handed to callers own separately resizable glyph or run buffers.
     const Entry = struct {
+        byte_len: usize,
         hash: u64,
         text: []const u8,
         runs: []const l.FontRun,
         layout: l.LineLayout,
 
+        fn create(a: Allocator, key: Probe, layout: *const l.LineLayout, glyph_count: usize) !*Entry {
+            comptime {
+                std.debug.assert(@alignOf(Entry) >= @alignOf(l.FontRun));
+                std.debug.assert(@alignOf(l.FontRun) >= @alignOf(l.ShapedRun));
+                std.debug.assert(@alignOf(l.ShapedRun) >= @alignOf(l.ShapedGlyph));
+            }
+            const total = @sizeOf(Entry) + @sizeOf(l.FontRun) * key.runs.len +
+                @sizeOf(l.ShapedRun) * layout.runs.items.len + @sizeOf(l.ShapedGlyph) * glyph_count + key.text.len;
+            const block = try a.alignedAlloc(u8, .fromByteUnits(@alignOf(Entry)), total);
+            errdefer a.free(block);
+            var buffer = std.heap.FixedBufferAllocator.init(block);
+            const arena = buffer.allocator();
+            const entry = try arena.create(Entry);
+            const runs = try arena.dupe(l.FontRun, key.runs);
+            var copy = layout.*;
+            copy.runs = .fromOwnedSlice(try arena.alloc(l.ShapedRun, layout.runs.items.len));
+            for (layout.runs.items, copy.runs.items) |*source, *target| {
+                target.* = source.*;
+                target.glyphs.buffer = .fromOwnedSlice(try arena.dupe(l.ShapedGlyph, source.glyphs.items()));
+            }
+            entry.* = .{
+                .byte_len = total,
+                .hash = key.hash,
+                .text = try arena.dupe(u8, key.text),
+                .runs = runs,
+                .layout = copy,
+            };
+            return entry;
+        }
+
         fn destroy(self: *Entry, a: Allocator) void {
-            self.layout.deinit(a);
-            a.free(self.runs);
-            a.free(self.text);
-            a.destroy(self);
+            const block: [*]align(@alignOf(Entry)) u8 = @ptrCast(self);
+            a.free(block[0..self.byte_len]);
         }
     };
+
+    comptime {
+        const largest = @sizeOf(Entry) + max_runs * (@sizeOf(l.FontRun) + @sizeOf(l.ShapedRun)) +
+            max_bytes * (1 + @sizeOf(l.ShapedGlyph));
+        std.debug.assert(largest <= bucket_bytes);
+    }
 
     fn runBytes(runs: []const l.FontRun) []const u8 {
         comptime std.debug.assert(std.meta.hasUniqueRepresentation(l.FontRun));
@@ -61,22 +137,22 @@ pub const ShortLines = struct {
     }
 
     const Probe = struct {
-        observed: *u64,
+        cache: *ShortLines,
         label: u64,
-        bucket: *Bucket,
         hash: u64,
         text: []const u8,
         size: g.Pixels,
         runs: []const l.FontRun,
 
         fn lookup(self: Probe) ?*const l.LineLayout {
-            for (self.bucket.entries, 0..) |item, index| {
-                const entry = item orelse break;
+            const table = self.cache.table orelse return null;
+            const bucket = &table[self.hash % bucket_count];
+            for (bucket.entries[0..bucket.len], 0..) |entry, index| {
                 // Hash collisions can influence admission, never equality.
                 if (entry.hash != self.hash or !self.size.eql(entry.layout.font_size) or
                     !std.mem.eql(u8, self.text, entry.text) or
                     !std.mem.eql(u8, runBytes(self.runs), runBytes(entry.runs))) continue;
-                if (index != 0) self.bucket.promote(index, entry);
+                if (index != 0) bucket.promote(index, entry);
                 return &entry.layout;
             }
             return null;
@@ -87,21 +163,16 @@ pub const ShortLines = struct {
             var glyphs: usize = 0;
             for (layout.runs.items) |*run| glyphs += run.glyphs.items().len;
             if (glyphs > max_bytes) return;
-            if (self.observed.* != self.label) {
-                self.observed.* = self.label;
-                return;
-            }
-            const entry = try a.create(Entry);
-            errdefer a.destroy(entry);
-            entry.hash = self.hash;
-            entry.text = try a.dupe(u8, self.text);
-            errdefer a.free(entry.text);
-            entry.runs = try a.dupe(l.FontRun, self.runs);
-            errdefer a.free(entry.runs);
-            entry.layout = try layout.clone(a);
-            const last = self.bucket.entries.len - 1;
-            if (self.bucket.entries[last]) |old| old.destroy(a);
-            self.bucket.promote(last, entry);
+            if (!self.cache.observed[self.label % self.cache.observed.len].seen(self.label)) return;
+            const table = self.cache.table orelse blk: {
+                const table = try a.create(Table);
+                @memset(table, .{});
+                self.cache.table = table;
+                break :blk table;
+            };
+            // Commit only after all storage is ready, including on eviction.
+            const entry = try Entry.create(a, self, layout, glyphs);
+            table[self.hash % bucket_count].insert(a, entry);
         }
     };
 
@@ -110,9 +181,8 @@ pub const ShortLines = struct {
         const label = std.hash.Wyhash.hash(size.bits(), text);
         const hash = std.hash.Wyhash.hash(label, runBytes(runs));
         return .{
-            .observed = &self.observed[label % self.observed.len],
+            .cache = self,
             .label = label,
-            .bucket = &self.buckets[hash % self.buckets.len],
             .hash = hash,
             .text = text,
             .size = size,
@@ -121,8 +191,11 @@ pub const ShortLines = struct {
     }
 
     pub fn clear(self: *ShortLines, a: Allocator) void {
-        for (&self.buckets) |*bucket| {
-            for (bucket.entries) |item| if (item) |entry| entry.destroy(a);
+        if (self.table) |table| {
+            for (table) |*bucket| {
+                for (bucket.entries[0..bucket.len]) |entry| entry.destroy(a);
+            }
+            a.destroy(table);
         }
         self.* = .{};
     }
@@ -544,6 +617,30 @@ fn getOrInsertTab(backend: anytype, key: raster.Key, font: Ref) !TabEntry {
     return entry;
 }
 
+// Hold one sized-font reference per exact key during short attributed
+// lines. The global sized cache can be evicted by concurrent drawing, so
+// these references stay live through shaping and all run comparisons.
+// In particular, the adjacent-size ligature barrier remains part of the key.
+const ShortFonts = struct {
+    const Item = struct { key: raster.Key, font: Ref };
+    items: [ShortLines.max_runs]Item = undefined,
+    len: usize = 0,
+
+    fn acquire(self: *ShortFonts, backend: anytype, key: raster.Key, native: Ref) !Ref {
+        for (self.items[0..self.len]) |*item| {
+            if (item.key.id.eql(key.id) and item.key.bits == key.bits) return item.font;
+        }
+        const font = backend.sized.lookup(backend.io, key) orelse try backend.sized.insert(backend.allocator, backend.io, key, native);
+        self.items[self.len] = .{ .key = key, .font = font };
+        self.len += 1;
+        return font;
+    }
+
+    fn deinit(self: *ShortFonts) void {
+        for (self.items[0..self.len]) |*item| cf.CFRelease(item.font);
+    }
+};
+
 /// Called under the backend state lock. The returned line and any batch
 /// transferred to the sink own their storage independently of Core Text.
 pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
@@ -584,9 +681,12 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         }
         std.debug.assert(i == unit_count);
     }
-    var stack_requests: [8]Requested = undefined;
-    const requested = if (runs.len <= stack_requests.len) stack_requests[0..runs.len] else try a.alloc(Requested, runs.len);
-    defer if (runs.len > stack_requests.len) a.free(requested);
+    var stack_requests: [ShortLines.max_runs]Requested = undefined;
+    const on_stack = runs.len <= 8 or probe != null;
+    const requested = if (on_stack) stack_requests[0..runs.len] else try a.alloc(Requested, runs.len);
+    defer if (!on_stack) a.free(requested);
+    var short_fonts: ShortFonts = .{};
+    defer short_fonts.deinit();
     var retained: usize = 0;
     defer for (requested[0..retained]) |entry| cf.CFRelease(entry.font);
 
@@ -638,9 +738,14 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
             const actual = if (nudge) g.px(std.math.nextAfter(f32, size.value, std.math.inf(f32))) else size;
             try raster.validateSize(actual);
             const key = raster.Key.init(run.font_id, actual);
-            const font = backend.sized.lookup(backend.io, key) orelse try backend.sized.insert(backend.allocator, backend.io, key, loaded.native);
+            const font = if (probe != null)
+                try short_fonts.acquire(backend, key, loaded.native)
+            else owned: {
+                const ref = backend.sized.lookup(backend.io, key) orelse try backend.sized.insert(backend.allocator, backend.io, key, loaded.native);
+                retained += 1;
+                break :owned ref;
+            };
             entry.* = .{ .end = utf16 + len, .font = font, .id = run.font_id };
-            retained += 1;
             if (len > 0) {
                 cf.CFAttributedStringSetAttribute(mutable, .init(utf16, len), cf.kCTFontAttributeName, font);
                 if (utf16 != 0 or !std.mem.eql(u8, bytes, "\u{feff}")) nudge = !nudge;
@@ -687,4 +792,149 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         if (probe) |key| key.remember(backend.allocator, &result) catch {};
     }
     return result;
+}
+
+test "short shapes bound allocation bytes, not just entry count, through collisions and failed replacement" {
+    const t = std.testing;
+    var counted = t.FailingAllocator.init(t.allocator, .{});
+    const a = counted.allocator();
+    var cache: ShortLines = .{};
+    defer cache.clear(a);
+    // Use all the input and output limits at once. These source slices
+    // borrow test storage. Only the cache and caller clones own allocations.
+    var bytes: [ShortLines.max_bytes]u8 = @splat('a');
+    var runs: [ShortLines.max_runs]l.FontRun = undefined;
+    var output: [runs.len]l.ShapedRun = undefined;
+    var glyphs: [bytes.len]l.ShapedGlyph = undefined;
+    const stride = bytes.len / runs.len;
+    for (&glyphs, 0..) |*glyph, i| {
+        glyph.* = .{ .id = .init(@intCast(i + 1)), .index = i, .position = .init(g.px(@floatFromInt(i)), g.px(-0.0)) };
+    }
+    for (&runs, &output, 0..) |*run, *shaped, i| {
+        run.* = .{ .font_id = .init(i % 2), .len = stride };
+        shaped.* = .{
+            .font_id = run.font_id,
+            .glyphs = .fromVec(.fromOwnedSlice(glyphs[i * stride ..][0..stride])),
+        };
+    }
+    const line = l.LineLayout{ .font_size = g.px(14), .len = bytes.len, .runs = .fromOwnedSlice(&output) };
+    const key = cache.probe(&bytes, line.font_size, &runs).?;
+    try key.remember(a, &line);
+    try t.expectEqual(0, counted.allocations);
+    try key.remember(a, &line);
+    try t.expectEqual(2, counted.allocations);
+    const bucket = &cache.table.?[key.hash % ShortLines.bucket_count];
+    const entry_bytes = bucket.bytes;
+    const capacity = @min(bucket.entries.len, ShortLines.bucket_bytes / entry_bytes);
+    try t.expect(capacity < bucket.entries.len);
+    var held = try key.lookup().?.clone(t.allocator);
+    defer held.deinit(t.allocator);
+
+    // Keep hash and bucket fixed while varying the last font boundary.
+    for (1..16) |i| {
+        const previous = runs[runs.len - 1].font_id;
+        runs[runs.len - 1].font_id = .init(i + 2);
+        try t.expect(key.lookup() == null);
+        if (i == 5) {
+            const used = bucket.bytes;
+            counted.fail_index = counted.alloc_index;
+            try t.expectError(error.OutOfMemory, key.remember(a, &line));
+            counted.fail_index = std.math.maxInt(usize);
+            try t.expectEqual(used, bucket.bytes);
+            runs[runs.len - 1].font_id = previous;
+            try t.expect(key.lookup() != null);
+            runs[runs.len - 1].font_id = .init(i + 2);
+        }
+        const before = counted.allocations;
+        try key.remember(a, &line);
+        try t.expectEqual(before + 1, counted.allocations);
+        try t.expectEqual(@min(i + 1, capacity), bucket.len);
+        try t.expectEqual(bucket.len * entry_bytes, bucket.bytes);
+        try t.expect(bucket.bytes <= ShortLines.bucket_bytes);
+        try t.expectEqual(@sizeOf(ShortLines.Table) + bucket.bytes, counted.allocated_bytes - counted.freed_bytes);
+        try t.expect(counted.allocated_bytes - counted.freed_bytes <= ShortLines.max_retained_bytes);
+        try t.expect(key.lookup() != null);
+    }
+    bytes[0] = 'z';
+    try t.expect(key.lookup() == null);
+    cache.clear(a);
+    try t.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    try t.expectEqualSlices(l.ShapedGlyph, glyphs[0..stride], held.runs.items[0].glyphs.items());
+    const extra: [ShortLines.max_runs + 1]l.FontRun = @splat(runs[0]);
+    try t.expect(cache.probe(&bytes, line.font_size, &extra) == null);
+}
+
+test "short native attributed shapes match uncached Core Text through adjacent sizes and empty runs" {
+    const t = std.testing;
+    const a = t.allocator;
+    var backend = @import("../apple_text.zig").AppleTextSystem.init(a, t.io);
+    defer backend.deinit();
+    const api = backend.platform();
+    var system = try @import("../text_system.zig").TextSystem.init(a, t.io, api);
+    defer system.deinit();
+    const regular = try api.fontId(.{ .family = "Helvetica" });
+    const bold = try api.fontId(.{ .family = "Helvetica", .weight = .BOLD });
+    const bytes = "AV office fi fl brief 12345 -> end";
+    var runs: [ShortLines.max_runs]l.FontRun = undefined;
+    for ([_]usize{ 9, 17, runs.len }) |count| {
+        var consumed: usize = 0;
+        for (runs[0..count], 0..) |*run, i| {
+            const len = if (i + 1 == count) bytes.len - consumed else @as(usize, @intFromBool(i % 7 != 0));
+            run.* = .{ .font_id = if (i % 5 == 2) bold else regular, .len = len };
+            consumed += len;
+        }
+        for ([_]f32{ 12, 17.25 }) |pt| {
+            const size = g.px(pt);
+            const key = backend.short_lines.probe(bytes, size, runs[0..count]).?;
+            var cold = try api.layoutLine(a, bytes, size, key.runs);
+            defer cold.deinit(a);
+            var admitted = try api.layoutLine(a, bytes, size, key.runs);
+            defer admitted.deinit(a);
+            try t.expect(key.lookup() != null);
+            var hit = try api.layoutLine(a, bytes, size, key.runs);
+            defer hit.deinit(a);
+            // Reporting bypasses both short paths and clears cached shapes.
+            system.enableMissingGlyphReporting();
+            defer system.disableMissingGlyphReporting();
+            try t.expect(key.lookup() == null);
+            var original = try api.layoutLine(a, bytes, size, key.runs);
+            defer original.deinit(a);
+            for ([_]*const l.LineLayout{ &cold, &admitted, &hit }) |actual| {
+                try t.expectEqual(original.len, actual.len);
+                try t.expectEqual(original.width, actual.width);
+                try t.expectEqual(original.ascent, actual.ascent);
+                try t.expectEqual(original.descent, actual.descent);
+                try t.expectEqual(original.runs.items.len, actual.runs.items.len);
+                for (original.runs.items, actual.runs.items) |*expected, *got| {
+                    try t.expectEqual(expected.font_id, got.font_id);
+                    try t.expectEqual(expected.glyphs.order, got.glyphs.order);
+                    try t.expectEqual(expected.glyphs.x_ordered, got.glyphs.x_ordered);
+                    try t.expectEqualSlices(l.ShapedGlyph, expected.glyphs.items(), got.glyphs.items());
+                }
+            }
+        }
+    }
+}
+
+test "a short line holds one native reference per exact face and size across global font eviction" {
+    const t = std.testing;
+    var backend = @import("../apple_text.zig").AppleTextSystem.init(t.allocator, t.io);
+    defer backend.deinit();
+    const api = backend.platform();
+    const id = try api.fontId(.{ .family = "Helvetica" });
+    const base = (try backend.state.get(id)).native;
+    var refs: ShortFonts = .{};
+    defer refs.deinit();
+    const size = g.px(13.5);
+    const normal = raster.Key.init(id, size);
+    const nudged = raster.Key.init(id, g.px(std.math.nextAfter(f32, size.value, std.math.inf(f32))));
+    const first = try refs.acquire(&backend, normal, base);
+    const second = try refs.acquire(&backend, nudged, base);
+    backend.sized.clear();
+    try t.expectEqual(first, try refs.acquire(&backend, normal, base));
+    try t.expectEqual(second, try refs.acquire(&backend, nudged, base));
+    try t.expectEqual(2, refs.len);
+    try t.expectEqual(0, backend.sized.fonts.count());
+    try t.expectEqual(cf.CTFontGetTypeID(), cf.CFGetTypeID(first));
+    try t.expectEqual(cf.CTFontGetTypeID(), cf.CFGetTypeID(second));
 }
