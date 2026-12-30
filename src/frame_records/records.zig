@@ -388,15 +388,43 @@ pub fn FrameRecords(comptime P: type) type {
             if (self.activeLayer()) |layer| layer.recordPrimitive(&primitive, bounds);
             ops.appendAssumeCapacity(.{ .primitive = primitive.clone() });
         }
+        const Glyph = @import("../window_sprites/records.zig").Glyph;
+
+        /// Exclusive, short-lived borrow of the active record and layer.
+        /// Record switches, frame changes, layer pushes/pops and growing or
+        /// rolling back the records can invalidate either pointer. Discard
+        /// before any other journal operation, allocation or user callback.
+        pub const GlyphWriter = struct {
+            ops: *std.ArrayList(Op),
+            layer: ?*scene.OpenLayer,
+
+            /// A clipped glyph consumes no capacity. False means retry this
+            /// glyph with insertGlyph after ending the borrow.
+            pub inline fn append(self: GlyphWriter, glyph: *const Glyph) bool {
+                const clipped = scene.visibleIntersection(glyph.bounds, glyph.content_mask.bounds) orelse return true;
+                if (self.ops.items.len == self.ops.capacity) return false;
+                self.write(glyph, clipped);
+                return true;
+            }
+
+            inline fn write(self: GlyphWriter, glyph: *const Glyph, clipped: @FieldType(Glyph, "bounds")) void {
+                const op = self.ops.addOneAssumeCapacity();
+                op.* = .{ .primitive = glyph.primitive() };
+                if (self.layer) |layer| @call(.always_inline, scene.OpenLayer.recordPrimitive, .{ layer, &op.primitive, clipped });
+            }
+        };
+
+        pub inline fn glyphWriter(self: *Self) GlyphWriter {
+            return .{ .ops = &self.current().paint_operations, .layer = self.activeLayer() };
+        }
+
         /// Write an untransformed text sprite directly into its retained
         /// operation. Clip before allocation, exactly as for insertPrimitive.
-        pub inline fn insertGlyph(self: *Self, glyph: *const @import("../window_sprites/records.zig").Glyph) !void {
+        pub inline fn insertGlyph(self: *Self, glyph: *const Glyph) !void {
             const bounds = scene.visibleIntersection(glyph.bounds, glyph.content_mask.bounds) orelse return;
             const ops = &self.current().paint_operations;
             if (ops.items.len == ops.capacity) try ops.ensureUnusedCapacity(self.allocator, 1);
-            const op = ops.addOneAssumeCapacity();
-            op.* = .{ .primitive = glyph.primitive() };
-            if (self.activeLayer()) |layer| @call(.always_inline, scene.OpenLayer.recordPrimitive, .{ layer, &op.primitive, bounds });
+            self.glyphWriter().write(glyph, bounds);
         }
         pub fn insertAnimatedSprite(self: *Self, sprite: scene.MonochromeSprite, animation: scene.SpriteAnimation) !void {
             try self.current().paint_operations.append(self.allocator, .{ .animated_sprite = .{ .sprite = sprite, .animation = animation } });

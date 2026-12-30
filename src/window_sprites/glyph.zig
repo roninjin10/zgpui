@@ -190,7 +190,43 @@ pub const WindowGlyphCache = struct {
                 .mode = @as(u8, @intFromBool(run.subpixel_rendering)) << 1,
             };
         }
+
+        inline fn key(self: PreparedKey, id: f.GlyphId, variant: g.Point(u8)) GlyphKey {
+            const flags: u32 = @bitCast([4]u8{ variant.x, variant.y, self.dilation, self.mode });
+            return .{
+                .face = self.face,
+                .glyph = id.value | (@as(u64, flags) << 32),
+                .size_scale = self.size_scale,
+            };
+        }
+
+        inline fn slot(self: PreparedKey, id: f.GlyphId, variant: g.Point(u8)) usize {
+            return (id.value +% self.face_mix +% @as(usize, variant.x) *% 257) & (recent_count - 1);
+        }
     };
+
+    /// Read-only view for a callback-free sequence of resident glyphs.
+    /// A cache miss can grow or clear the map. End this borrow before
+    /// resolving any miss, uploading a glyph or invoking another painter.
+    pub const Resident = struct {
+        keys: []const GlyphKey,
+        values: []const CachedGlyph,
+        recent: *const [recent_count]u16,
+
+        inline fn find(self: Resident, prepared: PreparedKey, id: f.GlyphId, variant: g.Point(u8)) ?u16 {
+            const index = self.recent[prepared.slot(id, variant)];
+            if (index == empty or !prepared.key(id, variant).eql(self.keys[index])) return null;
+            return index;
+        }
+
+        pub inline fn get(self: Resident, prepared: PreparedKey, id: f.GlyphId, variant: g.Point(u8)) ?*const CachedGlyph {
+            return &self.values[self.find(prepared, id, variant) orelse return null];
+        }
+    };
+
+    pub inline fn resident(self: *const WindowGlyphCache) Resident {
+        return .{ .keys = self.entries.keys(), .values = self.entries.values(), .recent = &self.recent };
+    }
 
     pub inline fn resolvePreparedGlyph(
         self: *WindowGlyphCache,
@@ -204,18 +240,10 @@ pub const WindowGlyphCache = struct {
         window_text: *text.WindowTextSystem,
         atlas: a.PlatformAtlas,
     ) !?ResolvedGlyph {
-        const flags: u32 = @bitCast([4]u8{ variant.x, variant.y, prepared.dilation, prepared.mode });
-        const key = GlyphKey{
-            .face = prepared.face,
-            .glyph = glyph_id.value | (@as(u64, flags) << 32),
-            .size_scale = prepared.size_scale,
-        };
-        const slot = (glyph_id.value +% prepared.face_mix +% @as(usize, variant.x) *% 257) & (recent_count - 1);
-        const index = self.recent[slot];
-        const entry = if (index != empty and key.eql(self.entries.keys()[index]))
+        const entry = if (self.resident().find(prepared, glyph_id, variant)) |index|
             &self.entries.values()[index]
         else
-            try self.lookupSlow(slot, key, .{
+            try self.lookupSlow(prepared.slot(glyph_id, variant), prepared.key(glyph_id, variant), .{
                 .font_id = run.font_id,
                 .glyph_id = glyph_id,
                 .font_size = run.font_size,

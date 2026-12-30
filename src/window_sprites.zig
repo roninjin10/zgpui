@@ -285,6 +285,60 @@ pub const SpritePainter = struct {
         try self.scene.insertPrimitive(sprite.primitive());
     }
 
+    const ShapedGlyph = @import("line_layout.zig").ShapedGlyph;
+    const Span = struct {
+        origin_x: f32,
+        start_x: f32,
+        y: f32,
+        scale: f32,
+        default_y: S,
+        default_dy: u8,
+        prepared: WindowGlyphCache.PreparedKey,
+
+        inline fn originX(self: *const Span, item: *const ShapedGlyph) f32 {
+            return self.origin_x + (item.position.x.value - self.start_x);
+        }
+
+        inline fn baseline(self: *const Span, item: *const ShapedGlyph) glyph.Baseline {
+            const bx, const dx = glyph.Baseline.axisX(self.originX(item) * self.scale);
+            const by, const dy = if (item.position.y.value == 0)
+                .{ self.default_y, self.default_dy }
+            else
+                glyph.Baseline.axisY((self.y + item.position.y.value) * self.scale);
+            return .{ .origin = .init(bx, by), .variant = .init(dx, dy) };
+        }
+
+        // No calls out or allocation while borrowing the map, record and
+        // active layer. Stop before the first glyph that needs any of them
+        // to change. The ordinary path handles just that glyph, then retries.
+        inline fn recordResident(self: *const Span, run: *const PreparedGlyphRun, items: []const ShapedGlyph, resident: WindowGlyphCache.Resident, writer: anytype) usize {
+            const mask = run.content_mask.bounds;
+            if (!std.math.isFinite(mask.right().value) or !std.math.isFinite(mask.bottom().value)) return 0;
+            for (items, 0..) |*item, i| {
+                if (item.is_emoji) return i;
+                const base = self.baseline(item);
+                const entry = resident.get(self.prepared, item.id, base.variant) orelse return i;
+                const tile = entry.tile orelse {
+                    if (entry.raster_bounds.isZero()) continue;
+                    return i;
+                };
+                const origin = base.origin.add(entry.origin_f);
+                // For finite coordinates a non-empty visibleIntersection
+                // already implies strict overlap. Preserve both original
+                // clip tests on the exceptional total-order float path.
+                if (!std.math.isFinite(origin.x.value) or !std.math.isFinite(origin.y.value)) return i;
+                if (!writer.append(&.{
+                    .bounds = .init(origin, entry.tile_size_f),
+                    .content_mask = run.content_mask,
+                    .color = run.color,
+                    .tile = tile,
+                    .subpixel = run.subpixel_rendering,
+                })) return i;
+            }
+            return items.len;
+        }
+    };
+
     /// Paint a uniformly styled span of shaped glyphs, hoisting paint checks,
     /// journal dispatch, baseline Y quantization, and invariant glyph key fields.
     pub fn paintGlyphSpan(
@@ -294,7 +348,7 @@ pub const SpritePainter = struct {
         origin_x: P,
         start_x: P,
         row_y: f32,
-        glyphs: []const @import("line_layout.zig").ShapedGlyph,
+        glyphs: []const ShapedGlyph,
     ) !void {
         try self.checkPaint();
         const scale = self.scale_factor;
@@ -302,23 +356,35 @@ pub const SpritePainter = struct {
         const native = if (records) |r| r.native_records else null;
         const prepared = WindowGlyphCache.PreparedKey.init(run, scale);
         const default_y, const default_dy = glyph.Baseline.axisY((row_y + 0.0) * scale);
+        const span = Span{
+            .origin_x = origin_x.value,
+            .start_x = start_x.value,
+            .y = row_y,
+            .scale = scale,
+            .default_y = default_y,
+            .default_dy = default_dy,
+            .prepared = prepared,
+        };
         const mask = run.content_mask.bounds;
         const subpixel = run.subpixel_rendering;
         const RecordsGlyph = @import("window_sprites/records.zig").Glyph;
-        for (glyphs) |*item| {
-            const x_px = origin_x.value + (item.position.x.value - start_x.value);
+        var remaining = glyphs;
+        while (remaining.len != 0) {
+            if (native) |journal_records| {
+                const count = span.recordResident(run, remaining, self.glyph_cache.resident(), journal_records.glyphWriter());
+                remaining = remaining[count..];
+                if (remaining.len == 0) return;
+            }
+            const item = &remaining[0];
+            remaining = remaining[1..];
             if (item.is_emoji) {
                 @branchHint(.unlikely);
-                try self.paintEmojiWithState(state, .init(g.px(x_px), g.px(row_y + item.position.y.value)), run.font_id, item.id, run.font_size);
+                try self.paintEmojiWithState(state, .init(g.px(span.originX(item)), g.px(row_y + item.position.y.value)), run.font_id, item.id, run.font_size);
                 continue;
             }
-            const bx, const dx = glyph.Baseline.axisX(x_px * scale);
-            const by, const dy = if (item.position.y.value == 0)
-                .{ default_y, default_dy }
-            else
-                glyph.Baseline.axisY((row_y + item.position.y.value) * scale);
+            const base = span.baseline(item);
             const resolved = try @call(.always_inline, WindowGlyphCache.resolvePreparedGlyph, .{
-                &self.glyph_cache, prepared, run, scale, item.id, g.Point(S).init(bx, by), g.Point(u8).init(dx, dy), mask, self.text_system, self.sprite_atlas,
+                &self.glyph_cache, prepared, run, scale, item.id, base.origin, base.variant, mask, self.text_system, self.sprite_atlas,
             }) orelse continue;
             if (records) |rec| {
                 const sprite = RecordsGlyph{

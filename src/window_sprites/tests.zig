@@ -1317,3 +1317,123 @@ test "frame errors force a rebuild after incomplete drawing and retry only prese
     try expect(!pacer.needs_present);
     try eq(.idle, try pacer.onRequestFrame(p, .{}, &host));
 }
+
+test "resident glyph spans clip before growth and commit exactly the prefix before a failed append" {
+    const Native = @import("../frame_records.zig").FrameRecords(@import("../window.zig").Window.Payloads);
+    var failing = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+    var records = try Native.init(failing.allocator());
+    defer records.deinit();
+    var fx: Fixture = .{};
+    try fx.init(t.allocator);
+    defer fx.deinit();
+    const painter = &fx.painter;
+    const child = try records.beginPrepaint();
+    records.endRecord();
+    try records.beginPaint(child);
+    painter.records = .init(&records);
+    painter.content_mask.bounds = box(0, 0, 32, 12);
+    var state = painter.glyphPaintState();
+    const run = try painter.prepareGlyphRun(&state, .init(2), px(12), black);
+    const glyphs = [_]layout.ShapedGlyph{
+        .{ .id = .init(8), .index = 0, .position = point(1, 0) },
+        .{ .id = .init(8), .index = 1, .position = point(33, 0) }, // exactly at right edge
+        .{ .id = .init(8), .index = 2, .position = point(12, 0) },
+    };
+    try records.pushLayer();
+    const ops = &records.current().paint_operations;
+    try ops.ensureUnusedCapacity(failing.allocator(), 4);
+    for (0..ops.capacity - ops.items.len - 1) |_| {
+        try painter.paintGlyphSpan(&run, &state, px(0), px(0), 8, glyphs[0..1]);
+    }
+    const full = ops.capacity;
+    failing.fail_index = failing.alloc_index;
+    try painter.paintGlyphSpan(&run, &state, px(0), px(0), 8, glyphs[0..2]);
+    try eq(full, ops.items.len);
+    try expect(!failing.has_induced_failure);
+    try t.expectError(error.OutOfMemory, painter.paintGlyphSpan(&run, &state, px(0), px(0), 8, glyphs[2..]));
+    try eq(full, ops.items.len);
+    try expect(failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+    try painter.paintGlyphSpan(&run, &state, px(0), px(0), 8, glyphs[2..]);
+    try records.popLayer();
+    try eq(full + 2, ops.items.len);
+    try eq(full, ops.items[0].flat_layer.len);
+    try eq(rect(0, 1, 16, 9), ops.items[0].flat_layer.bounds);
+    try eq(1, fx.backend.raster_calls);
+    records.endRecord();
+}
+
+test "resident glyph journal agrees with scalar painting through mixed runs, collisions and atlas loss" {
+    const Native = @import("../frame_records.zig").FrameRecords(@import("../window.zig").Window.Payloads);
+    var rng = std.Random.DefaultPrng.init(0xef0b2376 ^ @as(u64, t.random_seed));
+    const random = rng.random();
+    var glyphs: [67]layout.ShapedGlyph = undefined;
+    var actual: Fixture = .{};
+    try actual.init(t.allocator);
+    defer actual.deinit();
+    var expected: Fixture = .{};
+    try expected.init(t.allocator);
+    defer expected.deinit();
+    var fast = try Native.init(t.allocator);
+    defer fast.deinit();
+    var scalar = try Native.init(t.allocator);
+    defer scalar.deinit();
+    for ([_]*Native{ &fast, &scalar }) |journal| {
+        const child = try journal.beginPrepaint();
+        journal.endRecord();
+        try journal.beginPaint(child);
+    }
+    actual.painter.records = .init(&fast);
+    expected.painter.records = .init(&scalar);
+    for (0..32) |pass| {
+        if (pass % 4 == 0) {
+            for (&glyphs, 0..) |*item, i| {
+                item.* = .{
+                    .index = i,
+                    .id = .init(@as(u32, random.int(u4)) + if (i % 13 == 2) @as(u32, 1024) else 0),
+                    .position = point(@as(f32, @floatFromInt(random.int(i8))) / 8, if (i % 5 == 0) -0.625 else 0),
+                    .is_emoji = i % 17 == 6,
+                };
+            }
+        }
+        for ([_]*Fixture{ &actual, &expected }, [_]*Native{ &fast, &scalar }) |fx, journal| {
+            const p = &fx.painter;
+            if (pass % 7 == 5) fx.headless.handleDeviceLost();
+            p.beginFrame(.{ .scale_factor = if (pass < 16) 1 else 1.5, .full_refresh = true, .subpixel_supported = pass % 8 >= 4 });
+            p.content_mask.bounds = if (pass % 4 == 2) box(-3.25, 0, 8.5, 10) else box(-30, -20, 60, 40);
+            var state = p.glyphPaintState();
+            const run = try p.prepareGlyphRun(&state, .init(2), px(12), black);
+            try journal.pushLayer();
+            if (fx == &actual) {
+                try p.paintGlyphSpan(&run, &state, px(-0.25), px(0.875), 6.5, &glyphs);
+            } else for (&glyphs) |*item| {
+                const pos = point(-0.25 + (item.position.x.value - 0.875), 6.5 + item.position.y.value);
+                if (item.is_emoji)
+                    try p.paintEmojiWithState(&state, pos, run.font_id, item.id, run.font_size)
+                else
+                    try p.paintGlyphWithState(&run, pos, item.id);
+            }
+            try journal.popLayer();
+        }
+        try eq(expected.backend.raster_calls, actual.backend.raster_calls);
+        try eq(expected.backend.bounds_calls, actual.backend.bounds_calls);
+        try eq(expected.painter.glyph_cache.entries.count(), actual.painter.glyph_cache.entries.count());
+        try t.expectEqualSlices(u16, &expected.painter.glyph_cache.recent, &actual.painter.glyph_cache.recent);
+    }
+    const want = scalar.current().paint_operations.items;
+    const got = fast.current().paint_operations.items;
+    try eq(want.len, got.len);
+    for (want, got) |a, b| switch (a) {
+        .flat_layer => try eq(a.flat_layer, b.flat_layer),
+        .end_layer => try expect(b == .end_layer),
+        .primitive => |primitive| switch (primitive) {
+            .monochrome_sprite => |sprite| try eq(sprite, b.primitive.monochrome_sprite),
+            .subpixel_sprite => |sprite| try eq(sprite, b.primitive.subpixel_sprite),
+            .polychrome_sprite => |sprite| try eq(sprite, b.primitive.polychrome_sprite),
+            else => return error.UnexpectedPrimitive,
+        },
+        else => return error.UnexpectedOperation,
+    };
+    scalar.endRecord();
+    fast.endRecord();
+}
