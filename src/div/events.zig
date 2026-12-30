@@ -124,11 +124,13 @@ pub fn Bindings(comptime W: type) type {
             definition: *const action.Definition,
             phase: Phase,
             parent: *Self,
+            release_storage: *const fn (*@This()) void,
             listener: Callback(struct { *const action.Action, *W, *App }, void),
             boxed: ?action.Action = null,
             pub fn deinit(self: *@This()) void {
                 self.listener.deinit();
                 if (self.boxed) |boxed| boxed.deinit(self.parent.allocator);
+                self.release_storage(self);
             }
             fn onEvent(raw: ?*anyopaque, value: action.Action, phase: Phase, propagation: *key.Propagation) void {
                 const item: *@This() = @ptrCast(@alignCast(raw.?));
@@ -191,7 +193,7 @@ pub fn Bindings(comptime W: type) type {
         first_mouse: [1]Mouse = undefined,
         mouse: std.ArrayList(Mouse) = .empty,
         keys: std.ArrayList(Keyboard) = .empty,
-        actions: std.ArrayList(Action) = .empty,
+        actions: std.ArrayList(*Action) = .empty,
         first_click: [1]Click = undefined,
         clicks: std.ArrayList(Click) = .empty,
         aux_clicks: std.ArrayList(Click) = .empty,
@@ -234,7 +236,9 @@ pub fn Bindings(comptime W: type) type {
             if (self.refs != 0) return;
             const a = self.allocator;
             if (self.mouse.items.ptr == &self.first_mouse) self.first_mouse[0].deinit() else cb.clear(a, &self.mouse);
-            inline for (.{ "keys", "actions" }) |name| cb.clear(a, &@field(self, name));
+            cb.clear(a, &self.keys);
+            for (self.actions.items) |item| item.deinit();
+            self.actions.deinit(a);
             if (self.clicks.items.ptr == &self.first_click) self.first_click[0].deinit() else cb.clear(a, &self.clicks);
             inline for (.{ "aux_clicks", "drops", "drag_styles" }) |name| cb.clear(a, &@field(self, name));
             inline for (.{ "drag", "can_drop", "hover", "key_context", "focus_handle", "hover_group", "active_group", "scroll_handle" }) |name| common.drop(a, &@field(self, name));
@@ -333,16 +337,23 @@ pub fn Bindings(comptime W: type) type {
                     return invoke(f, .{ args[0].cast(T).?, args[1], args[2] });
                 }
             };
-            try cb.append(self.allocator, &self.actions, .{ .definition = action.definitionFor(T), .phase = phase, .parent = self, .listener = try .initMapped(self.allocator, listener, Map.run) });
+            try self.appendAction(action.definitionFor(T), phase, null, listener, Map.run);
         }
 
         pub fn addBoxedAction(self: *Self, boxed: action.Action, listener: anytype) !void {
-            var callback = try @FieldType(Action, "listener").init(self.allocator, listener);
-            const copy = boxed.clone(self.allocator) catch |err| {
-                callback.deinit();
-                return err;
-            };
-            try cb.append(self.allocator, &self.actions, .{ .definition = boxed.definition, .phase = .bubble, .parent = self, .listener = callback, .boxed = copy });
+            try self.appendAction(boxed.definition, .bubble, boxed, listener, invoke);
+        }
+
+        fn appendAction(self: *Self, definition: *const action.Definition, phase: Phase, boxed: ?action.Action, listener: anytype, comptime map: anytype) !void {
+            // The dispatch tree retains the context address until teardown,
+            // including across later registrations. Keep it beside its
+            // callback so growing the pointer list cannot move either one.
+            const pair = try @FieldType(Action, "listener").initBeside(Action, self.allocator, listener, map);
+            const item = pair.owner;
+            item.* = .{ .definition = definition, .phase = phase, .parent = self, .release_storage = pair.release_owner, .listener = pair.callback };
+            errdefer item.deinit();
+            if (boxed) |value| item.boxed = try value.clone(self.allocator);
+            try self.actions.append(self.allocator, item);
         }
 
         pub fn setKeyContext(self: *Self, value: anytype) !void {
@@ -456,8 +467,14 @@ pub fn Bindings(comptime W: type) type {
             cast(raw).clickAll(event, true);
         }
         fn clickAll(self: *Self, event: input.ClickEvent, aux: bool) void {
-            for (if (aux) self.aux_clicks.items else self.clicks.items) |listener|
+            // A callback may append to its own binding. Freeze the count for
+            // this dispatch, but reload each entry from the current storage.
+            const listeners = if (aux) &self.aux_clicks else &self.clicks;
+            const count = listeners.items.len;
+            for (0..count) |i| {
+                const listener = listeners.items[i];
                 listener.call(.{ &event, self.window, self.cx }) catch |err| self.window.interactions.report(err);
+            }
         }
 
         fn clickState(self: *Self, state: *Persistent) *p.ClickState {
@@ -549,6 +566,7 @@ pub fn Bindings(comptime W: type) type {
 
         fn mouseEvent(raw: ?*anyopaque, event: input.MouseEvent, phase: Phase, box: ?p.Hitbox, pointer: *Pointer) void {
             const self = cast(raw);
+            const count = self.mouse.items.len;
             const hovered = if (box) |hit| hit.isHovered(pointer) else false;
             if (phase == .capture and event == .mouse_move and (self.hover_style or self.hover_group != null))
                 self.updateStyleHover(hovered, pointer);
@@ -587,9 +605,8 @@ pub fn Bindings(comptime W: type) type {
                 self.doDrop(pointer);
                 if (!pointer.isPropagating()) return;
             }
-            const listeners = self.mouse.items;
-            for (0..listeners.len) |i| {
-                const item = listeners[if (phase == .capture) i else listeners.len - i - 1];
+            for (0..count) |i| {
+                const item = self.mouse.items[if (phase == .capture) i else count - i - 1];
                 if (item.tag != std.meta.activeTag(event) or item.phase != phase) continue;
                 if (item.button) |button| {
                     const received = switch (event) {
@@ -630,6 +647,7 @@ pub fn Bindings(comptime W: type) type {
         }
 
         fn dispatchKey(self: *Self, event: input.KeyEvent, phase: Phase, propagation: *key.Propagation) void {
+            const count = self.keys.items.len;
             const pointer = &self.window.pointer;
             const outer = self.cx.active_propagation;
             defer self.cx.active_propagation = outer;
@@ -640,7 +658,8 @@ pub fn Bindings(comptime W: type) type {
                 if (self.active) |state| self.clickState(state).handleKeyEvent(event, pointer.keyboard.?.focus.focusGeneration(), self.hitbox.?, pointer);
                 if (!pointer.isPropagating()) return;
             }
-            for (self.keys.items) |item| {
+            for (0..count) |i| {
+                const item = self.keys.items[i];
                 if (item.tag != std.meta.activeTag(event) or item.phase != phase) continue;
                 item.listener.call(.{ event, self.window, self.cx }) catch |err| self.window.interactions.report(err);
                 if (!pointer.propagating) return;
@@ -688,7 +707,7 @@ pub fn Bindings(comptime W: type) type {
                 try keyboard.tree.onModifiersChanged(.{ .context = self, .call = modifiers, .release = releaseCallback });
                 _ = self.retain();
             }
-            for (self.actions.items) |*item| {
+            for (self.actions.items) |item| {
                 try keyboard.tree.onAction(item.definition, .{ .context = item, .call = Action.onEvent, .release = Action.releaseAction });
                 _ = self.retain();
             }

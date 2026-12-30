@@ -795,6 +795,69 @@ test "div key phases, typed and boxed actions and keyboard activation respect fo
     try t.expectEqualStrings("AZX", w.trace[0..w.len]);
 }
 
+test "div published action contexts and boxed arguments survive registration during dispatch" {
+    const Probe = struct {
+        listeners: *@import("events.zig").Bindings(Window),
+
+        pub fn call(self: *const @This(), value: *const Action, w: *Window, _: *App) !void {
+            const list = &self.listeners.actions;
+            if (list.items.len == 2) {
+                const old = @intFromPtr(list.items.ptr);
+                for (list.items.len..list.capacity) |_| try self.listeners.addAction(Activate, .capture, actionCapture);
+                try self.listeners.addBoxedAction(value.*, actionBoxed);
+                try t.expect(@intFromPtr(list.items.ptr) != old);
+            }
+            // The boxed argument is still borrowed from the original record.
+            try t.expect(value.cast(Other) != null);
+            w.push('X');
+        }
+    };
+    var storage = t.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+    var app = try App.init(allocator, t.io);
+    defer app.deinit();
+    var w: Window = undefined;
+    try w.init(&app);
+    defer w.deinit();
+    const command = try Action.init(allocator, Activate{});
+    defer command.deinit(allocator);
+    const other = try Action.init(allocator, Other{});
+    defer other.deinit(allocator);
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        var row = (try d.div(Window, storage.allocator())).sizeFull().onAction(Activate, actionBubble);
+        const handlers = try row.interactivity().listeners();
+        try w.render(row.onBoxedAction(other, Probe{ .listeners = handlers }));
+    }
+    const node: dispatch.DispatchNodeId = @fromBackingInt(0);
+    for (0..2) |_| {
+        _ = try w.tree.dispatchAction(node, other);
+        _ = try w.tree.dispatchAction(node, command);
+        try w.interactions.checkCallbacks();
+    }
+    // Only the handlers installed on the published tree should be visible.
+    try t.expectEqualStrings("XZXZ", w.trace[0..w.len]);
+}
+
+test "div boxed action releases its capture once on every allocation failure" {
+    const Probe = struct {
+        released: *usize,
+        pub fn call(_: *const @This(), _: *const Action, _: *Window, _: *App) void {}
+        pub fn deinit(self: *@This()) void {
+            self.released.* += 1;
+        }
+        fn exercise(gpa: std.mem.Allocator) !void {
+            var released: usize = 0;
+            defer std.debug.assert(released == 1);
+            var item = d.Interactivity(Window).init(gpa);
+            defer item.deinit();
+            _ = item.onBoxedAction(Action.unbind("test::Activate"), @This(){ .released = &released });
+            try item.check();
+        }
+    };
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
+}
+
 test "div keyboard click can stop the same element's key up listener" {
     const Button = struct {
         fn activate(event: *const input.ClickEvent, w: *Window, app: *App) void {
@@ -1610,6 +1673,80 @@ test "div inline click listener survives spill failure and preserves delivery or
     };
     try t.checkAllAllocationFailures(allocator, Probe.exercise, .{false});
     try t.checkAllAllocationFailures(allocator, Probe.exercise, .{true});
+}
+
+test "div dispatch survives listener relocation and defers additions in each delivery order" {
+    const Kind = enum { mouse_capture, mouse_bubble, primary, auxiliary, key_down };
+    const Stamp = struct {
+        letter: u8,
+        pub fn call(self: *const @This(), _: anytype, w: *Window, _: *App) void {
+            if (self.letter != 0) w.push(self.letter);
+        }
+    };
+    const Probe = struct {
+        kind: Kind,
+        listeners: *@import("events.zig").Bindings(Window),
+
+        fn add(self: *const @This(), value: anytype) !void {
+            switch (self.kind) {
+                .mouse_capture => try self.listeners.addMouse(.mouse_down, .capture, null, .inside, value),
+                .mouse_bubble => try self.listeners.addMouse(.mouse_down, .bubble, null, .inside, value),
+                .primary, .auxiliary => try self.listeners.addClick(self.kind == .auxiliary, value),
+                .key_down => try self.listeners.addKey(.key_down, .bubble, value),
+            }
+        }
+        fn grow(self: *const @This(), list: anytype) !void {
+            if (list.items.len != 2) return;
+            // Two registrations already spilled any inline slot. Fill the
+            // heap allocation, then force the next append to move it.
+            const old = @intFromPtr(list.items.ptr);
+            for (list.items.len..list.capacity) |_| try self.add(Stamp{ .letter = 0 });
+            try self.add(Stamp{ .letter = 'N' });
+            try t.expect(@intFromPtr(list.items.ptr) != old);
+        }
+        pub fn call(self: *const @This(), _: anytype, w: *Window, _: *App) !void {
+            w.push('A');
+            switch (self.kind) {
+                .mouse_capture, .mouse_bubble => try self.grow(&self.listeners.mouse),
+                .primary => try self.grow(&self.listeners.clicks),
+                .auxiliary => try self.grow(&self.listeners.aux_clicks),
+                .key_down => try self.grow(&self.listeners.keys),
+            }
+        }
+    };
+    for (std.enums.values(Kind)) |kind| {
+        var storage = t.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+        var app = try App.init(allocator, t.io);
+        defer app.deinit();
+        var w: Window = undefined;
+        try w.init(&app);
+        defer w.deinit();
+        const reverse = kind == .mouse_bubble;
+        {
+            var scope = try w.begin();
+            defer scope.deinit();
+            var row = (try d.div(Window, storage.allocator())).id("target").sizeFull();
+            const probe = Probe{ .kind = kind, .listeners = try row.interactivity().listeners() };
+            const tail = Stamp{ .letter = 'B' };
+            if (reverse) try probe.add(tail);
+            try probe.add(probe);
+            if (!reverse) try probe.add(tail);
+            try w.render(row);
+        }
+        for (0..2) |round| {
+            w.len = 0;
+            if (kind == .key_down) {
+                const node: dispatch.DispatchNodeId = @fromBackingInt(0);
+                _ = try w.tree.dispatchKeyEvent(node, .{ .key_down = &.{ .keystroke = .{ .key = "a" } } });
+                try w.interactions.checkCallbacks();
+            } else {
+                const which: input.MouseButton = if (kind == .auxiliary) .right else .left;
+                try w.send(.{ .mouse_down = .{ .position = inside, .button = which } });
+                try w.send(.{ .mouse_up = .{ .position = inside, .button = which } });
+            }
+            try t.expectEqualStrings(if (round == 0) "AB" else if (reverse) "NAB" else "ABN", w.trace[0..w.len]);
+        }
+    }
 }
 
 test "div first retained listener shares its allocation and keeps an independent lifetime" {
