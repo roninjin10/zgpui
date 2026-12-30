@@ -215,18 +215,68 @@ pub const Layout = struct {
     }
 };
 
+/// A packed page exposes one linear CPU mapping on supported devices.
+/// Dedicated images keep Metal's native texture layout for repeated reads.
+const Mapping = struct {
+    buffer: Id,
+    contents: []u8,
+    stride: usize,
+
+    fn rowStride(width: usize, pixel_bytes: usize, alignment: usize) ?usize {
+        if (alignment == 0 or alignment & (alignment - 1) != 0) return null;
+        const row = std.math.mul(usize, width, pixel_bytes) catch return null;
+        if (row == 0 or row > std.math.maxInt(usize) - (alignment - 1)) return null;
+        return std.mem.alignForward(usize, row, alignment);
+    }
+
+    const Page = struct { texture: Id, mapping: Mapping };
+
+    fn create(device: Id, size: Size, kind: Kind, format: m.Format) ?Page {
+        const alignment = m.send(usize, device, "minimumLinearTextureAlignmentForPixelFormat:", .{@backingInt(format)});
+        const stride = rowStride(size.width.toUsize(), kind.bytesPerPixel(), alignment) orelse return null;
+        const length = std.math.mul(usize, stride, size.height.toUsize()) catch return null;
+        if (length > m.send(usize, device, "maxBufferLength", .{})) return null;
+        const buffer = m.send(?Id, device, "newBufferWithLength:options:", .{ length, 0 }) orelse return null;
+        const ptr = m.send(?[*]u8, buffer, "contents", .{}) orelse {
+            m.release(buffer);
+            return null;
+        };
+        const texture = m.newLinearTexture(buffer, size, format, stride) catch {
+            m.release(buffer);
+            return null;
+        };
+        return .{ .texture = texture, .mapping = .{ .buffer = buffer, .contents = ptr[0..length], .stride = stride } };
+    }
+
+    /// The allocator only hands out disjoint regions. Removed tiles remain
+    /// reserved until every earlier command completes. Each write finishes
+    /// on the renderer thread before encoding a command that uses its tile.
+    inline fn write(self: *const Mapping, region: m.Region, data: Upload) void {
+        var offset = region.y * self.stride + region.x * data.kind.bytesPerPixel();
+        var src = data.bytes;
+        while (src.len != 0) {
+            @memcpy(self.contents[offset..][0..data.stride], src[0..data.stride]);
+            offset += self.stride;
+            src = src[data.stride..];
+        }
+    }
+};
+
 pub const Texture = struct {
     info: a.TextureInfo,
     handle: Id,
     layout: Layout,
+    mapping: ?Mapping = null,
 
     fn deinit(self: *Texture) void {
         self.layout.deinit();
         m.release(self.handle);
+        if (self.mapping) |mapped| m.release(mapped.buffer);
     }
 
     fn upload(self: *Texture, origin: a.DevicePoint, data: Upload) !void {
         const region = try data.region(self.info.id.kind, self.info.size, origin);
+        if (self.mapping) |*mapped| return mapped.write(region, data);
         m.send(void, self.handle, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", .{ region, 0, data.bytes.ptr, data.stride });
     }
 };
@@ -318,13 +368,25 @@ pub const MetalAtlasTextures = struct {
         const allocation = (try layout.allocate(size, self.last_tile)) orelse return error.InvalidAtlasSize;
         const pool = m.objc_autoreleasePoolPush();
         defer m.objc_autoreleasePoolPop(pool);
-        const handle = try m.newTexture(self.device, extent, if (kind == .monochrome) .a8 else .bgra8, .read, self.storage);
+        const format: m.Format = if (kind == .monochrome) .a8 else .bgra8;
+        const linear = if (!m.ios and !dedicated and self.storage == .shared and m.appleGpu(self.device))
+            Mapping.create(self.device, extent, kind, format)
+        else
+            null;
+        errdefer if (linear) |page| m.release(page.mapping.buffer);
+        const handle = if (linear) |page| page.texture else try m.newTexture(self.device, extent, format, .read, self.storage);
         errdefer m.release(handle);
-        const bytes = @max(m.send(usize, handle, "allocatedSize", .{}), kind.byteCount(extent));
+        // The linear texture aliases its buffer. Count the allocation once,
+        // including Metal's padding even if the texture view reports zero.
+        const bytes = if (linear) |page|
+            @max(m.send(usize, page.mapping.buffer, "allocatedSize", .{}), page.mapping.contents.len)
+        else
+            @max(m.send(usize, handle, "allocatedSize", .{}), kind.byteCount(extent));
         const index = try list.insert(self.allocator, .{
             .info = .{ .id = .{ .kind = kind, .index = 0 }, .generation = allocation.id.value, .size = extent, .dedicated = dedicated, .is_image = image, .byte_size = bytes },
             .layout = layout,
             .handle = handle,
+            .mapping = if (linear) |page| page.mapping else null,
         });
         const page = list.get(index).?;
         page.info.id.index = index;
@@ -656,4 +718,106 @@ test "Metal layout direct-index lookup matches hash map across interleaved gaps,
     layout.remove(a1.id, null);
     layout.remove(a3.id, null);
     try testing.expect(!layout.accepts(t1) and layout.accepts(t2) and !layout.accepts(t3));
+}
+
+test "Metal mapped uploads preserve neighbors and row padding at every edge" {
+    try testing.expectEqual(@as(usize, 64), Mapping.rowStride(3, 1, 64).?);
+    try testing.expectEqual(@as(usize, 128), Mapping.rowStride(17, 4, 64).?);
+    try testing.expectEqual(@as(usize, 128), Mapping.rowStride(32, 4, 64).?);
+    for ([_]usize{ 0, 3 }) |alignment| try testing.expect(Mapping.rowStride(1, 1, alignment) == null);
+    try testing.expect(Mapping.rowStride(std.math.maxInt(usize), 1, 64) == null);
+    try testing.expect(Mapping.rowStride(std.math.maxInt(usize), 4, 1) == null);
+
+    var rng = std.Random.DefaultPrng.init(0xabcdf121);
+    const random = rng.random();
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        const bpp = kind.bytesPerPixel();
+        const stride = Mapping.rowStride(19, bpp, 32).?;
+        var actual: [96 * 11]u8 = @splat(0xcd);
+        var expected = actual;
+        const mapping = Mapping{ .buffer = undefined, .contents = actual[0 .. stride * 11], .stride = stride };
+        var pixels: [19 * 11 * 4]u8 = undefined;
+        for (0..128) |i| {
+            const x = if (i == 0) 0 else if (i == 1) 18 else random.uintLessThan(usize, 19);
+            const y = if (i == 0) 0 else if (i == 1) 10 else random.uintLessThan(usize, 11);
+            const w = if (i == 0) 19 else 1 + random.uintLessThan(usize, 19 - x);
+            const h = if (i == 0) 11 else 1 + random.uintLessThan(usize, 11 - y);
+            random.bytes(&pixels);
+            const data = try Upload.init(kind, dims(@intCast(w), @intCast(h)), &pixels);
+            const region = try data.region(kind, dims(19, 11), .init(.init(@intCast(x)), .init(@intCast(y))));
+            mapping.write(region, data);
+            for (0..h) |row| {
+                for (0..w * bpp) |col| expected[(row + y) * stride + x * bpp + col] = pixels[row * w * bpp + col];
+            }
+            try testing.expectEqualSlices(u8, &expected, &actual);
+        }
+    }
+}
+
+test "Metal retained texture keeps mapped bytes across retirement and page slot reuse" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    if (m.ios or !m.appleGpu(device)) return error.SkipZigTest;
+    const atlas = try MetalAtlas.init(testing.allocator, device, true);
+    defer atlas.deinit();
+    const b = &atlas.state.backend;
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        const size = dims(3, 5);
+        var pixels: [3 * 5 * 4]u8 = undefined;
+        for (&pixels, 1..) |*v, i| v.* = @intCast(i);
+        const zeros: [1400 * 4]u8 = @splat(0);
+        const tile = try b.insert(kind, false, size, &pixels);
+        const page = atlas.texturePage(tile.texture_id).?;
+        const retained = m.retain(page.handle);
+        defer m.release(retained);
+        {
+            // Drain temporary Objective-C references before dropping the page.
+            const inner = m.objc_autoreleasePoolPush();
+            defer m.objc_autoreleasePoolPop(inner);
+            const mapping = page.mapping orelse return error.MissingMappedPage;
+            try testing.expect(m.send(?Id, retained, "buffer", .{}) == mapping.buffer);
+            try testing.expectEqual(mapping.stride, m.send(usize, retained, "bufferBytesPerRow", .{}));
+            try testing.expectEqual(0, m.send(usize, retained, "bufferOffset", .{}));
+            const allocated = m.send(usize, mapping.buffer, "allocatedSize", .{});
+            try testing.expectEqual(@max(allocated, mapping.contents.len), b.textureBytes(tile.texture_id));
+        }
+        const neighbor = try b.insert(kind, false, size, &zeros);
+        try testing.expectEqual(tile.texture_id, neighbor.texture_id);
+        var frame = try atlas.beginFrame();
+        defer frame.deinit();
+        b.remove(tile);
+        const replacement = try b.insert(kind, false, size, &zeros);
+        try testing.expectEqual(tile.texture_id, replacement.texture_id);
+        b.remove(neighbor);
+        b.remove(replacement);
+        try testing.expectEqual(0, b.textureBytes(tile.texture_id));
+        const fresh = try b.insert(kind, false, size, &zeros);
+        try testing.expectEqual(tile.texture_id, fresh.texture_id);
+        try testing.expect(atlas.metalTexture(fresh.texture_id).? != retained);
+        var out: [pixels.len]u8 = undefined;
+        const stride = kind.bytesPerPixel() * 3;
+        m.send(void, retained, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", .{ &out, stride, m.Region.init(tile.bounds.origin.toGeometry(), size), 0 });
+        try testing.expectEqualSlices(u8, pixels[0 .. stride * 5], out[0 .. stride * 5]);
+
+        const large = try b.insert(kind, true, dims(1400, 1), &zeros);
+        try testing.expect(atlas.texturePage(large.texture_id).?.mapping == null);
+    }
+}
+
+test "Metal packed page allocation rolls back on allocation failures" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    const Exercise = struct {
+        fn run(allocator: Allocator, gpu: Id) !void {
+            var b = try MetalAtlasTextures.init(allocator, gpu, m.ios or m.appleGpu(gpu));
+            defer b.deinit();
+            const tile = try b.insert(.monochrome, false, dims(1, 1), &.{99});
+            try testing.expect(b.isTileLive(tile));
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Exercise.run, .{device});
 }

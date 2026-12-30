@@ -132,16 +132,29 @@ pub fn checkSize(size: Size) !void {
         return error.InvalidRenderTargetSize;
 }
 
-pub fn newTexture(device: Id, size: Size, format: Format, usage: Usage, storage: Storage) !Id {
+fn textureDescriptor(size: Size, format: Format, usage: Usage, storage: Storage) !Id {
     try checkSize(size);
     const descriptor = try new("MTLTextureDescriptor");
-    defer release(descriptor);
     send(void, descriptor, "setWidth:", .{size.width.toUsize()});
     send(void, descriptor, "setHeight:", .{size.height.toUsize()});
     send(void, descriptor, "setPixelFormat:", .{@backingInt(format)});
     send(void, descriptor, "setUsage:", .{@backingInt(usage)});
     send(void, descriptor, "setStorageMode:", .{@backingInt(storage)});
+    return descriptor;
+}
+
+pub fn newTexture(device: Id, size: Size, format: Format, usage: Usage, storage: Storage) !Id {
+    const descriptor = try textureDescriptor(size, format, usage, storage);
+    defer release(descriptor);
     return send(?Id, device, "newTextureWithDescriptor:", .{descriptor}) orelse error.TextureAllocationFailed;
+}
+
+/// One shared buffer per read-only atlas texture. The caller supplies a
+/// device-aligned stride and retains both the texture and its backing store.
+pub fn newLinearTexture(buffer: Id, size: Size, format: Format, stride: usize) !Id {
+    const descriptor = try textureDescriptor(size, format, .read, .shared);
+    defer release(descriptor);
+    return send(?Id, buffer, "newTextureWithDescriptor:offset:bytesPerRow:", .{ descriptor, 0, stride }) orelse error.TextureAllocationFailed;
 }
 
 pub fn textureSize(texture: Id) Size {
