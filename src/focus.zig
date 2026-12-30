@@ -64,22 +64,25 @@ const Slot = struct {
     tab_index: isize = 0,
     tab_stop: bool = false,
     /// Intrusive FIFO of dropped slots, or the free list after reclamation.
-    next: ?usize = null,
+    next: u32 = 0,
 };
 
-/// Both the slot reference count and the allocation's lifetime are protected
-/// by the same lock. Final release queues a slot without allocating memory.
+/// The mutex guards all slots and strong counts. One implicit pin keeps
+/// the allocation alive until the last strong owner releases the table.
+/// Weak handles pin the allocation independently, never the slots.
 const State = struct {
     allocator: Allocator,
     io: Io,
     mutex: Io.Mutex = .init,
     strong: usize = 1,
-    weak_count: usize = 0,
+    pins: std.atomic.Value(usize) = .init(1),
     slots: std.ArrayList(Slot) = .empty,
-    dropped_head: ?usize = null,
-    dropped_tail: ?usize = null,
+    // Lists use one-based slot numbers as in FocusId. Effect flushing can
+    // check for an empty queue without locking or touching slot storage.
+    dropped_head: std.atomic.Value(u32) = .init(0),
+    dropped_tail: u32 = 0,
     dropped_count: usize = 0,
-    free_head: ?usize = null,
+    free_head: u32 = 0,
 
     fn lock(self: *State) void {
         self.mutex.lockUncancelable(self.io);
@@ -106,9 +109,8 @@ const State = struct {
     }
 
     fn weak(self: *State, id: FocusId) WeakFocusHandle {
-        self.lock();
-        defer self.unlock();
-        self.weak_count += 1;
+        if (self.pins.fetchAdd(1, .monotonic) >= std.math.maxInt(isize))
+            @panic("focus weak reference count overflow");
         return .{ .id = id, .state = self };
     }
 
@@ -117,40 +119,47 @@ const State = struct {
     fn reclaim(self: *State, output: ?[]FocusId) void {
         if (output) |ids| std.debug.assert(ids.len == self.dropped_count);
         var index: usize = 0;
-        while (self.dropped_head) |i| : (index += 1) {
+        var head = self.dropped_head.load(.monotonic);
+        while (head != 0) : (index += 1) {
+            const i = head - 1;
             const slot = &self.slots.items[i];
             if (output) |ids| ids[index] = FocusId.init(i, slot.generation);
-            self.dropped_head = slot.next;
+            head = slot.next;
             slot.generation +%= 2;
             slot.next = self.free_head;
-            self.free_head = i;
+            self.free_head = i + 1;
         }
-        self.dropped_tail = null;
+        self.dropped_tail = 0;
         self.dropped_count = 0;
+        self.dropped_head.store(0, .release);
     }
 
-    fn release(self: *State, kind: union(enum) { registry, weak, handle: FocusId }) void {
+    fn unpin(self: *State) void {
+        if (self.pins.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
+    }
+
+    fn release(self: *State, kind: union(enum) { registry, handle: FocusId }) void {
         self.lock();
-        if (kind == .weak) {
-            self.weak_count -= 1;
-        } else {
-            if (kind == .handle) {
-                const id = kind.handle;
-                const slot = self.lookup(id) orelse @panic("focus handle released twice");
-                slot.refs -= 1;
-                if (slot.refs == 0) {
-                    const i = id.slotIndex();
-                    if (self.dropped_tail) |tail| self.slots.items[tail].next = i else self.dropped_head = i;
-                    self.dropped_tail = i;
-                    self.dropped_count += 1;
+        if (kind == .handle) {
+            const id = kind.handle;
+            const slot = self.lookup(id) orelse @panic("focus handle released twice");
+            slot.refs -= 1;
+            if (slot.refs == 0) {
+                const index: u32 = @truncate(@backingInt(id));
+                if (self.dropped_tail != 0) {
+                    self.slots.items[self.dropped_tail - 1].next = index;
+                } else {
+                    self.dropped_head.store(index, .release);
                 }
+                self.dropped_tail = index;
+                self.dropped_count += 1;
             }
-            self.strong -= 1;
-            if (self.strong == 0) self.slots.deinit(self.allocator);
         }
-        const destroy = self.strong == 0 and self.weak_count == 0;
+        self.strong -= 1;
+        const last = self.strong == 0;
+        if (last) self.slots.deinit(self.allocator);
         self.unlock();
-        if (destroy) self.allocator.destroy(self);
+        if (last) self.unpin();
     }
 };
 
@@ -172,7 +181,8 @@ pub const FocusRegistry = struct {
         const state = self.state;
         state.lock();
         defer state.unlock();
-        const index = if (state.free_head) |i| blk: {
+        const index = if (state.free_head != 0) blk: {
+            const i = state.free_head - 1;
             const slot = &state.slots.items[i];
             state.free_head = slot.next;
             slot.* = .{ .generation = slot.generation };
@@ -209,6 +219,7 @@ pub const FocusRegistry = struct {
     /// retired. No registry lock is held while calling window hooks.
     pub fn retireDropped(self: *const FocusRegistry) bool {
         const state = self.state;
+        if (state.dropped_head.load(.acquire) == 0) return false;
         state.lock();
         defer state.unlock();
         if (state.dropped_count == 0) return false;
@@ -334,7 +345,7 @@ pub const WeakFocusHandle = struct {
     }
 
     pub fn deinit(self: *WeakFocusHandle) void {
-        self.state.release(.weak);
+        self.state.unpin();
         self.* = undefined;
     }
 };
@@ -773,4 +784,83 @@ fn exerciseFocus(gpa: Allocator) !void {
 
 test "focus and tab map allocation failure cleanup" {
     try testing.checkAllAllocationFailures(alloc, exerciseFocus, .{});
+}
+
+test "focus retirement keeps FIFO generations through random slot reuse and failed snapshots" {
+    var fail = testing.FailingAllocator.init(alloc, .{});
+    const a = fail.allocator();
+    var registry = try FocusRegistry.init(a, testing.io);
+    defer registry.deinit();
+    var rng = std.Random.DefaultPrng.init(0xcfa0_52a1_7644_1378 ^ @as(u64, testing.random_seed));
+    var stale: [41]?WeakFocusHandle = @splat(null);
+    defer for (&stale) |*weak| {
+        if (weak.*) |*value| value.deinit();
+    };
+    for (0..12) |round| {
+        try testing.expect(!registry.retireDropped());
+        var handles: [stale.len]FocusHandle = undefined;
+        var ids: [stale.len]FocusId = undefined;
+        for (&handles) |*handle| handle.* = try registry.allocate();
+        rng.random().shuffle(FocusHandle, &handles);
+        for (&stale, &handles, &ids) |*weak, *handle, *id| {
+            if (weak.*) |*old| {
+                try testing.expect(old.upgrade() == null);
+                old.deinit();
+            }
+            id.* = handle.id;
+            weak.* = handle.downgrade();
+            handle.deinit();
+            try testing.expect(!registry.isRetired(id.*));
+        }
+        if (round % 2 == 0) {
+            fail.fail_index = fail.alloc_index;
+            try testing.expectError(error.OutOfMemory, registry.reclaimDropped());
+            try testing.expect(registry.retireDropped());
+            fail.fail_index = std.math.maxInt(usize);
+        } else {
+            const retired = try registry.reclaimDropped();
+            defer a.free(retired);
+            try testing.expectEqualSlices(FocusId, &ids, retired);
+        }
+        for (ids) |id| try testing.expect(registry.isRetired(id));
+    }
+}
+
+test "focus weak pins survive concurrent table teardown and cannot resurrect a handle" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const Worker = struct {
+        start: Io.Event = .unset,
+        succeeded: bool = true,
+
+        fn run(self: *@This(), owned: WeakFocusHandle) void {
+            var weak = owned;
+            defer weak.deinit();
+            self.start.waitUncancelable(testing.io);
+            var expired = false;
+            for (0..512) |_| {
+                var copy = weak.clone();
+                defer copy.deinit();
+                if (copy.upgrade()) |live| {
+                    var temp = live;
+                    temp.deinit();
+                    if (expired) self.succeeded = false;
+                } else expired = true;
+            }
+        }
+    };
+    var registry = try FocusRegistry.init(alloc, testing.io);
+    var handle = try registry.allocate();
+    var weak = handle.downgrade();
+    var worker: Worker = .{};
+    const thread = std.Thread.spawn(.{}, Worker.run, .{ &worker, weak }) catch |err| {
+        weak.deinit();
+        handle.deinit();
+        registry.deinit();
+        return err;
+    };
+    registry.deinit();
+    worker.start.set(testing.io);
+    handle.deinit();
+    thread.join();
+    try testing.expect(worker.succeeded);
 }

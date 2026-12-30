@@ -284,7 +284,9 @@ pub const EntityRefCounts = struct {
     owners: usize = 1,
     slots: std.ArrayList(RefSlot) = .empty,
     first_free: u32 = 0,
-    dropped_head: u32 = 0,
+    // Peek without the mutex between effects. Only publish or drain the
+    // queue while locked. Zero is never a valid entity slot.
+    dropped_head: std.atomic.Value(u32) = .init(0),
     dropped_tail: u32 = 0,
     detector: ?LeakDetector,
 
@@ -364,7 +366,7 @@ pub const EntityRefCounts = struct {
         if (slot.count == 0) {
             // Final release is infallible, even with an exhausted allocator.
             if (self.dropped_tail == 0) {
-                self.dropped_head = id.indexOf();
+                self.dropped_head.store(id.indexOf(), .release);
             } else {
                 self.slots.items[self.dropped_tail - 1].next = id.indexOf();
             }
@@ -447,6 +449,7 @@ pub const DroppedEntities = struct {
 
 const AccessedEntities = struct {
     frame: EntitySet = .empty,
+    frame_removals: u32 = 0,
     scopes: std.ArrayList(EntitySet) = .empty,
 
     fn innermost(self: *AccessedEntities) *EntitySet {
@@ -454,7 +457,21 @@ const AccessedEntities = struct {
         return if (scopes.len == 0) &self.frame else &scopes[scopes.len - 1];
     }
 
+    // Long-lived frames may create and drop many generations of entities.
+    // A remove leaves a tombstone. Compact only after enough removals to
+    // amortize a scan, and only after draining the last batch of the queue.
+    fn compactFrame(self: *AccessedEntities) void {
+        if (self.frame_removals < self.frame.capacity() / 4 or self.frame_removals == 0) return;
+        self.frame_removals = 0;
+        if (self.frame.count() == 0) {
+            self.frame.clearRetainingCapacity();
+        } else {
+            self.frame.rehash(std.hash_map.AutoContext(EntityId){});
+        }
+    }
+
     fn clear(self: *AccessedEntities, allocator: Allocator) void {
+        self.frame_removals = 0;
         for (self.scopes.items) |*scope| scope.deinit(allocator);
         self.scopes.clearRetainingCapacity();
         self.frame.clearRetainingCapacity();
@@ -795,6 +812,7 @@ pub const EntityMap = struct {
             @panic("access scope left open");
         const result = self.accessed_entities.frame;
         self.accessed_entities.frame = .empty;
+        self.accessed_entities.frame_removals = 0;
         return result;
     }
 
@@ -802,6 +820,7 @@ pub const EntityMap = struct {
     pub fn restoreAccessed(self: *EntityMap, entities: EntitySet) void {
         self.accessed_entities.frame.deinit(self.allocator);
         self.accessed_entities.frame = entities;
+        self.accessed_entities.frame_removals = 0;
     }
 
     /// Drain final releases in FIFO order. Reservations never inserted are
@@ -812,7 +831,7 @@ pub const EntityMap = struct {
         refs.lock();
         defer refs.unlock();
         var len: usize = 0;
-        var index = refs.dropped_head;
+        var index = refs.dropped_head.load(.monotonic);
         while (index != 0) : (index = refs.slots.items[index - 1].next) {
             switch (self.entities.items[index - 1].state) {
                 .stored => len += 1,
@@ -833,9 +852,10 @@ pub const EntityMap = struct {
     pub fn takeDroppedInto(self: *EntityMap, storage: []DroppedEntity) ![]DroppedEntity {
         std.debug.assert(storage.len != 0);
         const refs = self.ref_counts;
+        if (refs.dropped_head.load(.acquire) == 0) return storage[0..0];
         refs.lock();
         defer refs.unlock();
-        var index = refs.dropped_head;
+        var index = refs.dropped_head.load(.monotonic);
         var count: usize = 0;
         while (index != 0 and count < storage.len) : (index = refs.slots.items[index - 1].next) {
             switch (self.entities.items[index - 1].state) {
@@ -851,17 +871,18 @@ pub const EntityMap = struct {
     fn drainLocked(self: *EntityMap, items: []DroppedEntity) []DroppedEntity {
         const refs = self.ref_counts;
         var written: usize = 0;
-        while (refs.dropped_head != 0) {
-            const index = refs.dropped_head;
+        var head = refs.dropped_head.load(.monotonic);
+        while (head != 0) {
+            const index = head;
             if (written == items.len and self.entities.items[index - 1].state != .reserved) break;
             const slot = &refs.slots.items[index - 1];
             const entry = &self.entities.items[index - 1];
             std.debug.assert(slot.count == 0 and slot.generation == entry.id.generationOf());
-            refs.dropped_head = slot.next;
+            head = slot.next;
             slot.generation +%= 1;
             slot.next = refs.first_free;
             refs.first_free = index;
-            _ = self.accessed_entities.frame.remove(entry.id);
+            if (self.accessed_entities.frame.remove(entry.id)) self.accessed_entities.frame_removals +|= 1;
             for (self.accessed_entities.scopes.items) |*scope| _ = scope.remove(entry.id);
             if (entry.state == .stored) {
                 items[written] = .{ .id = entry.id, .entity = entry.state.stored };
@@ -869,7 +890,11 @@ pub const EntityMap = struct {
             }
             entry.state = .free;
         }
-        if (refs.dropped_head == 0) refs.dropped_tail = 0;
+        refs.dropped_head.store(head, .release);
+        if (head == 0) {
+            refs.dropped_tail = 0;
+            self.accessed_entities.compactFrame();
+        }
         return items[0..written];
     }
 };
@@ -2305,4 +2330,34 @@ test "bounded release batches drain reservations and nested final releases witho
     }
     try testing.expectEqual(71, seen);
     try testing.expect(!fail.has_induced_failure);
+}
+
+test "entity effect batches compact old generations without losing surviving dependencies" {
+    var map = try EntityMap.initWithOptions(testing.allocator, testing.io, .{ .leak_backtrace = false });
+    defer map.deinit();
+    var survivor = try map.create(u32, 42);
+    defer survivor.deinit();
+    var storage: [5]DroppedEntity = undefined;
+    for (0..12) |round| {
+        var ids: [53]EntityId = undefined;
+        for (&ids, 0..) |*id, i| {
+            var value = try map.create(usize, round * ids.len + i);
+            id.* = value.entityId();
+            value.deinit();
+        }
+        var count: usize = 0;
+        while (true) {
+            const items = try map.takeDroppedInto(&storage);
+            if (items.len == 0) break;
+            for (items) |*item| {
+                defer item.entity.deinit(testing.allocator);
+                try testing.expectEqual(ids[count], item.id);
+                count += 1;
+            }
+        }
+        try testing.expectEqual(ids.len, count);
+        try testing.expectEqual(1, map.accessed_entities.frame.count());
+        try testing.expect(map.accessed_entities.frame.contains(survivor.entityId()));
+        try testing.expectEqual(0, map.accessed_entities.frame_removals);
+    }
 }
