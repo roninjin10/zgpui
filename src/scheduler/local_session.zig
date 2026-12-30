@@ -26,11 +26,13 @@ fn Session(comptime foreground: bool) type {
         refs: std.atomic.Value(usize) = .init(1),
         mutex: std.Io.Mutex = .init,
         queue: std.DoublyLinkedList = .{},
+        lanes: c.TurnLanes = .{},
         total: usize = 0,
         idle: usize = 0,
         signalled: bool = false,
         closed: bool = false,
-        tasks: *c.LiveTasks,
+        parked: c.Parked = .{},
+        published: std.Io.Condition = .init,
 
         pub fn init(backend: Backend, notify: PerTurn) !*Self {
             return create(backend, .{ .per_turn = notify });
@@ -44,13 +46,10 @@ fn Session(comptime foreground: bool) type {
             const backend = if (foreground) ps.scheduler() else source;
             const a = backend.allocator;
             const self = try a.create(Self);
-            errdefer a.destroy(self);
-            const tasks = try c.LiveTasks.init(a, backend.io);
             self.* = .{
                 .backend = backend.clone(),
                 .owner = c.currentThreadId(),
                 .id = if (foreground) ps.nextSessionId() else if (backend.asTest()) |ts| ts.allocateSessionId() else .init(0),
-                .tasks = tasks,
                 .mode = mode,
             };
             return self;
@@ -74,7 +73,6 @@ fn Session(comptime foreground: bool) type {
             const self = cast(ptr);
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             const backend = self.backend;
-            self.tasks.release();
             backend.allocator.destroy(self);
             backend.deinit();
         }
@@ -91,15 +89,13 @@ fn Session(comptime foreground: bool) type {
         fn enqueue(ptr: *anyopaque, r: c.Runnable, info: c.ScheduleInfo) void {
             const self = cast(ptr);
             const h = r.header;
-            const policy: c.LocalDispatch = if (self.mode == .coalesced) .normal else info.policy;
+            const policy: c.LocalDispatch = if (self.mode == .coalesced and info.policy == .when_idle) .{ .when_idle = null } else info.policy;
             const deadline = if (policy == .when_idle and policy.when_idle != null) c.deadline(self.backend.clock().now(), policy.when_idle.?) else null;
             self.lock();
-            if (self.closed and (h.scope.group == null or self.owner == c.currentThreadId())) {
-                self.unlock();
-                r.deinit();
-                return;
-            }
-            if (!self.tasks.track(r, .scope)) {
+            // A wake can have claimed a sleeping task before close but
+            // still be publishing it. Return that task to the owner even
+            // when the session has closed. Fresh sendable work can drop here.
+            if (self.closed and !h.parked) {
                 self.unlock();
                 r.deinit();
                 return;
@@ -107,8 +103,11 @@ fn Session(comptime foreground: bool) type {
             h.info = info;
             h.info.policy = policy;
             h.idle_deadline = deadline;
-            self.queue.append(&h.queue_node);
+            if (self.mode == .coalesced) {
+                self.lanes.append(&self.queue, &h.queue_node, policy);
+            } else self.queue.append(&h.queue_node);
             self.total += 1;
+            if (self.closed) self.published.signal(self.backend.io);
             if (policy == .when_idle) self.idle += 1;
             const post = !self.closed and (self.mode == .per_turn or !self.signalled);
             self.signalled = true;
@@ -159,6 +158,16 @@ fn Session(comptime foreground: bool) type {
             const now = self.backend.clock().now();
             self.lock();
             defer self.unlock();
+            if (self.mode == .coalesced) {
+                const node = if (kind) |requested| switch (requested) {
+                    .normal => self.queue.popFirst(),
+                    .idle => self.lanes.idle.popFirst(),
+                } else self.lanes.take(&self.queue);
+                const r = c.Runnable.fromNode(node orelse return null);
+                self.total -= 1;
+                if (r.header.info.policy == .when_idle) self.idle -= 1;
+                return r;
+            }
             var choice: ?*std.DoublyLinkedList.Node = null;
             var earliest: ?c.Instant = null;
             var it = self.queue.first;
@@ -182,15 +191,21 @@ fn Session(comptime foreground: bool) type {
             if (r.header.info.policy == .when_idle) self.idle -= 1;
             return r;
         }
-        pub fn turn(self: *Self) bool {
-            const r = self.take(null) orelse return false;
-            r.run();
+        fn drive(self: *Self, kind: ?TurnKind) bool {
+            self.check();
+            if (self.closed) return false;
+            const r = self.take(kind) orelse return false;
+            // A poll may drop the session itself.
+            retain(self);
+            defer release(self);
+            self.parked.run(r, &self.closed) catch {};
             return true;
         }
+        pub fn turn(self: *Self) bool {
+            return self.drive(null);
+        }
         pub fn turnKind(self: *Self, kind: TurnKind) bool {
-            const r = self.take(kind) orelse return false;
-            r.run();
-            return true;
+            return self.drive(kind);
         }
         pub fn isClosed(self: *Self) bool {
             self.lock();
@@ -206,8 +221,17 @@ fn Session(comptime foreground: bool) type {
             }
             self.closed = true;
             self.unlock();
-            self.tasks.close();
-            while (self.take(null)) |r| r.deinit();
+            self.parked.cancelAll();
+            while (true) {
+                while (self.take(null)) |r| {
+                    self.parked.remove(r);
+                    r.deinit();
+                }
+                if (self.parked.list.first == null) return;
+                self.lock();
+                while (self.total == 0) self.published.waitUncancelable(self.backend.io, &self.mutex);
+                self.unlock();
+            }
         }
         pub fn deinit(self: *Self) void {
             self.close();

@@ -22,6 +22,28 @@ pub const SessionId = enum(u16) {
     }
 };
 
+/// Share the same three-to-one fairness rule across coalesced hosts and
+/// dedicated workers. Each lane remains FIFO. Call with the queue locked.
+pub const TurnLanes = struct {
+    idle: List = .{},
+    streak: u2 = 0,
+
+    pub fn append(self: *TurnLanes, normal: *List, node: *List.Node, policy: LocalDispatch) void {
+        if (policy == .normal) return normal.append(node);
+        if (self.idle.first == null) self.streak = 0;
+        self.idle.append(node);
+    }
+    pub fn take(self: *TurnLanes, normal: *List) ?*List.Node {
+        if (self.idle.first == null) return normal.popFirst();
+        if (self.streak < 3 and normal.first != null) {
+            self.streak += 1;
+            return normal.popFirst();
+        }
+        self.streak = 0;
+        return self.idle.popFirst();
+    }
+};
+
 pub const LocalDispatch = union(enum) {
     normal,
     when_idle: ?Duration,

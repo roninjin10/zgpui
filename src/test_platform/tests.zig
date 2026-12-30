@@ -742,3 +742,38 @@ test "simulation.contract construction and async responses unwind at every alloc
     defer fg.deinit();
     try testlib.checkAllAllocationFailures(a, allocationCases, .{ fg, ts });
 }
+
+test "simulation.contract overrides cover new windows and inset callbacks replace themselves" {
+    var h = try Harness.init();
+    defer h.deinit();
+    h.host.simulateSystemAppearanceChange(.dark);
+    var first = try h.open(1);
+    defer first.deinit();
+    try eq(t.WindowAppearance.dark, first.appearance());
+    h.host.setWindowAppearance(.light);
+    var second = try h.open(2);
+    defer second.deinit();
+    try eq(t.WindowAppearance.light, first.appearance());
+    try eq(t.WindowAppearance.light, second.appearance());
+    h.host.setWindowAppearance(null);
+    try eq(t.WindowAppearance.dark, first.appearance());
+    try eq(t.WindowAppearance.dark, second.appearance());
+    const Replace = struct {
+        window: *p.PlatformWindow,
+        calls: usize = 0,
+        fn initial(self: *@This(), _: t.WindowInsets) void {
+            self.calls += 1;
+            self.window.onInsetsChanged(.init(self, replacement));
+        }
+        fn replacement(self: *@This(), _: t.WindowInsets) void {
+            self.calls += 10;
+        }
+    };
+    var listener = Replace{ .window = &first };
+    first.onInsetsChanged(.init(&listener, Replace.initial));
+    var handle = h.handle(1);
+    defer handle.deinit();
+    handle.simulateInsetsChange(.{});
+    handle.simulateInsetsChange(.{});
+    try eq(11, listener.calls);
+}

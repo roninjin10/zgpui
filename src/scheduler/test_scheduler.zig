@@ -411,13 +411,13 @@ pub const TestScheduler = struct {
         var cursor = self.queue.first;
         while (cursor) |node| : (cursor = node.next) {
             const h = Runnable.fromNode(node).header;
-            std.debug.print("  queued {s} task {*}, spawned at {any} (0x{x})\n", .{ if (h.info.session_id == null) "background" else "foreground", h, h.meta.location, h.meta.return_address });
+            std.debug.print("  queued {s} task #{d}, spawned at {any} (0x{x})\n", .{ if (h.info.session_id == null) "background" else "foreground", h.meta.id(), h.meta.location, h.meta.return_address });
         }
         cursor = self.parked.list.first;
         while (cursor) |node| : (cursor = node.next) {
             const h: *c.Header = @alignCast(@fieldParentPtr("parked_node", node));
             if (!h.parked) continue;
-            std.debug.print("  pending {s} task {*}, spawned at {any} (0x{x})\n", .{ if (h.info.session_id == null) "background" else "foreground", h, h.meta.location, h.meta.return_address });
+            std.debug.print("  pending {s} task #{d}, spawned at {any} (0x{x})\n", .{ if (h.info.session_id == null) "background" else "foreground", h.meta.id(), h.meta.location, h.meta.return_address });
         }
     }
     pub fn dumpDiagnostics(self: *TestScheduler) void {

@@ -1874,4 +1874,16 @@ test "local sessions distinguish idle deadlines and coalesce notifications" {
     try eq(2, listener.count);
     try expect(merged.turn());
     try eq(s.WakeStatus.rearmed, merged.rearmWake());
+    var low = try fg.spawnWhenIdle(.zero, Value{});
+    defer low.deinit();
+    for (0..4) |_| {
+        var task = try fg.spawn(Value{});
+        task.detach();
+    }
+    for (0..3) |_| {
+        try expect(merged.turn());
+        try expect(!low.isReady());
+    }
+    try expect(merged.turn() and low.isReady());
+    try expect(merged.turn() and !merged.hasPendingTurns());
 }

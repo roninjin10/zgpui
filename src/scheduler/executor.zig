@@ -363,6 +363,7 @@ pub const DedicatedBuilder = struct {
             pub fn poll(root: *@This(), w: Waker) Poll(Output) {
                 if (root.local == null) {
                     root.local = .init(root.id, root.backend, root.destination);
+                    root.local.?.custom = false;
                     root.inner = root.factory.start(root.local.?);
                 }
                 root.local.?.check();
@@ -460,6 +461,7 @@ const ThreadQueue = struct {
     stopped: bool = false,
     discarded: bool = false,
     queue: std.DoublyLinkedList = .{},
+    lanes: c.TurnLanes = .{},
 
     fn release(self: *ThreadQueue) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
@@ -479,7 +481,7 @@ const ThreadQueue = struct {
         self.mutex.unlock(self.io);
         self.release();
     }
-    fn enqueue(ctx: *anyopaque, r: Runnable, _: c.ScheduleInfo) void {
+    fn enqueue(ctx: *anyopaque, r: Runnable, info: c.ScheduleInfo) void {
         const self: *ThreadQueue = @ptrCast(@alignCast(ctx));
         self.mutex.lockUncancelable(self.io);
         if (self.discarded) {
@@ -487,7 +489,7 @@ const ThreadQueue = struct {
             r.deinit();
             return;
         }
-        self.queue.append(&r.header.queue_node);
+        self.lanes.append(&self.queue, &r.header.queue_node, info.policy);
         self.condition.signal(self.io);
         self.mutex.unlock(self.io);
     }
@@ -509,7 +511,7 @@ pub const ThreadBody = struct {
                 parked.cancelAll();
                 q.mutex.lockUncancelable(q.io);
             }
-            if (q.queue.popFirst()) |node| {
+            if (q.lanes.take(&q.queue)) |node| {
                 const r = Runnable.fromNode(node);
                 q.mutex.unlock(q.io);
                 if (closing) {
@@ -530,9 +532,11 @@ pub const ThreadBody = struct {
         q.mutex.lockUncancelable(q.io);
         q.discarded = true;
         var queue = q.queue;
+        var lanes = q.lanes;
+        q.lanes = .{};
         q.queue = .{};
         q.mutex.unlock(q.io);
-        while (queue.popFirst()) |node| Runnable.fromNode(node).deinit();
+        while (lanes.take(&queue)) |node| Runnable.fromNode(node).deinit();
         q.release();
     }
     pub fn control(self: ThreadBody) ThreadControl {

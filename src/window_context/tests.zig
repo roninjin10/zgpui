@@ -1065,10 +1065,12 @@ test "Window.requestResize sends native geometry and boundsChanged supersedes a 
     const g = @import("../geometry.zig");
     const requested = g.size(g.px(143), g.px(78));
     const origin = native.bounds().origin;
+    const previous = native.contentSize();
     try w.requestResize(requested);
+    try t.expectEqual(previous, native.contentSize());
+    try f.clock.scheduler().run();
     try t.expectEqual(requested, native.contentSize());
     try t.expectEqual(origin, native.bounds().origin);
-    try f.clock.scheduler().run();
     try t.expectEqual(requested, w.viewportSize());
     // A bounds event during a draw cannot overwrite current layout. A
     // newer idle notification must supersede it even before the next tick.
@@ -1077,13 +1079,18 @@ test "Window.requestResize sends native geometry and boundsChanged supersedes a 
     w.phase = .idle;
     try t.expect(host.pending_resize != null);
     try t.expectEqual(requested, w.viewportSize());
-    try w.requestResize(requested);
+    // Deliver the newer native size while still painting, then reconcile
+    // explicitly before the pending frame runs.
+    w.phase = .paint;
+    native.simulateResize(.init(g.px(122), g.px(67)));
+    w.phase = .idle;
+    try t.expect(host.pending_resize != null);
     try w.boundsChanged();
     try t.expect(host.pending_resize == null);
-    try t.expectEqual(requested, w.viewportSize());
-    try t.expectEqual(requested, w.pointer.viewport_size);
+    try t.expectEqual(native.contentSize(), w.viewportSize());
+    try t.expectEqual(native.contentSize(), w.pointer.viewport_size);
     native.forceFrame();
-    try t.expectEqual(requested, w.viewportSize());
+    try t.expectEqual(native.contentSize(), w.viewportSize());
     try f.clock.scheduler().run();
 }
 

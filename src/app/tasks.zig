@@ -91,6 +91,25 @@ fn OnDrop(comptime T: type, comptime Cb: type) type {
             if (!self.active) return;
             const cell = self.cx.cell.?;
             if (cell.strong != 0 and !cell.quitting and (cell.origin != null or cell.app.depth != 0)) {
+                if (cell.session) |session| {
+                    const Guard = @This();
+                    const Pending = struct {
+                        guard: Guard,
+                        pub const Output = void;
+                        pub fn poll(job: *@This(), _: s.Waker) s.Poll(void) {
+                            job.guard.execute() catch {};
+                            return .{ .ready = {} };
+                        }
+                        pub fn deinit(job: *@This()) void {
+                            job.guard.discard();
+                        }
+                    };
+                    var task = try session.spawn(Pending{ .guard = self.* });
+                    self.active = false;
+                    task.detach();
+                    return;
+                }
+                // Embedded handles without a platform have no event loop.
                 try cell.after_update.ensureUnusedCapacity(cell.allocator, 1);
                 const job = try cell.allocator.create(@This());
                 job.* = self.*;
@@ -98,6 +117,16 @@ fn OnDrop(comptime T: type, comptime Cb: type) type {
                 cell.after_update.appendAssumeCapacity(.{ .ptr = job, .run = resumeDrop });
                 return;
             }
+            return self.execute();
+        }
+        fn discard(self: *@This()) void {
+            if (!self.active) return;
+            self.active = false;
+            self.callback.deinit(self.cx.cell.?.allocator);
+            self.owner.deinit();
+            self.cx.deinit();
+        }
+        fn execute(self: *@This()) anyerror!void {
             self.active = false;
             defer self.cx.deinit();
             defer self.owner.deinit();
@@ -117,14 +146,7 @@ fn OnDrop(comptime T: type, comptime Cb: type) type {
             job.deinit();
         }
         pub fn deinit(self: *@This()) void {
-            self.run() catch {
-                if (self.active) {
-                    self.active = false;
-                    self.callback.deinit(self.cx.cell.?.allocator);
-                    self.owner.deinit();
-                    self.cx.deinit();
-                }
-            };
+            self.run() catch self.discard();
         }
     };
 }

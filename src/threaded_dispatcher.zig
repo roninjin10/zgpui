@@ -120,7 +120,6 @@ pub const ThreadedDispatcher = struct {
         return self;
     }
 
-    /// Borrowed dispatch interface. PlatformScheduler retains it automatically.
     pub fn backgroundExecutor(self: *ThreadedDispatcher) !@import("executor.zig").BackgroundExecutor {
         const ps = try platform.PlatformScheduler.init(self.dispatcher());
         defer ps.deinit();
@@ -133,6 +132,7 @@ pub const ThreadedDispatcher = struct {
         self.assertOwner();
         return s.ForegroundSession.withWake(self.dispatcher(), .{ .context = self, .wake = wakeSession });
     }
+    /// Borrowed dispatch interface. PlatformScheduler retains it automatically.
     pub fn dispatcher(self: *ThreadedDispatcher) PlatformDispatcher {
         return .{
             .allocator = self.allocator,
@@ -377,6 +377,22 @@ pub const ThreadedDispatcher = struct {
     /// deadlines in the future. The creating thread supplies the event loop.
     pub fn runUntilIdle(self: *ThreadedDispatcher) void {
         self.runUntilIdleWith(self, drainMainQueue);
+    }
+    /// Pump a coalesced session and the dispatcher's existing main queue.
+    /// Check both while holding the wake lock before waiting for workers.
+    pub fn runSessionUntilIdle(self: *ThreadedDispatcher, session: *s.ForegroundSession) void {
+        self.assertOwner();
+        retain(self);
+        defer release(self);
+        while (!self.stopping) {
+            if (session.turn() or self.drainMainQueue()) continue;
+            self.lock();
+            defer self.unlock();
+            if (self.stopping) return;
+            if (session.rearmWake() == .more_work or self.mainCountLocked() != 0) continue;
+            if (self.inflight == 0 and !self.dueLocked()) return;
+            self.changed.waitUncancelable(self.io, &self.mutex);
+        }
     }
     /// run_turn(context) returns true if it made progress.
     pub fn runUntilIdleWith(self: *ThreadedDispatcher, context: anytype, comptime run_turn: anytype) void {
@@ -1144,7 +1160,8 @@ test "profiler observes metadata, foreground requeues and matching cooperative a
     try fg.blockOn(&timer);
     d.runUntilIdle();
     try t.expectEqual(2, c.queued.load(.acquire));
-    try t.expectEqual(3, c.located.load(.acquire));
+    // Two local polls, the worker, and the delayed timer carry metadata.
+    try t.expectEqual(4, c.located.load(.acquire));
     try t.expectEqual(5, c.started.load(.acquire));
     try t.expectEqual(5, c.ended.load(.acquire));
     try t.expectEqual(1, c.blocking.load(.acquire));
@@ -1273,4 +1290,40 @@ test "runUntil observes an external notification between a readiness check and s
     defer d.deinit();
     var check: Check = .{ .dispatcher = d };
     try t.expectEqual(3, try d.runUntil(&check, Check.ready));
+}
+
+test "foreground session closes concurrent wakes on owner and isolates other sessions" {
+    const d = try testDispatcher();
+    defer d.deinit();
+    const bg = try d.backgroundExecutor();
+    defer bg.deinit();
+    const peer = try d.foregroundSession();
+    defer peer.deinit();
+    const other = peer.executor();
+    defer other.deinit();
+    var marker = try other.spawn(Where{});
+    defer marker.deinit();
+    for (0..64) |_| {
+        const session = try d.foregroundSession();
+        defer session.deinit();
+        const fg = session.executor();
+        defer fg.deinit();
+        var slot: ?s.Waker = null;
+        var dropped: ?Thread.Id = null;
+        var local = try fg.spawn(Park{ .slot = &slot, .dropped = &dropped });
+        defer local.deinit();
+        d.runSessionUntilIdle(session);
+        try t.expect(!marker.isReady());
+        const producer = try Thread.spawn(.{}, s.Waker.wake, .{slot.?});
+        session.close();
+        producer.join();
+        try t.expectEqual(Thread.getCurrentId(), dropped.?);
+        try t.expect(!session.hasPendingTurns());
+        try t.expect(local.poll(.noop) == .cancelled);
+        var rejected = try fg.spawn(Where{});
+        defer rejected.deinit();
+        try t.expect(rejected.poll(.noop) == .cancelled);
+    }
+    d.runSessionUntilIdle(peer);
+    try t.expectEqual(Thread.getCurrentId(), try other.blockOn(&marker));
 }
