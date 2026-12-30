@@ -637,3 +637,85 @@ test "binary-searched row hit testing matches linear scan across duplicate clust
         }
     }
 }
+
+test "single-fragment hit and nearest caret agree with a forced linear walk at wrapped paint coordinates" {
+    const Check = struct {
+        fn at(fast: l.PlacedLine, slow: l.PlacedLine, wrapped: l.WrappedLineLayout, pos: g.Point(g.Pixels)) !void {
+            const hit = slow.indexForPosition(pos);
+            const closest = slow.closestIndexForPosition(pos);
+            try t.expectEqual(hit, fast.indexForPosition(pos));
+            try t.expectEqual(closest, fast.closestIndexForPosition(pos));
+            if (fast.alignment == .left) {
+                try t.expectEqual(hit, wrapped.indexForPosition(pos, fast.line_height));
+                try t.expectEqual(closest, wrapped.closestIndexForPosition(pos, fast.line_height));
+            }
+        }
+    };
+    // Lengths either side of the ordered search threshold, a row spanning
+    // the run boundary, and a trailing fragment ending at the line edge.
+    const boundaries = [_]l.WrapBoundary{
+        .{ .glyph_ix = 15 },              .{ .glyph_ix = 31 },
+        .{ .glyph_ix = 48 },              .{ .run_ix = 1, .glyph_ix = 8 },
+        .{ .run_ix = 1, .glyph_ix = 30 }, .{ .run_ix = 1, .glyph_ix = 47 },
+    };
+    var generator = std.Random.DefaultPrng.init(0xba55_8e71);
+    const rng = generator.random();
+    for (0..16) |trial| {
+        var line = l.LineLayout{ .len = 512, .font_size = px(13), .ascent = px(9), .descent = px(3) };
+        defer line.deinit(a);
+        var x: f32 = if (trial % 2 == 0) 0 else 1.375;
+        for (0..2) |ri| {
+            try line.runs.append(a, .{ .font_id = .init(ri + 1) });
+            const dest = &line.runs.items[ri].glyphs;
+            for (0..64) |gi| {
+                const i = ri * 64 + gi;
+                const index = switch (trial % 4) {
+                    0 => i * 2,
+                    1 => 511 - (i / 5) * 3,
+                    2 => (i / 3) % 5,
+                    else => 7,
+                };
+                try dest.push(a, glyph(x, index));
+                x += switch (trial / 4) {
+                    0 => 6.75,
+                    1 => if (gi % 4 == 0) 17.25 else @as(f32, 0),
+                    2 => if (gi % 3 == 0) 0 else rng.float(f32) * 11,
+                    else => rng.float(f32) * 7.625,
+                };
+            }
+        }
+        line.width = px(x + 7.5);
+        var linear = try line.clone(a);
+        defer linear.deinit(a);
+        // Borrowing mutable positions invalidates the ordering hint without
+        // changing a single coordinate. Both reference lookups scan by glyph.
+        for (linear.runs.items) |*run| _ = run.glyphs.positionsMut();
+        const wrapped = l.WrappedLineLayout{ .unwrapped_layout = &line, .wrap_boundaries = &boundaries, .wrap_width = px(187) };
+        const height = px(13.25);
+        for ([_]font.TextAlign{ .left, .center, .right }) |alignment| {
+            const origin = switch (alignment) {
+                .left => point(px(0), px(0)),
+                .center => point(px(-11.75), px(4.125)),
+                .right => point(px(0x1p24), px(-3.5)),
+            };
+            const fast = wrapped.placed(height, alignment, px(187)).at(origin);
+            const slow = l.PlacedLine.init(&linear, &boundaries, height, alignment, px(187)).at(origin);
+            var rows = fast.rows();
+            while (rows.next()) |row| {
+                const y = row.origin.y;
+                for ([_]f32{ row.origin.x.value - 1, row.origin.x.value, row.endX().value - 0.125, row.endX().value, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |qx| {
+                    try Check.at(fast, slow, wrapped, point(px(qx), y));
+                }
+                var fragments = row.row.runs();
+                while (fragments.next()) |run| {
+                    for (run.glyphs) |*item| {
+                        const start = row.glyphX(item).value;
+                        for ([_]f32{ -0.125, 0, 0.125, 3.375 }) |delta| {
+                            try Check.at(fast, slow, wrapped, point(px(start + delta), y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

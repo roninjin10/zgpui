@@ -17,6 +17,7 @@ const Point = g.Point(Pixels);
 const TextAlign = font.TextAlign;
 
 pub const WrapAffinity = enum { upstream, downstream };
+const HitMode = enum { index, closest };
 
 /// An outside hit retains the byte offset of the nearest row edge.
 pub const Hit = union(enum) {
@@ -156,6 +157,36 @@ pub const PlacedRow = struct {
             if (std.math.compare(self.glyphX(&glyphs[mid]).value, op, x)) lo = mid + 1 else hi = mid;
         }
         return lo;
+    }
+
+    /// A row contained in one ordered fragment has no cross-run state.
+    /// Use the same checked partition as the general walk. Byte offsets
+    /// can repeat or run backwards even when the painted x values increase.
+    inline fn singleRunHit(self: PlacedRow, x: Pixels, end_x: Pixels, comptime mode: HitMode) ?usize {
+        const runs = self.row.runs();
+        if (runs.limit != runs.first + 1) return null;
+        const run = @call(.always_inline, RunIterator.fragment, .{ runs, runs.first }) orelse return null;
+        const glyphs = run.glyphs;
+        if (!run.x_ordered or glyphs.len < 16 or !std.math.isFinite(x.value) or
+            !std.math.isFinite(self.origin.x.value) or !std.math.isFinite(self.start_x.value)) return null;
+
+        const cut = self.partitionX(glyphs, x.value, if (mode == .index) .lte else .lt);
+        if (mode == .index) {
+            if (cut != 0) return glyphs[cut - 1].index;
+            return if (self.row.start != null) glyphs[0].index else 0;
+        }
+
+        // At the left edge the first glyph seeds the walk. Otherwise the
+        // previous stop is the first glyph of the cluster just before cut.
+        var prev = cut -| 1;
+        const index = glyphs[prev].index;
+        while (prev > 0 and glyphs[prev - 1].index == index) prev -= 1;
+        const distance = x.value - self.glyphX(&glyphs[prev]).value;
+        var next = cut;
+        while (next < glyphs.len and glyphs[next].index == index) next += 1;
+        if (next == glyphs.len) return if (end_x.value - x.value >= distance) index else self.row.endIndex();
+        const stop = &glyphs[next];
+        return if (self.glyphX(stop).value - x.value < distance) stop.index else index;
     }
 
     pub fn indexForX(self: PlacedRow, x: Pixels) usize {
@@ -353,15 +384,16 @@ pub const WrappedLineLayout = struct {
     }
 
     pub fn indexForPosition(self: WrappedLineLayout, pos: Point, line_height: Pixels) Hit {
-        return self.placed(line_height, .left, self.width()).indexForPosition(pos);
+        return self.placed(line_height, .left, self.width()).hitTest(pos, .index);
     }
 
     pub fn closestIndexForPosition(self: WrappedLineLayout, pos: Point, line_height: Pixels) Hit {
-        return self.placed(line_height, .left, self.width()).closestIndexForPosition(pos);
+        return self.placed(line_height, .left, self.width()).hitTest(pos, .closest);
     }
 
     pub fn positionForIndex(self: WrappedLineLayout, index: usize, line_height: Pixels) ?Point {
-        return self.placed(line_height, .left, self.width()).positionForIndex(index, .upstream);
+        const line = self.placed(line_height, .left, self.width());
+        return @call(.always_inline, PlacedLine.positionForIndex, .{ line, index, .upstream });
     }
 };
 
@@ -406,14 +438,16 @@ pub const PlacedLine = struct {
     }
 
     pub fn indexForPosition(self: PlacedLine, pos: Point) Hit {
-        return self.hitTest(pos, PlacedRow.indexForX);
+        return self.hitTest(pos, .index);
     }
 
     pub fn closestIndexForPosition(self: PlacedLine, pos: Point) Hit {
-        return self.hitTest(pos, PlacedRow.closestIndexForX);
+        return self.hitTest(pos, .closest);
     }
 
-    fn hitTest(self: PlacedLine, pos: Point, comptime lookup: fn (PlacedRow, Pixels) usize) Hit {
+    // Keep zero origin and left alignment visible to the wrapped-line
+    // entry points without changing placement for translated or aligned text.
+    inline fn hitTest(self: PlacedLine, pos: Point, comptime mode: HitMode) Hit {
         const y = pos.y.value;
         if (y < self.origin.y.value) return .{ .outside = 0 };
         if (!(y < self.rowY(self.rowCount()))) return .{ .outside = self.line.len };
@@ -428,13 +462,18 @@ pub const PlacedLine = struct {
             if (y < self.rowY(i)) i -|= 1 else if (y >= self.rowY(i + 1)) i += 1;
             if (i >= self.rowCount()) return .{ .outside = self.line.len };
         }
-        const placed = self.row(i);
+        const placed = @call(.always_inline, PlacedLine.row, .{ self, i });
         if (pos.x.value < placed.origin.x.value) {
             var fragments = placed.row.runs();
             return .{ .outside = if (fragments.next()) |run| run.glyphs[0].index else 0 };
         }
-        if (pos.x.value >= placed.endX().value) return .{ .outside = placed.row.endIndex() };
-        return .{ .inside = lookup(placed, pos.x) };
+        const end_x = placed.endX();
+        if (pos.x.value >= end_x.value) return .{ .outside = placed.row.endIndex() };
+        if (placed.singleRunHit(pos.x, end_x, mode)) |hit| return .{ .inside = hit };
+        return .{ .inside = switch (mode) {
+            .index => placed.indexForX(pos.x),
+            .closest => placed.closestIndexForX(pos.x),
+        } };
     }
 
     inline fn beforeTarget(boundary: WrapBoundary, target: WrapBoundary, affinity: WrapAffinity) bool {
@@ -467,7 +506,7 @@ pub const PlacedLine = struct {
         }
         const found = self.line.glyphForIndex(index);
         const low = if (found) |target| self.rowForGlyph(target, affinity) else self.boundaries.len;
-        const placed = self.row(low);
+        const placed = @call(.always_inline, PlacedLine.row, .{ self, low });
         const x = if (found) |target|
             if (placed.row.end != null and placed.row.end.?.eql(target)) placed.endX() else placed.glyphX(self.line.glyph(target))
         else
