@@ -18,6 +18,20 @@ const Key = struct {
     wrap_width: ?Pixels = null,
     max_lines: ?usize = null,
     force_width: ?Pixels = null,
+    // Width changes and table growth can hash the same long paragraph
+    // several times. Cache only its content digest. Equality always reads
+    // the bytes, including when the client's buffer address is unchanged.
+    text_hash: u64 = 0,
+    const hash_threshold = 256;
+
+    fn reuseText(self: *Key, recent: *const Key) bool {
+        if (self.text.len < hash_threshold) return true;
+        if (!std.mem.eql(u8, self.text, recent.text)) return false;
+        // The retained LineRef, not the movable map, owns these bytes.
+        self.text = recent.text;
+        self.text_hash = recent.text_hash;
+        return true;
+    }
 
     fn bits(p: ?Pixels) ?u32 {
         return if (p) |value| g.canonicalFloatBits(value.value) else null;
@@ -54,7 +68,9 @@ const Key = struct {
         };
         const wyhash = std.hash.Wyhash.hash;
         const seed = wyhash(key.max_lines orelse 0, std.mem.asBytes(&dimensions));
-        return wyhash(wyhash(seed, key.text), runBytes(key.runs));
+        if (key.text.len < hash_threshold) return wyhash(wyhash(seed, key.text), runBytes(key.runs));
+        const digest = if (key.text_hash == 0) wyhash(0, key.text) else key.text_hash;
+        return wyhash(wyhash(seed, std.mem.asBytes(&digest)), runBytes(key.runs));
     }
 
     const Context = struct {
@@ -203,15 +219,17 @@ fn Store(comptime Entry: type) type {
             self.current.appendAssumeCapacity(entry);
         }
 
-        fn prepare(self: *Self, allocator: Allocator, key: Key) !?*Entry {
+        fn prepare(self: *Self, allocator: Allocator, key: *Key) !?*Entry {
             try self.current.ensureUnusedCapacity(allocator, 1);
             if (self.recent_entry) |entry| {
-                if (Key.eql(.{}, entry.key_ptr.*, key)) {
+                if (key.reuseText(entry.key_ptr) and Key.eql(.{}, entry.key_ptr.*, key.*)) {
                     self.record(entry.value_ptr.*);
                     return entry.value_ptr.*;
                 }
             }
-            if (self.entries.getEntry(key)) |entry| {
+            if (key.text.len >= Key.hash_threshold and key.text_hash == 0)
+                key.text_hash = std.hash.Wyhash.hash(0, key.text);
+            if (self.entries.getEntry(key.*)) |entry| {
                 self.recent_entry = entry;
                 self.record(entry.value_ptr.*);
                 return entry.value_ptr.*;
@@ -346,7 +364,7 @@ pub const LineLayoutCache = struct {
     fn base(self: *LineLayoutCache, text: []const u8, size: Pixels, runs: []const FontRun, force_width: ?Pixels) !*LineRef {
         var key = Key{ .text = text, .size = size, .runs = runs, .force_width = force_width };
         const a = self.allocator;
-        if (try self.lines.prepare(a, key)) |line| return line;
+        if (try self.lines.prepare(a, &key)) |line| return line;
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         key.text = try a.dupe(u8, text);
         errdefer a.free(key.text);
@@ -371,8 +389,8 @@ pub const LineLayoutCache = struct {
         self.syncGeneration();
         var key = Key{ .text = text, .size = size, .runs = runs, .wrap_width = width, .max_lines = max_lines };
         const a = self.allocator;
-        if (try self.wrapped_lines.prepare(a, key)) |entry| return entry.retain();
-        const line = try self.base(text, size, runs, null);
+        if (try self.wrapped_lines.prepare(a, &key)) |entry| return entry.retain();
+        const line = try self.base(key.text, size, runs, null);
         key.text = line.text;
         key.runs = line.runs;
         const result = try a.create(WrappedRef);
@@ -383,3 +401,54 @@ pub const LineLayoutCache = struct {
         return result.retain();
     }
 };
+
+test "long paragraph hashes survive width churn, client edits, font mutations and map growth" {
+    const t = std.testing;
+    const PlatformStub = struct {
+        calls: usize = 0,
+
+        pub fn layoutLine(self: *@This(), _: Allocator, bytes: []const u8, size: Pixels, _: []const FontRun) api.LineLayout {
+            self.calls += 1;
+            return .{ .len = bytes.len, .font_size = size };
+        }
+    };
+    var generation: Atomic = .init(0);
+    var platform: PlatformStub = .{};
+    var cache = LineLayoutCache.init(t.allocator, &platform, &generation);
+    defer cache.deinit();
+    var text: [Key.hash_threshold * 3]u8 = @splat('a');
+    var runs = [_]FontRun{.{ .len = text.len, .font_id = .init(1) }};
+    const first = try cache.layoutWrappedLine(&text, g.px(14), &runs, g.px(80), null);
+    defer first.release();
+    for (0..96) |i| {
+        const w = g.px(@floatFromInt(i + 81));
+        const next = try cache.layoutWrappedLine(&text, g.px(14), &runs, w, if (i % 2 == 0) 2 else null);
+        defer next.release();
+        try t.expect(next.line == first.line);
+        const stored = cache.wrapped_lines.recent_entry.?.key_ptr.*;
+        try t.expectEqual(std.hash.Wyhash.hash(0, &text), stored.text_hash);
+        var fresh = stored;
+        fresh.text_hash = 0;
+        try t.expectEqual(Key.hash(.{}, fresh), Key.hash(.{}, stored));
+    }
+    try t.expectEqual(1, platform.calls);
+    text[text.len - 1] = 'b';
+    const edited = try cache.layoutWrappedLine(&text, g.px(14), &runs, g.px(80), null);
+    defer edited.release();
+    try t.expect(edited != first and edited.line != first.line);
+    try t.expectEqual('a', first.line.text[text.len - 1]);
+    try t.expectEqual('b', edited.line.text[text.len - 1]);
+    text[text.len - 1] = 'a';
+    const restored = try cache.layoutWrappedLine(&text, g.px(14), &runs, g.px(80), null);
+    defer restored.release();
+    try t.expect(restored == first);
+    runs[0].font_id = .init(2);
+    const changed = try cache.layoutWrappedLine(&text, g.px(14), &runs, g.px(80), null);
+    defer changed.release();
+    try t.expect(changed.line != first.line);
+    generation.store(1, .release);
+    const reloaded = try cache.layoutWrappedLine(&text, g.px(14), &runs, g.px(80), null);
+    defer reloaded.release();
+    try t.expect(changed.line != reloaded.line);
+    try t.expectEqual(4, platform.calls);
+}
