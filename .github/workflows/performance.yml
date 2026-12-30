@@ -1,0 +1,39 @@
+name: Benchmark comparison with Rust GPUI
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/bench-*']
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          platform: aarch64-macos
+          sha: 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: zed-industries/gpui
+          ref: 8033604e6b36262fd4548998ff5d0091d824ff37
+          path: upstream
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: zig build install-bench -Doptimize=ReleaseFast --summary all
+      - run: python3 tools/benchmarks/compare.py --checkout upstream
+      - if: always()
+        run: |
+          if test -f target/performance/report.md; then
+            cat target/performance/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: paired-benchmarks
+          path: target/performance
+          retention-days: 14

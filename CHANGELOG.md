@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Port the benchmark workloads, add a native CLI and compare calibrated wall times against the pinned Rust library on the same host.
 - Add asynchronous window creation, app diagnostic snapshots and safe provider replacement. Rebuild WebGPU pipelines transactionally and honor the acquired texture size.
 - Add typed focus and window subscriptions, entity tasks, shared drags and opt-in live replacement of cached views and components. Use integer Radiance image conversion for Windows builds.
 - Match the Rust scene catalog, track repeated child paints in cached views and preserve whole-em advances on Linux. Align style parsing and borrowed font lifetimes with style refinement. Add application action metadata, glyph delivery and ordered window refresh.

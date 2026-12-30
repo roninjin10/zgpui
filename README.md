@@ -172,6 +172,20 @@ independent Rust and Zig captures. A passing invariant run checks repeatability,
 translation, cached frames and atlas pressure. Assess pixel parity with a reference
 render on the same platform.
 
+## Benchmarks
+
+The benchmark program includes the primitive, text, atlas, focus, tree, dashboard, workspace and inspector workloads. List cases without opening a display, then measure matching cases in an optimized build.
+
+```sh
+zig build bench-test
+zig build install-bench -Doptimize=ReleaseFast
+zig-out/bin/zgpui-bench --suite tree --list
+zig-out/bin/zgpui-bench --suite core --cpu --filter Primitives/scene/grid-256
+zig-out/bin/zgpui-bench --suite real --require-gpu --smoke
+```
+
+Use `--smoke` for a short correctness run. Only calibrated runs supply performance data. CPU scene measurements exclude GPU submission. Native frame workloads require a supported offscreen device. See [the benchmark guide](tools/benchmarks/README.md) for seeds, counters and the paired Rust comparison.
+
 ## Parity target
 
 The reference is [zed-industries/gpui at 8033604](https://github.com/zed-industries/gpui/tree/8033604e6b36262fd4548998ff5d0091d824ff37). The source inventory includes all directories in the upstream crates tree, its main public exports across conditional builds, the runnable examples, and visual scenes.

@@ -110,6 +110,24 @@ pub fn build(b: *std.Build) void {
     configure(b, visual);
     @import("build/visual.zig").add(b, visual);
 
+    const benchmarks = b.createModule(.{
+        .root_source_file = b.path("src/bench_main.zig"),
+        .imports = &.{.{ .name = "zafi", .module = zafi }},
+        .target = target,
+        .optimize = optimize,
+    });
+    configure(b, benchmarks);
+    const program = b.addExecutable(.{ .name = "zgpui-bench", .root_module = benchmarks });
+    const profile = b.addRunArtifact(program);
+    profile.addPassthruArgs();
+    b.step("bench", "Run the GPUI workloads. Pass -- --help for usage").dependOn(&profile.step);
+    b.step("install-bench", "Install the GPUI benchmark program").dependOn(&b.addInstallArtifact(program, .{}).step);
+    const benchmark_tests = b.addTest(.{
+        .root_module = benchmarks,
+        .filters = &.{ "bench CLI", "perfcore", "tree workload", "real benchmark" },
+    });
+    b.step("bench-test", "Test sampling, fixtures and benchmark registration").dependOn(&b.addRunArtifact(benchmark_tests).step);
+
     const gallery = galleryModule(b, gpui);
     const catalog = b.addExecutable(.{ .name = "gallery", .root_module = gallery });
     const browse = b.addRunArtifact(catalog);

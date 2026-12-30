@@ -1,0 +1,33 @@
+# Measuring zgpui
+
+Run from the repository root with Zig 0.17.1. The benchmark executable is separate from the library. It enables inspection in release mode so the complete inspector matrix is available.
+
+```sh
+zig build install-bench -Doptimize=ReleaseFast
+zig-out/bin/zgpui-bench --suite core --list
+zig-out/bin/zgpui-bench --suite tree --list
+zig-out/bin/zgpui-bench --suite real --list
+```
+
+With the default seeds these commands print 140 core, 313 tree and 41 workspace, dashboard and inspector cases on macOS. Labels include the group, input and parameters. Match a case-sensitive substring with `--filter`. No match is an error. Listing never creates a device. The tree suite uses a native text system. The real suite requires native offscreen rendering. Atlas uploads require Metal.
+
+```sh
+BENCH_MEASUREMENT=wall-time zig-out/bin/zgpui-bench --suite core --cpu --filter Primitives/scene/grid-256
+SEED=42 ITERATIONS=1 zig-out/bin/zgpui-bench --suite tree --filter 'full refresh/tree/any/'
+BENCH_MEASUREMENT=allocations zig-out/bin/zgpui-bench --suite real --filter RealisticUi/frame/typing
+```
+
+The default mode reports wall time and available process and foreground counters. Select `wall-time` to disable counter sampling. Other choices include `allocations`, `foreground-allocations`, `cycles`, `foreground-cycles`, `instructions` and `foreground-instructions`. Availability depends on the host. Randomized inputs honor `SEED` and `ITERATIONS`. Frame reports also cover warmup and calibration. Compare measured samples separately. Use `--cpu` to omit GPU submission in core or tree workloads. Use `--require-gpu` when missing renderer support should fail the run. Smoke checks exercise short fixed iteration counts and skip calibration.
+
+## Comparing with GPUI
+
+Use a clean checkout at the pinned revision with Rust 1.100.0 and Python 3.9 or newer. The [paired workflow](../../.github/workflows/performance.yml) builds the two implementations on one macOS runner.
+
+```sh
+python3 -B tools/benchmarks/test_compare.py
+python3 tools/benchmarks/compare.py --checkout ../gpui
+```
+
+The tool checks the upstream revision, builds with Cargo's locked benchmark profile, and selects matching cases. It disables extra counters in both programs. Rust runs first in each group. For each case, the tool divides each of Criterion's measured times by its iteration count, reads Zig's measured per-iteration samples and compares the medians of 20 samples from each. A ratio above one means Zig took longer. Arguments, unmatched results and malformed or missing samples cause a failure. The `--cpu-only` option restricts comparison to scene construction, sorting and line recording. The default also includes the workspace typing and full refresh interactions.
+
+Read `target/performance/report.md` for the comparison and `measurements.json` in that directory for the individual observations. These workloads do not cover every interaction. Repeat on idle machines before drawing conclusions about regressions. Virtualized devices and temperature changes can affect results.

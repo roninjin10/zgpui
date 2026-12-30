@@ -1,0 +1,321 @@
+//! Non-virtualized dashboard and interactive canvas rows. Zig rewrite under
+//! Apache-2.0 of crates/gpui_platform/benches/dashboard_table.rs in
+//! zed-industries/gpui at 8033604e6b36262fd4548998ff5d0091d824ff37.
+const std = @import("std");
+const ui = @import("common.zig");
+const App = ui.App;
+const Window = ui.Window;
+const Context = ui.Context;
+const Div = ui.Div;
+const div = ui.div;
+const px = ui.px;
+const rgb = ui.rgb;
+const point = ui.point;
+const semibold = @import("../../font.zig").FontWeight.SEMIBOLD;
+const scene = @import("../../scene.zig");
+const Allocator = std.mem.Allocator;
+const String = ui.String;
+const header_height = 40;
+const row_height = 44;
+const hover_color = 0xf5f5ff;
+const dimensions = ui.Size.init(px(1280), px(800));
+pub const sizes = [_]usize{ 30, 300, 3000 };
+pub const Scenario = enum { refresh, hover, scroll };
+
+const Row = struct {
+    number: String = .{},
+    customer: String = .{},
+    initials: String = .{},
+    status: String = .{},
+    amount: String = .{},
+    progress: f32 = 0,
+    avatar: u32 = 0,
+    fn init(a: Allocator, i: usize) !Row {
+        const names = [_][]const u8{ "Ada Lovelace", "Grace Hopper", "Alan Turing", "Edsger Dijkstra" };
+        const statuses = [_][]const u8{ "Paid", "Pending", "Refunded", "Shipped" };
+        const avatars = [_]u32{ 0x6366f1, 0xf59e0b, 0x10b981, 0xef4444 };
+        const name = names[i % names.len];
+        var initials: [2]u8 = undefined;
+        var words = std.mem.tokenizeScalar(u8, name, ' ');
+        for (&initials) |*ch| ch.* = words.next().?[0];
+        var row = Row{ .progress = @as(f32, @floatFromInt(i * 13 % 100)) / 100, .avatar = avatars[i % 4] };
+        errdefer row.deinit();
+        row.number = try ui.format(a, "#{d}", .{10_000 + i});
+        row.customer = try .init(a, name);
+        row.initials = try .init(a, &initials);
+        row.status = try .init(a, statuses[i % 4]);
+        row.amount = try ui.format(a, "${d}.{d:0>2}", .{ 20 + i * 7 % 900, i % 100 });
+        return row;
+    }
+    fn deinit(self: *Row) void {
+        inline for (.{ "number", "customer", "initials", "status", "amount" }) |field| @field(self, field).deinit();
+    }
+};
+
+fn columns(w: *Window, height: f32) !Div {
+    return (try div(w, @src())).flex().flexRow().itemsCenter().flexNone().wFull().h(px(height)).px(px(16)).borderB1().overflowHidden();
+}
+const Click = struct {
+    index: usize,
+    pub fn call(self: *const Click, table: *Table, _: *const ui.input.ClickEvent, _: *Window, ctx: *Context(Table)) void {
+        table.clicked = self.index;
+        ctx.notify();
+    }
+};
+fn renderRow(w: *Window, i: usize, row: *const Row, ctx: *Context(Table)) !Div {
+    var el = (try columns(w, row_height)).id(i).onClick(ctx.listener(Click{ .index = i }))
+        .borderColor(rgb(0xeeeeee)).bg(rgb(0xffffff)).hover(ui.background(hover_color));
+    errdefer el.deinit();
+    el = el.child((try div(w, @src())).w(px(120)).textColor(rgb(0x777777)).child(row.number.clone()));
+    {
+        var customer = (try div(w, @src())).flex().flexRow().itemsCenter().gap(px(10)).w(px(260));
+        errdefer customer.deinit();
+        customer = customer.child((try div(w, @src())).flex().flexNone().itemsCenter().justifyCenter().size(px(28))
+            .roundedFull().bg(rgb(row.avatar)).textSize(px(11)).fontWeight(semibold).textColor(rgb(0xffffff)).child(row.initials.clone()));
+        el = el.child(customer.child(row.customer.clone()));
+    }
+    {
+        var status = (try div(w, @src())).w(px(140));
+        errdefer status.deinit();
+        status = status.child((try div(w, @src())).h(px(22)).px(px(10)).rounded(px(11)).bg(rgb(0xe0f2fe))
+            .textSize(px(12)).fontWeight(semibold).textColor(rgb(0x0369a1)).child(row.status.clone()));
+        el = el.child(status);
+    }
+    {
+        var progress = (try div(w, @src())).w(px(200));
+        errdefer progress.deinit();
+        var track = (try div(w, @src())).w(px(160)).h(px(6)).rounded(px(3)).bg(rgb(0xe5e7eb));
+        errdefer track.deinit();
+        track = track.child((try div(w, @src())).hFull().w(px(160 * row.progress)).rounded(px(3)).bg(rgb(0x6366f1)));
+        el = el.child(progress.child(track));
+    }
+    return el.child((try div(w, @src())).flex().flex1().justifyEnd().fontWeight(semibold).child(row.amount.clone()));
+}
+
+const Table = struct {
+    a: Allocator,
+    rows: []Row,
+    renders: usize = 0,
+    clicked: ?usize = null,
+    sorted: bool = false,
+    pub fn init(a: Allocator, count: usize) !Table {
+        var table = Table{ .a = a, .rows = try a.alloc(Row, count) };
+        @memset(table.rows, .{});
+        errdefer table.deinit();
+        for (table.rows, 0..) |*row, i| row.* = try Row.init(a, i);
+        return table;
+    }
+    pub fn deinit(self: *Table) void {
+        for (self.rows) |*row| row.deinit();
+        self.a.free(self.rows);
+    }
+    fn sort(self: *Table, _: *const ui.input.ClickEvent, _: *Window, ctx: *Context(Table)) void {
+        self.sorted = !self.sorted;
+        ctx.notify();
+    }
+    pub fn render(self: *Table, w: *Window, ctx: *Context(Table)) !Div {
+        self.renders += 1;
+        var scroll = (try div(w, @src())).id("scroll").sizeFull().overflowYScroll().bg(rgb(0xf8fafc))
+            .fontFamily("IBM Plex Sans").textSize(px(14)).textColor(rgb(0x111827));
+        errdefer scroll.deinit();
+        var body = (try div(w, @src())).flex().flexCol().wFull();
+        errdefer body.deinit();
+        body = body.child((try columns(w, header_height)).id("header").onClick(ctx.listener(sort)).bg(rgb(0xf1f5f9))
+            .child("Order  Customer  Status  Progress  Amount"));
+        for (self.rows, 0..) |*row, i| body = body.child(try renderRow(w, i, row, ctx));
+        if (self.rows.len == 0) body = body.child("empty");
+        return scroll.child(body);
+    }
+};
+
+fn rowPosition(i: usize) ui.Point {
+    return point(px(400), px(@floatFromInt(header_height + row_height * i + 22)));
+}
+const Frame = struct {
+    scenario: Scenario,
+    step: usize = 0,
+    pub fn call(self: *Frame, _: *Table, w: *Window, ctx: *Context(Table)) !void {
+        self.step += 1;
+        switch (self.scenario) {
+            .refresh => {
+                w.refresh();
+                ctx.notify();
+            },
+            .hover => try ui.move(w, rowPosition(2 + self.step % 2)),
+            .scroll => {
+                const dy: f32 = if (self.step / 4 % 2 == 0) -10 else 10;
+                _ = try w.dispatchEvent(&.{ .scroll = .{ .position = point(px(400), px(400)), .delta = .{ .pixels = point(px(0), px(dy)) } } });
+            },
+        }
+    }
+};
+fn fonts(cx: *App) !void {
+    try cx.textSystem().addFonts(ui.font_files[0..2]);
+}
+fn moveToRow(w: *Window, _: *App) !void {
+    try ui.move(w, rowPosition(5));
+}
+fn clickRow(w: *Window, _: *App) !void {
+    const p = rowPosition(5);
+    _ = try w.dispatchEvent(&.{ .mouse_down = .{ .position = p, .click_count = 1 } });
+    _ = try w.dispatchEvent(&.{ .mouse_up = .{ .position = p, .click_count = 1 } });
+}
+
+/// Keep all atlas tile identities and compare fields, ignoring struct padding.
+fn checkFrame(win: *ui.Win, hover: bool) !void {
+    const a = win.cx.shared.allocator();
+    const before = try ui.scene(win);
+    const quads = try a.dupe(scene.Quad, before.quads.items);
+    defer a.free(quads);
+    const mono = try a.dupe(scene.MonochromeSprite, before.monochrome_sprites.items);
+    defer a.free(mono);
+    const subpixel = try a.dupe(scene.SubpixelSprite, before.subpixel_sprites.items);
+    defer a.free(subpixel);
+    try ui.redraw(win);
+    const after = try ui.scene(win);
+    inline for (.{ quads, mono, subpixel }, .{ after.quads.items, after.monochrome_sprites.items, after.subpixel_sprites.items }) |x, y| {
+        if (x.len != y.len) return error.StaleDashboardFrame;
+        for (x, y) |l, r| if (!std.meta.eql(l, r)) return error.StaleDashboardFrame;
+    }
+    if (hover) {
+        for (after.quads.items) |q| if (q.background.eql(.from(rgb(hover_color)))) return;
+        return error.MissingHoveredRow;
+    }
+}
+
+/// Measure a frame sequence, then compare it with a complete repaint and
+/// exercise the surviving row listener outside the measured interval.
+pub fn measureTable(cx: *ui.Cx, count: usize, scenario: Scenario, install_fonts: bool) !void {
+    if (install_fonts) try cx.update(fonts);
+    var win = try ui.emptyWindow(cx);
+    try win.simulateResize(dimensions);
+    var view = try ui.mount(&win, Table, count);
+    defer view.deinit();
+    try ui.redraw(&win);
+    const initial = try ui.scene(&win);
+    var label: [80]u8 = undefined;
+    ui.stats(initial, try std.fmt.bufPrint(&label, "dashboard-table/{s}-{d}", .{ @tagName(scenario), count }));
+    const counts = initial.primitiveCounts();
+    if (counts.monochrome_sprites + counts.subpixel_sprites <= 100) return error.MissingDashboardText;
+    const app = cx.application.runtime.appContext();
+    const renders_before = (try app.entities.tryRead(&view)).renders;
+    var frame = Frame{ .scenario = scenario };
+    try cx.benchRenderer(&view, &frame);
+    std.mem.doNotOptimizeAway((try app.entities.tryRead(&view)).renders - renders_before);
+    try checkFrame(&win, scenario == .hover);
+    try win.update(moveToRow);
+    try cx.runUntilIdle();
+    try win.update(clickRow);
+    if ((try app.entities.tryRead(&view)).clicked == null) return error.MissingRowClick;
+    if (frame.step == 0 or frame.step != cx.bencher.iterations) return error.IncorrectFrameCount;
+}
+
+const Index = struct {
+    index: usize,
+    pub fn call(self: *const Index, _: ui.Bounds, _: *Window, _: *App) usize {
+        return self.index;
+    }
+};
+const Prepaint = struct {
+    index: usize,
+    pub fn call(self: *const Prepaint, bounds: []const ui.Bounds, _: *Window, _: *App) !void {
+        if (bounds.len != 1) {
+            std.debug.print("row {d} had {d} child bounds\n", .{ self.index, bounds.len });
+            return error.IncorrectChildCount;
+        }
+    }
+};
+const Order = struct {
+    index: usize,
+    pub fn call(self: *const Order, _: *Window, _: *App) []const usize {
+        std.mem.doNotOptimizeAway(self.index);
+        return &.{0};
+    }
+};
+const Hover = struct {
+    index: usize,
+    pub fn call(self: *const Hover, rows: *InteractiveRows, _: *const ui.input.MouseMoveEvent, _: *Window, _: *Context(InteractiveRows)) void {
+        rows.hovered = self.index;
+    }
+};
+const Paint = struct {
+    painted: *usize,
+    pub fn call(self: *const Paint, bounds: ui.Bounds, row: usize, w: *Window, _: *App) !void {
+        if (self.painted.* != row) return error.IncorrectPaintOrder;
+        self.painted.* = row + 1;
+        try w.paintQuad(@import("../../window.zig").fill(bounds, rgb(0x446688)));
+    }
+};
+const InteractiveRows = struct {
+    count: usize,
+    painted: usize = 0,
+    hovered: ?usize = null,
+    pub fn init(_: Allocator, count: usize) !InteractiveRows {
+        return .{ .count = count };
+    }
+    pub fn render(self: *InteractiveRows, w: *Window, ctx: *Context(InteractiveRows)) !Div {
+        self.painted = 0;
+        var body = (try div(w, @src())).sizeFull().flex().flexCol().imageCache(@import("../../image_cache.zig").retainAll("rows"));
+        errdefer body.deinit();
+        for (0..self.count) |i| {
+            var row = (try div(w, @src())).flexNone().wFull().h(px(20)).onMouseMove(ctx.listener(Hover{ .index = i }))
+                .onChildrenPrepainted(Prepaint{ .index = i }).withDynamicPrepaintOrder(Order{ .index = i });
+            errdefer row.deinit();
+            const canvas = try @import("../../canvas.zig").canvas(Window, w.allocator, Index{ .index = i }, Paint{ .painted = &self.painted });
+            body = body.child(row.child(canvas.sizeFull()));
+        }
+        return body;
+    }
+    fn step(_: *InteractiveRows, w: *Window, ctx: *Context(InteractiveRows)) void {
+        w.refresh();
+        ctx.notify();
+    }
+    fn move(w: *Window, _: *App) !void {
+        try ui.move(w, point(px(10), px(50)));
+    }
+};
+
+/// Paint every canvas in order and verify hover dispatch after the last frame.
+pub fn interactiveRows(cx: *ui.Cx, count: usize) !void {
+    var win = try ui.emptyWindow(cx);
+    try win.simulateResize(dimensions);
+    var rows = try ui.mount(&win, InteractiveRows, count);
+    defer rows.deinit();
+    try cx.benchRenderer(&rows, InteractiveRows.step);
+    const app = cx.application.runtime.appContext();
+    if ((try app.entities.tryRead(&rows)).painted != count) return error.MissingPaint;
+    try win.update(InteractiveRows.move);
+    if ((try app.entities.tryRead(&rows)).hovered != 2) return error.IncorrectHover;
+}
+
+test "real benchmark dashboard deterministic rows and empty table" {
+    const t = std.testing;
+    var empty = try Table.init(t.allocator, 0);
+    defer empty.deinit();
+    var data = try Table.init(t.allocator, 301);
+    defer data.deinit();
+    try t.expectEqualStrings("#10300", data.rows[300].number.asStr());
+    try t.expectEqualStrings("ED", data.rows[3].initials.asStr());
+    try t.expectEqualStrings("$27.01", data.rows[1].amount.asStr());
+    try t.expectEqualStrings("$320.00", data.rows[300].amount.asStr());
+}
+
+test "real benchmark dashboard generated values repeat at independent periods" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0xeafe_0083);
+    const random = prng.random();
+    for (0..256) |_| {
+        const index = random.uintLessThan(usize, sizes[sizes.len - 1]);
+        var row = try Row.init(t.allocator, index);
+        defer row.deinit();
+        var later = try Row.init(t.allocator, index + 900);
+        defer later.deinit();
+        try t.expectEqualStrings(row.amount.asStr(), later.amount.asStr());
+        try t.expectEqualStrings(row.status.asStr(), later.status.asStr());
+        try t.expectEqualStrings(row.initials.asStr(), later.initials.asStr());
+        try t.expectEqual(row.avatar, later.avatar);
+        try t.expectEqual(row.progress, later.progress);
+        try t.expect(row.progress >= 0 and row.progress < 1);
+        try t.expectEqual(10000 + index, try std.fmt.parseInt(usize, row.number.asStr()[1..], 10));
+    }
+}
