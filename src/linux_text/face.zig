@@ -88,20 +88,31 @@ pub fn usesAutoHinting(dir: ot.Directory) bool {
         (dir.table("prep".*) orelse @as([]const u8, &.{})).len == 0;
 }
 
+const ScalerFile = struct {
+    bytes: []const u8,
+    allocator: Allocator,
+
+    pub fn deinit(self: *ScalerFile) void {
+        self.allocator.free(self.bytes);
+    }
+};
+
+pub const ScalerData = @import("../arc_cow.zig").Arc(ScalerFile);
+
 /// Skrifa 0.40 src/charmap.rs iterates only format 4 and 12 subtables
 /// when assigning autohint scripts. A format 13 last-resort glyph can
 /// cover every script in Unicode. Enumerating its mappings in FreeType
 /// assigns it an arbitrary script instead of the unassigned-glyph style.
 ///
-/// Hide unsupported Unicode maps only from the scaler. A changed face
-/// owns one private copy for all sizes, instances and glyphs. Ordinary
-/// faces keep using the shared font bytes with no additional allocation.
-fn scalerData(a: Allocator, dir: ot.Directory) !?[]u8 {
-    if (!usesAutoHinting(dir)) return null;
-    const cmap = dir.table("cmap".*) orelse return null;
-    if (cmap.len < 4 or ot.be16(cmap, 0) != 0) return null;
-    const records = ot.records(cmap, 4, ot.be16(cmap, 2), 8) orelse return null;
-    var copy: ?[]u8 = null;
+/// Probe the original directory when dest is null. Read the original
+/// even when filtering a duplicate, as TTC members can share tables.
+fn filterCharmap(dir: ot.Directory, dest: ?[]u8) bool {
+    if (!usesAutoHinting(dir)) return false;
+    const cmap = dir.table("cmap".*) orelse return false;
+    if (cmap.len < 4 or ot.be16(cmap, 0) != 0) return false;
+    const records = ot.records(cmap, 4, ot.be16(cmap, 2), 8) orelse return false;
+    var supported = false;
+    var unsupported = false;
     for (0..records.len / 8) |i| {
         const record = records[i * 8 ..];
         const platform = ot.be16(record, 0);
@@ -112,17 +123,53 @@ fn scalerData(a: Allocator, dir: ot.Directory) !?[]u8 {
         const subtable = ot.resolve(cmap, start) orelse continue;
         if (subtable.len < 2) continue;
         switch (ot.be16(subtable, 0)) {
+            4, 12 => supported = true,
             // Format 14 augments a base map with variation selectors.
-            4, 12, 14 => continue,
-            else => {},
+            14 => continue,
+            else => {
+                unsupported = true;
+                const output = dest orelse return true;
+                // An unknown platform is ignored by FT_Select_Charmap(UNICODE).
+                // Leave the shared subtable intact for other encoding records.
+                const offset = @intFromPtr(record.ptr) - @intFromPtr(dir.file.ptr);
+                @memset(output[offset..][0..2], 0xff);
+            },
         }
-        if (copy == null) copy = try a.dupe(u8, dir.file);
-        // An unknown platform is ignored by FT_Select_Charmap(UNICODE).
-        // Leave the shared subtable intact for any other encoding record.
-        const offset = @intFromPtr(record.ptr) - @intFromPtr(dir.file.ptr);
-        @memset(copy.?[offset..][0..2], 0xff);
     }
-    return copy;
+    if (unsupported and !supported) {
+        // Without any Unicode cmap FreeType creates one from PostScript
+        // glyph names. An empty format 12 prevents those synthetic Latin
+        // hints on glyphs whose names happen to be letters.
+        const empty = [_]u8{
+            0, 0, 0, 1, // one encoding record
+            0, 3, 0, 10, 0, 0, 0, 12, // Windows UCS-4
+            0, 12, 0, 0, 0, 0, 0, 16, // format and length
+            0, 0, 0, 0, 0, 0, 0, 0, // language and group count
+        };
+        const offset = @intFromPtr(cmap.ptr) - @intFromPtr(dir.file.ptr);
+        if (cmap.len >= empty.len) @memcpy(dest.?[offset..][0..empty.len], &empty);
+    }
+    return unsupported;
+}
+
+/// One immutable scaler view per affected file, shared across collection
+/// members, glyphs and weights. Ordinary faces require no additional copy.
+/// Complete all edits before exposing any bytes to FT_New_Memory_Face.
+fn scalerData(a: Allocator, dir: ot.Directory, shared: ?ScalerData) !?ScalerData {
+    if (!filterCharmap(dir, null)) return null;
+    if (shared) |data| return data.clone();
+    const copy = try a.dupe(u8, dir.file);
+    errdefer a.free(copy);
+    _ = filterCharmap(dir, copy);
+    if (std.mem.eql(u8, dir.file[0..4], "ttcf")) {
+        // The backend supports the low 16 bits of a face index.
+        const count = @min(ot.be32(dir.file, 8), 65536);
+        for (0..count) |i| {
+            const other = ot.Directory.init(dir.file, @intCast(i)) orelse continue;
+            if (other.entries.ptr != dir.entries.ptr) _ = filterCharmap(other, copy);
+        }
+    }
+    return try ScalerData.init(a, .{ .allocator = a, .bytes = copy });
 }
 
 fn mapsUnicode(directory: ot.Directory) bool {
@@ -142,7 +189,7 @@ fn mapsUnicode(directory: ot.Directory) bool {
 pub const Face = struct {
     file: p.FontData,
     ft: *n.Face,
-    scaler_data: ?[]u8 = null,
+    scaler_data: ?ScalerData = null,
     hb: n.HbFace,
     nominal: n.HbFont,
     family: []const u8,
@@ -160,12 +207,12 @@ pub const Face = struct {
     // Keys borrow the loaded descriptors. The backend owns those instances.
     instances: std.HashMapUnmanaged(f.Font, f.FontId, f.Font.Context, 80) = .empty,
 
-    pub fn init(a: Allocator, api: *const n.Api, library: n.Library, data: p.FontData) !Face {
+    pub fn init(a: Allocator, api: *const n.Api, library: n.Library, data: p.FontData, shared: ?ScalerData) !Face {
         const dir = ot.Directory.init(data.data, data.index) orelse return error.InvalidFontData;
         if (data.data.len > std.math.maxInt(i32) or data.index > 0xffff) return error.InvalidFontData;
-        const owned = try scalerData(a, dir);
-        errdefer if (owned) |bytes| a.free(bytes);
-        const source: []const u8 = owned orelse data.data;
+        var owned = try scalerData(a, dir, shared);
+        errdefer if (owned) |*view| view.deinit();
+        const source = if (owned) |view| view.asRef().bytes else data.data;
         var ft: *n.Face = undefined;
         const status = api.ft.New_Memory_Face(library, source.ptr, @intCast(source.len), @intCast(data.index), &ft);
         if (status != 0) return if (status == 0x40) error.OutOfMemory else error.InvalidFontData;
@@ -250,7 +297,7 @@ pub const Face = struct {
         api.hb.font_destroy(self.nominal);
         api.hb.face_destroy(self.hb);
         _ = api.ft.Done_Face(self.ft);
-        if (self.scaler_data) |bytes| a.free(bytes);
+        if (self.scaler_data) |*view| view.deinit();
         self.file.deinit();
     }
 

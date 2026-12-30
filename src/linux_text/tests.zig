@@ -598,11 +598,11 @@ test "Linux raster bearings at three scales, pending image displacement, LCD and
     try t.expectError(error.InvalidFontSize, api.glyphRasterBounds(key));
 }
 
-test "Linux TTC members share owned data, retain indices and match independent weights" {
-    var collection: [20 + regular.len + bold.len]u8 = undefined;
-    @memcpy(collection[0..12], "ttcf\x00\x01\x00\x00\x00\x00\x00\x02");
-    var start: usize = 20;
-    for ([_][]const u8{ regular, bold }, 0..) |bytes, i| {
+fn makeCollection(collection: []u8, members: []const []const u8) void {
+    @memcpy(collection[0..8], "ttcf\x00\x01\x00\x00");
+    std.mem.writeInt(u32, collection[8..12], @intCast(members.len), .big);
+    var start: usize = 12 + 4 * members.len;
+    for (members, 0..) |bytes, i| {
         std.mem.writeInt(u32, collection[12 + i * 4 ..][0..4], @intCast(start), .big);
         const face = collection[start..][0..bytes.len];
         @memcpy(face, bytes);
@@ -612,6 +612,12 @@ test "Linux TTC members share owned data, retain indices and match independent w
         }
         start += bytes.len;
     }
+    std.debug.assert(start == collection.len);
+}
+
+test "Linux TTC members share owned data, retain indices and match independent weights" {
+    var collection: [20 + regular.len + bold.len]u8 = undefined;
+    makeCollection(&collection, &.{ regular, bold });
     var backend = try init();
     defer backend.deinit();
     const api = backend.platform();
@@ -1577,7 +1583,7 @@ test "Linux format 13 fallback uses unassigned hints at all four text_scripts sc
             const dy = row.top - (height - 1) * 64;
             try t.expectEqual(@as(u8, @intCast(@min(255, (dx * dy) >> 4))), alpha);
         }
-        try t.expect((try backend.state.get(id)).face.scaler_data.?.ptr == scaler.ptr);
+        try t.expect((try backend.state.get(id)).face.scaler_data.?.asRef().bytes.ptr == scaler.asRef().bytes.ptr);
     }
     try t.expectEqual(key.glyph_id, (try api.glyphForChar(id, 0xf0001)).?);
     var data = (try api.fontData(id)).?;
@@ -1608,7 +1614,11 @@ test "Linux many-to-one Unicode maps keep independent outlines and supplementary
         const api = backend.platform();
         try api.addFonts(&.{&bytes});
         const id = try api.fontId(font("GpuiTestFallback"));
-        try t.expect((try backend.state.get(id)).face.scaler_data != null);
+        const view = (try backend.state.get(id)).face.scaler_data.?;
+        const filtered = ot.Directory.init(view.asRef().bytes, 0).?.table("cmap".*).?;
+        try t.expectEqual(1, ot.be16(filtered, 2));
+        try t.expectEqual(12, ot.be16(filtered, 12));
+        try t.expectEqual(0, ot.be32(filtered, 24));
         try t.expect(try api.glyphForChar(id, 'A') == null);
         try t.expectEqual(1, (try api.glyphForChar(id, ' ')).?.value);
         for ([_]u21{ 'a', 'm', 'z', 0xf0000, 0xf0081, 0xffffd }) |cp| {
@@ -1632,10 +1642,26 @@ test "Linux many-to-one Unicode maps keep independent outlines and supplementary
 fn registerAutohintFace(allocator: std.mem.Allocator) !void {
     var backend = try Linux.initWithoutSystemFonts(allocator, t.io, "GpuiTestFormat13");
     defer backend.deinit();
-    try backend.platform().addFonts(&.{format13});
+    var collection: [24 + format13.len + regular.len + tofu.len]u8 = undefined;
+    makeCollection(&collection, &.{ format13, regular, tofu });
+    try backend.platform().addFonts(&.{&collection});
+    const faces = backend.state.custom.items;
+    try t.expectEqual(3, faces.len);
+    try t.expect(faces[1].scaler_data == null);
+    const left = faces[0].scaler_data.?.asRef().bytes;
+    const right = faces[2].scaler_data.?.asRef().bytes;
+    try t.expectEqual(left.ptr, right.ptr);
+    try t.expectEqual(collection.len, left.len);
+    try t.expectEqualSlices(u8, &collection, faces[0].file.data);
+    const ot = @import("../font/opentype.zig");
+    for ([_]u32{ 0, 2 }) |index| {
+        const cmap = ot.Directory.init(left, index).?.table("cmap".*).?;
+        try t.expectEqual(12, ot.be16(cmap, 12));
+        try t.expectEqual(0, ot.be32(cmap, 24));
+    }
 }
 
-test "Linux scaler-only charmap allocation rolls back with face registration" {
+test "Linux scaler shares one filtered TTC across affected faces and rolls back on allocation failure" {
     try t.checkAllAllocationFailures(a, registerAutohintFace, .{});
 }
 
@@ -1701,4 +1727,34 @@ test "Linux text_baselines keeps Lilex 16 on the half-pixel boundary at fraction
         try t.expectEqual(expected, baseline.value * scale);
         try t.expectEqual(snapped, grid.roundToDevicePixel(baseline.value, scale));
     }
+}
+
+test "Linux scaler keeps a usable format 4 mapping when the shaper prefers format 13" {
+    const ot = @import("../font/opentype.zig");
+    var bytes = axis.*;
+    const table = ot.Directory.init(&bytes, 0).?.table("cmap".*).?;
+    const start = @intFromPtr(table.ptr) - @intFromPtr(&bytes);
+    const cmap = bytes[start..][0..table.len];
+    try t.expectEqual(92, cmap.len);
+    const records = [_]u16{
+        0,   2,      3,                 1, 0, 20, 3, 10,  0,      52,
+        // The BMP map has one letter m -> glyph 5 and the sentinel.
+        4,   32,     0,                 4, 4, 1,  0, 'm', 0xffff, 0,
+        'm', 0xffff, 0x10000 - 'm' + 5, 1, 0, 0,
+    };
+    for (records, 0..) |word, i| std.mem.writeInt(u16, cmap[2 * i ..][0..2], word, .big);
+    const full = [_]u32{ 13 << 16, 40, 0, 2, 32, 126, 2, 0xf0000, 0xffffd, 3 };
+    for (full, 0..) |word, i| std.mem.writeInt(u32, cmap[52 + 4 * i ..][0..4], word, .big);
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{&bytes});
+    const id = try api.fontId(font("GpuiTestWeightAxis"));
+    try t.expectEqual(2, (try api.glyphForChar(id, 'm')).?.value);
+    try t.expectEqual(3, (try api.glyphForChar(id, 0xf0000)).?.value);
+    const view = (try backend.state.get(id)).face.scaler_data.?;
+    const filtered = ot.Directory.init(view.asRef().bytes, 0).?.table("cmap".*).?;
+    try t.expectEqualSlices(u8, cmap[0..12], filtered[0..12]);
+    try t.expectEqual(0xffff, ot.be16(filtered, 12));
+    try t.expectEqualSlices(u8, cmap[14..], filtered[14..]);
 }

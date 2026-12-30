@@ -180,9 +180,9 @@ pub const State = struct {
         return false;
     }
 
-    fn createFace(self: *State, data: p.FontData) !?*Face {
+    fn createFace(self: *State, data: p.FontData, scaler: ?faces.ScalerData) !?*Face {
         const face = try self.allocator.create(Face);
-        face.* = Face.init(self.allocator, &self.api, self.library, data) catch |err| {
+        face.* = Face.init(self.allocator, &self.api, self.library, data, scaler) catch |err| {
             self.allocator.destroy(face);
             return switch (err) {
                 error.InvalidFontData => null,
@@ -198,10 +198,14 @@ pub const State = struct {
         const path = fc.string(pat, "file", 0) orelse return null;
         const index: u32 = @intCast(fc.integer(pat, "index") & 0xffff);
         var shared: ?p.FontData = null;
+        var scaler: ?faces.ScalerData = null;
         for (self.opened.items) |entry| {
             if (!eql(u8, entry.path, path)) continue;
             if (entry.index == index) return entry.face;
-            if (entry.face) |member| shared = member.file;
+            if (entry.face) |member| {
+                shared = member.file;
+                if (member.scaler_data) |view| scaler = view;
+            }
         }
         const a = self.allocator;
         try self.opened.ensureUnusedCapacity(a, 1);
@@ -215,7 +219,7 @@ pub const State = struct {
         };
         defer file.deinit();
         file.index = index;
-        const face = try self.createFace(file);
+        const face = try self.createFace(file, scaler);
         self.opened.appendAssumeCapacity(.{ .path = path, .index = index, .face = face });
         return face;
     }
@@ -236,10 +240,14 @@ pub const State = struct {
             }
             var file = try p.FontData.init(a, bytes, 0);
             defer file.deinit();
+            var scaler: ?faces.ScalerData = null;
             for (0..count) |i| {
                 file.index = @intCast(i);
                 try self.custom.ensureUnusedCapacity(a, 1);
-                if (try self.createFace(file)) |face| self.custom.appendAssumeCapacity(face);
+                if (try self.createFace(file, scaler)) |face| {
+                    self.custom.appendAssumeCapacity(face);
+                    if (face.scaler_data) |view| scaler = view;
+                }
             }
         }
         if (old_len != self.custom.items.len) {
