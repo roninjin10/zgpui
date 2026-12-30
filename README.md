@@ -37,6 +37,11 @@ The view's `render` method builds the element tree on each update. Change `"Worl
 
 Continue with [Build an interactive Zig application](docs/application.md) to handle clicks, add a keyboard shortcut, and test the counter in a virtual window.
 
+- [State, views and tasks](docs/runtime.md) covers ownership, subscriptions, async updates and leak checks.
+- [Focus, actions and text input](docs/input.md) follows a keystroke through the window and the editor.
+- [Make controls accessible](docs/accessibility.md) shows how to expose names, actions and virtual children.
+- [Platform setup](docs/platforms.md) covers backend selection, system dependencies and startup problems.
+
 ## Browse the API
 
 From a source checkout, generate a searchable reference and serve it on the loopback interface.

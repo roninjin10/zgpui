@@ -1,0 +1,78 @@
+# Choose a platform and troubleshoot startup
+
+Use Zig 0.17.1 and run the commands in this guide from a repository checkout. For a new project, start with the [desktop setup](../README.md#start-a-desktop-application). The [platform factory](../src/gpui_platform.zig) selects the host for the build target. The [build script](../build.zig#L3-L45) supplies its native link dependencies.
+
+## Check a desktop build
+
+```sh
+zig version
+zig build hello_world -j1 -- --headless
+zig build hello_world -j1 -- --window
+```
+
+The first run opens a virtual window, checks for the blocks in the first scene and exits. A successful run can be silent. The second should show **Hello, World!** and six colored blocks. Close the window to exit.
+
+The [Hello World host](../examples/hello_world.zig#L108-L135) uses the same application code for both runs. Inside `hosted`, `init` is the process initialization value and `headless` is a boolean.
+
+```zig
+var application = try gpui.gpui_platform.init(init.gpa, init.io, headless, .{ .quit_mode = .last_window_closed });
+defer application.deinit();
+```
+
+Create, run and release the application on the main thread. The launch callback receives the `*gpui.App` used to open windows. Keep the allocator and I/O implementation alive through shutdown. The [example runner](../examples/runner.zig#L28-L43) shows how to call `application.run` and report callback failures with `application.check()`.
+
+| Goal | Public Zig API |
+|---|---|
+| Use the native host with default options | `gpui.gpui_platform.application(allocator, io)` |
+| Exercise the desktop event loop without a visible window | `gpui.headless(allocator, io)` |
+| Choose options such as quit behavior | `gpui.gpui_platform.init(allocator, io, without_display, options)` |
+| Configure a platform before launching | `gpui.currentPlatform(allocator, io, without_display)` returns an owned handle. Pair it with `deinit()`. [`gpui.Application.init`](../src/application.zig) retains its own reference. |
+| Drive focus, clicks and timers deterministically | Use [`TestAppContext` and `VisualTestContext`](application.md#go-beyond-buttons) with a test window. |
+
+The headless flag controls display use on desktop. The browser host still uses a canvas and the [iOS host](../src/ios.zig#L33-L39) still uses UIKit. As in the [pinned Rust factory](https://github.com/zed-industries/gpui/blob/8033604e6b36262fd4548998ff5d0091d824ff37/crates/gpui_platform/src/gpui_platform.rs), illumos is headless-only.
+
+## macOS
+
+Use the macOS SDK, AppKit, Core Text and a Metal-capable device for visible windows. To check the active SDK and render an offscreen image on a Mac with Metal, run the following.
+
+```sh
+xcode-select --print-path
+xcrun --sdk macosx --show-sdk-path
+zig build hello_world -j1 -- hello.png
+```
+
+The [capture path](../examples/hello_world.zig#L49-L78) writes a 1000 × 1000 PNG. With a desktop session, run `zig build appkit-test -j1` to check a hidden AppKit window, Metal readback and accessibility activation.
+
+- **A framework is missing.** Verify the selected developer directory and SDK. If several Xcode installations are available, point `DEVELOPER_DIR` at the intended developer directory for this shell.
+- **Metal initialization fails.** Check device availability and the first Metal compiler diagnostic. [The Zig renderer](../src/metal/pipelines.zig#L9-L42) embeds shader source and compiles it at runtime. The Rust guide’s build-time `metal` and `metallib` checks apply to a different build path.
+- **Text has bounds but no glyphs.** The native factory supplies [Apple text](../src/apple_text.zig). For a manually constructed window, verify that it has a real text system, the intended font and a renderer atlas. `NoopTextSystem` is useful for geometry checks. There is no Cargo `font-kit` switch in this build.
+
+## Windows
+
+Use a native Windows Zig installation and a driver that supports Direct3D 11. The [native window](../src/windows_window.zig) uses Win32, [DirectWrite](../src/windows_text.zig) provides text and [Direct3D 11](../src/d3d11.zig) renders the scene. The [Windows CI job](../.github/workflows/ci.yml) runs the native suite on x86-64.
+
+- **The headless run passes but a window fails to open.** Check the interactive desktop session and graphics initialization. An explicit headless launch can open virtual windows. A failed attempt to attach to a desktop can leave a [saved startup error](../src/windows_platform/platform.zig#L170-L186) that surfaces when opening a window.
+- **`ShaderCompilerUnavailable`.** The default renderer loads [`d3dcompiler_47.dll`](../src/d3d11/shaders.zig#L95-L103) from Windows. An SDK or `GPUI_FXC_PATH` setting applies to the [optional offline compiler](../src/d3d11/build_shaders.zig). The ordinary Zig example compiles embedded HLSL at runtime.
+
+## Linux and FreeBSD
+
+Install the [native build dependencies](../src/linux_native/README.md#build-requirements) before the first build. Both X11 and Wayland clients are linked. For graphical windows, install the matching [wgpu-native shared library](../src/wgpu/README.md#native-integration) and a compatible graphics driver. Headless windows do not require the GPU runtime. See the [FreeBSD notes](../src/linux_native/README.md#freebsd) for ports, loader paths and guest tests.
+
+**No visible window.** Check the environment in the same shell that launches the app.
+
+```sh
+printenv GPUI_HEADLESS WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR
+```
+
+The [default factory](../src/linux_native.zig#L126-L147) selects headless mode if `GPUI_HEADLESS` is present, even with an empty value. Otherwise [display selection](../src/linux_platform/display_connection.zig#L18-L22) prefers a nonempty `WAYLAND_DISPLAY`, then a nonempty `DISPLAY`. With neither, the default factory permits virtual windows. An unreachable Wayland display causes a connection error without a retry on X11. Use a terminal in the intended graphical session. A display name alone does not grant access. In a running app, inspect [`cx.compositorName()` and `cx.graphicalEnvironment()`](../src/app.zig#L523-L537).
+
+**Missing library or service.** For a linker error, install the matching development package. For a runtime text failure, check Fontconfig, FreeType, HarfBuzz, FriBidi and the installed fonts. For file pickers, check the session bus and desktop portal backend. Credential storage uses libsecret and a Secret Service provider. [`gpui.linuxPlatformWithOptions`](../src/linux_native.zig) lets an app set a specific graphics library path or disable keyring integration.
+
+Use the [isolated Linux test](../src/linux_native/README.md#isolated-linux-ci) to exercise Xvfb and Weston. The FreeBSD [cross-target checks](../src/linux_native/README.md#freebsd-checks) analyze the code. Native checks require a FreeBSD guest or host.
+
+## Browser and iOS
+
+- **Browser.** Follow [Build and run](../web/README.md#build-and-run) to serve `zig build web` on loopback. WebGPU is preferred, with WebGL2 as a fallback. Request `?backend=webgl2` to isolate a WebGPU startup problem. The default build is single-threaded. For [optional workers](../web/README.md#optional-webassembly-threads), build with `-Dweb-threads=true`, serve the isolation headers and open `?threads`. Check `window.crossOriginIsolated` and the host’s `app.threaded` flag. The host can fall back to the ordinary module.
+- **iOS.** Use the [simulator guide](../examples/ios/README.md#run-the-integration-check) for full Xcode, the runtime and the UIKit scene delegate. The integration check covers presentation, input callbacks and text editing. Test physical touch separately.
+
+Before distributing a build, run `zig build check test -j1` on the target desktop and test a visible window with the fonts, graphics driver and [assistive technology](accessibility.md#test-the-tree-and-the-desktop-adapter) you plan to support. A toolchain or SDK version by itself does not establish the oldest supported OS release.
