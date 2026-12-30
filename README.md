@@ -35,6 +35,8 @@ The headless run checks that the first frame has at least seven quads and exits 
 
 The view's `render` method builds the element tree on each update. Change `"World"` in `makeRoot` to update the greeting. The window owns the returned entity and releases it when closed. The [standalone consumer tests](tools/package/README.md) exercise the installed module with private caches.
 
+Continue with [Build an interactive Zig application](docs/application.md) to handle clicks, add a keyboard shortcut, and test the counter in a virtual window.
+
 ## Run the checks
 
 Use [Zig 0.17.1](https://ziglang.org/download/). The package includes [Zafi](https://github.com/Addonay/zafi/tree/fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be), a Zig port of the Taffy layout engine. Its [source and license](vendor/zafi) are pinned in the repository so builds work offline. From a clean checkout, run the following commands.
