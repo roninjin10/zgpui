@@ -1363,3 +1363,34 @@ test "Window public typed pointer routing filters pressure, pinch, back, exit an
     try t.expectEqualStrings("pPzZbBxXfF", log.trace[0..log.used]);
     try w.app.checkEffects();
 }
+
+test "Window public empty fills preserve child painting, borders and independent shadows" {
+    const c = @import("../../color.zig");
+    const Shadow = @import("../../style.zig").BoxShadow;
+    var f: Fixture = undefined;
+    try f.init(size, 1);
+    defer f.deinit();
+    const w = f.window;
+    for ([_]bool{ false, true }) |transparent| {
+        var container = (try d.div(Window, a)).sizeFull().border1().borderColor(c.red());
+        if (transparent) container = container.bg(c.transparentWhite());
+        const scene = try w.draw(container.child((try d.div(Window, a)).size(px(24)).bg(c.blue())));
+        // A square border is split into four clipped strips around the child.
+        try t.expectEqual(5, scene.quads.items.len);
+        var red: usize = 0;
+        var blue: usize = 0;
+        for (scene.quads.items) |q| {
+            if (q.background.solid.eql(c.red())) red += 1;
+            if (q.background.solid.eql(c.blue())) blue += 1;
+        }
+        try t.expectEqual(4, red);
+        try t.expectEqual(1, blue);
+    }
+    const shadows = [_]Shadow{
+        .{ .color = c.red(), .offset = .{}, .blur_radius = px(2) },
+        .{ .color = c.blue(), .offset = .{}, .blur_radius = px(3), .inset = true },
+    };
+    const scene = try w.draw((try d.div(Window, a)).sizeFull().rounded(px(10)).shadow(&shadows));
+    try t.expectEqual(2, scene.shadows.items.len);
+    try t.expectEqual(0, scene.quads.items.len);
+}

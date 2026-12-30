@@ -153,17 +153,20 @@ pub fn Methods(comptime W: type) type {
             const painter = self.painter();
             if (debug and (s.debug or DebugBelow.isActive(self)))
                 try painter.paintQuad(drawing.outline(bounds, c.red(), .solid));
+            // Layout-only containers still bracket the debug scope and
+            // paint any border after their children in finishStyle.
+            const shadows = s.box_shadow.len != 0;
+            const fill = s.background != null and !s.background.?.color.isTransparent();
+            if (!shadows and !fill) return;
             const radii = s.corner_radii.toPixels(remSize(self)).clampRadiiForQuadSize(bounds.size);
-            try painter.paintDropShadows(bounds, radii, s.box_shadow);
-            if (s.background) |bg| {
-                const color = bg.color;
-                if (!color.isTransparent()) {
-                    var edge = if (color.tag == .linear_gradient) color.colors[0].color else color.solid;
-                    edge.a = 0;
-                    try painter.paintQuad(drawing.quad(bounds, radii, color, g.Edges(P){}, edge, s.border_style));
-                }
+            if (shadows) try painter.paintDropShadows(bounds, radii, s.box_shadow);
+            if (fill) {
+                const color = s.background.?.color;
+                var edge = if (color.tag == .linear_gradient) color.colors[0].color else color.solid;
+                edge.a = 0;
+                try painter.paintQuad(drawing.quad(bounds, radii, color, g.Edges(P){}, edge, s.border_style));
             }
-            try painter.paintInsetShadows(bounds, radii, s.box_shadow);
+            if (shadows) try painter.paintInsetShadows(bounds, radii, s.box_shadow);
         }
 
         pub fn finishStyle(self: *W, bounds: Bounds, s: *const style.Style, _: *app.App) !void {
