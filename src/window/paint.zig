@@ -153,13 +153,18 @@ pub fn PaintTarget(comptime Target: type) type {
         }
 
         pub fn paintQuad(self: Self, logical: PaintQuad) !void {
+            if (self.content_mask.bounds.isEmpty()) return;
             const bounds = snapBounds(logical.bounds, self.scale_factor);
+            const clip = self.mask();
+            // Test snapped edges against the outward-rounded clip. Testing
+            // logical rectangles instead would lose visible edge pixels.
+            if (scene.visibleIntersection(bounds, clip.bounds) == null) return;
             const size = logical.bounds.size;
             const max = @min(size.width.value, size.height.value) / 2;
             const snapped_max = @min(bounds.size.width.value, bounds.size.height.value) / 2;
             var q: scene.Quad = .{
                 .bounds = bounds,
-                .content_mask = self.mask(),
+                .content_mask = clip,
                 .background = logical.background.opacity(self.opacity),
                 .border_color = logical.border_color.opacity(self.opacity),
                 .border_style = logical.border_style,
@@ -314,6 +319,27 @@ fn box(x: f32, y: f32, w: f32, h: f32) Bounds {
 }
 fn painter(frame: *scene.Scene, scale: f32) Painter {
     return .{ .scene = frame, .content_mask = .{ .bounds = box(-100, -100, 200, 200) }, .scale_factor = scale };
+}
+
+test "painter culls clipped quads before strip generation and preserves outward-rounded edge pixels" {
+    const Sink = struct {
+        calls: usize = 0,
+        pub fn insertPrimitive(self: *@This(), _: scene.Quad) !void {
+            self.calls += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var p: PaintTarget(Sink) = .{ .scene = &sink, .scale_factor = 1.25, .content_mask = .{ .bounds = box(1.25, 0.25, 20, 0) } };
+    const shape = quad(box(0, 0, 32, 32), px(5), c.red(), px(1), c.black(), .solid);
+    try p.paintQuad(shape);
+    p.content_mask.bounds = box(0, 35, 32, 2);
+    try p.paintQuad(shape);
+    try t.expectEqual(0, sink.calls);
+    // At 1.25x the quad's right edge rounds up to 3 and the mask's left
+    // edge rounds down to 2, even though the logical rectangles are apart.
+    p.content_mask.bounds = box(2.3, 0, 2, 4);
+    try p.paintQuad(fill(box(0, 0, 2.2, 4), c.red()));
+    try t.expectEqual(1, sink.calls);
 }
 
 test "painter partitions background and opaque borders without overdraw at fractional scales" {

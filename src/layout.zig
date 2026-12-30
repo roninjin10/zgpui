@@ -579,8 +579,12 @@ pub fn LayoutEngine(comptime Context: type) type {
             self.free_nodes.clearRetainingCapacity();
             if (dropped) |hashes| {
                 for (self.requested_scopes.items) |hash| self.trimScope(self.scopes.getIndex(hash).?);
-                for (hashes) |hash| {
-                    if (self.scopes.getIndex(hash)) |index| self.trimScope(index);
+                // Many consecutive nodes can share one path. Requested scopes
+                // already had their tails trimmed, even if also dropped.
+                for (hashes, 0..) |hash, i| {
+                    if (i != 0 and hashes[i - 1] == hash) continue;
+                    const index = self.scopes.getIndex(hash) orelse continue;
+                    if (self.scopes.values()[index].frame != self.frame) self.trimScope(index);
                 }
             } else {
                 var i = self.scopes.count();

@@ -212,6 +212,10 @@ pub const TextLayout = struct {
     fn paintLines(self: TextLayout, pass: enum { all, background, foreground }, window: anytype) !void {
         const m = self.state.measured orelse return error.NotMeasured;
         const placement = self.state.placement orelse return error.NotPrepainted;
+        // An empty clip survives device rounding. No decoration or overhanging
+        // glyph can escape it. Custom text sinks still receive all callbacks.
+        if (@TypeOf(window) == *@import("../window.zig").Window and window.contentMask().bounds.isEmpty())
+            return window.spritePainter().checkPaint();
         var origin = placement.bounds.origin;
         for (m.lines) |*line| {
             if (pass != .foreground) try line.paintBackground(origin, m.line_height, placement.alignment, placement.bounds, window);

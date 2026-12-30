@@ -1211,7 +1211,8 @@ test "div typed paint transfers independent child IDs while an erased request ca
     var w: Window = undefined;
     try w.init(&cx);
     defer w.deinit();
-    for (0..5) |count| {
+    const spill_slots = 2 * @sizeOf(E.AnyElement) / @sizeOf(Window.LayoutId);
+    for (0..spill_slots + 2) |count| {
         var scope = try w.begin();
         defer scope.deinit();
         defer w.element_states.endFrame() catch unreachable;
@@ -1221,25 +1222,35 @@ test "div typed paint transfers independent child IDs while an erased request ca
         var request = try container.requestLayoutWithScratch(null, null, &w, &cx, &scratch);
         defer request.state.deinit(allocator);
         try t.expectEqual(count, request.state.child_layout_ids.len);
-        try t.expectEqual(count > scratch.len, request.state.owned);
-        if (!request.state.owned) try t.expect(request.state.child_layout_ids.ptr == &scratch);
+        try t.expectEqual(count > spill_slots, request.state.owned);
+        if (count <= scratch.len) {
+            try t.expect(request.state.child_layout_ids.ptr == &scratch);
+        } else if (count <= spill_slots) {
+            try t.expectEqual(@intFromPtr(&container.items.local), @intFromPtr(request.state.child_layout_ids.ptr));
+        }
+        try t.expectEqualSlices(Window.LayoutId, try w.engine.tree.children(request.layout_id), request.state.child_layout_ids);
         container.deinit();
     }
-    var painted: E.Drawable(Div).Painted = blk: {
-        var scope = try w.begin();
-        defer scope.deinit();
-        defer w.element_states.endFrame() catch unreachable;
-        var root = E.Drawable(Div).init((try div()).child((try div()).size(px(5))));
-        defer root.deinit(allocator);
-        _ = try root.layoutAsRoot(Window.AvailableSpace.fromSize(viewport), &w, &cx);
-        try root.prepaint(&w, &cx);
-        try w.pointer.finishPrepaint();
-        break :blk try root.paint(&w, &cx);
-    };
-    defer painted.deinit();
-    try t.expect(painted.request.owned);
-    try t.expectEqual(1, painted.request.child_layout_ids.len);
-    try t.expectEqual(px(5), (try w.layoutBounds(painted.request.child_layout_ids[0])).size.width);
+    for ([_]usize{ 1, 3, spill_slots + 1 }) |count| {
+        var painted: E.Drawable(Div).Painted = blk: {
+            var scope = try w.begin();
+            defer scope.deinit();
+            defer w.element_states.endFrame() catch unreachable;
+            var container = try div();
+            for (0..count) |i| container = container.child((try div()).size(px(@floatFromInt(5 + i))));
+            var root = E.Drawable(Div).init(container);
+            defer root.deinit(allocator);
+            _ = try root.layoutAsRoot(Window.AvailableSpace.fromSize(viewport), &w, &cx);
+            try root.prepaint(&w, &cx);
+            try w.pointer.finishPrepaint();
+            break :blk try root.paint(&w, &cx);
+        };
+        defer painted.deinit();
+        try t.expect(painted.request.owned);
+        try t.expectEqual(count, painted.request.child_layout_ids.len);
+        for (painted.request.child_layout_ids, 0..) |id, i|
+            try t.expectEqual(px(@floatFromInt(5 + i)), (try w.layoutBounds(id)).size.width);
+    }
 }
 
 test "div skips identity stack operations and passes inherited clip and opacity to descendants" {

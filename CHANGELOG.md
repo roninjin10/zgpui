@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skip fully clipped text and quad work, reuse spilled child storage during layout and avoid redundant layout eviction. Keep fractional edge pixels, typed layout ownership and custom inspector behavior.
+
 - Return application launch errors after requesting platform shutdown. A nested macOS headless launch loop can no longer lose a quit or end a subsequent session.
 
 - Match GPUI’s clipped mouse-down-out bounds and stop key-up delivery when a keyboard click consumes the event.

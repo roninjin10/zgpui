@@ -121,7 +121,7 @@ pub const Text = struct {
     }
 
     pub fn prepaint(_: *Text, _: ?*const GlobalId, _: anytype, bounds: Bounds, state: *TextLayout, window: anytype, _: *App) !void {
-        try state.prepaint(bounds, window.textStyle().text_align);
+        try state.prepaint(bounds, inheritedAlignment(window));
     }
 
     pub fn paint(_: *Text, _: ?*const GlobalId, _: anytype, _: Bounds, state: *TextLayout, _: *void, window: anytype, _: *App) !void {
@@ -325,13 +325,70 @@ pub const StyledText = struct {
     }
 
     pub fn prepaint(self: *StyledText, _: ?*const GlobalId, _: anytype, bounds: Bounds, _: *void, window: anytype, _: *App) !void {
-        try self.text_layout.prepaint(bounds, window.textStyle().text_align);
+        try self.text_layout.prepaint(bounds, inheritedAlignment(window));
     }
 
     pub fn paint(self: *StyledText, _: ?*const GlobalId, _: anytype, _: Bounds, _: *void, _: *void, window: anytype, _: *App) !void {
         try self.text_layout.paint(window);
     }
 };
+
+// Placement needs only the innermost explicit alignment. Style can change
+// after measurement, so look it up in the current prepaint scope.
+fn inheritedAlignment(window: anytype) f.TextAlign {
+    if (@TypeOf(window) != *@import("window.zig").Window) return window.textStyle().text_align;
+    const stack = window.text_style_stack.items;
+    var i = stack.len;
+    while (i != 0) {
+        i -= 1;
+        if (stack[i].text_align) |alignment| return alignment;
+    }
+    return window.state.base_text.text_align;
+}
+
+test "text: current alignment and clipped paint preserve layout checks and painter errors" {
+    const t = std.testing;
+    const ts = @import("text_system.zig");
+    const Window = @import("window.zig").Window;
+    var app = try App.init(t.allocator, t.io);
+    defer app.deinit();
+    var fonts = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&fonts));
+    defer system.deinit();
+    const w = try Window.create(&app, &system, .{ .viewport = g.size(g.px(160), g.px(60)) });
+    defer w.destroy();
+    w.state.base_text.text_align = .center;
+    try t.expectEqual(.center, inheritedAlignment(w));
+    try w.pushTextStyle(&.{ .text_align = .right });
+    defer w.popTextStyle();
+    try w.pushTextStyle(&.{ .font_size = .from(g.px(18)) });
+    defer w.popTextStyle();
+    try t.expectEqual(w.textStyle().text_align, inheritedAlignment(w));
+    try w.pushTextStyle(&.{ .text_align = .left });
+    try t.expectEqual(.left, inheritedAlignment(w));
+    w.popTextStyle();
+    try t.expectEqual(.right, inheritedAlignment(w));
+
+    var layout = try TextLayout.init(t.allocator);
+    defer layout.deinit();
+    const input = SharedString.newStatic("clipped");
+    var key = try TextMeasure.init(layout, &input, null, w.textStyle(), g.px(16), g.px(22), 1, 0);
+    defer key.deinit();
+    const phase = w.phase;
+    w.phase = .paint;
+    defer w.phase = phase;
+    try w.pushContentMask(.{ .bounds = .{} });
+    defer w.popContentMask();
+    try t.expectError(error.NotMeasured, layout.paint(w));
+    const size = (try key.measure(.{}, @import("layout.zig").AvailableSpace.maxSize(), true, w.textSystem())).size;
+    try t.expectError(error.NotPrepainted, layout.paint(w));
+    try layout.prepaint(.{ .size = size }, inheritedAlignment(w));
+    try layout.paint(w);
+    w.sprite_painter.deferred_error = error.PaintFailed;
+    defer w.sprite_painter.deferred_error = null;
+    try t.expectError(error.PaintFailed, layout.paintBackground(w));
+    try t.expectError(error.PaintFailed, layout.paintForeground(w));
+}
 
 test {
     _ = @import("text/tests.zig");

@@ -193,7 +193,7 @@ test "scope ordinals, retained views, dropped tails, recycling and stale handles
     engine.clearDropping(&.{});
     try t.expectEqual(0, engine.requestedScopeCount());
     for (ids[0..5]) |id| try t.expectEqual(id, try engine.requestLayout(1, .{}, rem, 1, &.{}));
-    engine.clearDropping(&.{ 1, 1, 12345 });
+    engine.clearDropping(&.{ 1, 1, 12345, 1 });
     try t.expectEqual(10, engine.nodeCount());
     try t.expectError(error.InvalidInputNode, engine.layoutBounds(ids[5], 1));
     try t.expectEqual(other, try engine.requestLayout(2, .{}, rem, 1, &.{}));
@@ -201,7 +201,7 @@ test "scope ordinals, retained views, dropped tails, recycling and stale handles
     try t.expectEqual(ids[8], recycled);
     try engine.computeLayout(recycled, max_space, 1, {});
     try t.expectEqual(bounds(0, 0, 17, 6), try engine.layoutBounds(recycled, 1));
-    engine.clearDropping(&.{1});
+    engine.clearDropping(&.{ 1, 1, 2, 1, 3, 3 });
     try t.expectEqual(7, engine.nodeCount());
     engine.clearDropping(&.{});
     try t.expectEqual(2, engine.nodeCount());

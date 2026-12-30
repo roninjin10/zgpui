@@ -31,6 +31,9 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
     // drops both states itself. A typed caller may move the returned state.
     const has_scratch = erased and @hasDecl(E, "RequestLayoutScratch") and std.meta.hasFn(E, "requestLayoutWithScratch");
     const accessible = @hasDecl(W, "A11y") and std.meta.hasFn(E, "a11yRole");
+    // Only the private erased drawable can omit this field. Public typed
+    // drawables and hosts with their own inspector keep the usual handle.
+    const store_inspector = !erased or W != @import("../window.zig").Window or @import("../inspector.zig").enabled;
 
     return struct {
         const Self = @This();
@@ -42,7 +45,7 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
         node_id: DispatchNodeId = undefined,
         bounds: Bounds = undefined,
         global_id: ?GlobalElementId = null,
-        inspector_id: ?InspectorId = null,
+        inspector_id: if (store_inspector) ?InspectorId else void = if (store_inspector) null else {},
         request: ?Req = null,
         request_scratch: if (has_scratch) E.RequestLayoutScratch else void = undefined,
         prepared: ?Prep = null,
@@ -77,8 +80,10 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
         }
 
         fn finishIdentity(self: *Self, allocator: Allocator) void {
-            common.drop(allocator, &self.inspector_id);
-            self.inspector_id = null;
+            if (store_inspector) {
+                common.drop(allocator, &self.inspector_id);
+                self.inspector_id = null;
+            }
             if (self.global_id) |*id| id.deinit();
             self.global_id = null;
         }
@@ -98,6 +103,7 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
         }
 
         fn inspectorPtr(self: *const Self) ?*const InspectorId {
+            if (!store_inspector) return null;
             return if (self.inspector_id) |*id| id else null;
         }
 
@@ -122,7 +128,7 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
         }
 
         fn prepareInspector(self: *Self, window: *W) !void {
-            if (comptime std.meta.hasFn(W, "inspectorEnabled")) {
+            if (comptime store_inspector and std.meta.hasFn(W, "inspectorEnabled")) {
                 if (!window.inspectorEnabled()) return;
                 const location = self.sourceLocation() orelse return;
                 var path: InspectorElementPath = .{
@@ -278,4 +284,31 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             return result;
         }
     };
+}
+
+test "element only omits private inspector storage for a disabled built-in host" {
+    const t = std.testing;
+    const Elements = @import("protocol.zig").Elements;
+    const Builtin = Elements(@import("../window.zig").Window);
+    const Typed = Builtin.Drawable(Builtin.Empty);
+    const Erased = Drawable(Builtin, Builtin.Empty, true);
+    try t.expect(@FieldType(Typed, "inspector_id") == ?Builtin.InspectorElementId);
+    if (@import("../inspector.zig").enabled) {
+        try t.expect(@FieldType(Erased, "inspector_id") == ?Builtin.InspectorElementId);
+    } else {
+        try t.expect(@FieldType(Erased, "inspector_id") == void);
+        try t.expect(@sizeOf(Erased) < @sizeOf(Typed));
+        const item = Erased.init(.{});
+        try t.expect(item.inspectorPtr() == null);
+    }
+
+    const Custom = Elements(struct {
+        pub const LayoutId = usize;
+        pub const AvailableSpace = @import("../layout.zig").AvailableSpace;
+        pub const InspectorElementId = u64;
+    });
+    var custom = Drawable(Custom, Custom.Empty, true).init(.{});
+    defer custom.deinit(t.allocator);
+    custom.inspector_id = 42;
+    try t.expectEqual(42, custom.inspectorPtr().?.*);
 }

@@ -86,6 +86,21 @@ pub fn Div(comptime W: type) type {
                 self.capacity = list.capacity;
             }
 
+            // A successful spill moves every handle out of local. The list
+            // never shrinks back, so an erased draw can use those bytes for
+            // IDs until the container is cleared. A custom host may require
+            // wider alignment than the original handles provide.
+            fn layoutScratch(self: *ChildStorage, scratch: *RequestLayoutScratch) ?[]W.LayoutId {
+                const count = self.items.len;
+                if (count <= scratch.len) return scratch[0..count];
+                if (comptime @sizeOf(W.LayoutId) == 0 or @alignOf(W.LayoutId) > @alignOf(UI.AnyElement)) return null;
+                const slots = @sizeOf(@TypeOf(self.local)) / @sizeOf(W.LayoutId);
+                if (count > slots) return null;
+                std.debug.assert(self.capacity != inline_count);
+                const ids: *[slots]W.LayoutId = @ptrCast(&self.local);
+                return ids[0..count];
+            }
+
             fn clear(self: *ChildStorage, allocator: Allocator) void {
                 for (self.items) |*item| item.deinit();
                 if (self.capacity != inline_count) self.spill_allocator.free(self.items.ptr[0..self.capacity]);
@@ -121,7 +136,8 @@ pub fn Div(comptime W: type) type {
         /// Use @src() to report the construction site to an inspector.
         pub fn initAt(allocator: Allocator, source: std.lang.SourceLocation) !Self {
             var result = try init(allocator);
-            result.interactivity().source_location = source;
+            if (W != @import("../window.zig").Window or @import("../inspector.zig").enabled)
+                result.interactivity().source_location = source;
             return result;
         }
         pub fn deinit(self: *Self) void {
@@ -262,9 +278,9 @@ pub fn Div(comptime W: type) type {
             var cache = try CacheScope.enter(self, window, cx);
             defer cache.leave(window, self.allocator);
             const count = self.items.items.len;
-            const borrowed = scratch != null and count <= inline_count;
-            const ids = if (borrowed) scratch.?[0..count] else try cx.allocator.alloc(W.LayoutId, count);
-            errdefer if (!borrowed) cx.allocator.free(ids);
+            const borrowed = if (scratch) |buf| self.items.layoutScratch(buf) else null;
+            const ids = borrowed orelse try cx.allocator.alloc(W.LayoutId, count);
+            errdefer if (borrowed == null) cx.allocator.free(ids);
             const Request = struct {
                 container: *Self,
                 layouts: []W.LayoutId,
@@ -278,7 +294,7 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var request = Request{ .container = self, .layouts = ids };
-            return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids, .owned = !borrowed } };
+            return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
         }
 
         fn prepaintOne(item: *UI.AnyElement, window: *W, cx: *App) !void {
