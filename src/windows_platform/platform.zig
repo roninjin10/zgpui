@@ -675,17 +675,28 @@ pub const WindowsPlatform = struct {
     }
     fn waitForClosure(self: *WindowsPlatform, task: *Task) void {
         defer task.deinit();
+        pumpUntilClosed(Pump{ .host = self }, task);
+    }
+    fn pumpUntilClosed(pump: anytype, task: anytype) void {
+        // Tracking can fail before the outer GetMessageW loop sees WM_QUIT.
+        // Repost only when returning to that loop. Reposting inside this
+        // nested pump could keep PeekMessageW busy and starve cleanup.
+        var pending_quit: ?i32 = null;
+        defer if (pending_quit) |code| {
+            if (!pump.host.shutting_down) pump.postQuit(code);
+        };
         while (!task.isReady()) {
-            var message: w.Message = undefined;
-            if (w.PeekMessageW(&message, 0, 0, 0, 1) != 0) {
-                if (message.message != 0x12) self.dispatchMessage(&message);
+            if (pump.peek(0)) |message| {
+                if (quitCode(&message)) |code| {
+                    pending_quit = code;
+                } else pump.host.dispatchMessage(&message);
             } else {
                 // A reentrant close or failed wake post can leave work in the
                 // queue without a pending native wake. Preserve its wake flag.
-                self.drainDuringResize();
+                pump.host.drainDuringResize();
                 if (task.isReady()) break;
                 // A task completing off-thread need not post another message.
-                _ = w.MsgWaitForMultipleObjectsEx(0, null, 50, 0x04ff, 4);
+                pump.wait();
             }
         }
     }
@@ -716,6 +727,10 @@ pub const WindowsPlatform = struct {
         _ = w.TranslateMessage(message);
         _ = w.DispatchMessageW(message);
     }
+    fn quitCode(message: *const w.Message) ?i32 {
+        if (message.message != 0x12) return null; // WM_QUIT
+        return @bitCast(@as(u32, @truncate(message.wparam)));
+    }
     const Pump = struct {
         host: *WindowsPlatform,
         pub fn run(self: Pump) void {
@@ -724,11 +739,20 @@ pub const WindowsPlatform = struct {
             if (self.pumpOne(0x00200000) == .quit) return;
             while (self.pumpOne(0x04070000) == .handled) {}
         }
-        fn pumpOne(self: Pump, category: u32) enum { empty, handled, quit } {
+        fn wait(_: Pump) void {
+            _ = w.MsgWaitForMultipleObjectsEx(0, null, 50, 0x04ff, 4);
+        }
+        fn peek(_: Pump, category: u32) ?w.Message {
             var message: w.Message = undefined;
-            if (w.PeekMessageW(&message, 0, 0, 0, category | 1) == 0) return .empty;
-            if (message.message == 0x12) {
-                w.PostQuitMessage(@bitCast(@as(u32, @truncate(message.wparam))));
+            return if (w.PeekMessageW(&message, 0, 0, 0, category | 1) != 0) message else null;
+        }
+        fn postQuit(_: Pump, code: i32) void {
+            w.PostQuitMessage(code);
+        }
+        fn pumpOne(self: Pump, category: u32) enum { empty, handled, quit } {
+            const message = self.peek(category) orelse return .empty;
+            if (quitCode(&message)) |code| {
+                self.postQuit(code);
                 return .quit;
             }
             self.host.dispatchMessage(&message);
@@ -1085,4 +1109,57 @@ test "windows.native worker shutdown pumps synchronous messages without consumin
     try testing.expectEqual(0, probe.n);
     probe.pump();
     try testing.expectEqualStrings("d", probe.events[0..probe.n]);
+}
+
+test "windows.windowing nested close pump delivers pending work and preserves the outer quit code" {
+    const Host = struct {
+        shutting_down: bool,
+        fetched: usize = 0,
+        dispatched: usize = 0,
+        done: bool = false,
+        posted: ?i32 = null,
+
+        fn dispatchMessage(self: *@This(), message: *const w.Message) void {
+            std.debug.assert(message.message == msg.WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD);
+            self.dispatched += 1;
+        }
+        fn drainDuringResize(self: *@This()) void {
+            self.done = true;
+        }
+        fn isReady(self: *const @This()) bool {
+            return self.done;
+        }
+    };
+    const Queue = struct {
+        host: *Host,
+
+        fn peek(self: @This(), category: u32) ?w.Message {
+            std.debug.assert(category == 0);
+            var message = std.mem.zeroes(w.Message);
+            switch (self.host.fetched) {
+                0 => {
+                    message.message = 0x12;
+                    message.wparam = @bitCast(@as(isize, -17));
+                },
+                1 => message.message = msg.WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
+                else => return null,
+            }
+            self.host.fetched += 1;
+            return message;
+        }
+        fn wait(_: @This()) void {
+            unreachable;
+        }
+        fn postQuit(self: @This(), code: i32) void {
+            std.debug.assert(self.host.done and self.host.posted == null);
+            self.host.posted = code;
+        }
+    };
+    for ([_]bool{ false, true }) |shutting_down| {
+        var host: Host = .{ .shutting_down = shutting_down };
+        WindowsPlatform.pumpUntilClosed(Queue{ .host = &host }, &host);
+        try testing.expectEqual(1, host.dispatched);
+        try testing.expect(host.done);
+        try testing.expectEqual(@as(?i32, if (shutting_down) null else -17), host.posted);
+    }
 }
