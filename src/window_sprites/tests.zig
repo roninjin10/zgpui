@@ -252,12 +252,14 @@ test "prepared glyph spans agree with individual painting across cache collision
             }
             // Paint the same input twice so resident and cold glyphs take
             // the same path through the atlas and the same clipping rules.
-            for (0..2) |pass| {
+            for (0..4) |pass| {
                 for ([_]*Fixture{ &scalar, &spans }) |fx| {
                     fx.scene.clear();
                     const painter = &fx.painter;
                     painter.content_mask.bounds = box(-5, 0, 38, 14);
                     painter.beginFrame(.{ .scale_factor = scale, .full_refresh = pass == 0, .subpixel_supported = subpixel });
+                    if (pass >= 2) try fx.scene.pushLayer();
+                    if (pass == 3) try fx.scene.pushLayer();
                     var state = painter.glyphPaintState();
                     const run = try painter.prepareGlyphRun(&state, .init(2), px(14), black);
                     if (fx == &spans) {
@@ -269,6 +271,8 @@ test "prepared glyph spans agree with individual painting across cache collision
                         else
                             try painter.paintGlyphWithState(&run, pos, item.id);
                     }
+                    if (pass == 3) try fx.scene.popLayer();
+                    if (pass >= 2) try fx.scene.popLayer();
                 }
                 try eq(scalar.backend.raster_calls, spans.backend.raster_calls);
                 try eq(scalar.backend.bounds_calls, spans.backend.bounds_calls);

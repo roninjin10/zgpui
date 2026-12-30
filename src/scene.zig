@@ -640,6 +640,47 @@ pub const Scene = struct {
         }
     }
 
+    /// Exclusive borrow for an untransformed run in the outer layer. No
+    /// pointer may survive allocation, layer changes or another scene call.
+    /// Commit each visible glyph separately so a later miss or allocation
+    /// failure leaves exactly the same partial layer as insertPrimitive.
+    pub const LayerGlyphWriter = struct {
+        scene: *Scene,
+        summary: *Summary,
+
+        pub inline fn append(self: LayerGlyphWriter, glyph: *const @import("window_sprites/records.zig").Glyph) bool {
+            const clipped = visibleIntersection(glyph.bounds, glyph.content_mask.bounds) orelse return true;
+            return if (glyph.subpixel)
+                self.put(.subpixel_sprite, glyph, clipped)
+            else
+                self.put(.monochrome_sprite, glyph, clipped);
+        }
+
+        inline fn put(self: LayerGlyphWriter, comptime kind: PrimitiveKind, glyph: anytype, clipped: Rect) bool {
+            const name = comptime listName(kind);
+            const list = &@field(self.scene, name);
+            const staged = &@field(self.scene.staged_counts, name);
+            const tail = list.unusedCapacitySlice();
+            if (tail.len <= staged.* + @field(self.scene.pending_counts, name)) return false;
+            self.summary.include(kind, clipped);
+            tail[staged.*] = .{
+                .bounds = glyph.bounds,
+                .content_mask = glyph.content_mask,
+                .color = glyph.color,
+                .tile = glyph.tile,
+            };
+            staged.* += 1;
+            self.scene.staged_mask |= @as(u16, 1) << @backingInt(kind);
+            return true;
+        }
+    };
+
+    pub inline fn layerGlyphWriter(self: *Scene) ?LayerGlyphWriter {
+        const layer_ix = self.layer_stack.getLastOrNull() orelse return null;
+        if (layer_ix != 0 or self.layers.items[0].has_native_view) return null;
+        return .{ .scene = self, .summary = &self.layers.items[0].summary };
+    }
+
     /// A caller may borrow an existing instance from this list. Snapshot it
     /// before growth can invalidate the borrow, retaining only after success.
     inline fn reserveInstance(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), saved: *Instance(kind), reserved: usize) Allocator.Error!*const Instance(kind) {

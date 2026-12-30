@@ -327,6 +327,12 @@ pub const SpritePainter = struct {
                 // already implies strict overlap. Preserve both original
                 // clip tests on the exceptional total-order float path.
                 if (!std.math.isFinite(origin.x.value) or !std.math.isFinite(origin.y.value)) return i;
+                // A horizontally clipped paragraph can extend far beyond
+                // the viewport. Reject resident tiles individually, since
+                // bidi runs, combining marks and negative bearings can
+                // return to the visible area later in the same span.
+                if (origin.x.value >= mask.right().value or
+                    origin.x.value + entry.tile_size_f.width.value <= mask.left().value) continue;
                 if (!writer.append(&.{
                     .bounds = .init(origin, entry.tile_size_f),
                     .content_mask = run.content_mask,
@@ -374,6 +380,12 @@ pub const SpritePainter = struct {
                 const count = span.recordResident(run, remaining, self.glyph_cache.resident(), journal_records.glyphWriter());
                 remaining = remaining[count..];
                 if (remaining.len == 0) return;
+            } else if (records == null) {
+                if (self.scene.layerGlyphWriter()) |writer| {
+                    const count = span.recordResident(run, remaining, self.glyph_cache.resident(), writer);
+                    remaining = remaining[count..];
+                    if (remaining.len == 0) return;
+                }
             }
             const item = &remaining[0];
             remaining = remaining[1..];
