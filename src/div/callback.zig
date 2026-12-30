@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const invoke = @import("../entity.zig").invoke;
 const common = @import("../element/common.zig");
+const storage = @import("../element/arena.zig");
 
 pub fn Callback(comptime Args: type, comptime R: type) type {
     return struct {
@@ -20,9 +21,34 @@ pub fn Callback(comptime Args: type, comptime R: type) type {
             return initMapped(a, listener, invoke);
         }
 
+        // A draw callback is owned only by the element, never by a
+        // published event record. It cannot be cloned out of that owner.
+        pub const Local = struct {
+            header: *Header,
+
+            pub fn init(a: Allocator, owner: anytype, listener: anytype) !Local {
+                const result = try create(a, listener, invoke, owner);
+                return .{ .header = result.header };
+            }
+            pub fn deinit(self: *Local) void {
+                var owned = Self{ .header = self.header };
+                owned.deinit();
+                self.* = undefined;
+            }
+            pub fn call(self: Local, args: Args) anyerror!R {
+                // The ordinary call keeps the old capture alive across a
+                // replacement made from inside the callback itself.
+                return (Self{ .header = self.header }).call(args);
+            }
+        };
+
         /// Consumes listener even on allocation failure. map(listener,args)
         /// handles typed value projection at the point of invocation.
         pub fn initMapped(a: Allocator, listener: anytype, comptime map: anytype) !Self {
+            return create(a, listener, map, {});
+        }
+
+        fn create(a: Allocator, listener: anytype, comptime map: anytype, owner: anytype) !Self {
             const T = @TypeOf(listener);
             const function = @typeInfo(T) == .@"fn";
             const Box = struct {
@@ -39,6 +65,10 @@ pub fn Callback(comptime Args: type, comptime R: type) type {
                     const result = try common.unwrap(map(f, args));
                     return result;
                 }
+                fn dropCapture(h: *Header) void {
+                    const self: *@This() = @alignCast(@fieldParentPtr("header", h));
+                    common.drop(h.allocator, &self.value);
+                }
                 fn destroy(h: *Header) void {
                     const self: *@This() = @alignCast(@fieldParentPtr("header", h));
                     const allocator = h.allocator;
@@ -48,6 +78,23 @@ pub fn Callback(comptime Args: type, comptime R: type) type {
             };
             var value = if (function) {} else listener;
             errdefer common.drop(a, &value);
+            if (@TypeOf(owner) != void and owner.* == .arena and storage.drawInProgress()) {
+                // Other apps can nest their draws. Sharing the allocator is
+                // insufficient; require the owner's exact live arena.
+                const arena = try storage.elementArena();
+                if (owner.arena.isValid() and arena.validity == owner.arena.validity and arena.fitsInChunk(Box)) {
+                    // The element already owns the frame lifetime. It drops
+                    // the capture on replacement, abandonment or teardown.
+                    // Box has no arena destructor, and the arena preserves
+                    // the backing bytes through all element destructors.
+                    var local = try arena.alloc(Box{
+                        .header = .{ .allocator = a, .call = Box.call, .destroy = Box.dropCapture },
+                        .value = value,
+                    });
+                    defer local.deinit();
+                    return .{ .header = &local.getMut().header };
+                }
+            }
             const box = try a.create(Box);
             box.* = .{ .header = .{ .allocator = a, .call = Box.call, .destroy = Box.destroy }, .value = value };
             return .{ .header = &box.header };

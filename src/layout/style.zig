@@ -49,6 +49,25 @@ pub const LayoutStyle = struct {
     grid_cols: ?GridTemplate = null,
     grid_location: ?g.GridLocation = null,
 
+    /// An anonymous container with no interactive layout overrides can
+    /// project the authored fields directly. UI defaults (not zeroes)
+    /// determine every missing component of an edge or size.
+    pub fn fromRefinement(patch: *const style_types.StyleRefinement) LayoutStyle {
+        var projected: LayoutStyle = undefined;
+        const defaults = style_types.Style{};
+        inline for (@typeInfo(LayoutStyle).@"struct".field_names) |field| {
+            const base = @field(defaults, field);
+            const value = @field(patch, field);
+            @field(projected, field) = if (@TypeOf(value) == @TypeOf(base))
+                value
+            else if (@typeInfo(@TypeOf(value)) == .optional)
+                value orelse base
+            else
+                base.refined(value);
+        }
+        return projected;
+    }
+
     /// Accepts a Style value or pointer. Enum tags and nested records are
     /// matched by name, independent of the declaring module and field order.
     /// A partial record inherits the layout defaults for omitted fields.
@@ -480,6 +499,34 @@ test "default style and border widths use GPUI stroke snapping" {
     try std.testing.expectEqual(1, s.border.right.resolve(0));
     try std.testing.expectEqual(1, s.border.bottom.resolve(0));
     try std.testing.expectEqual(2, s.border.left.resolve(0));
+}
+
+test "direct layout projection matches resolving full styles for mixed units and sparse edges" {
+    var gen = std.Random.DefaultPrng.init(0x375b6a02);
+    const random = gen.random();
+    for (0..1024) |_| {
+        var patch: style_types.StyleRefinement = .{};
+        if (random.boolean()) patch.display = .flex;
+        if (random.boolean()) patch.align_items = .center;
+        if (random.boolean()) patch.grid_location = .{};
+        if (random.boolean()) patch.position = .absolute;
+        if (random.boolean()) patch.margin.left = .auto;
+        if (random.boolean()) patch.inset.top = .from(g.rems(0.25));
+        if (random.boolean()) patch.padding.right = .from(g.px(10));
+        if (random.boolean()) patch.border_widths.bottom = .from(g.rems(2));
+        if (random.boolean()) patch.flex_basis = .from(g.px(0));
+        if (random.boolean()) patch.flex_shrink = 0;
+        if (random.boolean()) patch.size.width = .from(g.px(random.float(f32)));
+        if (random.boolean()) patch.max_size.height = .from(g.rems(19));
+        if (random.boolean()) patch.overflow.y = .scroll;
+        if (random.boolean()) patch.aspect_ratio = 1.25;
+        if (random.boolean()) patch.opacity = 0.5;
+        if (random.boolean()) patch.text.line_clamp = 1;
+        const full = patch.resolve();
+        const projected = LayoutStyle.fromRefinement(&patch);
+        try std.testing.expect(projected.matches(&full));
+        try std.testing.expect(Snapshot.init(&projected).matches(&full));
+    }
 }
 
 test "compact box snapshots agree with field comparison for every unit, value and active tag" {

@@ -512,15 +512,18 @@ pub fn Interactivity(comptime W: type) type {
             return self.requestLayoutImpl(false, global_id, inspector_id, window, cx, callback);
         }
 
+        pub inline fn usesBaseLayout(self: *const Self, global_id: Id, inspector_id: Inspector, window: *W) bool {
+            return W == @import("../window.zig").Window and global_id == null and inspector_id == null and
+                self.tracked_focus_handle == null and window.element_states.phase == .drawing;
+        }
+
         /// As requestLayout, but pass the resolved style as *const Style.
         /// The reference is valid for the duration of the callback only.
         pub fn requestLayoutRef(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
             // With no state, inspector target, focus handle or hitbox the
             // complete layout style is just the base resolved over defaults.
             // Keep the same builder-error precedence as the general path.
-            if (W == @import("../window.zig").Window and global_id == null and inspector_id == null and
-                self.tracked_focus_handle == null and window.element_states.phase == .drawing)
-            {
+            if (self.usesBaseLayout(global_id, inspector_id, window)) {
                 try self.check();
                 var style: Style = undefined;
                 self.base_style.resolveInto(&style);

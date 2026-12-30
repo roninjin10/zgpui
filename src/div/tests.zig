@@ -307,6 +307,119 @@ fn provide(_: *Window, _: *App) usize {
     return 1;
 }
 
+test "div frame callbacks survive replacement during invocation and drop exactly once on abandonment" {
+    const Probe = struct {
+        container: *Div,
+        drops: *usize,
+
+        pub fn call(self: *@This(), _: []const Bounds, _: *Window, _: *App) !void {
+            self.container.* = self.container.onChildrenPrepainted(self.*);
+            try self.container.check();
+            try t.expectEqual(0, self.drops.*);
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    const Permutation = struct {
+        indices: [2]usize = .{ 1, 0 },
+        drops: *usize,
+        pub fn call(self: *@This(), _: *Window, _: *App) []const usize {
+            return &self.indices;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    var app = try App.init(allocator, t.io);
+    defer app.deinit();
+    var w: Window = undefined;
+    try w.init(&app);
+    defer w.deinit();
+    var drops: usize = 0;
+    {
+        var scope = e.ElementArenaScope.enter(&w.arena);
+        defer scope.deinit();
+        // Both callbacks and the in-call replacement must fit entirely in
+        // the owning arena, even with an unavailable fallback allocator.
+        var denied = t.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        var row = try d.div(Window, denied.allocator());
+        defer row.deinit();
+        row = row.onChildrenPrepainted(Probe{ .container = &row, .drops = &drops })
+            .withDynamicPrepaintOrder(Permutation{ .drops = &drops });
+        try row.check();
+        const indices = try row.items.prepaint_order.?.call(.{ &w, &app });
+        try row.items.prepaint_listener.?.call(.{ &.{}, &w, &app });
+        try t.expectEqualSlices(usize, &.{ 1, 0 }, indices);
+        try t.expectEqual(1, drops);
+    }
+    try t.expectEqual(3, drops);
+}
+
+test "prebuilt and outer div callbacks registered during a nested draw use the owner's allocator" {
+    const Watch = struct {
+        drops: *usize,
+        pub fn call(_: *@This(), _: []const Bounds, _: *Window, _: *App) void {}
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    var drops: usize = 0;
+    var first = try e.ElementArena.init(allocator, 65536);
+    defer first.deinit();
+    var second = try e.ElementArena.init(allocator, 65536);
+    defer second.deinit();
+    var denied = t.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var heap = try div();
+    defer heap.deinit();
+    var outer = e.ElementArenaScope.enter(&first);
+    defer outer.deinit();
+    var framed = try div();
+    defer framed.deinit();
+    {
+        var nested = e.ElementArenaScope.enter(&second);
+        defer nested.deinit();
+        for ([_]*Div{ &heap, &framed }) |container| {
+            container.allocator = denied.allocator();
+            container.* = container.onChildrenPrepainted(Watch{ .drops = &drops });
+            try t.expectError(error.OutOfMemory, container.check());
+            try t.expectEqual(null, container.items.prepaint_listener);
+        }
+    }
+    try t.expectEqual(2, drops);
+}
+
+test "div prepaint captures are consumed exactly once when frame storage grows or fails" {
+    const Large = struct {
+        drops: *usize,
+        bytes: [5000]u8 = undefined,
+
+        pub fn call(_: *@This(), _: []const Bounds, _: *Window, _: *App) void {}
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+
+        fn exercise(gpa: std.mem.Allocator) !void {
+            var count: usize = 0;
+            var drops: usize = 0;
+            defer std.debug.assert(count == drops);
+            var arena = try e.ElementArena.init(gpa, 8192);
+            defer arena.deinit();
+            var scope = e.ElementArenaScope.enter(&arena);
+            defer scope.deinit();
+            var row = try d.div(Window, gpa);
+            defer row.deinit();
+            for (0..2) |_| {
+                count += 1;
+                row = row.onChildrenPrepainted(@This(){ .drops = &drops });
+                try row.check();
+            }
+            try t.expectEqual(1, drops);
+        }
+    };
+    try t.checkAllAllocationFailures(allocator, Large.exercise, .{});
+}
+
 test "nested prepaint reports keep their own geometry while the parent changes visit order" {
     var app = try App.init(allocator, t.io);
     defer app.deinit();

@@ -830,6 +830,12 @@ pub const Window = struct {
         try self.rendered_frame.records.pushLayoutScope(scope);
         return self.engine.requestStyledLayout(scope.value, style, self.remSize(), self.scaleFactor(), children);
     }
+    /// Record a container with only layout fields, after its children.
+    pub fn requestProjectedLayout(self: *Window, style: *const layout.LayoutStyle, children: []const LayoutId) !LayoutId {
+        const scope = self.element_id_stack.hash();
+        try self.rendered_frame.records.pushLayoutScope(scope);
+        return self.engine.requestLayout(scope.value, style.*, self.remSize(), self.scaleFactor(), children);
+    }
     /// Request a measured leaf whose layout style is always the default.
     pub fn requestDefaultKeyedMeasure(self: *Window, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
         const scope = self.element_id_stack.hash();

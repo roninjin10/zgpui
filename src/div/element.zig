@@ -81,8 +81,8 @@ pub fn Div(comptime W: type) type {
     const Interactivity = interaction.Interactivity(W);
     const Cache = if (@hasDecl(W, "ImageCache")) W.ImageCache else void;
     const ImageProvider = cb.Callback(struct { *W, *App }, Cache);
-    const Listener = cb.Callback(struct { []const Bounds, *W, *App }, void);
-    const Order = cb.Callback(struct { *W, *App }, []const usize);
+    const Listener = cb.Callback(struct { []const Bounds, *W, *App }, void).Local;
+    const Order = cb.Callback(struct { *W, *App }, []const usize).Local;
 
     return struct {
         const Self = @This();
@@ -252,7 +252,7 @@ pub fn Div(comptime W: type) type {
         /// Copy the slice to retain it beyond the callback.
         pub fn onChildrenPrepainted(self: Self, listener: anytype) Self {
             var result = self;
-            const owned = Listener.init(self.allocator, listener) catch |err| {
+            const owned = Listener.init(self.allocator, &self.interaction_box, listener) catch |err| {
                 result.interactivity().fail(err);
                 return result;
             };
@@ -264,7 +264,7 @@ pub fn Div(comptime W: type) type {
         /// geometry reporting always retain the original insertion order.
         pub fn withDynamicPrepaintOrder(self: Self, listener: anytype) Self {
             var result = self;
-            const owned = Order.init(self.allocator, listener) catch |err| {
+            const owned = Order.init(self.allocator, &self.interaction_box, listener) catch |err| {
                 result.interactivity().fail(err);
                 return result;
             };
@@ -328,6 +328,18 @@ pub fn Div(comptime W: type) type {
             const borrowed = if (scratch) |buf| self.items.layoutScratch(buf) else null;
             const ids = borrowed orelse try cx.allocator.alloc(W.LayoutId, count);
             errdefer if (borrowed == null) cx.allocator.free(ids);
+            if (W == @import("../window.zig").Window and self.interactivity().usesBaseLayout(global_id, inspector_id, window)) {
+                const item = self.interactivity();
+                try item.check();
+                // Snapshot layout before invoking children. A child may
+                // update the parent while its request is in progress.
+                const projected = @import("../layout.zig").LayoutStyle.fromRefinement(&item.base_style);
+                const text = item.base_style.text.isSome();
+                if (text) try window.pushTextStyle(&item.base_style.text);
+                defer if (text) window.popTextStyle();
+                for (self.items.items, ids) |*item_ref, *layout_id| layout_id.* = try item_ref.requestLayout(window, cx);
+                return .{ .layout_id = try window.requestProjectedLayout(&projected, ids), .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
+            }
             const Request = struct {
                 container: *Self,
                 layouts: []W.LayoutId,
