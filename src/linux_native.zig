@@ -28,6 +28,9 @@ pub const Options = struct {
     dispatcher: @import("threaded_dispatcher.zig").Options = .{},
     desktop_services: bool = true,
     keyring: bool = true,
+    /// Opt into Fontconfig, FreeType, HarfBuzz and FriBidi on a headless
+    /// illumos host. The defaults require only the system libraries.
+    illumos_text: bool = false,
     enable_xim: bool = true,
     wayland_desktop_files: bool = true,
     wayland_locale: ?[:0]const u8 = null,
@@ -126,9 +129,10 @@ pub const Desktop = struct {
 pub fn linuxPlatformWithOptions(a: Allocator, io: std.Io, allowed_modes: Modes, options: Options) !p.Platform {
     // A static Linux process cannot dlopen the desktop's font, renderer
     // or AT-SPI libraries. Keep a permitted virtual session fully usable.
-    if (builtin.os.tag == .linux and builtin.link_mode == .static) {
+    if (builtin.os.tag == .illumos or (builtin.os.tag == .linux and builtin.link_mode == .static)) {
         if (!allowed_modes.headless) return error.NoAllowedDisplay;
         return linux.linuxPlatform(a, io, .{ .headless = true }, .{
+            .text = if (builtin.os.tag == .illumos and options.illumos_text) linux.textFactory(linux_text.Backend) else null,
             .environment = options.environment,
             .dispatcher = options.dispatcher,
             .desktop_services = false,

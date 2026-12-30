@@ -113,6 +113,26 @@ gcc -m64 -o hello_world hello_world.o -lsocket -lnsl -lm -lpthread -ldl
 
 The application checks the scene on a later frame and closes its virtual window. The desktop X11 and Wayland features are unavailable on this target.
 
+### Proportional text on illumos
+
+Install the 64-bit Fontconfig, FreeType, HarfBuzz and FriBidi libraries and at least one system font. The VM uses [pkgsrc for illumos](https://pkgsrc.smartos.org/install-on-illumos/) with `pkgin install freetype2 fontconfig fribidi harfbuzz dejavu-ttf`. To select this backend, create the platform before the application.
+
+```zig
+var platform = try gpui.linuxPlatformWithOptions(a, io, .{ .headless = true }, .{
+    .illumos_text = true,
+});
+defer platform.deinit();
+var app = try gpui.Application.init(a, io, platform);
+defer app.deinit();
+```
+
+The [text check](../tools/illumos/text.zig) rejects a display-only configuration, opens a virtual session, shapes `Wi` in DejaVu Sans and verifies that the first glyph is wider than the second and produces ink. Link the second object from the same cross-build and set the library path for that process if needed.
+
+```sh
+gcc -m64 -o native_text native_text.o -lsocket -lnsl -lm -lpthread -ldl
+LD_LIBRARY_PATH_64=/opt/local/lib ./native_text
+```
+
 ## Browser and iOS
 
 - **Browser.** Follow [Build and run](../web/README.md#build-and-run) to serve `zig build web` on loopback. WebGPU is preferred, with WebGL2 as a fallback. Request `?backend=webgl2` to isolate a WebGPU startup problem. The default build is single-threaded. For [optional workers](../web/README.md#optional-webassembly-threads), build with `-Dweb-threads=true`, serve the isolation headers and open `?threads`. Check `window.crossOriginIsolated` and the host’s `app.threaded` flag. The host can fall back to the ordinary module.

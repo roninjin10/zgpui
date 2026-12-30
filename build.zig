@@ -228,16 +228,23 @@ pub fn build(b: *std.Build) void {
                 // Zig has no cross libc sysroot for illumos. Cross-compile the
                 // complete program and link it against the guest system libc.
                 const lib = b.option([]const u8, "illumos-zig-lib", "Private Zig lib tree for the illumos object");
-                const obj = b.addObject(.{
-                    .name = name,
-                    .root_module = example.root_module,
-                    .use_llvm = true,
-                    .zig_lib_dir = if (lib) |path| .{ .cwd_relative = path } else null,
+                const verify = b.step("check-unix", "Build headless illumos objects for the native linker");
+                const text = b.createModule(.{
+                    .root_source_file = b.path("tools/illumos/text.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{.{ .name = "zgpui", .module = gpui }},
                 });
-                obj.bundle_compiler_rt = true;
-                b.step("check-unix", "Build a headless illumos object for the native linker").dependOn(
-                    &b.addInstallFile(obj.getEmittedBin(), "hello_world.o").step,
-                );
+                inline for (.{ "hello_world", "native_text" }, .{ example.root_module, text }) |object_name, root| {
+                    const obj = b.addObject(.{
+                        .name = object_name,
+                        .root_module = root,
+                        .use_llvm = true,
+                        .zig_lib_dir = if (lib) |path| .{ .cwd_relative = path } else null,
+                    });
+                    obj.bundle_compiler_rt = true;
+                    verify.dependOn(&b.addInstallFile(obj.getEmittedBin(), object_name ++ ".o").step);
+                }
             }
             if (target.result.os.tag == .macos or target.result.os.tag == .windows or target.result.os.tag == .linux or target.result.os.tag == .freebsd or target.result.os.tag == .illumos) {
                 const hosted = b.addRunArtifact(example);

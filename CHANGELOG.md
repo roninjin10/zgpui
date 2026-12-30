@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Enable native headless text shaping and rasterization on illumos with `.illumos_text = true`.
 - Keep missing-glyph callbacks active when an older text system using the same backend closes. Custom backends that share reporting clients should implement `removeMissingGlyphSink`.
 - Reduce work when draining entity and focus handles, reusing layout nodes and shaping highlighted labels.
 

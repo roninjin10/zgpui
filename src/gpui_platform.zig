@@ -9,7 +9,6 @@ const Allocator = std.mem.Allocator;
 
 const builtin = @import("builtin");
 const web = @import("web.zig");
-const unix = @import("linux_platform.zig");
 const os = builtin.os.tag;
 const wasm = builtin.cpu.arch.isWasm();
 pub const Platform = p.Platform;
@@ -58,13 +57,10 @@ pub fn visualTestPlatform(a: Allocator, io: std.Io) !p.Platform {
     };
 }
 
-const illumos_options: unix.Options = .{ .desktop_services = false, .keyring = false };
-
 /// Set the allowed display modes before starting the Unix application.
 pub fn linux(a: Allocator, io: std.Io, allowed: p.types.WindowingModes) !gp.Application {
     var platform = switch (os) {
-        .linux, .freebsd => try @import("linux_native.zig").linuxPlatform(a, io, allowed),
-        .illumos => if (allowed.headless) try unix.linuxPlatform(a, io, allowed, illumos_options) else return error.NoAllowedDisplay,
+        .linux, .freebsd, .illumos => try @import("linux_native.zig").linuxPlatform(a, io, allowed),
         else => return error.UnsupportedPlatform,
     };
     defer platform.deinit();
@@ -189,8 +185,7 @@ pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platf
             errdefer backend.deinit();
             return try p.Platform.initPinned(a, backend);
         },
-        .linux, .freebsd => return @import("linux_native.zig").currentPlatform(a, io, without_display),
-        .illumos => return unix.currentPlatform(a, io, true, illumos_options),
+        .linux, .freebsd, .illumos => return @import("linux_native.zig").currentPlatform(a, io, without_display),
         .windows => return windowsPlatform(a, io, without_display, false),
         .ios => return @import("ios.zig").currentPlatform(a, io, without_display, @import("apple_keychain.zig").internet_store),
         else => return error.UnsupportedPlatform,
