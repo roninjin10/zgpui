@@ -703,12 +703,18 @@ test "div accessibility metadata, synthetic children and action listeners surviv
     {
         var scope = try w.begin();
         defer scope.deinit();
-        try w.render((try div()).id("row").w(px(100)).h(px(30)).role(.button).accessibilityId("control")
-            .ariaLabel("new").ariaDescription("details").ariaKeyshortcuts("F1").ariaSelected(true).ariaDisabled(false)
+        var name = "new".*;
+        var description = "hint".*;
+        const row = (try div()).id("row").w(px(100)).h(px(30)).role(.button).accessibilityId("control")
+            .ariaLabel("old").ariaLabel(&name).ariaDescription(&description).ariaKeyshortcuts("F1").ariaSelected(true).ariaDisabled(false)
             .ariaExpanded(true).ariaToggled(.mixed).ariaNumericValue(5).ariaNumericValueStep(1).ariaMinNumericValue(0)
             .ariaMaxNumericValue(10).ariaValue("five").ariaPlaceholder("value").ariaOrientation(.horizontal)
             .ariaLevel(1).ariaPositionInSet(2).ariaSizeOfSet(3).ariaRowIndex(1).ariaColumnIndex(2).ariaRowCount(4).ariaColumnCount(5)
-            .a11ySyntheticChildren(synthetic).onA11yAction(.focus, actionA11y));
+            .a11ySyntheticChildren(synthetic).onA11yAction(.focus, actionA11y);
+        // The view reuses its formatting buffers before layout starts.
+        @memset(&name, 'x');
+        @memset(&description, 'y');
+        try w.render(row);
     }
     var frame = (try w.a11y.finishFrame(.{})).?;
     defer frame.deinit();
@@ -718,6 +724,7 @@ test "div accessibility metadata, synthetic children and action listeners surviv
     try t.expectEqual(1, node.position_in_set.?);
     try t.expectEqual(5, node.numeric_value.?);
     try t.expectEqualStrings("new", node.label.?);
+    try t.expectEqualStrings("hint", node.description.?);
     try t.expectEqualStrings("details", frame.get(node.children[0]).?.value.?);
     try t.expect(w.a11y.handleA11yAction(.{ .action = .focus, .target_node = id }, .{ .window = &w, .app = &cx }));
     try t.expectEqual(1, w.callbacks);
@@ -894,7 +901,8 @@ fn construct(a1: std.mem.Allocator) !void {
         var item = (try d.div(Window, a1)).id("owned").onClick(OwnedClick{ .releases = &released })
             .active(whenOver).keyContext("Item state=active").groupHover("name", whenOver).onDrag(@as(u32, 42), makeDrag)
             .onMouseDown(.left, bubble).onKeyDown(keyBubble).captureAction(Activate, actionCapture)
-            .onA11yAction(.focus, actionA11y).ariaLabel("name").onDrop(u32, dropped).tooltip(buildTip);
+            .onA11yAction(.focus, actionA11y).ariaLabel("A long label that must use the allocator before the short label replaces it").ariaLabel("name")
+            .ariaDescription("first").ariaDescription("second").onDrop(u32, dropped).tooltip(buildTip);
         defer item.deinit();
         try item.check();
     }

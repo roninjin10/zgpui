@@ -126,6 +126,46 @@ fn condition(allocator: Allocator, builder: anytype) !e.ElementBox(Patch) {
     return .init(allocator, patch);
 }
 
+// A view can format a label in scratch space that disappears before
+// prepaint copies the node into the accessibility tree. Keep short labels
+// inside the stable element box. Other strings use the element's allocator.
+const OwnedAria = struct {
+    allocator: Allocator,
+    props: a.AriaProperties = .{},
+    label: [64]u8 = undefined,
+
+    fn set(self: *OwnedAria, comptime field: []const u8, value: @FieldType(a.AriaProperties, field)) !void {
+        const slot = &@field(self.props, field);
+        if (comptime @TypeOf(value) != ?[]const u8) {
+            slot.* = value;
+            return;
+        }
+        const next: ?[]const u8 = if (value) |s| blk: {
+            if (comptime std.mem.eql(u8, field, "label")) {
+                if (s.len <= self.label.len) {
+                    @memmove(self.label[0..s.len], s);
+                    break :blk self.label[0..s.len];
+                }
+            }
+            break :blk try self.allocator.dupe(u8, s);
+        } else null;
+        if (slot.*) |previous| self.release(previous);
+        slot.* = next;
+    }
+
+    fn release(self: *OwnedAria, s: []const u8) void {
+        if (s.ptr != self.label[0..].ptr) self.allocator.free(s);
+    }
+
+    pub fn deinit(self: *OwnedAria) void {
+        inline for (@typeInfo(a.AriaProperties).@"struct".field_names) |field| {
+            if (comptime @FieldType(a.AriaProperties, field) == ?[]const u8) {
+                if (@field(self.props, field)) |s| self.release(s);
+            }
+        }
+    }
+};
+
 pub fn Interactivity(comptime W: type) type {
     const UI = e.Elements(W);
     const Inspector = ?*const UI.InspectorElementId;
@@ -170,7 +210,7 @@ pub fn Interactivity(comptime W: type) type {
         tooltip_options: tips.TooltipOptions = .{},
         tooltip_id: ?p.TooltipId = null,
         override_role: ?a.Role = null,
-        aria: ?e.ElementBox(a.AriaProperties) = null,
+        aria: ?e.ElementBox(OwnedAria) = null,
         report_active_descendant_focus: bool = false,
         synthetic: ?Synthetic = null,
         a11y_listeners: std.ArrayList(a.Registration) = .empty,
@@ -264,8 +304,8 @@ pub fn Interactivity(comptime W: type) type {
             return self.bindings.?;
         }
         pub fn setAria(self: *Self, comptime field: []const u8, value: @FieldType(a.AriaProperties, field)) !void {
-            if (self.aria == null) self.aria = try .init(self.allocator, .{});
-            @field(self.aria.?.getMut(), field) = value;
+            if (self.aria == null) self.aria = try .init(self.allocator, .{ .allocator = self.allocator });
+            try self.aria.?.getMut().set(field, value);
         }
         pub fn setConditional(self: *Self, comptime name: []const u8, builder: anytype) !void {
             cb.replace(self.allocator, &@field(self, name), try condition(self.allocator, builder));
@@ -311,7 +351,7 @@ pub fn Interactivity(comptime W: type) type {
             try self.a11y_listeners.append(self.allocator, .{ .action = kind, .listener = .{ .context = box, .call = Boxed.call, .release = Boxed.release } });
         }
         pub fn writeA11yInfo(self: *const Self, node: *a.Node) void {
-            a.writeInteractiveInfo(node, if (self.aria) |*aria| aria.get().* else null, self.bindings != null and self.bindings.?.clicks.items.len != 0, self.focusable, self.tracked_focus_handle != null, self.a11y_listeners.items);
+            a.writeInteractiveInfo(node, if (self.aria) |*aria| aria.get().props else null, self.bindings != null and self.bindings.?.clicks.items.len != 0, self.focusable, self.tracked_focus_handle != null, self.a11y_listeners.items);
         }
         pub fn a11ySyntheticChildren(self: *Self, builder: *a.A11ySubtreeBuilder) !void {
             var callback = self.synthetic orelse return;
