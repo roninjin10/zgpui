@@ -104,17 +104,30 @@ pub const Message = enum(u32) {
     destroy,
 };
 const Placement = union(enum) { resize: p.DeviceSize, bounds: struct { frame: p.Bounds, id: ?t.DisplayId } };
+/// A retained accessibility callback can request a frame off the UI thread.
+/// Borrow only the atomic demand flag, stable HWND and synchronized worker.
+/// Close revokes the borrow before unregistering the window or its worker.
 const Weak = struct {
-    refs: usize = 1,
-    window: ?*Window,
+    refs: std.atomic.Value(usize) = .init(1),
     allocator: Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    target: ?struct { frames: *vsync.FrameState, hwnd: H, worker: *VsyncWorker },
+
+    fn disconnect(self: *Weak) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.target = null;
+    }
     fn release(self: *Weak) void {
-        self.refs -= 1;
-        if (self.refs == 0) self.allocator.destroy(self);
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
     }
     fn wake(ctx: ?*anyopaque, _: p.FrameWaker.Args) !void {
         const self: *Weak = @ptrCast(@alignCast(ctx.?));
-        if (self.window) |win| win.requestFrame();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const target = self.target orelse return;
+        if (target.frames.request() and w.shown(target.hwnd)) target.worker.wake();
     }
     fn drop(ctx: ?*anyopaque) void {
         const self: *Weak = @ptrCast(@alignCast(ctx.?));
@@ -176,14 +189,16 @@ pub const Window = struct {
     pub fn retain(self: *Window) void {
         self.refs += 1;
     }
+    fn disconnectWakers(self: *Window) void {
+        const weak = self.weak orelse return;
+        self.weak = null;
+        weak.disconnect();
+        weak.release();
+    }
     pub fn release(self: *Window) void {
         self.refs -= 1;
         if (self.refs > 0) return;
-        std.debug.assert(!self.attached and !self.registered);
-        if (self.weak) |weak| {
-            weak.window = null;
-            weak.release();
-        }
+        std.debug.assert(!self.attached and !self.registered and self.weak == null);
         self.callbacks.deinit();
         self.text.deinit(self.allocator);
         if (self.access) |bridge| bridge.disconnect();
@@ -441,6 +456,7 @@ pub const Window = struct {
     pub fn nativeDestroy(self: *Window) void {
         if (self.destroyed) return;
         self.destroyed = true;
+        self.disconnectWakers();
         self.services.registry.remove(self);
         if (self.manipulation) |*handler| {
             handler.deinit();
@@ -467,6 +483,7 @@ pub const Window = struct {
     fn beginClose(self: *Window) void {
         if (self.destroyed or self.closing) return;
         self.closing = true;
+        self.disconnectWakers();
         self.services.registry.remove(self);
         self.callbacks.active.deinit();
         self.callbacks.visible.deinit();
@@ -824,13 +841,18 @@ const Backend = struct {
     }
     pub fn frameWaker(self: Backend) !?p.FrameWaker {
         const win = self.inner;
+        if (!win.registered or win.closing or win.destroyed) return null;
         if (win.weak == null) {
             const weak = try win.allocator.create(Weak);
-            weak.* = .{ .allocator = win.allocator, .window = win };
+            weak.* = .{
+                .allocator = win.allocator,
+                .io = win.services.registry.io,
+                .target = .{ .frames = &win.frames, .hwnd = win.hwnd, .worker = &win.services.registry.worker },
+            };
             win.weak = weak;
         }
         const weak = win.weak.?;
-        weak.refs += 1;
+        _ = weak.refs.fetchAdd(1, .monotonic);
         return .{ .context = weak, .call = Weak.wake, .release = Weak.drop };
     }
     pub fn spriteAtlas(self: Backend) p.PlatformAtlas {
@@ -1385,4 +1407,70 @@ test "Windows WM_GETOBJECT balances activation when nested destruction closes th
         try std.testing.expectError(error.HandleUnavailable, native_window.windowHandle());
         try std.testing.expect(native_window.getRawHandle() == null);
     }
+}
+
+test "Windows worker frame wake disconnects at WM_DESTROY before the final adapter release" {
+    if (!w.windows) return error.SkipZigTest;
+    const testing = std.testing;
+    try w.check(w.OleInitialize(null));
+    defer w.OleUninitialize();
+    var registry = WindowRegistry.init(testing.allocator, testing.io, 0xbeef);
+    defer registry.deinit();
+    var params = hiddenParams();
+    defer params.deinit();
+    var adapter = try create(testing.allocator, @fromBackingInt(53), params, .{ .registry = &registry }, true);
+    defer adapter.deinit();
+    const hwnd = adapter.getRawHandle().?;
+    const pinned = registry.get(@intFromPtr(hwnd)).?;
+    pinned.retain();
+    defer pinned.release();
+    pinned.frames.requested.store(false, .release);
+
+    const Worker = struct {
+        waker: p.FrameWaker,
+        delivered: std.Io.Event = .unset,
+        closing: std.Io.Event = .unset,
+        closed: std.Io.Event = .unset,
+        failed: bool = false,
+
+        fn signal(self: *@This()) void {
+            self.waker.invoke(.{}) catch {
+                self.failed = true;
+            };
+        }
+        fn run(self: *@This()) void {
+            defer self.waker.deinit();
+            self.signal();
+            self.delivered.set(testing.io);
+            self.closing.waitUncancelable(testing.io);
+            for (0..512) |_| self.signal();
+            self.closed.waitUncancelable(testing.io);
+            self.signal();
+        }
+    };
+    var later = (try adapter.frameWaker()).?;
+    defer later.deinit();
+    var worker: Worker = .{ .waker = (try adapter.frameWaker()).? };
+    const thread = std.Thread.spawn(.{}, Worker.run, .{&worker}) catch |err| {
+        worker.waker.deinit();
+        return err;
+    };
+    {
+        defer {
+            worker.closing.set(testing.io);
+            worker.closed.set(testing.io);
+            thread.join();
+        }
+        worker.delivered.waitUncancelable(testing.io);
+        try testing.expect(pinned.frames.requested.load(.acquire));
+        worker.closing.set(testing.io);
+        try testing.expect(w.DestroyWindow(hwnd) != 0);
+        // The adapter is deliberately retained. A callback arriving now
+        // must not mark the dead surface dirty or touch its registry.
+        pinned.frames.requested.store(false, .release);
+    }
+    try testing.expect(!worker.failed);
+    try later.invoke(.{});
+    try testing.expect(!pinned.frames.requested.load(.acquire));
+    try testing.expect((try adapter.frameWaker()) == null);
 }

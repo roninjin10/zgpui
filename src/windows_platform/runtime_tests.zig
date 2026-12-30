@@ -90,9 +90,11 @@ const Reader = struct {
         const match = result orelse return if (self.mode == .focus) error.FocusNotFound else error.ButtonNotFound;
         defer win.release(match);
         if (self.mode == .focus) return;
-        // IUIAutomationElement::GetCurrentPattern(UIA_InvokePatternId).
+        // GetCurrentPatternAs requests IUIAutomationInvokePattern explicitly.
+        // Plain GetCurrentPattern only guarantees an IUnknown vtable.
+        const iid = win.Guid.parse("{fb377fbe-8ea6-46d5-9c73-6499642d3059}");
         var pattern: ?H = null;
-        try win.check(win.method(fn (H, i32, *?H) callconv(cc) i32, match, 16)(match, 10000, &pattern));
+        try win.check(win.method(fn (H, i32, *const win.Guid, *?H) callconv(cc) i32, match, 14)(match, 10000, &iid, &pattern));
         const action = pattern orelse return error.NoInvokePattern;
         defer win.release(action);
         try win.check(win.method(fn (H) callconv(cc) i32, action, 3)(action));
