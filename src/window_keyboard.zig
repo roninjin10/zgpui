@@ -168,6 +168,8 @@ pub const WindowKeyboard = struct {
         request_deferred: ?*const fn (?*anyopaque) void = null,
         watch_release: ?*const fn (?*anyopaque, EntityId) Allocator.Error!Subscription = null,
         draw_if_dirty: ?*const fn (?*anyopaque) void = null,
+        /// A failed hosted draw leaves an unpublished tree. Stop before key matching.
+        prepare_key: ?*const fn (?*anyopaque) anyerror!void = null,
         refresh: ?*const fn (?*anyopaque) void = null,
         hide_cursor_until_mouse_moves: ?*const fn (?*anyopaque) void = null,
         intercept: ?EventHook = null,
@@ -531,6 +533,7 @@ pub const WindowKeyboard = struct {
         }
         const event = input.keyboardEvent();
         if (event != null) {
+            if (self.hooks.prepare_key) |prepare| try prepare(self.hooks.context);
             if (self.hooks.draw_if_dirty) |draw| draw(self.hooks.context);
         }
         const tap = self.pending_modifier.observe(input, self.active);

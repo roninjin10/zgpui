@@ -371,9 +371,11 @@ pub fn Bindings(comptime W: type) type {
             drag.external = callback;
         }
 
-        fn external(raw: ?*anyopaque, value: p.DragValue, _: *Pointer) anyerror!?input.ExternalDragPayload {
+        fn external(raw: ?*anyopaque, value: p.DragValue, pointer: *Pointer) anyerror!?input.ExternalDragPayload {
             const self = cast(raw);
-            return self.drag.?.external.?.call(.{ value, self.window, self.cx });
+            // The shared drag can outlive its source window.
+            const current: *W = @alignCast(@fieldParentPtr("pointer", pointer));
+            return self.drag.?.external.?.call(.{ value, current, self.cx });
         }
 
         fn startDrag(raw: ?*anyopaque, offset: Point, _: *Pointer) ?p.AnyDrag {

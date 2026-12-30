@@ -24,7 +24,7 @@ const Command = struct {
     action: Action,
     pub fn call(self: *const Command, _: *const View, w: *Window, _: *App) !void {
         try drawIfDirty(w);
-        try w.keyboard.dispatchAction(self.action);
+        try w.dispatchAction(self.action);
     }
 };
 
@@ -45,9 +45,7 @@ const Key = struct {
         if (self.up) {
             _ = try w.dispatchEvent(&.{ .key_up = .{ .keystroke = self.stroke } });
         } else {
-            _ = try w.keyboard.dispatchKeystroke(self.stroke);
-            w.pointer.last_input_modality = w.keyboard.last_input_modality;
-            try w.interactions.checkCallbacks();
+            _ = try w.dispatchKeystroke(self.stroke);
         }
     }
 };

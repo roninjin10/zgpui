@@ -381,7 +381,7 @@ const Example = struct {
         handle: Handle,
         pub fn call(self: *Observe, event: *const gpui.KeystrokeEvent, w: *Window, cx: *App) !void {
             if (!self.handle.erase().eql(w.windowHandle() orelse return)) return;
-            var root = try self.handle.entity(cx);
+            var root = try w.root(Example) orelse return error.MissingRoot;
             defer root.deinit();
             var record = Record{ .stroke = event.keystroke };
             try root.update(cx, &record);

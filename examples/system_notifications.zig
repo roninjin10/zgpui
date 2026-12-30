@@ -82,7 +82,7 @@ const Example = struct {
     fn button(a: std.mem.Allocator, comptime id: []const u8, comptime label: []const u8, comptime handler: anytype) !Div {
         const Click = struct {
             fn clicked(_: *const gpui.ClickEvent, w: *Window, cx: *App) !void {
-                var view = try w.windowHandle().?.downcast(Example).?.entity(cx);
+                var view = try w.root(Example) orelse return error.MissingRoot;
                 defer view.deinit();
                 try view.update(cx, handler);
             }

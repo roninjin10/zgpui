@@ -802,6 +802,10 @@ pub const ReadLimit = file_system.ReadLimit;
 
 pub const window = @import("window.zig");
 pub const Window = window.Window;
+pub const Focusable = window.Focusable;
+pub const ManagedView = window.ManagedView;
+pub const DismissEvent = window.DismissEvent;
+pub const DebugBelow = window.DebugBelow;
 pub const WindowConfig = window.WindowConfig;
 pub const MeasureContext = window.MeasureContext;
 pub const PaintQuad = window.PaintQuad;

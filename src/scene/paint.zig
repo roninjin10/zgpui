@@ -204,11 +204,13 @@ pub const HitboxId = extern struct {
 
     /// Capture wins over keyboard modality and all geometric hit tests.
     pub fn isHovered(self: HitboxId, window: anytype) bool {
+        if (comptime !@hasField(@TypeOf(window.*), "mouse_hit_test")) return self.isHovered(&window.pointer);
         if (window.captured_hitbox) |id| if (self.eql(id)) return true;
         return !window.lastInputWasKeyboard() and self.hitTest(window);
     }
 
     pub fn isHoveredIgnoringLastInput(self: HitboxId, window: anytype) bool {
+        if (comptime !@hasField(@TypeOf(window.*), "mouse_hit_test")) return self.isHoveredIgnoringLastInput(&window.pointer);
         if (window.captured_hitbox) |id| if (self.eql(id)) return true;
         return self.hitTest(window);
     }
@@ -221,6 +223,7 @@ pub const HitboxId = extern struct {
 
     /// Scroll events also reach hitboxes past the hover cutoff.
     pub fn shouldHandleScroll(self: HitboxId, window: anytype) bool {
+        if (comptime !@hasField(@TypeOf(window.*), "mouse_hit_test")) return self.shouldHandleScroll(&window.pointer);
         for (hitIds(&window.mouse_hit_test)) |id| if (self.eql(id)) return true;
         return false;
     }

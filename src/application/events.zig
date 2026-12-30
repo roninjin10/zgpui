@@ -366,7 +366,9 @@ pub const Events = struct {
 
     pub fn deinit(self: *Events, a: Allocator, platform: p.Platform) void {
         inline for (Routes.eager ++ Routes.lazy) |kind| self.routes.route(platform, kind, false);
-        self.routes.drop();
+        // User capture destructors can still inspect platform state such
+        // as App.powerMode() while this Runtime is attached to the app.
+        defer self.routes.drop();
         self.listeners.deinit();
         self.pending.deinit(a);
         self.next.deinit(a);

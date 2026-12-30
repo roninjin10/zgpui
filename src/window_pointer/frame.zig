@@ -152,6 +152,7 @@ pub const TooltipId = enum(usize) {
     pub const default: TooltipId = @fromBackingInt(0);
 
     pub fn isHovered(self: TooltipId, window: anytype) bool {
+        if (comptime @hasDecl(@TypeOf(window.*), "isTooltipHovered")) return window.isTooltipHovered(self);
         const tip = window.tooltip_bounds orelse return false;
         return tip.id == self and tip.bounds.contains(window.mousePosition());
     }

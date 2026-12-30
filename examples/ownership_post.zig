@@ -63,7 +63,9 @@ const Pair = struct {
     }
 
     fn verify(w: *Window, cx: *App) !void {
-        const pair = try w.windowHandle().?.downcast(Pair).?.read(cx);
+        var current = try w.root(Pair) orelse return error.MissingRoot;
+        defer current.deinit();
+        const pair = current.read(cx);
         if (pair.counter.read(cx).count != 2 or pair.subscriber.read(cx).count != 4) return error.ChangeNotDelivered;
     }
 };

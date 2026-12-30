@@ -124,6 +124,7 @@ pub const Host = struct {
     last_appearance: t.WindowAppearance = .light,
     key_timer: ?commands.TimeoutTask = null,
     press_timer: ?commands.TimeoutTask = null,
+    drawn_generation: u64 = 0,
     keyboard_scheduled: bool = false,
     link: *Link,
     waker: ?p.FrameWaker,
@@ -181,6 +182,7 @@ pub const Host = struct {
             w.recordVisibility(self.last_visibility) catch |err| cx.recordEffectError(err);
         }
         commands.connect(w);
+        @import("../window/public/host.zig").connect(w);
         w.keyboard.cursor_hide_mode = cx.cursorHideMode();
         self.editor.connect(&w.keyboard);
         w.pointer.boundsChanged(w.viewportSize(), native.mousePosition());
@@ -256,12 +258,10 @@ pub const Host = struct {
     }
 
     fn input(self: *Host, event: *const Input) p.DispatchEventResult {
-        const result = self.window.dispatchEvent(event) catch |err| {
+        return self.window.dispatchEvent(event) catch |err| {
             self.window.app.recordEffectError(err);
             return .{};
         };
-        self.syncCursor();
-        return result;
     }
     fn nativeHit(self: *Host, point: p.Point) ?p.NativeViewId {
         return self.window.hitTestNativeView(point);
@@ -270,12 +270,10 @@ pub const Host = struct {
         self.window.focusNativeView(id);
     }
     fn beforeNativeKey(self: *Host, event: @import("../interactive.zig").KeyDownEvent) bool {
-        const taken = self.window.dispatchKeyDownBeforeNativeView(event) catch |err| {
+        return self.window.dispatchKeyDownBeforeNativeView(event) catch |err| {
             self.window.app.recordEffectError(err);
             return false;
         };
-        if (taken) self.syncCursor();
-        return taken;
     }
     fn active(self: *Host, value: bool) void {
         self.window.pointer.active = value;
@@ -292,9 +290,6 @@ pub const Host = struct {
     }
     fn hover(self: *Host, value: bool) void {
         self.window.pointer.setHovered(value);
-        self.syncCursor();
-    }
-    fn syncCursor(self: *Host) void {
         self.window.pointer.resetCursorStyle();
     }
     pub fn installCloseVeto(self: *Host) void {
@@ -456,7 +451,7 @@ pub const Host = struct {
         return self.window.dirty;
     }
     pub fn hasNextFrameCallbacks(self: *const Host) bool {
-        return self.window.next_frame.items.len > 0 or self.window.pointer.momentum_requested;
+        return self.window.next_frame.items.len > 0;
     }
     pub fn frameDemand(self: *const Host, at: std.Io.Timestamp) sprites.FrameDemand {
         return .{
@@ -469,10 +464,8 @@ pub const Host = struct {
         };
     }
     pub fn runNextFrameCallbacks(self: *Host) !void {
-        if (self.window.pointer.momentum_requested) {
-            _ = try self.window.pointer.tickMomentum();
-            try self.window.interactions.checkCallbacks();
-        }
+        // Momentum is registered as one of these callbacks. Ticking it
+        // separately here would also consume its successor in this frame.
         if (!self.closing) try self.window.runHostedCallbacks();
     }
     pub fn draw(self: *Host, force: bool) !void {
@@ -490,7 +483,7 @@ pub const Host = struct {
             w.tree_update = null;
             self.native.a11yTreeUpdate(update);
         }
-        self.syncCursor();
+        self.drawn_generation = w.generation;
     }
     pub fn present(self: *Host) !t.DrawOutcome {
         if (self.closing) return .presented;

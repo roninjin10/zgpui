@@ -392,12 +392,20 @@ test "app parity direct window updates retain the old root and guard typed reads
         fn replace(view: *const Window.Views.AnyView, w: *Window, cx: *App) !void {
             const handle = w.windowHandle().?.downcast(Empty).?;
             try t.expectError(error.WindowBusy, handle.entity(cx));
+            try t.expectError(error.TypeMismatch, w.root(u32));
+            var original = try w.root(Empty) orelse return error.MissingRoot;
+            defer original.deinit();
             const previous = view.entityId();
+            try t.expectEqual(previous, original.entityId());
             var next = try w.replaceRoot(cx, Empty, new);
             defer next.deinit();
             try t.expectEqual(previous, view.entityId());
             try t.expect(!next.entityId().eql(previous));
             try t.expectEqual(w.root_view, next.entityId());
+            var current = try w.root(Empty) orelse return error.MissingRoot;
+            defer current.deinit();
+            try t.expectEqual(next.entityId(), current.entityId());
+            try t.expectEqual(previous, original.entityId());
             try t.expectEqual(w.displayId(), cx.activeDisplay().?.id());
         }
     };

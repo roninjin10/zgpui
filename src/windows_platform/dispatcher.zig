@@ -24,10 +24,11 @@ const PoolEnvironment = extern struct {
 };
 
 const WorkCallback = *const fn (usize, *core.Header) callconv(.winapi) void;
-const TimerCallback = *const fn (usize, *core.Header, usize) callconv(.winapi) void;
+const TimerCallback = *const fn (usize, *PendingTimer, usize) callconv(.winapi) void;
 extern "kernel32" fn TrySubmitThreadpoolCallback(WorkCallback, *core.Header, *const PoolEnvironment) callconv(.winapi) i32;
-extern "kernel32" fn CreateThreadpoolTimer(TimerCallback, *core.Header, ?*const PoolEnvironment) callconv(.winapi) usize;
-extern "kernel32" fn SetThreadpoolTimer(usize, *const i64, u32, u32) callconv(.winapi) void;
+extern "kernel32" fn CreateThreadpoolTimer(TimerCallback, *PendingTimer, ?*const PoolEnvironment) callconv(.winapi) usize;
+extern "kernel32" fn SetThreadpoolTimer(usize, ?*const i64, u32, u32) callconv(.winapi) void;
+extern "kernel32" fn WaitForThreadpoolTimerCallbacks(usize, i32) callconv(.winapi) void;
 extern "kernel32" fn CloseThreadpoolTimer(usize) callconv(.winapi) void;
 extern "kernel32" fn GetCurrentThread() callconv(.winapi) usize;
 extern "kernel32" fn SetThreadPriority(usize, i32) callconv(.winapi) i32;
@@ -87,9 +88,34 @@ fn blockingWork(_: usize, header: *core.Header) callconv(.winapi) void {
     defer guard.deinit();
     r.run();
 }
-fn timerFired(instance: usize, header: *core.Header, timer: usize) callconv(.winapi) void {
-    defer CloseThreadpoolTimer(timer);
-    work(instance, header);
+// Keep the timer registered through the last release of the runnable.
+// Shutdown takes ownership of all outstanding registrations under mutex,
+// then disarms and joins them without holding the dispatch lock.
+const PendingTimer = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    dispatcher: *WindowsDispatcher,
+    timer: usize,
+    runnable: ?Runnable,
+};
+
+fn timerFired(instance: usize, pending: *PendingTimer, timer: usize) callconv(.winapi) void {
+    const d = pending.dispatcher;
+    d.mutex.lockUncancelable(d.io);
+    if (d.closed) {
+        d.mutex.unlock(d.io);
+        return;
+    }
+    const job = pending.runnable.?;
+    pending.runnable = null;
+    d.mutex.unlock(d.io);
+    work(instance, job.header);
+    d.mutex.lockUncancelable(d.io);
+    defer d.mutex.unlock(d.io);
+    if (!d.closed) {
+        d.timers.remove(&pending.node);
+        CloseThreadpoolTimer(timer);
+        d.allocator.destroy(pending);
+    }
 }
 
 fn submit(callback: WorkCallback, r: Runnable, priority: s.Priority, long_running: bool) void {
@@ -103,9 +129,17 @@ fn dispatch(_: *anyopaque, r: Runnable, priority: s.Priority) void {
 fn dispatchBlocking(_: *anyopaque, r: Runnable) void {
     submit(blockingWork, r, .medium, true);
 }
-fn dispatchAfter(_: *anyopaque, delay: Io.Duration, r: Runnable) !void {
-    const timer = CreateThreadpoolTimer(timerFired, r.header, null);
+fn dispatchAfter(ctx: *anyopaque, delay: Io.Duration, r: Runnable) !void {
+    const d = WindowsDispatcher.from(ctx);
+    d.mutex.lockUncancelable(d.io);
+    defer d.mutex.unlock(d.io);
+    if (d.closed) return error.DispatcherClosed;
+    const pending = try d.allocator.create(PendingTimer);
+    errdefer d.allocator.destroy(pending);
+    const timer = CreateThreadpoolTimer(timerFired, pending, null);
     if (timer == 0) return error.TimerCreationFailed;
+    pending.* = .{ .dispatcher = d, .timer = timer, .runnable = r };
+    d.timers.append(&pending.node);
     const due = relativeTime(delay);
     SetThreadpoolTimer(timer, &due, 0, 0);
 }
@@ -162,6 +196,7 @@ pub const WindowsDispatcher = struct {
     mutex: Io.Mutex = .init,
     queue: Queue.Endpoints,
     failed: std.DoublyLinkedList = .{},
+    timers: std.DoublyLinkedList = .{},
     wake_posted: bool = false,
     closed: bool = false,
     parked: core.Parked = .{},
@@ -297,7 +332,17 @@ pub const WindowsDispatcher = struct {
         self.parked.cancelAll();
         self.mutex.lockUncancelable(self.io);
         self.closed = true;
+        var timers = self.timers;
+        self.timers = .{};
         self.mutex.unlock(self.io);
+        while (timers.popFirst()) |node| {
+            const pending: *PendingTimer = @fieldParentPtr("node", node);
+            SetThreadpoolTimer(pending.timer, null, 0, 0);
+            WaitForThreadpoolTimerCallbacks(pending.timer, 1);
+            CloseThreadpoolTimer(pending.timer);
+            if (pending.runnable) |r| r.deinit();
+            self.allocator.destroy(pending);
+        }
         while (self.failed.popFirst()) |node| self.cancel(.fromNode(node));
         while (self.queue.receiver.tryPop() catch null) |r| self.cancel(r);
         self.queue.deinit();
@@ -514,4 +559,19 @@ test "windows.dispatcher randomized priorities advance during resize and restart
             try std.testing.expectEqual(expected.?, actual);
         }
     }
+}
+
+test "windows.dispatcher shutdown joins racing timers and cancels distant deadlines" {
+    const t = std.testing;
+    var queue = try ForegroundQueue.init(t.allocator, t.io, 0, 0);
+    var executor = queue.executor().clone();
+    defer executor.deinit();
+    {
+        defer queue.deinit();
+        for (0..64) |i| {
+            var dropped = try executor.inner.timer(if (i % 2 == 0) .zero else .fromSeconds(3600));
+            dropped.deinit();
+        }
+    }
+    try t.expectError(error.DispatcherClosed, executor.inner.timer(.zero));
 }

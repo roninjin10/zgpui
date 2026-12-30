@@ -303,3 +303,25 @@ test "app invalidation native scheduling can remove and replace dependency reade
     table.notify(id);
     try t.expectEqual([3]usize{ 1, 2, 1 }, r.calls);
 }
+
+test "app invalidation shutdown destructors can inspect power after disabling native callbacks" {
+    const Observer = struct {
+        cx: *App,
+        seen: *?p.types.PowerMode,
+        pub fn call(_: *@This(), _: *App) void {}
+        pub fn deinit(self: *@This()) void {
+            self.seen.* = self.cx.powerMode();
+        }
+    };
+    var seen: ?p.types.PowerMode = null;
+    var expected: p.types.PowerMode = undefined;
+    {
+        var session = try Test.single(a, t.io);
+        defer session.deinit();
+        const cx = session.state.application.runtime.appContext();
+        expected = cx.platform().powerMode();
+        var sub = try cx.onPowerModeChange(Observer{ .cx = cx, .seen = &seen });
+        sub.detach();
+    }
+    try t.expectEqual(expected, seen.?);
+}

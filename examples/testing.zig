@@ -209,7 +209,9 @@ test "focus dispatch, contextual keys and all four buttons use the rendered tree
     defer visual.deinit();
     const Dispatch = struct {
         fn viaFocus(w: *Window, app: *App) !void {
-            const counter = try w.windowHandle().?.downcast(Counter).?.read(app);
+            var current = try w.root(Counter) orelse return error.MissingRoot;
+            defer current.deinit();
+            const counter = current.read(app);
             try counter.focus_handle.dispatchAction(.unit("counter::Increment"), w.keyboard.tree);
         }
     };

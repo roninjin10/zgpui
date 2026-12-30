@@ -304,6 +304,7 @@ pub fn isActionAvailable(self: *const Window, action: Action) bool {
     return self.keyboard.isActionAvailable(action);
 }
 pub fn isActionAvailableIn(self: *const Window, action: Action, handle: FocusHandle) bool {
+    if (handle.state != self.app.focus_registry.state) return false;
     return self.keyboard.isActionAvailableIn(action, handle);
 }
 pub fn availableActions(self: *const Window, a: Allocator) ![]Action {
@@ -322,9 +323,11 @@ pub fn highestPrecedenceBindingForActionInContext(self: *const Window, action: A
     return self.keyboard.highestPrecedenceBindingForActionInContext(action, context);
 }
 pub fn bindingsForActionIn(self: *const Window, a: Allocator, action: Action, handle: FocusHandle) ![]*const KeyBinding {
+    if (handle.state != self.app.focus_registry.state) return &.{};
     return self.keyboard.bindingsForActionIn(a, action, handle);
 }
 pub fn highestPrecedenceBindingForActionIn(self: *const Window, action: Action, handle: FocusHandle) !?*const KeyBinding {
+    if (handle.state != self.app.focus_registry.state) return null;
     return self.keyboard.highestPrecedenceBindingForActionIn(action, handle);
 }
 pub fn possibleBindingsForInput(self: *const Window, a: Allocator, input: []const Keystroke) ![]*const KeyBinding {
@@ -339,8 +342,10 @@ pub fn pendingInput(self: *const Window) ?PendingInputStatus {
 pub fn pendingInputKeystrokes(self: *const Window) ?[]const Keystroke {
     return self.keyboard.pendingInputKeystrokes();
 }
-pub fn setPendingInputTimeoutPaused(self: *Window, owner: EntityId, paused: bool) !bool {
-    return self.keyboard.setPendingInputTimeoutPaused(owner, paused);
+/// Prefer a borrowed Entity(T) for automatic resumption on release.
+pub fn setPendingInputTimeoutPaused(self: *Window, owner: anytype, paused: bool) !bool {
+    if (comptime @TypeOf(owner) == EntityId) return self.keyboard.setPendingInputTimeoutPaused(owner, paused);
+    return self.setPendingInputTimeoutPausedFor(owner, paused);
 }
 pub fn observePendingInput(self: *Window, observer: PendingInputObserver) !Subscription {
     return self.keyboard.observePendingInput(observer);
@@ -373,7 +378,7 @@ pub fn setWindowCursorStyle(self: *Window, cursor: CursorStyle) !void {
     return self.pointer.setWindowCursorStyle(cursor);
 }
 pub fn dispatchMouseMove(self: *Window, position: Point) !void {
-    return self.pointer.dispatchMouseMove(position);
+    _ = try self.dispatchEvent(&.{ .mouse_move = .{ .position = position, .modifiers = self.modifiers() } });
 }
 pub fn touchPredictionEnabled(self: *const Window) bool {
     return self.pointer.touchPredictionEnabled();

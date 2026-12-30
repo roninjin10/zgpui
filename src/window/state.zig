@@ -7,6 +7,7 @@ const style = @import("../style.zig");
 const app = @import("../app.zig");
 const e = @import("../entity.zig");
 const drawing = @import("paint.zig");
+const DebugBelow = @import("public.zig").DebugBelow;
 const grid = @import("../layout/rounding.zig");
 const P = g.Pixels;
 const Point = g.Point(P);
@@ -147,12 +148,10 @@ pub fn Methods(comptime W: type) type {
 
         pub fn paintStyle(self: *W, bounds: Bounds, s: *const style.Style, _: *app.App) !void {
             const debug = @import("builtin").mode == .debug;
-            if (debug and s.debug_below) self.state.debug_depth += 1;
-            errdefer if (debug and s.debug_below) {
-                self.state.debug_depth -= 1;
-            };
+            if (debug and s.debug_below) try DebugBelow.enter(self);
+            errdefer if (debug and s.debug_below) DebugBelow.leave(self);
             const painter = self.painter();
-            if (debug and (s.debug or self.state.debug_depth != 0))
+            if (debug and (s.debug or DebugBelow.isActive(self)))
                 try painter.paintQuad(drawing.outline(bounds, c.red(), .solid));
             const radii = s.corner_radii.toPixels(remSize(self)).clampRadiiForQuadSize(bounds.size);
             try painter.paintDropShadows(bounds, radii, s.box_shadow);
@@ -168,9 +167,7 @@ pub fn Methods(comptime W: type) type {
         }
 
         pub fn finishStyle(self: *W, bounds: Bounds, s: *const style.Style, _: *app.App) !void {
-            defer if (@import("builtin").mode == .debug and s.debug_below) {
-                self.state.debug_depth -= 1;
-            };
+            defer if (@import("builtin").mode == .debug and s.debug_below) DebugBelow.leave(self);
             const color = s.border_color orelse return;
             if (color.isTransparent()) return;
             const rem = remSize(self);

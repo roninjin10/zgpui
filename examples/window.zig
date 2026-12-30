@@ -210,7 +210,7 @@ const Prompt = enum {
     fn key(e: *const gpui.KeyDownEvent, w: *Window, cx: *App) !void {
         if (e.is_held or e.keystroke.modifiers.modified()) return;
         const command: Command = if (std.mem.eql(u8, e.keystroke.key, "enter")) .ok else if (std.mem.eql(u8, e.keystroke.key, "escape")) .cancel else return;
-        var entity = try w.windowHandle().?.downcast(WindowDemo).?.entity(cx);
+        var entity = try w.root(WindowDemo) orelse return error.MissingRoot;
         defer entity.deinit();
         try entity.update(cx, Interaction{ .window = w, .command = command });
         w.pointer.stopPropagation();

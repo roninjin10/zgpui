@@ -152,28 +152,6 @@ pub fn Session(comptime Backend: type) type {
     };
 }
 
-fn mousePosition(raw: ?*anyopaque) p.Point {
-    const w: *Window = @ptrCast(@alignCast(raw.?));
-    return if (w.host) |h| h.native.mousePosition() else w.mousePosition();
-}
-
-fn now(raw: ?*anyopaque) u64 {
-    const w: *Window = @ptrCast(@alignCast(raw.?));
-    return @intCast(@max(0, w.host.?.now().nanoseconds));
-}
-
-/// Install the controlled clock and the actual platform position before
-/// the builder runs. A mouse-enter need not be followed by a move.
-fn configure(w: *Window, cx: *App) void {
-    const host = w.host.?;
-    if (!host.native.isHovered()) _ = w.pointer.pointer.leave();
-    // The initial draw constructs the scene, it is not a display tick.
-    w.host_delivered_callbacks = true;
-    w.pointer.hooks.mouse_position = mousePosition;
-    w.pointer.hooks.now_ns = now;
-    w.keyboard.hooks.os = cx.platform().platformInfo().os;
-}
-
 pub fn Methods(comptime Self: type, comptime Backend: type) type {
     return struct {
         pub fn clone(self: *const Self) Self {
@@ -294,7 +272,6 @@ pub fn Methods(comptime Self: type, comptime Backend: type) type {
                     const Root = struct {
                         request: *const Request,
                         pub fn call(root: *const @This(), w: *Window, app_cx: *App) !e.Entity(V) {
-                            configure(w, app_cx);
                             return e.invoke(root.request.build, .{ w, app_cx });
                         }
                     };

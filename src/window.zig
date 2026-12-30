@@ -47,6 +47,12 @@ const profiler = @import("profiler.zig");
 const profile = @import("window/profiler.zig");
 pub const DebugFrameOverlayMode = overlay.DebugFrameOverlayMode;
 
+const public = @import("window/public.zig");
+pub const Focusable = public.Focusable;
+pub const ManagedView = public.ManagedView;
+pub const DismissEvent = public.DismissEvent;
+pub const DebugBelow = public.DebugBelow;
+
 pub const prompts = @import("window/prompt.zig");
 pub const paint = @import("window/paint.zig");
 pub const PaintQuad = paint.PaintQuad;
@@ -76,6 +82,51 @@ pub const MeasureContext = struct { window: *Window, app: *App };
 /// An in-process surface uses the same frame, layout, dispatch and painting
 /// paths as a platform window. Reading the returned scene borrows the window.
 pub const Window = struct {
+    pub const simulateMouseMove = public.simulateMouseMove;
+    pub const onMouseEvent = public.onMouseEvent;
+    pub const onElementMouseEvent = public.onElementMouseEvent;
+    pub const onKeyEvent = public.onKeyEvent;
+    pub const onModifiersChanged = public.onModifiersChanged;
+    pub const onAction = public.onAction;
+    pub const onActionWhen = public.onActionWhen;
+    pub const setKeyContext = public.setKeyContext;
+    pub const onA11yAction = public.onA11yAction;
+    pub const debugA11yTreeJson = public.debugA11yTreeJson;
+    pub const dispatchActionOnNode = public.dispatchActionOnNode;
+    pub const dispatchActionIn = public.dispatchActionIn;
+    pub const focused = public.focused;
+    pub const disableFocus = public.disableFocus;
+    pub const focusLostRestoreTarget = public.focusLostRestoreTarget;
+    pub const onFocusIn = public.onFocusIn;
+    pub const onFocusOut = public.onFocusOut;
+    pub const onFocusLost = public.onFocusLost;
+    pub const onFocus = public.onFocus;
+    pub const onBlur = public.onBlur;
+    pub const hasFocusIn = public.hasFocusIn;
+    pub const containsFocused = public.containsFocused;
+    pub const withinFocused = public.withinFocused;
+    pub const focusContains = public.focusContains;
+    pub const focusableNodeId = public.focusableNodeId;
+    pub const isFocusRendered = public.isFocusRendered;
+    pub const withTabGroup = public.withTabGroup;
+    pub const observe = public.observe;
+    pub const subscribe = public.subscribe;
+    pub const observeRelease = public.observeRelease;
+    pub const observeGlobal = public.observeGlobal;
+    pub const deferCallback = public.deferCallback;
+    pub const listenerFor = public.listenerFor;
+    pub const handlerFor = public.handlerFor;
+    pub const setPendingInputTimeoutPausedFor = public.setPendingInputTimeoutPausedFor;
+    pub const setTooltip = public.setTooltip;
+    pub const isTooltipHovered = public.isTooltipHovered;
+    pub const shouldHandleScroll = public.shouldHandleScroll;
+    pub const startLocalDrag = public.startLocalDrag;
+    pub const hasActiveDrag = public.hasActiveDrag;
+    pub const activeDragValue = public.activeDragValue;
+    pub const activeDragCursorStyle = public.activeDragCursorStyle;
+    pub const setActiveDragCursorStyle = public.setActiveDragCursorStyle;
+    pub const stopActiveDrag = public.stopActiveDrag;
+
     pub const prompt = prompts.prompt;
     pub const promptLabels = prompts.promptLabels;
     pub const hasActivePrompt = prompts.hasActivePrompt;
@@ -259,6 +310,7 @@ pub const Window = struct {
     autoscroll: ?Bounds = null,
     transaction_depth: usize = 0,
     invalid_frame: bool = false,
+    dispatching: bool = false,
     phase: DrawPhase = .idle,
     draw_error: ?anyerror = null,
     generation: u64 = 0,
@@ -328,7 +380,7 @@ pub const Window = struct {
                 .context = self,
                 .now_ns = now,
                 .refresh = handleRefresh,
-                .request_next_frame = handleRequestFrame,
+                .request_next_frame = public.requestMomentum,
             }),
             .interactions = .init(a),
         };
@@ -337,6 +389,7 @@ pub const Window = struct {
         self.rendered_frame.dispatch_tree.global_action = cx.windowActionListener(self);
         self.keyboard.connectFocus();
         self.pointer.keyboard = &self.keyboard;
+        if (self.pointer.hooks.drag_state == null) self.pointer.hooks.drag_state = &cx.drag;
         if (inspection.enabled) Inspect.connectPointer(self);
         self.rendered_frame.bindPointer(&self.pointer.frame);
         return self;
@@ -402,10 +455,6 @@ pub const Window = struct {
     fn handleRefresh(ctx: ?*anyopaque) void {
         fromContext(ctx).refresh();
     }
-    fn handleRequestFrame(ctx: ?*anyopaque) void {
-        // Momentum is a next-frame callback, not a view invalidation.
-        fromContext(ctx).requestCallbackFrame();
-    }
     fn validateSize(size: Size, scale: f32) !void {
         if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScaleFactor;
         for ([_]P{ size.width, size.height }) |length|
@@ -430,6 +479,17 @@ pub const Window = struct {
         if (self.host) |host| host.native.setClientInset(inset);
         self.refresh();
     }
+    /// Clone the current root while holding this window, including in an
+    /// event or update callback. A missing root yields null, a different
+    /// root type yields TypeMismatch. The caller owns the returned entity.
+    pub fn root(self: *const Window, comptime T: type) !?entity.Entity(T) {
+        const host = self.host orelse return null;
+        const view = if (host.root) |*value| value else return null;
+        var copy = try view.clone();
+        errdefer copy.deinit();
+        return try copy.downcast(T);
+    }
+
     pub fn windowHandle(self: *const Window) ?@import("application.zig").AnyWindowHandle {
         const host = self.host orelse return null;
         if (host.root == null) return null;
@@ -742,20 +802,23 @@ pub const Window = struct {
     pub fn setViewId(self: *Window, id: EntityId) !void {
         try self.rendered_frame.dispatch_tree.setViewId(id);
     }
-    pub fn focusHandle(_: *Window, cx: *App) !FocusHandle {
+    pub fn focusHandle(self: *Window, cx: *App) !FocusHandle {
+        if (cx != self.app) return error.WrongContext;
         return cx.focusHandle();
     }
-    pub fn setFocusHandle(self: *Window, handle: *const FocusHandle, _: *App) !void {
+    pub fn setFocusHandle(self: *Window, handle: *const FocusHandle, cx: *App) !void {
+        if (cx != self.app) return error.WrongContext;
+        if (self.phase != .prepaint) return error.NotPrepainting;
         if (handle.state != self.app.focus_registry.state) return error.ForeignFocusHandle;
-        if (handle.isFocused(&self.focus_state)) self.rendered_frame.focus = handle.id;
-        try self.rendered_frame.dispatch_tree.setFocusId(handle.id);
+        if (self.rendered_frame.dispatch_tree.activeNodeId() == null) return error.NoDispatchNode;
+        try self.rendered_frame.setFocusHandle(handle.*, self.focusedId());
     }
-    pub fn focus(self: *Window, handle: *const FocusHandle, _: *App) !void {
+    pub fn focus(self: *Window, handle: *const FocusHandle, cx: *App) !void {
+        if (cx != self.app) return error.WrongContext;
         if (handle.state != self.app.focus_registry.state) return error.ForeignFocusHandle;
         // A direct focus call outside an app update can also transfer
         // composition to a native view. Flush the effect only after all
         // focus hooks have run and the target has become current.
-        const cx = self.app;
         const outer = self.native_views != null and cx.depth == 0;
         if (outer) cx.startUpdate();
         defer if (outer) cx.finishUpdate();
@@ -770,12 +833,19 @@ pub const Window = struct {
     /// Transfer the handler during paint. Unfocused registrations release
     /// their captured state immediately.
     pub fn handleInput(self: *Window, handle: *const FocusHandle, handler: InputHandler) !void {
+        if (handle.state != self.app.focus_registry.state) {
+            var unused = handler;
+            unused.deinit();
+            return error.ForeignFocusHandle;
+        }
         try @import("application/text_input.zig").register(self, handle, handler);
     }
     pub fn notifyTextInputChanged(self: *Window, handle: *const FocusHandle) void {
+        if (handle.state != self.app.focus_registry.state) return;
         if (self.host) |host| host.editor.notifyTextInputChanged(handle.id);
     }
     pub fn notifyTextSelectionChanged(self: *Window, handle: *const FocusHandle) void {
+        if (handle.state != self.app.focus_registry.state) return;
         if (self.host) |host| host.editor.notifyTextSelectionChanged(handle.id);
     }
     pub fn updateImePosition(self: *Window) void {
@@ -838,21 +908,10 @@ pub const Window = struct {
     /// event. A listener can close the window before the IME handoff.
     pub fn dispatchInput(self: *Window, event: *const @import("interactive.zig").PlatformInput, simulate_text: bool) !@import("window_keyboard.zig").DispatchEventResult {
         if (self.invalid_frame or self.phase != .idle) return error.FrameUnavailable;
-        const cx = self.app;
         const active_host = self.host;
         if (active_host) |host| if (host.closing) return error.WindowClosed;
-        var guard = if (active_host) |host| host.rt.owner.clone() else null;
-        defer if (guard) |*app| app.deinit();
-        cx.startUpdate();
-        defer cx.finishUpdate();
-        const acquired = if (active_host) |host| !host.busy else false;
-        if (acquired) active_host.?.busy = true;
-        defer if (acquired) active_host.?.leave();
-        const previous = cx.active_propagation;
-        cx.active_propagation = &self.pointer.propagating;
-        defer cx.active_propagation = previous;
-        const creation = if (active_host) |host| @import("window_context/routes.zig").CreationScope.init(cx, host.id) else null;
-        defer if (creation) |scope| scope.deinit();
+        var scope = public.DispatchScope.init(self);
+        defer scope.deinit();
         if (profiler.enabled) try self.window_profiler.beginInput(event.kindName());
         const before = self.update_count;
         defer {
@@ -1020,6 +1079,7 @@ pub const Window = struct {
         self.layout_stack.clearRetainingCapacity();
         self.tab_groups.clearRetainingCapacity();
         self.text_style_stack.clearRetainingCapacity();
+        if (builtin.mode == .debug and self.state.debug_depth != 0) DebugBelow.clear(self);
         self.state.clear();
         self.element_id_stack.clear();
         self.engine.clearLayoutCache();
@@ -1038,8 +1098,8 @@ pub const Window = struct {
         self.invalid_frame = false;
     }
 
-    pub fn draw(self: *Window, root: anytype) anyerror!*const Scene {
-        const T = @TypeOf(root);
+    pub fn draw(self: *Window, root_element: anytype) anyerror!*const Scene {
+        const T = @TypeOf(root_element);
         const Root = struct {
             value: ?T,
             fn take(self_: *@This(), _: *Window, _: *App) T {
@@ -1047,8 +1107,9 @@ pub const Window = struct {
                 return self_.value.?;
             }
         };
-        var owned = Root{ .value = root };
-        defer if (owned.value) |*v| common.drop(self.allocator, v);
+        var owned = Root{ .value = root_element };
+        const allocator = self.allocator;
+        defer if (owned.value) |*v| common.drop(allocator, v);
         return self.renderImpl(&owned, Root.take);
     }
 
@@ -1067,6 +1128,15 @@ pub const Window = struct {
 
     fn renderImpl(self: *Window, ctx: anytype, comptime make: anytype) anyerror!*const Scene {
         if (self.phase != .idle) return error.FrameInProgress;
+        var lease = public.Update.init(self);
+        const result = self.renderLeased(ctx, make);
+        const open = lease.finish();
+        const rendered = try result;
+        if (!open) return error.WindowClosed;
+        return rendered;
+    }
+
+    fn renderLeased(self: *Window, ctx: anytype, comptime make: anytype) anyerror!*const Scene {
         const cx = self.app;
         if (self.invalid_frame) try self.recoverFrame();
         const live = @import("hot_reload.zig").enabled;
@@ -1081,8 +1151,6 @@ pub const Window = struct {
         defer if (live) {
             cx.hot_reload.rendering -= 1;
         };
-        cx.startUpdate();
-        defer cx.finishUpdate();
         var timing = if (profiler.enabled) try profile.Draw.begin(self) else {};
         errdefer if (profiler.enabled) timing.abort(self);
         self.phase = .callbacks;
@@ -1118,14 +1186,14 @@ pub const Window = struct {
         defer access.deinit();
         const root_size = if (inspection.enabled) self.inspector.rootSize(self) else self.viewportSize();
         if (profiler.enabled) timing.layout = self.window_profiler.now();
-        var root = try E.intoAnyElement(try common.unwrap(make(ctx, self, cx)));
-        defer root.deinit();
-        const root_id = try root.requestLayout(self, cx);
+        var root_element = try E.intoAnyElement(try common.unwrap(make(ctx, self, cx)));
+        defer root_element.deinit();
+        const root_id = try root_element.requestLayout(self, cx);
         if (profiler.enabled) timing.prepaint = self.window_profiler.now();
         try self.engine.stretchAutoSizeToFill(root_id, root_size, self.scaleFactor());
-        _ = try root.layoutAsRoot(AvailableSpace.fromSize(root_size), self, cx);
+        _ = try root_element.layoutAsRoot(AvailableSpace.fromSize(root_size), self, cx);
         self.phase = .prepaint;
-        if (try root.prepaint(self, cx)) |handle| {
+        if (try root_element.prepaint(self, cx)) |handle| {
             var owned = handle;
             owned.deinit();
         }
@@ -1144,7 +1212,7 @@ pub const Window = struct {
         self.sprite_painter.beginFrame(self.sprite_options);
         if (profiler.enabled) timing.paint = self.window_profiler.now();
         self.phase = .paint;
-        try root.paint(self, cx);
+        try root_element.paint(self, cx);
         if (inspection.enabled) try self.inspector.paintInspector(&panel, self, cx);
         try frame.paintDeferredDraws(0, overlay_start, self, cx);
         if (prompt_overlay) |*element| try element.paint(self, cx) else self.pointer.paintOverlay();
@@ -1190,6 +1258,7 @@ pub const Window = struct {
 
 test {
     _ = paint;
+    _ = public;
     _ = prompts;
     _ = inspection;
     _ = overlay;

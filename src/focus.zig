@@ -28,7 +28,8 @@ pub const FocusId = enum(u64) {
         return low -% 1;
     }
 
-    pub fn isFocused(self: FocusId, window: *const WindowFocus) bool {
+    pub fn isFocused(self: FocusId, window: anytype) bool {
+        if (comptime @TypeOf(window.*) != WindowFocus) return window.isFocused(self);
         return window.current == self;
     }
 
@@ -36,13 +37,21 @@ pub const FocusId = enum(u64) {
         return tree.focusContains(self, other);
     }
 
-    pub fn containsFocused(self: FocusId, window: *const WindowFocus, tree: anytype) bool {
+    pub fn containsFocused(self: FocusId, window: anytype, tree: anytype) bool {
+        if (comptime @TypeOf(window.*) != WindowFocus) {
+            if (window.app != tree) return false;
+            return self.containsFocused(&window.focus_state, &window.rendered_frame.dispatch_tree);
+        }
         var handle = window.focused() orelse return false;
         defer handle.deinit();
         return self.contains(handle.id, tree);
     }
 
-    pub fn withinFocused(self: FocusId, window: *const WindowFocus, tree: anytype) bool {
+    pub fn withinFocused(self: FocusId, window: anytype, tree: anytype) bool {
+        if (comptime @TypeOf(window.*) != WindowFocus) {
+            if (window.app != tree) return false;
+            return self.withinFocused(&window.focus_state, &window.rendered_frame.dispatch_tree);
+        }
         var handle = window.focused() orelse return false;
         defer handle.deinit();
         return handle.id.contains(self, tree);
@@ -267,27 +276,40 @@ pub const FocusHandle = struct {
         return result;
     }
 
-    pub fn focus(self: FocusHandle, window: *WindowFocus) void {
-        window.focus(self);
+    /// Window validates the registry and coordinates native composition.
+    /// Low-level users can still pass the standalone WindowFocus.
+    pub fn focus(self: FocusHandle, window: anytype) if (@TypeOf(window.*) == WindowFocus) void else anyerror!void {
+        if (comptime @TypeOf(window.*) == WindowFocus) return window.focus(self);
+        return window.focus(&self, window.app);
     }
-    pub fn isFocused(self: FocusHandle, window: *const WindowFocus) bool {
-        return self.id.isFocused(window);
+    fn belongsTo(self: FocusHandle, window: anytype) bool {
+        if (comptime @TypeOf(window.*) == WindowFocus) return self.state == window.registry.state;
+        return self.state == window.app.focus_registry.state;
     }
-    pub fn containsFocused(self: FocusHandle, window: *const WindowFocus, tree: anytype) bool {
-        return self.id.containsFocused(window, tree);
+    pub fn isFocused(self: FocusHandle, window: anytype) bool {
+        return self.belongsTo(window) and self.id.isFocused(window);
     }
-    pub fn withinFocused(self: FocusHandle, window: *const WindowFocus, tree: anytype) bool {
-        return self.id.withinFocused(window, tree);
+    pub fn containsFocused(self: FocusHandle, window: anytype, tree: anytype) bool {
+        return self.belongsTo(window) and self.id.containsFocused(window, tree);
+    }
+    pub fn withinFocused(self: FocusHandle, window: anytype, tree: anytype) bool {
+        return self.belongsTo(window) and self.id.withinFocused(window, tree);
     }
     pub fn contains(self: FocusHandle, other: FocusHandle, tree: anytype) bool {
+        if (self.state != other.state) return false;
+        if (comptime @hasDecl(@TypeOf(tree.*), "isFocusRendered")) {
+            if (!self.belongsTo(tree)) return false;
+        }
         return self.id.contains(other.id, tree);
     }
     pub fn isRendered(self: FocusHandle, tree: anytype) bool {
+        if (comptime @hasDecl(@TypeOf(tree.*), "isFocusRendered")) return tree.isFocusRendered(&self);
         return tree.focusableNodeId(self.id) != null;
     }
 
     /// Send an action to the node which rendered this handle.
     pub fn dispatchAction(self: FocusHandle, action: Action, tree: anytype) !void {
+        if (comptime @hasDecl(@TypeOf(tree.*), "dispatchActionIn")) return tree.dispatchActionIn(&self, action);
         const target = tree.focusableNodeId(self.id) orelse return;
         try tree.dispatchActionOnNode(target, action);
     }
