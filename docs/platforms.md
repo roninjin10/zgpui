@@ -70,6 +70,23 @@ The [default factory](../src/linux_native.zig#L126-L147) selects headless mode i
 
 Use the [isolated Linux test](../src/linux_native/README.md#isolated-linux-ci) to exercise Xvfb and Weston. The FreeBSD [cross-target checks](../src/linux_native/README.md#freebsd-checks) analyze the code. Native checks require a FreeBSD guest or host.
 
+## illumos
+
+The illumos host runs the Unix dispatcher and timer-driven windows with fixed-width text by default. It opens no display connection. To run the same program as the [OmniOS check](../.github/workflows/illumos.yml), use a Linux or macOS host with Zig 0.17.1 and Python 3.
+
+```sh
+python3 tools/illumos/build.py
+```
+
+Zig 0.17.1 does not ship the target libc. Its illumos directory reader also propagates errors outside the declared error set. The [builder](../tools/illumos/build.py) verifies the standard library source, narrows those errors in a temporary copy and compiles the application with compiler-rt. It leaves the installed compiler unchanged. Copy `zig-out/hello_world.o` to x86-64 OmniOS and link against the guest libraries.
+
+```sh
+gcc -m64 -o hello_world hello_world.o -lsocket -lnsl -lm -lpthread -ldl
+./hello_world --headless
+```
+
+The application checks the scene on a later frame and closes its virtual window. The desktop X11 and Wayland features are unavailable on this target.
+
 ## Browser and iOS
 
 - **Browser.** Follow [Build and run](../web/README.md#build-and-run) to serve `zig build web` on loopback. WebGPU is preferred, with WebGL2 as a fallback. Request `?backend=webgl2` to isolate a WebGPU startup problem. The default build is single-threaded. For [optional workers](../web/README.md#optional-webassembly-threads), build with `-Dweb-threads=true`, serve the isolation headers and open `?threads`. Check `window.crossOriginIsolated` and the host’s `app.threaded` flag. The host can fall back to the ordinary module.

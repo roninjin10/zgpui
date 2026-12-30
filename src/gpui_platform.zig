@@ -21,6 +21,7 @@ pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platf
             return try p.Platform.initPinned(a, backend);
         },
         .linux, .freebsd => return @import("linux_native.zig").currentPlatform(a, io, without_display),
+        .illumos => return @import("linux_platform.zig").currentPlatform(a, io, true, .{ .desktop_services = false, .keyring = false }),
         .windows => {
             const W = @import("windows_window.zig");
             const Backend = @import("windows_platform.zig").Native(W, @import("windows_services.zig"), @import("windows_text.zig"), @import("d3d11.zig"));
@@ -51,7 +52,7 @@ pub fn init(a: Allocator, io: std.Io, without_display: bool, options: gp.Applica
 
 test "ApplicationSession native platform survives factory scope, window creation and shutdown" {
     const target = @import("builtin").os.tag;
-    if (target != .macos and target != .windows and target != .linux and target != .freebsd) return error.SkipZigTest;
+    if (target != .macos and target != .windows and target != .linux and target != .freebsd and target != .illumos) return error.SkipZigTest;
     const t = std.testing;
     // Dispatching a real foreground frame records timing on the test
     // runner's thread. Scope its registry entry to this run loop.
@@ -91,6 +92,7 @@ test "ApplicationSession native platform survives factory scope, window creation
                 .windows => .windows,
                 .linux => .linux,
                 .freebsd => .freebsd,
+                .illumos => .illumos,
                 else => unreachable,
             }), cx.platform().platformInfo().os);
             const handle = try cx.openWindow(.{ .focus = false, .show = false }, Root.make);

@@ -1,0 +1,38 @@
+name: illumos headless
+on:
+  push:
+    branches: ['ci/full-*', main, ci/illumos-01a2c372]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  illumos:
+    name: Run a headless application on OmniOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          platform: x86_64-linux
+          sha: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+      - name: Compile the headless app for the guest
+        run: |
+          python3 tools/illumos/build.py
+          file zig-out/hello_world.o
+          nm -u zig-out/hello_world.o
+          rm -rf .zig-cache
+      - uses: vmactions/omnios-vm@1995d6b3842e005f2cfde74b9c49d44139fc21cb # v1.3.9
+        with:
+          release: r151054-build
+          copyback: false
+          run: |
+            set -eu
+            uname -a
+            gcc -m64 -o hello_world zig-out/hello_world.o -lsocket -lnsl -lm -lpthread -ldl
+            ./hello_world
+            ./hello_world --headless

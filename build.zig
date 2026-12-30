@@ -23,6 +23,7 @@ fn configure(b: *std.Build, gpui: *std.Build.Module) void {
             }
         }
     }
+    if (target.result.os.tag == .illumos) gpui.link_libc = true;
     if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
         gpui.link_libc = true;
         if (target.result.os.tag == .linux) {
@@ -199,7 +200,22 @@ pub fn build(b: *std.Build) void {
             const capture = b.addRunArtifact(example);
             capture.addPassthruArgs();
             b.step(name, "Render hello_world, with --window or --headless on desktop or a PNG path on macOS").dependOn(&capture.step);
-            if (target.result.os.tag == .macos or target.result.os.tag == .windows or target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
+            if (target.result.os.tag == .illumos) {
+                // Zig has no cross libc sysroot for illumos. Cross-compile the
+                // complete program and link it against the guest system libc.
+                const lib = b.option([]const u8, "illumos-zig-lib", "Private Zig lib tree for the illumos object");
+                const obj = b.addObject(.{
+                    .name = name,
+                    .root_module = example.root_module,
+                    .use_llvm = true,
+                    .zig_lib_dir = if (lib) |path| .{ .cwd_relative = path } else null,
+                });
+                obj.bundle_compiler_rt = true;
+                b.step("check-unix", "Build a headless illumos object for the native linker").dependOn(
+                    &b.addInstallFile(obj.getEmittedBin(), "hello_world.o").step,
+                );
+            }
+            if (target.result.os.tag == .macos or target.result.os.tag == .windows or target.result.os.tag == .linux or target.result.os.tag == .freebsd or target.result.os.tag == .illumos) {
                 const hosted = b.addRunArtifact(example);
                 hosted.addArg("--headless");
                 tests.dependOn(&hosted.step);
