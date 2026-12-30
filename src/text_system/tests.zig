@@ -43,6 +43,10 @@ const Backend = struct {
     sink: ?f.MissingGlyphSink = null,
     font_calls: usize = 0,
     layout_calls: usize = 0,
+    on_layout: ?struct {
+        window: *api.WindowTextSystem,
+        call: *const fn (*api.WindowTextSystem) anyerror!void,
+    } = null,
     metric_calls: usize = 0,
     raster_calls: usize = 0,
     next_id: usize = 3,
@@ -131,6 +135,10 @@ const Backend = struct {
     }
     pub fn layoutLine(self: *Backend, allocator: Allocator, text: []const u8, size: Pixels, runs: []const l.FontRun) !l.LineLayout {
         self.layout_calls += 1;
+        if (self.on_layout) |hook| {
+            self.on_layout = null;
+            try hook.call(hook.window);
+        }
         return self.noop.layoutLine(allocator, text, size, runs);
     }
     pub fn recommendedRenderingMode(_: *Backend, _: FontId, _: Pixels) f.TextRenderingMode {
@@ -629,6 +637,48 @@ test "a cached single-style line allocates only its returned slices even without
     try eq(1, counted.allocations - before_plain);
     try expect(plain.owner == first[0].owner.line);
     try eq(1, backend.layout_calls);
+}
+
+test "nested layout can replace the uniform style and consume both last replay slots" {
+    const Probe = struct {
+        const blue = f.TextRun{ .len = 5, .font = .init("Test"), .color = .blue() };
+
+        fn nested(window: *api.WindowTextSystem) anyerror!void {
+            const inner = try window.shapeText("inner", px(10), &.{blue}, null, null);
+            defer api.WrappedLine.deinitMany(window.allocator, inner);
+            const base = try window.layoutLine("inner", px(10), &.{blue}, null);
+            defer base.release();
+            try expect(base == inner[0].owner.line);
+            try eq(f.Hsla.blue(), inner[0].decoration_runs[0].color);
+        }
+
+        fn exercise(allocator: Allocator) !void {
+            var backend: Backend = .{};
+            var system = try api.TextSystem.init(allocator, testing.io, .init(&backend));
+            defer system.deinit();
+            var window = api.WindowTextSystem.init(allocator, &system);
+            defer window.deinit();
+            try window.cache.lines.current.ensureTotalCapacityPrecise(allocator, 2);
+            try window.cache.wrapped_lines.current.ensureTotalCapacityPrecise(allocator, 2);
+            const warm = try window.shapeText("inner", px(10), &.{blue}, null, null);
+            api.WrappedLine.deinitMany(allocator, warm);
+            backend.on_layout = .{ .window = &window, .call = nested };
+            var buffer: api.MeasurementBuffer = .{};
+            var white = blue;
+            white.color = .white();
+            const outer = try buffer.shape(&window, "outer", px(10), &.{white}, null, null);
+            defer buffer.release(allocator, outer);
+            try expect(buffer.contains(outer));
+            try strEq("outer", outer[0].text);
+            try eq(f.Hsla.white(), outer[0].decoration_runs[0].color);
+            try eq(2, backend.layout_calls);
+            try eq(3, window.layoutIndex().lines_index);
+            try eq(3, window.layoutIndex().wrapped_lines_index);
+            try expect(window.cache.lines.current.items[2] == outer[0].owner.line);
+            try expect(window.cache.wrapped_lines.current.items[2] == outer[0].owner);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, Probe.exercise, .{});
 }
 
 test "uniform lines retain decorations across style changes, font generations and window teardown" {

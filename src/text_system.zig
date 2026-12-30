@@ -699,9 +699,12 @@ pub const WindowTextSystem = struct {
                 const id = try self.resolveFont(runs[0].font);
                 const result: []WrappedLine = if (scratch) |one| one else try a.alloc(WrappedLine, 1);
                 errdefer if (scratch == null) a.free(result);
-                const shared = try self.uniformStyle(style);
+                // A platform layout callback can shape a second line on this
+                // window and replace the cache's only reference to the style.
+                const shared = (try self.uniformStyle(style)).retain();
+                errdefer shared.release(a);
                 const ref = try self.cache.layoutWrappedLine(line, size, &.{.{ .font_id = id, .len = line.len }}, wrap_width, line_clamp);
-                result[0] = .fromSharedStyle(ref, shared);
+                result[0] = .fromRetainedStyle(ref, shared);
                 return result;
             }
             self.font_runs.clearRetainingCapacity();

@@ -285,13 +285,22 @@ pub const WrappedLine = struct {
         refs: std.atomic.Value(usize) = .init(1),
         runs: [1]DecorationRun,
 
+        pub fn retain(self: *SharedStyle) *SharedStyle {
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return self;
+        }
+
         pub fn release(self: *SharedStyle, a: Allocator) void {
             if (self.refs.fetchSub(1, .acq_rel) == 1) a.destroy(self);
         }
     };
 
     pub fn fromSharedStyle(ref: *l.WrappedRef, style: *SharedStyle) WrappedLine {
-        _ = style.refs.fetchAdd(1, .monotonic);
+        return fromRetainedStyle(ref, style.retain());
+    }
+
+    /// Transfer one owned reference to both the layout and its decoration.
+    pub fn fromRetainedStyle(ref: *l.WrappedRef, style: *SharedStyle) WrappedLine {
         var line = fromRef(ref, &style.runs);
         line.shared_style = style;
         return line;

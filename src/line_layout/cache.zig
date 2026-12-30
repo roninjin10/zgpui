@@ -219,32 +219,33 @@ fn Store(comptime Entry: type) type {
             self.current.appendAssumeCapacity(entry);
         }
 
-        fn prepare(self: *Self, allocator: Allocator, key: *Key) !?*Entry {
+        fn hit(self: *Self, allocator: Allocator, entry: *Entry) !?*Entry {
             try self.current.ensureUnusedCapacity(allocator, 1);
+            self.record(entry);
+            return entry.retain();
+        }
+
+        fn lookup(self: *Self, allocator: Allocator, key: *Key) !?*Entry {
             if (self.recent_entry) |entry| {
-                if (key.reuseText(entry.key_ptr) and Key.eql(.{}, entry.key_ptr.*, key.*)) {
-                    self.record(entry.value_ptr.*);
-                    return entry.value_ptr.*;
-                }
+                if (key.reuseText(entry.key_ptr) and Key.eql(.{}, entry.key_ptr.*, key.*))
+                    return self.hit(allocator, entry.value_ptr.*);
             }
             if (key.text.len >= Key.hash_threshold and key.text_hash == 0)
                 key.text_hash = std.hash.Wyhash.hash(0, key.text);
-            if (self.entries.getEntry(key.*)) |entry| {
-                self.recent_entry = entry;
-                self.record(entry.value_ptr.*);
-                return entry.value_ptr.*;
-            }
-            // Any growth can move both pointers, including a reservation
-            // followed by an unsuccessful layout.
-            self.recent_entry = null;
-            try self.entries.ensureUnusedCapacity(allocator, 1);
-            return null;
+            const entry = self.entries.getEntry(key.*) orelse return null;
+            self.recent_entry = entry;
+            return self.hit(allocator, entry.value_ptr.*);
         }
 
-        fn insert(self: *Self, key: Key, entry: *Entry) void {
+        fn insert(self: *Self, allocator: Allocator, key: Key, entry: *Entry) !void {
+            // Reserve both slots after platform dispatch. Nested layout can
+            // grow the table, consume the last use slot or rotate frames.
+            try self.current.ensureUnusedCapacity(allocator, 1);
+            self.recent_entry = null;
+            try self.entries.ensureUnusedCapacity(allocator, 1);
             const slot = self.entries.getOrPutAssumeCapacity(key);
             std.debug.assert(!slot.found_existing);
-            slot.value_ptr.* = entry;
+            slot.value_ptr.* = entry.retain();
             self.recent_entry = .{ .key_ptr = slot.key_ptr, .value_ptr = slot.value_ptr };
             self.record(entry);
         }
@@ -287,6 +288,15 @@ pub const LineLayoutCache = struct {
     lines: Store(LineRef) = .{},
     wrapped_lines: Store(WrappedRef) = .{},
     scratch: api.WrapScratch = .{},
+    pending: ?*const Pending = null,
+
+    // Stack links only live during synchronous shaping. The owned key
+    // slices stay valid even if a callback replaces both frame stores.
+    const Pending = struct {
+        parent: ?*const Pending,
+        generation: usize,
+        key: *const Key,
+    };
 
     pub fn init(allocator: Allocator, platform: anytype, font_generation: *const Atomic) LineLayoutCache {
         return .{
@@ -358,13 +368,18 @@ pub const LineLayoutCache = struct {
     /// Return a retained line. A lookup hit does not copy any text or runs.
     pub fn layoutLine(self: *LineLayoutCache, text: []const u8, size: Pixels, runs: []const FontRun, force_width: ?Pixels) !*LineRef {
         self.syncGeneration();
-        return (try self.base(text, size, runs, force_width)).retain();
+        return self.base(text, size, runs, force_width);
     }
 
     fn base(self: *LineLayoutCache, text: []const u8, size: Pixels, runs: []const FontRun, force_width: ?Pixels) !*LineRef {
         var key = Key{ .text = text, .size = size, .runs = runs, .force_width = force_width };
         const a = self.allocator;
-        if (try self.lines.prepare(a, &key)) |line| return line;
+        if (try self.lines.lookup(a, &key)) |line| return line;
+        var active = self.pending;
+        while (active) |other| : (active = other.parent) {
+            if (other.generation == self.cached_generation and Key.eql(.{}, key, other.key.*))
+                return error.LayoutInProgress;
+        }
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         key.text = try a.dupe(u8, text);
         errdefer a.free(key.text);
@@ -372,14 +387,20 @@ pub const LineLayoutCache = struct {
         errdefer a.free(key.runs);
         const line = try a.create(LineRef);
         errdefer a.destroy(line);
+        const pending = Pending{ .parent = self.pending, .generation = self.cached_generation, .key = &key };
+        self.pending = &pending;
+        defer self.pending = pending.parent;
         line.* = .{
             .allocator = a,
             .text = key.text,
             .runs = key.runs,
             .layout = try self.platform.shape(self.platform.context, a, key.text, size, key.runs),
         };
+        errdefer line.layout.deinit(a);
         if (force_width) |w| line.layout.applyForceWidth(w);
-        self.lines.insert(key, line);
+        // The caller still owns its result if nested layout switched font
+        // generations. Keep it out of the new generation's cache and replay.
+        if (self.cached_generation == pending.generation) try self.lines.insert(a, key, line);
         return line;
     }
 
@@ -389,18 +410,93 @@ pub const LineLayoutCache = struct {
         self.syncGeneration();
         var key = Key{ .text = text, .size = size, .runs = runs, .wrap_width = width, .max_lines = max_lines };
         const a = self.allocator;
-        if (try self.wrapped_lines.prepare(a, &key)) |entry| return entry.retain();
+        if (try self.wrapped_lines.lookup(a, &key)) |entry| return entry;
+        const generation = self.cached_generation;
         const line = try self.base(key.text, size, runs, null);
+        errdefer line.release();
         key.text = line.text;
         key.runs = line.runs;
         const result = try a.create(WrappedRef);
         errdefer a.destroy(result);
-        const wrapped = try line.wrap(width, max_lines, &self.scratch);
-        result.* = .{ .line = line.retain(), .layout = wrapped };
-        self.wrapped_lines.insert(key, result);
-        return result.retain();
+        result.* = .{ .line = line, .layout = try line.wrap(width, max_lines, &self.scratch) };
+        errdefer result.layout.deinit(a);
+        if (self.cached_generation == generation) try self.wrapped_lines.insert(a, key, result);
+        return result;
     }
 };
+
+test "nested misses can rotate frames and detect an indirect shaping cycle" {
+    const t = std.testing;
+    const Backend = struct {
+        cache: *LineLayoutCache = undefined,
+        calls: usize = 0,
+
+        pub fn layoutLine(self: *@This(), _: Allocator, bytes: []const u8, size: Pixels, runs: []const FontRun) anyerror!api.LineLayout {
+            self.calls += 1;
+            if (std.mem.eql(u8, bytes, "outer")) {
+                const inner = try self.cache.layoutWrappedLine("inner", size, runs, null, null);
+                defer inner.release();
+                self.cache.finishFrame();
+            } else {
+                // A different wrap width still recurses into the same base.
+                try t.expectError(error.LayoutInProgress, self.cache.layoutWrappedLine("outer", size, runs, g.px(20), null));
+            }
+            return .{ .len = bytes.len, .font_size = size };
+        }
+    };
+    var generation: Atomic = .init(0);
+    var backend: Backend = .{};
+    var cache = LineLayoutCache.init(t.allocator, &backend, &generation);
+    defer cache.deinit();
+    backend.cache = &cache;
+    const outer = try cache.layoutWrappedLine("outer", g.px(14), &.{}, null, null);
+    defer outer.release();
+    try t.expect(cache.pending == null);
+    try t.expectEqual(2, backend.calls);
+    try t.expectEqual(1, cache.layoutIndex().lines_index);
+    try t.expectEqual(1, cache.layoutIndex().wrapped_lines_index);
+    try t.expect(cache.wrapped_lines.current.items[0] == outer);
+    try cache.reuseLayouts(.{}, cache.layoutIndex());
+    try t.expectEqualStrings("inner", cache.lines.current.items[1].text);
+    try t.expect(cache.wrapped_lines.current.items[1].line == cache.lines.current.items[1]);
+}
+
+test "layout crossing a nested font generation change stays owned and uncached" {
+    const t = std.testing;
+    const Backend = struct {
+        cache: *LineLayoutCache = undefined,
+        generation: Atomic = .init(0),
+        calls: usize = 0,
+
+        pub fn layoutLine(self: *@This(), _: Allocator, bytes: []const u8, size: Pixels, runs: []const FontRun) anyerror!api.LineLayout {
+            self.calls += 1;
+            const width = g.px(@floatFromInt(self.calls));
+            if (self.calls == 1) {
+                self.generation.store(1, .release);
+                const fresh = try self.cache.layoutWrappedLine(bytes, size, runs, null, null);
+                fresh.release();
+            }
+            return .{ .len = bytes.len, .font_size = size, .width = width };
+        }
+    };
+    var backend: Backend = .{};
+    var cache = LineLayoutCache.init(t.allocator, &backend, &backend.generation);
+    defer cache.deinit();
+    backend.cache = &cache;
+    const old = try cache.layoutWrappedLine("line", g.px(14), &.{}, null, null);
+    defer old.release();
+    try t.expectEqual(g.px(1), old.line.layout.width);
+    try t.expectEqual(1, old.refs.load(.acquire));
+    try t.expectEqual(1, old.line.refs.load(.acquire));
+    try t.expectEqual(1, cache.layoutIndex().lines_index);
+    try t.expectEqual(1, cache.layoutIndex().wrapped_lines_index);
+    const current = try cache.layoutWrappedLine("line", g.px(14), &.{}, null, null);
+    defer current.release();
+    try t.expectEqual(g.px(2), current.line.layout.width);
+    try t.expect(current == cache.wrapped_lines.current.items[0]);
+    try t.expect(current.line == cache.lines.current.items[0]);
+    try t.expectEqual(2, backend.calls);
+}
 
 test "long paragraph hashes survive width churn, client edits, font mutations and map growth" {
     const t = std.testing;
