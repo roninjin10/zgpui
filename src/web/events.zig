@@ -44,13 +44,17 @@ fn keyboard(w: anytype, op: h.Event, packet: h.Packet, mods: keys.Modifiers) !bo
     const ch = tr.keyChar(packet.text, mods);
     const stroke = keys.Keystroke{ .key = key, .key_char = ch, .modifiers = tr.keystrokeModifiers(key, mods, packet.flags & 128 != 0) };
     if (op == .key_up) return !send(w, .{ .key_up = .{ .keystroke = stroke } }).propagate;
-    if (w.touch and s.ime.virtual and w.handler != null and !mods.platform and !mods.control and !mods.alt and
+    if (w.touch and s.ime.virtual and w.handler.value != null and !mods.platform and !mods.control and !mods.alt and
         (ch != null or eq(key, "backspace") or eq(key, "delete") or eq(key, "enter"))) return false;
     const result = send(w, .{ .key_down = .{ .keystroke = stroke, .is_held = packet.flags & 32 != 0 } });
     defer w.syncIme();
     if (!result.propagate or s.ime.composing or packet.flags & 64 != 0) return true;
     if (tr.hardwareTextInput(mods, w.owner.info.os)) if (ch) |text| {
-        if (w.editor()) |editor| try editor.replaceTextInRange(null, text);
+        if (w.borrowEditor()) |value| {
+            var access = value;
+            defer access.deinit();
+            try access.handler.replaceTextInRange(null, text);
+        }
         return true;
     };
     return false;
@@ -88,12 +92,29 @@ fn touch(w: anytype, op: h.Event, packet: h.Packet, position: p.Point) !bool {
         .predicted_position = if (op == .motion and packet.flags & 64 != 0) .init(g.px(h.f(packet.w)), g.px(h.f(packet.h))) else null,
         .timestamp = if (packet.time > 0) h.timestamp(packet.time) else null,
     } }});
-    if (completed and result != null and !result.?.default_prevented) if (w.editor()) |editor| {
-        if (editor.queryAcceptsTextInput()) if (editor.elementBounds()) |r| if (r.contains(position)) w.showSoftKeyboard();
-    };
+    if (completed and result != null and !result.?.default_prevented) {
+        const show = blk: {
+            var access = w.borrowEditor() orelse break :blk false;
+            defer access.deinit();
+            if (!access.handler.queryAcceptsTextInput() or !access.box.current()) break :blk false;
+            const rect = access.handler.elementBounds() orelse break :blk false;
+            break :blk access.box.current() and rect.contains(position);
+        };
+        if (show) w.showSoftKeyboard();
+    }
     if (op == .up) w.syncIme();
     return true;
 }
+// A query or a commit can synchronously repaint the field. Keep the old
+// editor alive, but do not issue further edits after it is superseded.
+fn finishComposition(w: anytype, text: Str) !void {
+    var access = w.borrowEditor() orelse return;
+    defer access.deinit();
+    if (access.handler.markedTextRange() != null and access.box.current())
+        try access.handler.replaceTextInRange(null, text);
+    if (access.box.current()) access.handler.unmarkText();
+}
+
 pub fn dispatch(w: anytype, op: h.Event, packet: h.Packet) !bool {
     const s = &w.events;
     const mods: keys.Modifiers = @bitCast(@as(u5, @truncate(packet.flags & 15)));
@@ -134,14 +155,15 @@ pub fn dispatch(w: anytype, op: h.Event, packet: h.Packet) !bool {
         .composition_start => s.ime.composing = true,
         .composition_update => {
             s.ime.composing = true;
-            if (w.editor()) |editor| try editor.replaceAndMarkTextInRange(null, packet.text, null);
+            if (w.borrowEditor()) |value| {
+                var access = value;
+                defer access.deinit();
+                try access.handler.replaceAndMarkTextInRange(null, packet.text, null);
+            }
         },
         .composition_end => {
             s.ime.composing = false;
-            if (w.editor()) |editor| {
-                if (editor.markedTextRange() != null) try editor.replaceTextInRange(null, packet.data);
-                editor.unmarkText();
-            }
+            try finishComposition(w, packet.data);
             try s.ime.adopt(w.a, packet.text, .init(@intFromFloat(packet.x), @intFromFloat(packet.y)));
             w.syncIme();
         },
@@ -157,14 +179,20 @@ pub fn dispatch(w: anytype, op: h.Event, packet: h.Packet) !bool {
         .sync, .input, .selection => {
             if (s.ime.composing or packet.flags & 64 != 0) return false;
             const sel = R.init(@intFromFloat(packet.x), @intFromFloat(packet.y));
-            if (w.editor()) |editor| switch (op) {
-                .input => try s.ime.importEdit(w.a, editor, packet.text, sel),
-                .selection => if (!s.ime.importSelection(editor, packet.text, sel)) {
-                    s.ime.rejected = true;
-                    w.syncIme();
-                },
-                .sync => try s.ime.sync(w.a, w.host, editor, packet.text, sel),
-                else => unreachable,
+            if (w.borrowEditor()) |value| {
+                var access = value;
+                var retry = false;
+                defer if (retry) w.syncIme();
+                defer access.deinit();
+                switch (op) {
+                    .input => try s.ime.importEdit(w.a, access.handler, packet.text, sel),
+                    .selection => if (!s.ime.importSelection(access.handler, packet.text, sel)) {
+                        s.ime.rejected = true;
+                        retry = true;
+                    },
+                    .sync => try s.ime.sync(w.a, w.host, access.handler, packet.text, sel),
+                    else => unreachable,
+                }
             } else if (op == .sync) s.ime.clear(w.a, w.host);
         },
         .touch_end => if (s.ime.virtual) {
@@ -173,4 +201,58 @@ pub fn dispatch(w: anytype, op: h.Event, packet: h.Packet) !bool {
         else => {},
     }
     return false;
+}
+
+test "web input ownership stops composition after a reentrant editor change" {
+    const t = std.testing;
+    const Slot = @import("../input/slot.zig").HandlerSlot(p.AnyInputHandler);
+    const Window = struct {
+        slot: Slot = .{},
+        replace_on_query: bool,
+        drops: usize = 0,
+        edits: usize = 0,
+        unmarks: usize = 0,
+
+        const Editor = struct {
+            window: *ThisWindow,
+            pub fn deinit(self: *@This()) void {
+                self.window.drops += 1;
+            }
+            fn markedTextRange(self: *@This()) ?R {
+                if (self.window.replace_on_query) std.debug.assert(self.window.slot.take() == null);
+                return .init(0, 2);
+            }
+            fn replaceTextInRange(self: *@This(), _: ?R, text: Str) !void {
+                try t.expectEqualStrings("😀", text);
+                self.window.edits += 1;
+                self.window.slot.replace(try .init(t.allocator, self.*));
+                try t.expectEqual(0, self.window.drops);
+            }
+            fn unmarkText(self: *@This()) void {
+                self.window.unmarks += 1;
+            }
+        };
+        const Access = struct {
+            handler: *Editor,
+            box: Slot.Borrow,
+            fn deinit(self: *@This()) void {
+                self.box.deinit();
+            }
+        };
+        fn borrowEditor(self: *@This()) ?Access {
+            const box = self.slot.borrow() orelse return null;
+            return .{ .handler = box.value.get(Editor).?, .box = box };
+        }
+        const ThisWindow = @This();
+    };
+    for ([_]bool{ true, false }) |during_query| {
+        var w = Window{ .replace_on_query = during_query };
+        defer w.slot.deinit();
+        w.slot.replace(try .init(t.allocator, Window.Editor{ .window = &w }));
+        try finishComposition(&w, "😀");
+        try t.expectEqual(1, w.drops);
+        try t.expectEqual(@intFromBool(!during_query), w.edits);
+        try t.expectEqual(0, w.unmarks);
+        try t.expectEqual(!during_query, w.slot.value != null);
+    }
 }

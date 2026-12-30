@@ -457,6 +457,8 @@ pub const State = struct {
         if (self.key_focus == win) {
             self.key_focus = null;
             self.keyboard.stop(self.a);
+            self.keyboard.clearCompose(self.a);
+            self.ime.cancelPreedit(self.a);
         }
         if (self.mouse_focus == win) {
             self.mouse_focus = null;

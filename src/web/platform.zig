@@ -291,7 +291,11 @@ pub const WebPlatform = struct {
                 return true;
             }
             defer self.paste.deinit(self.a);
-            if (w.editor()) |handler| if (try self.paste.item(self.a)) |item| try handler.paste(item);
+            if (w.borrowEditor()) |value| {
+                var access = value;
+                defer access.deinit();
+                if (try self.paste.item(self.a)) |item| try access.handler.paste(item);
+            }
             return true;
         }
         return w.deliver(if (op == .fonts_changed) .redraw else op, packet);

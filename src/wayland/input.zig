@@ -56,14 +56,66 @@ pub const Ime = struct {
     enabled: ?bool = null,
     composing: bool = false,
     last_rect: ?m.Rect = null,
-    preedit: ?[]u8 = null,
-    selection: ?Range = null,
+    // Preedit and done are separate protocol events. The seat's keyboard
+    // focus can change, or its surface can disappear, between them.
+    pending: ?Pending = null,
+    const Pending = struct {
+        owner: ?*anyopaque,
+        text: ?[]u8 = null,
+        selection: ?Range = null,
+    };
+
     pub fn deinit(self: *Ime, a: std.mem.Allocator) void {
-        if (self.preedit) |text| a.free(text);
+        self.cancelPreedit(a);
         w.release(self.proxy, 0);
         self.* = .{};
     }
+    pub fn cancelPreedit(self: *Ime, a: std.mem.Allocator) void {
+        self.composing = false;
+        if (self.pending) |*value| {
+            if (value.text) |text| a.free(text);
+            // Consume the stale done without deleting another field's mark.
+            value.* = .{ .owner = null };
+        }
+    }
+    fn preedit(self: *Ime, a: std.mem.Allocator, focus: ?*anyopaque, value: ?[]const u8, begin: i32, end: i32) !void {
+        self.cancelPreedit(a);
+        self.pending = .{ .owner = null };
+        const owner = focus orelse return;
+        const text = if (value) |bytes| try a.dupe(u8, bytes) else null;
+        self.pending = .{
+            .owner = owner,
+            .text = text,
+            .selection = if (text) |bytes| utf8ByteRangeToUtf16Range(bytes, begin, end) else null,
+        };
+        self.composing = true;
+    }
+    fn done(self: *Ime, c: anytype) ?p.Bounds {
+        const pending = self.pending;
+        self.pending = null;
+        defer if (pending) |value| {
+            if (value.text) |text| c.a.free(text);
+        };
+        const win = c.key_focus orelse {
+            self.composing = false;
+            return null;
+        };
+        if (pending) |value| {
+            if (value.owner != @as(*anyopaque, win)) {
+                self.composing = false;
+                return null;
+            }
+            if (value.text) |text| {
+                win.edit(.{ .mark = .{ .text = text, .selection = value.selection } });
+                return if (c.key_focus == win) win.imeArea() else null;
+            }
+        }
+        self.composing = false;
+        win.edit(.delete);
+        return null;
+    }
     pub fn enable(self: *Ime, c: anytype, enabled: bool) void {
+        if (!enabled) self.cancelPreedit(c.a);
         const obj = self.proxy orelse return;
         self.enabled = enabled;
         self.last_rect = null;
@@ -75,7 +127,6 @@ pub const Ime = struct {
                 w.send(obj, 6, &self.last_rect.?.args());
             };
         } else {
-            self.composing = false;
             w.send(obj, 2, &.{});
         }
         w.send(obj, 7, &.{});
@@ -99,13 +150,7 @@ pub const Ime = struct {
     pub fn event(self: *Ime, c: anytype, op: u32, args: [*]w.Arg) !void {
         switch (op) {
             0, 1 => self.enable(c, op == 0),
-            2 => {
-                const text = if (args[0].s != null) try c.a.dupe(u8, args[0].str()) else null;
-                if (self.preedit) |old| c.a.free(old);
-                self.composing = true;
-                self.preedit = text;
-                self.selection = if (text) |s| utf8ByteRangeToUtf16Range(s, args[1].i, args[2].i) else null;
-            },
+            2 => try self.preedit(c.a, c.key_focus, if (args[0].s != null) args[0].str() else null, args[1].i, args[2].i),
             3 => {
                 self.composing = false;
                 const win = c.key_focus orelse return;
@@ -116,18 +161,7 @@ pub const Ime = struct {
             5 => {
                 const prev = c.serials.get(.input_method);
                 c.serials.update(.input_method, args[0].u, null);
-                const win = c.key_focus orelse return;
-                const selection = self.selection;
-                self.selection = null;
-                if (self.preedit) |text| {
-                    self.preedit = null;
-                    defer c.a.free(text);
-                    win.edit(.{ .mark = .{ .text = text, .selection = selection } });
-                    if (c.key_focus == win) if (win.imeArea()) |area| self.position(area, prev == args[0].u);
-                } else {
-                    self.composing = false;
-                    win.edit(.delete);
-                }
+                if (self.done(c)) |area| self.position(area, prev == args[0].u);
             },
             else => {},
         }
@@ -389,4 +423,48 @@ test "Wayland pinch reports deltas from successive absolute fixed-point scales" 
     pointer.pinch(&client, 2, &args);
     try std.testing.expectEqual(.ended, receiver.phase);
     try std.testing.expectEqual(1, pointer.pinch_scale);
+}
+
+test "Wayland IME preedit belongs to its focused window until done" {
+    const t = std.testing;
+    const Probe = struct {
+        marks: usize = 0,
+        deletes: usize = 0,
+        selection: ?Range = null,
+        fn edit(self: *@This(), value: Edit) void {
+            switch (value) {
+                .mark => |mark| {
+                    self.marks += 1;
+                    self.selection = mark.selection;
+                },
+                .delete => self.deletes += 1,
+                else => unreachable,
+            }
+        }
+        fn imeArea(_: *@This()) ?p.Bounds {
+            return null;
+        }
+    };
+    var a: Probe = .{};
+    var b: Probe = .{};
+    var client: struct { a: std.mem.Allocator, key_focus: ?*Probe } = .{ .a = t.allocator, .key_focus = &a };
+    var ime: Ime = .{};
+    defer ime.cancelPreedit(t.allocator);
+    try ime.preedit(t.allocator, &a, "話😀", 3, 7);
+    client.key_focus = &b;
+    _ = ime.done(&client);
+    try t.expectEqual(0, b.marks + b.deletes);
+    try t.expect(!ime.composing and ime.pending == null);
+    try ime.preedit(t.allocator, &b, "話😀", 3, 7);
+    ime.cancelPreedit(t.allocator);
+    _ = ime.done(&client);
+    try t.expectEqual(0, b.marks + b.deletes);
+    try ime.preedit(t.allocator, &b, "話😀", 3, 7);
+    _ = ime.done(&client);
+    try t.expectEqual(1, b.marks);
+    try t.expectEqual(Range.init(1, 3), b.selection.?);
+    try ime.preedit(t.allocator, &b, "x", 0, 1);
+    client.key_focus = null;
+    _ = ime.done(&client);
+    try t.expect(!ime.composing and ime.pending == null);
 }

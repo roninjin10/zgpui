@@ -322,18 +322,14 @@ pub const MacWindow = struct {
     }
     /// Moves the handler into the window and disposes any previous one.
     pub fn setInputHandler(self: *MacWindow, handler: InputHandler) void {
-        var previous = self.takeInputHandler();
-        self.text.handler = handler;
-        if (previous) |*old| old.deinit();
+        self.text.handler.replace(handler);
     }
     /// Moves the current handler back to the caller, if installed.
     pub fn takeInputHandler(self: *MacWindow) ?InputHandler {
-        const handler = self.text.handler;
-        self.text.handler = null;
-        return handler;
+        return self.text.handler.take();
     }
     pub fn restoreHandler(self: *MacWindow, handler: *InputHandler) void {
-        if (self.text.handler != null or self.closed) handler.deinit() else self.text.handler = handler.*;
+        if (self.text.handler.value != null or self.closed) handler.deinit() else self.text.handler.replace(handler.*);
     }
     pub fn updateImePosition(self: *MacWindow, _: Bounds) void {
         self.enqueue(.ime);

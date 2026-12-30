@@ -213,6 +213,11 @@ pub const Keyboard = struct {
         if (self.compose) |v| xkb_compose_state_reset(v);
         win.edit(.{ .pointer_commit = text });
     }
+    pub fn clearCompose(self: *Keyboard, a: Allocator) void {
+        if (self.compose) |v| xkb_compose_state_reset(v);
+        if (self.marked) |text| a.free(text);
+        self.marked = null;
+    }
     pub fn leave(self: *Keyboard, c: anytype) void {
         const win = c.key_focus;
         c.key_focus = null;
@@ -222,9 +227,8 @@ pub const Keyboard = struct {
         self.caps = .{};
         self.stop(c.a);
         c.restoreCursor();
-        if (self.compose) |v| xkb_compose_state_reset(v);
-        if (self.marked) |text| c.a.free(text);
-        self.marked = null;
+        self.clearCompose(c.a);
+        c.ime.cancelPreedit(c.a);
         if (win) |focused| {
             var guard = focused.handle.clone();
             defer guard.deinit();

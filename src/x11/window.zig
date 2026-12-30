@@ -169,7 +169,7 @@ pub const Window = struct {
     parent: ?u32 = null,
     cursor: Cursor = .arrow,
     callbacks: Callbacks = .{},
-    handler: ?p.AnyInputHandler = null,
+    handler: @import("../input/slot.zig").HandlerSlot(p.AnyInputHandler) = .{},
     xim: ime.XimHandler,
     renderer: Renderer,
     counter: n.Xid,
@@ -302,7 +302,7 @@ pub const Window = struct {
         const client = self.client;
         if (self.accessibility) if (client.options.accessibility) |acc| acc.destroy(acc.context, self.id);
         self.callbacks.deinit();
-        if (self.handler) |*handler| handler.deinit();
+        self.handler.deinit();
         self.xim.deinit();
         self.renderer.destroy(self.renderer.context);
         _ = n.XSyncDestroyCounter(client.d, self.counter);
@@ -333,21 +333,17 @@ pub const Window = struct {
         while (iter.next()) |slot| if (slot.*.parent == self.id and !slot.*.closing) return true;
         return false;
     }
-    fn restore(self: *Window, handler: p.AnyInputHandler) void {
-        if (self.handler == null and self.attached) self.handler = handler else p.discard(handler);
-    }
     pub fn edit(self: *Window, edit_value: ime.Edit) void {
         if (!self.attached or self.blocked()) return;
-        const handler = self.handler orelse return;
-        self.handler = null;
-        defer self.restore(handler);
-        self.client.options.input.edit(handler, edit_value) catch |err| self.client.report(err);
+        var handler = self.handler.borrow() orelse return;
+        defer handler.finish(self.attached);
+        self.client.options.input.edit(handler.value, edit_value) catch |err| self.client.report(err);
     }
     pub fn updateSpot(self: *Window) void {
-        const handler = self.handler orelse return;
-        self.handler = null;
-        defer self.restore(handler);
-        const bounds = self.client.options.input.area(handler) orelse return;
+        var handler = self.handler.borrow() orelse return;
+        defer handler.finish(self.attached);
+        const bounds = self.client.options.input.area(handler.value) orelse return;
+        if (!handler.current() or !self.attached) return;
         self.xim.position(bounds, self.client.scale);
     }
     pub fn dispatch(self: *Window, value: input.PlatformInput) void {
@@ -509,13 +505,10 @@ pub const X11Window = struct {
         return self.w.client.capslock;
     }
     pub fn setInputHandler(self: X11Window, handler: p.AnyInputHandler) void {
-        const old = self.takeInputHandler();
-        self.w.handler = handler;
-        if (old) |v| p.discard(v);
+        self.w.handler.replace(handler);
     }
     pub fn takeInputHandler(self: X11Window) ?p.AnyInputHandler {
-        defer self.w.handler = null;
-        return self.w.handler;
+        return self.w.handler.take();
     }
     /// X11 has no native prompt protocol. GPUI supplies its own prompt.
     pub fn prompt(_: X11Window, _: t.PromptLevel, _: []const u8, _: ?[]const u8, _: []const t.PromptButton) ?p.PromptTask {
@@ -768,6 +761,7 @@ test "blocked windows, propagation and reentrant AnyInputHandler replacement" {
         count: usize = 0,
         stop: bool = false,
         replace: ?*Window = null,
+        withdraw: ?*Window = null,
         fn inputEvent(self: *@This(), _: *const input.PlatformInput) p.DispatchEventResult {
             self.count += 1;
             return .{ .propagate = !self.stop };
@@ -775,6 +769,10 @@ test "blocked windows, propagation and reentrant AnyInputHandler replacement" {
         fn apply(handler: p.AnyInputHandler, change: ime.Edit) !void {
             const self = handler.get(@This()) orelse return error.InvalidHandler;
             if (change == .insert) self.count += change.insert.len;
+            if (self.withdraw) |win| {
+                const backend = X11Window{ .w = win };
+                try std.testing.expect(backend.takeInputHandler() == null);
+            }
             if (self.replace) |win| {
                 const backend = X11Window{ .w = win };
                 backend.setInputHandler(try p.AnyInputHandler.init(std.testing.allocator, @This(){ .count = 13 }));
@@ -796,8 +794,8 @@ test "blocked windows, propagation and reentrant AnyInputHandler replacement" {
     w.client = &client;
     w.callbacks = .{};
     defer w.callbacks.deinit();
-    w.handler = try p.AnyInputHandler.init(a, Probe{});
-    defer if (w.handler) |*h| h.deinit();
+    w.handler = .{ .value = try p.AnyInputHandler.init(a, Probe{}) };
+    defer w.handler.deinit();
     var probe: Probe = .{};
     w.callbacks.input.replace(.init(&probe, Probe.inputEvent));
     var key = input.PlatformInput{ .key_down = .{ .keystroke = .{ .key = "a", .key_char = "A", .modifiers = .{ .shift = true } } } };
@@ -810,16 +808,19 @@ test "blocked windows, propagation and reentrant AnyInputHandler replacement" {
     _ = client.windows.remove(10);
     probe.stop = true;
     w.dispatch(key);
-    try std.testing.expectEqual(0, w.handler.?.get(Probe).?.count);
+    try std.testing.expectEqual(0, w.handler.value.?.get(Probe).?.count);
     probe.stop = false;
     w.dispatch(key);
-    try std.testing.expectEqual(1, w.handler.?.get(Probe).?.count);
+    try std.testing.expectEqual(1, w.handler.value.?.get(Probe).?.count);
     key.key_down.keystroke.modifiers.control = true;
     w.dispatch(key);
-    try std.testing.expectEqual(1, w.handler.?.get(Probe).?.count);
-    w.handler.?.get(Probe).?.replace = &w;
+    try std.testing.expectEqual(1, w.handler.value.?.get(Probe).?.count);
+    w.handler.value.?.get(Probe).?.replace = &w;
     w.edit(.{ .insert = "replacement" });
-    try std.testing.expectEqual(13, w.handler.?.get(Probe).?.count);
+    try std.testing.expectEqual(13, w.handler.value.?.get(Probe).?.count);
+    w.handler.value.?.get(Probe).?.withdraw = &w;
+    w.edit(.{ .insert = "withdrawal" });
+    try std.testing.expect(w.handler.value == null);
 }
 test "hidden frame is forced once on return, expose requires presentation" {
     const Frames = struct {

@@ -15,6 +15,7 @@ const owner_api = @import("platform.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const W = WebWindow;
+const HandlerSlot = @import("../input/slot.zig").HandlerSlot(p.AnyInputHandler);
 const Callbacks = struct {
     frame: p.Slot(p.FrameCallback) = .{},
     input: p.Slot(p.InputCallback) = .{},
@@ -58,7 +59,7 @@ pub const WebWindow = struct {
     renderer: render.Renderer,
     callbacks: Callbacks = .{},
     events: events.State = .{},
-    handler: ?p.AnyInputHandler = null,
+    handler: HandlerSlot = .{},
     viewport: viewport.WebViewport = .{},
     physical: p.DeviceSize,
     current_title: []u8 = &.{},
@@ -109,13 +110,26 @@ pub const WebWindow = struct {
         self.host.send(.detach, .{});
         self.callbacks.deinit();
         self.events.deinit(self.a);
-        if (self.handler) |*value| value.deinit();
+        self.handler.deinit();
         self.renderer.deinit(self.a);
         self.a.free(self.current_title);
         self.* = undefined;
     }
+    /// Borrowed until the next callback. Use borrowEditor for an operation
+    /// that can enter application code or paint another frame.
     pub fn editor(self: *W) ?*Handler {
-        return if (self.handler) |box| box.get(Handler) else null;
+        return if (self.handler.value) |box| box.get(Handler) else null;
+    }
+    pub const EditorAccess = struct {
+        handler: *Handler,
+        box: HandlerSlot.Borrow,
+        pub fn deinit(self: *EditorAccess) void {
+            self.box.deinit();
+        }
+    };
+    pub fn borrowEditor(self: *W) ?EditorAccess {
+        const handler = self.editor() orelse return null;
+        return .{ .handler = handler, .box = self.handler.borrow().? };
     }
     pub fn syncIme(self: *W) void {
         self.host.send(.sync, .{});
@@ -235,12 +249,10 @@ pub const WebWindow = struct {
         return self.events.caps;
     }
     pub fn setInputHandler(self: *W, value: p.AnyInputHandler) void {
-        if (self.handler) |*old| old.deinit();
-        self.handler = value;
+        self.handler.replace(value);
     }
     pub fn takeInputHandler(self: *W) ?p.AnyInputHandler {
-        defer self.handler = null;
-        return self.handler;
+        return self.handler.take();
     }
     pub fn setTextInputConfiguration(self: *W, cfg: input.TextInputConfiguration) void {
         @import("ime_mirror.zig").ImeMirror.configure(self.host, cfg);

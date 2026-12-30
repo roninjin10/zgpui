@@ -118,7 +118,7 @@ pub const WaylandWindow = struct {
     app_id: ?[:0]u8 = null,
     renderer: ?Renderer = null,
     callbacks: Callbacks = .{},
-    handler: ?p.AnyInputHandler = null,
+    handler: @import("../input/slot.zig").HandlerSlot(p.AnyInputHandler) = .{},
     access: ?Accessibility = null,
     current: p.Bounds,
     restore: p.Bounds,
@@ -276,7 +276,7 @@ pub const WaylandWindow = struct {
         for (c.windows.items) |other| if (other.parent == self) {
             other.parent = null;
         };
-        if (self.handler) |*h| h.deinit();
+        self.handler.deinit();
         if (self.access) |adapter| adapter.destroy(adapter.context);
         if (self.renderer) |r| r.destroy(r.context);
         self.callbacks.deinit();
@@ -343,32 +343,32 @@ pub const WaylandWindow = struct {
             if (stroke.modifiers.isSubsetOf(.shiftKey())) if (stroke.key_char) |text| self.edit(.{ .insert = text });
         }
     }
-    fn restoreHandler(self: *Self, h: p.AnyInputHandler) void {
-        if (self.handler == null) self.handler = h else p.discard(h);
-    }
     pub fn edit(self: *Self, value: input_api.Edit) void {
         if (self.blocked() or self.closed) return;
         const bridge = self.client.bridge orelse return;
         var guard = self.handle.clone();
         defer guard.deinit();
-        const h = self.takeInputHandler() orelse return;
-        defer self.restoreHandler(h);
-        bridge.edit(h, value) catch |err| self.client.report(err);
+        var h = self.handler.borrow() orelse return;
+        defer h.finish(!self.closed);
+        bridge.edit(h.value, value) catch |err| self.client.report(err);
     }
     pub fn imeArea(self: *Self) ?p.Bounds {
         const bridge = self.client.bridge orelse return null;
         var guard = self.handle.clone();
         defer guard.deinit();
-        const h = self.takeInputHandler() orelse return null;
-        defer self.restoreHandler(h);
-        return bridge.area(h);
+        var h = self.handler.borrow() orelse return null;
+        defer h.finish(!self.closed);
+        const area = bridge.area(h.value);
+        return if (h.current() and !self.closed) area else null;
     }
     fn updateIme(self: *Self) void {
         if (!self.active) return;
         var accepts = false;
-        if (self.client.bridge) |bridge| if (self.takeInputHandler()) |h| {
-            accepts = bridge.accepts(h);
-            self.restoreHandler(h);
+        if (self.client.bridge) |bridge| if (self.handler.borrow()) |value| {
+            var h = value;
+            defer h.finish(!self.closed);
+            accepts = bridge.accepts(h.value);
+            if (!h.current() or self.closed or !self.active) return;
         };
         if (self.client.ime.enabled != accepts) self.client.ime.enable(self.client, accepts);
     }
@@ -690,13 +690,10 @@ pub const WaylandWindow = struct {
         return self.client.keyboard.caps;
     }
     pub fn setInputHandler(self: *Self, h: p.AnyInputHandler) void {
-        var old = self.handler;
-        self.handler = h;
-        if (old) |*prev| prev.deinit();
+        self.handler.replace(h);
     }
     pub fn takeInputHandler(self: *Self) ?p.AnyInputHandler {
-        defer self.handler = null;
-        return self.handler;
+        return self.handler.take();
     }
     /// Native Wayland has no prompt primitive. GPUI supplies its in-app prompt.
     pub fn prompt(_: *Self, _: t.PromptLevel, _: []const u8, _: ?[]const u8, _: []const t.PromptButton) ?p.PromptTask {

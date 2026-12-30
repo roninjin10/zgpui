@@ -147,12 +147,12 @@ pub const InputHandler = struct {
 /// another event loop. Nest command contexts on the Zig stack.
 pub const Command = struct { stroke: ?keys.Keystroke, handled: ?bool = null };
 pub const State = struct {
-    handler: ?InputHandler = null,
+    handler: @import("../input/slot.zig").HandlerSlot(InputHandler) = .{},
     previous: ?interactive.KeyDownEvent = null,
     command: ?*Command = null,
 
     pub fn deinit(self: *State, a: Allocator) void {
-        if (self.handler) |*handler| handler.deinit();
+        self.handler.deinit();
         if (self.previous) |*key| key.keystroke.deinit(a);
         self.* = .{};
     }
@@ -175,8 +175,9 @@ pub fn discard(w: *W) void {
     if (n.get(w.view, "inputContext")) |context| send(void, context, "discardMarkedText", .{});
 }
 pub fn unmark(w: *W) void {
-    var h = w.takeInputHandler() orelse return;
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     h.unmarkText();
 }
 pub fn click(w: *W, event: Id) void {
@@ -193,14 +194,16 @@ fn sendToIme(w: *W, event: Id) bool {
     return send(n.Bool, ctx, "handleEvent:", .{event}) != n.boolean(false);
 }
 fn imeFirst(w: *W, stroke: *const keys.Keystroke) bool {
-    var h = w.takeInputHandler();
-    defer if (h) |*handler| w.restoreHandler(handler);
-    return events.shouldSendKeyToImeFirst(stroke, if (h) |*handler| @as(?*InputHandler, handler) else null);
+    var borrow = w.text.handler.borrow();
+    defer if (borrow) |*b| b.finish(!w.closed);
+    const h: ?*InputHandler = if (borrow) |*b| &b.value else null;
+    return events.shouldSendKeyToImeFirst(stroke, h);
 }
 fn held(w: *W, key: *const interactive.KeyDownEvent) !bool {
-    var h = w.takeInputHandler() orelse return false;
-    defer w.restoreHandler(&h);
-    return events.insertHeldKey(key, @as(?*InputHandler, &h));
+    var borrow = w.text.handler.borrow() orelse return false;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
+    return events.insertHeldKey(key, @as(?*InputHandler, h));
 }
 fn keyEvent(w: *W, native: Id, equivalent: bool) !bool {
     var event = (try events.platformInputFromNative(w.allocator, native, w.contentSize().height)) orelse return false;
@@ -253,8 +256,9 @@ fn attributes(_: Id, _: Sel) callconv(.c) Id {
     return n.get(n.class("NSArray"), "array").?;
 }
 fn marked(w: *W) ?Range {
-    var h = w.takeInputHandler() orelse return null;
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return null;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     return h.markedTextRange();
 }
 fn markedRange(obj: Id, _: Sel) callconv(.c) n.Range {
@@ -268,8 +272,9 @@ fn hasMarked(obj: Id, cmd: Sel) callconv(.c) n.Bool {
 fn selectedRange(obj: Id, _: Sel) callconv(.c) n.Range {
     const w = W.acquire(obj) orelse return .{};
     defer w.release();
-    var h = w.takeInputHandler() orelse return .{};
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return .{};
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     return .from((h.vtable.selected(h.context) orelse return .{}).range);
 }
 fn inputFrame(w: *W) n.Rect {
@@ -280,16 +285,18 @@ fn inputFrame(w: *W) n.Rect {
 fn firstRect(obj: Id, _: Sel, range: n.Range, _: ?*n.Range) callconv(.c) n.Rect {
     const w = W.acquire(obj) orelse return .{};
     defer w.release();
-    var h = w.takeInputHandler() orelse return .{};
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return .{};
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     const frame = inputFrame(w);
     return n.toRect(h.vtable.bounds(h.context, range.utf16() orelse return .{}) orelse return .{}, frame);
 }
 fn indexForPoint(obj: Id, _: Sel, p: n.Point) callconv(.c) usize {
     const w = W.acquire(obj) orelse return n.not_found;
     defer w.release();
-    var h = w.takeInputHandler() orelse return n.not_found;
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return n.not_found;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     const frame = inputFrame(w);
     return h.vtable.index(h.context, .init(.init(@floatCast(p.x - frame.origin.x)), .init(@floatCast(frame.size.height - (p.y - frame.origin.y))))) orelse n.not_found;
 }
@@ -299,15 +306,17 @@ fn plain(text: Id) []const u8 {
 fn insert(obj: Id, _: Sel, text: Id, replacement: n.Range) callconv(.c) void {
     const w = W.acquire(obj) orelse return;
     defer w.release();
-    var h = w.takeInputHandler() orelse return;
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     h.replaceTextInRange(replacement.utf16(), plain(text)) catch |err| w.report(err);
 }
 fn setMarked(obj: Id, _: Sel, text: Id, selection: n.Range, replacement: n.Range) callconv(.c) void {
     const w = W.acquire(obj) orelse return;
     defer w.release();
-    var h = w.takeInputHandler() orelse return;
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     h.vtable.mark(h.context, replacement.utf16(), plain(text), selection.utf16()) catch |err| w.report(err);
 }
 fn unmarkText(obj: Id, _: Sel) callconv(.c) void {
@@ -320,8 +329,9 @@ fn substring(obj: Id, _: Sel, proposed: n.Range, actual: ?*n.Range) callconv(.c)
     if (range.start == range.end) return null;
     const w = W.acquire(obj) orelse return null;
     defer w.release();
-    var h = w.takeInputHandler() orelse return null;
-    defer w.restoreHandler(&h);
+    var borrow = w.text.handler.borrow() orelse return null;
+    defer borrow.finish(!w.closed);
+    const h = &borrow.value;
     var adjusted: ?Range = null;
     const text = (h.vtable.text(h.context, w.allocator, range, &adjusted) catch |err| {
         w.report(err);
@@ -353,4 +363,32 @@ pub fn addMethods(c: Id) !void {
     try n.add(c, "attributedSubstringForProposedRange:actualRange:", &substring, "@@:" ++ n.range_encoding ++ "^" ++ n.range_encoding);
     try n.add(c, "doCommandBySelector:", &doCommand, "v@::");
     try n.add(c, "characterIndexForPoint:", &indexForPoint, "Q@:" ++ n.point_encoding);
+}
+
+test "macOS input ownership respects an empty repaint during unmark" {
+    const Probe = struct {
+        window: *W,
+        drops: usize = 0,
+        fn callback(raw: Id) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(self.window.takeInputHandler() == null);
+            std.debug.assert(self.drops == 0);
+        }
+        fn drop(raw: Id, _: Allocator) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.drops += 1;
+        }
+    };
+    var win: W = undefined;
+    win.closed = false;
+    win.text = .{};
+    var probe = Probe{ .window = &win };
+    var table: InputHandler.VTable = undefined;
+    table.unmark = Probe.callback;
+    table.drop = Probe.drop;
+    win.setInputHandler(.{ .context = &probe, .vtable = &table, .allocator = std.testing.allocator });
+    defer win.text.deinit(std.testing.allocator);
+    unmark(&win);
+    try std.testing.expectEqual(1, probe.drops);
+    try std.testing.expect(win.takeInputHandler() == null);
 }

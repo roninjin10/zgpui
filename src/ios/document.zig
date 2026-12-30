@@ -206,39 +206,7 @@ pub const Responder = struct {
     }
 };
 
-/// A reentrant take of an empty slot still means withdrawal. A frame can
-/// publish a replacement before an editor callback unwinds.
-pub const HandlerSlot = struct {
-    value: ?p.AnyInputHandler = null,
-    generation: u64 = 0,
-
-    pub fn take(self: *HandlerSlot) ?p.AnyInputHandler {
-        self.generation +%= 1;
-        defer self.value = null;
-        return self.value;
-    }
-    pub fn replace(self: *HandlerSlot, value: p.AnyInputHandler) void {
-        var old = self.take();
-        self.value = value;
-        if (old) |*box| box.deinit();
-    }
-    pub fn deinit(self: *HandlerSlot) void {
-        if (self.take()) |box| p.discard(box);
-    }
-    pub fn borrow(self: *HandlerSlot) ?Borrow {
-        const value = self.value orelse return null;
-        self.value = null;
-        return .{ .slot = self, .value = value, .generation = self.generation };
-    }
-    pub const Borrow = struct {
-        slot: *HandlerSlot,
-        value: p.AnyInputHandler,
-        generation: u64,
-        pub fn deinit(self: *Borrow) void {
-            if (self.slot.generation == self.generation) self.slot.value = self.value else self.value.deinit();
-        }
-    };
-};
+pub const HandlerSlot = @import("../input/slot.zig").HandlerSlot(p.AnyInputHandler);
 
 test "ios.document offset arithmetic matches wide signed reference, including extremes" {
     const limits = Range.init(4, 8);
