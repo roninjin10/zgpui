@@ -387,8 +387,7 @@ pub fn FrameRecords(comptime P: type) type {
         /// Write an untransformed text sprite directly into its retained
         /// operation. Clip before allocation, exactly as for insertPrimitive.
         pub fn insertGlyph(self: *Self, glyph: *const @import("../window_sprites/records.zig").Glyph) !void {
-            const bounds = glyph.bounds.intersect(glyph.content_mask.bounds);
-            if (bounds.isEmpty()) return;
+            const bounds = scene.visibleIntersection(glyph.bounds, glyph.content_mask.bounds) orelse return;
             const ops = &self.current().paint_operations;
             const op = try ops.addOne(self.allocator);
             op.* = .{ .primitive = glyph.primitive() };

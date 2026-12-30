@@ -100,7 +100,7 @@ inline fn rectFromAxes(first: Pair, size: Pair) Rect {
 /// finite origins and sizes, so ordinary comparisons agree with ScaledPixels.
 /// Preserve the subtraction in Rect.fromCorners even for a fully visible
 /// primitive. A rounded far corner may give a different extent than the input.
-inline fn visibleIntersection(bounds: Rect, mask: Rect) ?Rect {
+pub inline fn visibleIntersection(bounds: Rect, mask: Rect) ?Rect {
     const a: Pair = .{ bounds.left().value, bounds.top().value };
     const b: Pair = .{ mask.left().value, mask.top().value };
     const a_end = a + Pair{ bounds.size.width.value, bounds.size.height.value };
@@ -639,12 +639,6 @@ pub const Scene = struct {
         layer.last = ix;
     }
 
-    fn reserveOne(self: *Scene, kind: PrimitiveKind) Allocator.Error!void {
-        switch (kind) {
-            inline else => |k| try @field(self, listName(k)).ensureUnusedCapacity(self.allocator, 1),
-        }
-    }
-
     fn pushOwned(self: *Scene, primitive: Primitive, order: DrawOrder) void {
         switch (primitive) {
             inline else => |instance, k| self.appendOwned(k, instance, order),
@@ -707,9 +701,16 @@ pub const Scene = struct {
                     if (header.len != 0) {
                         const order = try self.primitive_bounds.insert(header.bounds, header.max_kind, header.max_shared_kind);
                         for (operations[index..][0..header.len]) |*body| {
-                            if (body.* != .primitive or body.primitive == .native_view) return error.InvalidFlatLayer;
-                            try self.reserveOne(body.primitive.kind());
-                            self.pushOwned(body.primitive.clone(), order);
+                            if (body.* != .primitive) return error.InvalidFlatLayer;
+                            // Reserve before retaining, then copy just the
+                            // active payload into its final scene buffer.
+                            switch (body.primitive) {
+                                .native_view => return error.InvalidFlatLayer,
+                                inline else => |*p, k| {
+                                    try @field(self, listName(k)).ensureUnusedCapacity(self.allocator, 1);
+                                    self.appendOwned(k, retainInstance(k, p), order);
+                                },
+                            }
                         }
                     }
                     index += @as(usize, header.len) + 1;
@@ -1330,6 +1331,40 @@ test "scene open layer rejects unrepresentable or invalid summaries and truncate
     try testing.expectEqual(0, scene.len());
     ops[1] = .start_layer;
     try testing.expectError(error.InvalidFlatLayer, scene.replayOperations(&ops, {}, noChild));
+    ops[1] = primitiveOp(viewAt(3, .FIRST, 0));
+    try testing.expectError(error.InvalidFlatLayer, scene.replayOperations(&ops, {}, noChild));
+    try testing.expectEqual(0, scene.len());
+}
+
+test "scene flat replay preserves clip, texture and paint order across sprite types" {
+    var ops = [_]Op{
+        .start_layer,
+        primitiveOp(mono(0, 2)),
+        primitiveOp(subpixel(3, 3)),
+        primitiveOp(mono(6, 1)),
+        primitiveOp(polychrome(10, 7)),
+        primitiveOp(mono(12, 2)),
+        .end_layer,
+    };
+    var direct = Scene.init(testing.allocator);
+    defer direct.deinit();
+    var flat = OpenLayer.init(0);
+    try direct.pushLayer();
+    for (ops[1 .. ops.len - 1]) |*op| {
+        const p = &op.primitive;
+        flat.recordPrimitive(p, p.clippedBounds());
+        try direct.insertPrimitive(p);
+    }
+    try direct.popLayer();
+    try direct.finish();
+    flat.finish(&ops);
+    var replay = Scene.init(testing.allocator);
+    defer replay.deinit();
+    try replay.replayOperations(&ops, {}, noChild);
+    try replay.finish();
+    try testing.expectEqualSlices(MonochromeSprite, direct.monochrome_sprites.items, replay.monochrome_sprites.items);
+    try testing.expectEqualSlices(SubpixelSprite, direct.subpixel_sprites.items, replay.subpixel_sprites.items);
+    try testing.expectEqualSlices(PolychromeSprite, direct.polychrome_sprites.items, replay.polychrome_sprites.items);
 }
 
 const atlas = @import("atlas.zig");
