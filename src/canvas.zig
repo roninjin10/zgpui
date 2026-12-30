@@ -131,8 +131,13 @@ pub fn Canvas(comptime W: type, comptime T: type) type {
         pub const borderColor = StyleMethods.borderColor;
 
         pub fn requestLayout(self: *Self, _: GlobalId, _: Inspector, window: *W, cx: *App) anyerror!UI.LayoutRequest(s.Style) {
-            const resolved = self.refinement.resolve();
-            return .{ .layout_id = try common.unwrap(window.requestLayout(resolved, &.{}, cx)), .state = resolved };
+            var result: UI.LayoutRequest(s.Style) = undefined;
+            self.refinement.resolveInto(&result.state);
+            result.layout_id = if (W == Window)
+                try window.requestLayoutRef(&result.state, &.{}, cx)
+            else
+                try common.unwrap(window.requestLayout(result.state, &.{}, cx));
+            return result;
         }
 
         pub fn prepaint(self: *Self, _: GlobalId, _: Inspector, bounds: Bounds, _: *s.Style, window: *W, cx: *App) anyerror!PrepaintState {

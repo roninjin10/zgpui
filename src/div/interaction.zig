@@ -691,12 +691,16 @@ pub fn Interactivity(comptime W: type) type {
                 self.tracked_scroll_handle != null or self.group_hover_style != null;
         }
 
-        // An anonymous container can still provide text inheritance even when
-        // it has no paint operations or event registrations of its own.
-        fn childrenOnly(self: *const Self, w: *W) bool {
+        // Plain anonymous containers do not need to build a resolved paint
+        // style. A hitbox or listeners alone cannot change the style, but
+        // dragging over a hitbox can run the user's canDrop predicate.
+        fn directPaint(self: *const Self, w: *W, has_hitbox: bool) bool {
             const base = &self.base_style;
-            if (self.needsHandlers(false) or self.tab_group or self.debug_selector != null or
+            if (self.hover_style != null or self.group_hover_style != null or
+                self.tracked_focus_handle != null or self.tracked_scroll_handle != null or
+                self.tab_group or self.debug_selector != null or
                 base.visibility == .hidden or !visibleOverflow(base)) return false;
+            if (has_hitbox and (self.group_name != null or w.pointer.hasActiveDrag())) return false;
             // A fully clipped ancestor already rejects these decorations.
             // Keep the child's inherited text and still run every callback.
             if ((base.background != null or base.border_color != null or base.box_shadow != null) and
@@ -705,11 +709,14 @@ pub fn Interactivity(comptime W: type) type {
                 (base.debug != true and base.debug_below != true and !@import("../window.zig").DebugBelow.isActive(w));
         }
 
-        fn install(self: *Self, global_id: Id, state: ?*State, style: *const Style, box: ?p.Hitbox, w: *W, cx: *App) !void {
+        // A null style is the direct paint path. Only the unmodified
+        // cursor can apply there, and no scroll handle is installed.
+        fn install(self: *Self, global_id: Id, state: ?*State, style: ?*const Style, box: ?p.Hitbox, w: *W, cx: *App) !void {
             if (box) |hit| {
+                const mouse_cursor = if (style) |resolved| resolved.mouse_cursor else self.base_style.mouse_cursor;
                 if (w.pointer.hasActiveDrag()) {
                     if (w.pointer.dragState().activeDragCursorStyle()) |cursor| try w.pointer.setWindowCursorStyle(cursor);
-                } else if (style.mouse_cursor) |cursor| try w.pointer.setCursorStyle(cursor, hit);
+                } else if (mouse_cursor) |cursor| try w.pointer.setCursorStyle(cursor, hit);
                 if (self.window_control) |area| try w.pointer.insertWindowControlHitbox(area, hit.id);
             }
             const stateful = state != null and box != null;
@@ -736,8 +743,9 @@ pub fn Interactivity(comptime W: type) type {
                 }
                 if (self.tracked_scroll_handle) |handle| {
                     if (box) |hit| {
+                        const resolved = style.?;
                         handlers.scroll_handle = handle.clone();
-                        handlers.settings = .{ .overflow = style.overflow, .viewport_size = hit.bounds.size, .line_height = w.lineHeight(), .allow_concurrent_scroll = style.allow_concurrent_scroll, .restrict_scroll_to_axis = style.restrict_scroll_to_axis, .maximum = self.scroll_max };
+                        handlers.settings = .{ .overflow = resolved.overflow, .viewport_size = hit.bounds.size, .line_height = w.lineHeight(), .allow_concurrent_scroll = resolved.allow_concurrent_scroll, .restrict_scroll_to_axis = resolved.restrict_scroll_to_axis, .maximum = self.scroll_max };
                     }
                 }
                 try handlers.install(w, cx, box);
@@ -758,18 +766,22 @@ pub fn Interactivity(comptime W: type) type {
         /// A custom host may inspect layout fields in paintStyle or
         /// finishStyle. Only the built-in painter can skip them.
         pub fn paintDisplay(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
-            if (W == @import("../window.zig").Window and global_id == null and hitbox == null and
-                window.element_states.phase == .drawing and self.childrenOnly(window))
+            if (W == @import("../window.zig").Window and global_id == null and
+                window.element_states.phase == .drawing and self.directPaint(window, hitbox != null))
             {
-                self.hovered = null;
+                self.hovered = if (hitbox) |hit| hit.isHovered(&window.pointer) else null;
                 const base = &self.base_style;
+                const display = base.display orelse .block;
                 const opacity = base.opacity;
                 if (opacity != null) try window.pushElementOpacity(opacity);
                 defer if (opacity != null) window.popElementOpacity();
                 const text = base.text.isSome();
                 if (text) try window.pushTextStyle(&base.text);
                 defer if (text) window.popTextStyle();
-                return unwrap(entity.invoke(callback, .{ base.display orelse .block, window, cx }));
+                if (hitbox != null or self.bindings != null) try self.install(null, null, null, hitbox, window, cx);
+                try unwrap(entity.invoke(callback, .{ display, window, cx }));
+                if (hitbox) |hit| try window.insertInspectorHitbox(hit.id, inspector_id, cx);
+                return;
             }
             return self.paintImpl(true, global_id, inspector_id, bounds, hitbox, window, cx, callback);
         }
@@ -943,23 +955,23 @@ test "anonymous div paint restores text after child failure and respects visibil
     patch.text.font_family = "Nested family";
     patch.display = .flex;
     const initial = window.textStyle();
-    try t.expect(container.childrenOnly(window));
+    try t.expect(container.directPaint(window, false));
     try t.expectError(error.ChildFailed, container.paintDisplay(null, null, .{}, null, window, &app, &child));
     try t.expectEqual(1, child.calls);
     try t.expect(initial.eql(window.textStyle()));
     try t.expectEqual(0, window.text_style_stack.items.len);
 
     patch.visibility = .hidden;
-    try t.expect(!container.childrenOnly(window));
+    try t.expect(!container.directPaint(window, false));
     try container.paintDisplay(null, null, .{}, null, window, &app, &child);
     try t.expectEqual(1, child.calls);
     patch.visibility = null;
     patch.overflow.y = .hidden;
-    try t.expect(!container.childrenOnly(window));
+    try t.expect(!container.directPaint(window, false));
     patch.overflow.y = null;
     if (@import("builtin").mode == .debug) {
         try @import("../window.zig").DebugBelow.enter(window);
         defer @import("../window.zig").DebugBelow.leave(window);
-        try t.expect(!container.childrenOnly(window));
+        try t.expect(!container.directPaint(window, false));
     }
 }

@@ -47,6 +47,9 @@ pub fn IntoElement(comptime W: type, comptime T: type) type {
         /// provide its own intoAny, for instance to forward an owned handle.
         pub fn intoAnyElement(value: T) anyerror!UI.AnyElement {
             if (comptime hooks.overrides(T, "intoAnyElement", Self.intoAnyElement)) return value.intoAnyElement();
+            // Avoid carrying a concrete element through an identity
+            // conversion's error union before writing it into the arena.
+            if (T == Element) return hooks.Element(W, Element).intoAny(value);
             return hooks.Element(W, Element).intoAny(try Self.intoElement(value));
         }
     };

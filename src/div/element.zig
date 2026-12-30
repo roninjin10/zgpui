@@ -16,6 +16,51 @@ const builders = @import("builders.zig");
 const Bounds = g.Bounds(g.Pixels);
 const Point = g.Point(g.Pixels);
 
+// Validate the entire permutation before visiting even the first child.
+// Small orders need only a register. Check the bound before narrowing the
+// shift count, including orders that use every bit in the word.
+fn validateOrder(allocator: Allocator, count: usize, indices: []const usize) !void {
+    if (indices.len != count) return error.InvalidPrepaintOrder;
+    if (count <= @bitSizeOf(usize)) {
+        var seen: usize = 0;
+        for (indices) |index| {
+            if (index >= count) return error.InvalidPrepaintOrder;
+            const bit = @as(usize, 1) << @intCast(index);
+            if (seen & bit != 0) return error.InvalidPrepaintOrder;
+            seen |= bit;
+        }
+        return;
+    }
+    const seen = try allocator.alloc(bool, count);
+    defer allocator.free(seen);
+    @memset(seen, false);
+    for (indices) |index| {
+        if (index >= count or seen[index]) return error.InvalidPrepaintOrder;
+        seen[index] = true;
+    }
+}
+
+test "prepaint order validates duplicates and out-of-range entries on both sides of the word boundary" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    const bits = @bitSizeOf(usize);
+    var order: [bits + 1]usize = undefined;
+    for ([_]usize{ 0, 1, 2, bits - 1, bits, bits + 1 }) |count| {
+        const indices = order[0..count];
+        for (indices, 0..) |*index, i| index.* = count - i - 1;
+        const a = if (count <= bits) failing.allocator() else t.allocator;
+        try validateOrder(a, count, indices);
+        try t.expectError(error.InvalidPrepaintOrder, validateOrder(a, count + 1, indices));
+        if (count == 0) continue;
+        indices[count - 1] = std.math.maxInt(usize);
+        try t.expectError(error.InvalidPrepaintOrder, validateOrder(a, count, indices));
+        if (count > 1) {
+            indices[count - 1] = indices[0];
+            try t.expectError(error.InvalidPrepaintOrder, validateOrder(a, count, indices));
+        }
+    }
+}
+
 pub fn DivFrameState(comptime W: type) type {
     return struct {
         child_layout_ids: []W.LayoutId,
@@ -303,14 +348,7 @@ pub fn Div(comptime W: type) type {
             const values = self.items.items;
             if (self.items.prepaint_order) |order| {
                 const indices = try order.call(.{ window, cx });
-                if (indices.len != values.len) return error.InvalidPrepaintOrder;
-                const seen = try self.allocator.alloc(bool, values.len);
-                defer self.allocator.free(seen);
-                @memset(seen, false);
-                for (indices) |index| {
-                    if (index >= values.len or seen[index]) return error.InvalidPrepaintOrder;
-                    seen[index] = true;
-                }
+                try validateOrder(self.allocator, values.len, indices);
                 for (indices) |index| try values[index].prepaintChild(window, cx);
             } else for (values) |*item| try item.prepaintChild(window, cx);
         }
@@ -321,8 +359,13 @@ pub fn Div(comptime W: type) type {
             const ids = request.child_layout_ids;
             const tracked = if (i.implicit_scroll_handle) null else i.tracked_scroll_handle;
             const collect = self.items.prepaint_listener != null or tracked != null;
-            const reports = try self.allocator.alloc(Bounds, if (collect) ids.len else 0);
-            defer self.allocator.free(reports);
+            // The report is borrowed through child prepaint. Each recursive
+            // call keeps its own small buffer so a child cannot overwrite
+            // its parent's original, unscrolled layout geometry.
+            var local: [inline_count]Bounds = undefined;
+            const report_count = if (collect) ids.len else 0;
+            const reports = if (report_count <= local.len) local[0..report_count] else try self.allocator.alloc(Bounds, report_count);
+            defer if (report_count > local.len) self.allocator.free(reports);
             var child_min = Point.init(.MAX, .MAX);
             var child_max = Point{};
             // Only scrolling, inspector state and prepaint listeners use

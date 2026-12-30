@@ -119,9 +119,13 @@ pub fn Elements(comptime W: type) type {
             if (E == AnyElement) return value;
             const Ops = Erased(E);
             const allocator = storage.activeAllocator() orelse std.heap.page_allocator;
-            var owned = value;
-            errdefer common.drop(allocator, &owned);
-            var boxed = try storage.ElementBox(Ops.D).initInPlace(allocator, &owned, Ops.D.initInPlace);
+            // The constructor borrows the source and copies it once into its
+            // final slot. Only a failed reservation needs a mutable local.
+            errdefer {
+                var owned = value;
+                common.drop(allocator, &owned);
+            }
+            var boxed = try storage.ElementBox(Ops.D).initInPlace(allocator, &value, Ops.D.initInPlace);
             return .{ .box = boxed.map(anyopaque, Ops.erase), .vtable = &Ops.table };
         }
 

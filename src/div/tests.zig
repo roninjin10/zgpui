@@ -307,6 +307,37 @@ fn provide(_: *Window, _: *App) usize {
     return 1;
 }
 
+test "nested prepaint reports keep their own geometry while the parent changes visit order" {
+    var app = try App.init(allocator, t.io);
+    defer app.deinit();
+    var w: Window = undefined;
+    try w.init(&app);
+    defer w.deinit();
+    var scope = try w.begin();
+    defer scope.deinit();
+    const Observe = struct {
+        fn reverse(_: *Window, _: *App) []const usize {
+            return &.{ 1, 0 };
+        }
+        fn inner(bounds: []const Bounds, win: *Window, _: *App) !void {
+            try t.expectEqual(1, bounds.len);
+            try t.expectEqual(px(7), bounds[0].size.height);
+            win.push('i');
+        }
+        fn outer(bounds: []const Bounds, win: *Window, _: *App) !void {
+            try t.expectEqual(2, bounds.len);
+            try t.expectEqual(px(12), bounds[0].size.height);
+            try t.expectEqual(px(31), bounds[1].size.height);
+            try t.expectEqual(px(12), bounds[1].origin.y);
+            win.push('o');
+        }
+    };
+    const inner = (try div()).h(px(31)).onChildrenPrepainted(Observe.inner).child((try div()).h(px(7)));
+    const first = (try div()).h(px(12)).onChildrenPrepainted(Mark{ .c = 'a' });
+    try w.render((try div()).onChildrenPrepainted(Observe.outer).withDynamicPrepaintOrder(Observe.reverse).child(first).child(inner));
+    try t.expectEqualStrings("iao", w.trace[0..w.len]);
+}
+
 test "div dynamic order affects prepaint only, reports layout order and restores context on failure" {
     var cx = try App.init(allocator, t.io);
     defer cx.deinit();
@@ -1355,6 +1386,63 @@ test "stateless Div prepaint preserves hit testing and unwinds text and opacity 
     }
 }
 
+test "div mouse listeners survive frame teardown and every allocation failure during spill" {
+    const Probe = struct {
+        index: usize,
+        next: *usize,
+        released: *usize,
+
+        pub fn call(self: *const @This(), event: *const input.MouseMoveEvent, _: *Window, _: *App) !void {
+            try t.expectEqual(inside, event.position);
+            // Bubble order is the reverse of registration order.
+            try t.expectEqual(self.next.*, self.index + 1);
+            self.next.* -= 1;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.released.* += 1;
+        }
+
+        fn exercise(gpa: std.mem.Allocator) !void {
+            var created: usize = 0;
+            var released: usize = 0;
+            var next: usize = 0;
+            defer std.debug.assert(released == created);
+            var app = try App.init(allocator, t.io);
+            defer app.deinit();
+            var w: Window = undefined;
+            try w.init(&app);
+            defer w.deinit();
+            var failure: ?anyerror = null;
+            {
+                var scope = try w.begin();
+                defer scope.deinit();
+                var row = (try d.div(Window, gpa)).sizeFull();
+                var transferred = false;
+                defer if (!transferred) row.deinit();
+                const listeners = try row.interactivity().listeners();
+                for (0..4) |i| {
+                    created += 1;
+                    const probe = @This(){ .index = i, .next = &next, .released = &released };
+                    listeners.addMouse(.mouse_move, .bubble, null, .inside, probe) catch |err| {
+                        failure = err;
+                        break;
+                    };
+                    next += 1;
+                }
+                try t.expectEqual(next, listeners.mouse.items.len);
+                transferred = true;
+                try w.render(row);
+            }
+            // The published pointer record owns the remaining listeners.
+            try t.expectEqual(created - next, released);
+            try w.send(.{ .mouse_move = .{ .position = inside } });
+            try t.expectEqual(0, next);
+            if (failure) |err| return err;
+        }
+    };
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
+}
+
 test "div inline click listener survives spill failure and preserves delivery order" {
     const Probe = struct {
         index: usize,
@@ -1396,6 +1484,51 @@ test "div inline click listener survives spill failure and preserves delivery or
         }
     };
     try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
+}
+
+test "anonymous Div preserves cursor, window controls and inherited paint scopes around a canvas" {
+    const W = @import("../window.zig").Window;
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(viewport, 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const Observe = struct {
+        moves: usize = 0,
+        paints: usize = 0,
+
+        pub fn call(self: *@This(), _: *const input.MouseMoveEvent, _: *W, _: *App) void {
+            self.moves += 1;
+        }
+        fn prepare(bounds: Bounds, _: *W, _: *App) Size {
+            return bounds.size;
+        }
+        const Paint = struct {
+            paints: *usize,
+            pub fn call(self: *@This(), bounds: Bounds, size: Size, win: *W, _: *App) !void {
+                try t.expectEqual(size, bounds.size);
+                try t.expectEqual(Size.init(px(74), px(26)), size);
+                try t.expectEqualStrings("Row", win.textStyle().font_family);
+                try t.expectEqual(@as(f32, 0.5), win.elementOpacity());
+                self.paints.* += 1;
+            }
+        };
+    };
+    var observed: Observe = .{};
+    const canvas = try @import("../canvas.zig").canvas(W, allocator, Observe.prepare, Observe.Paint{ .paints = &observed.paints });
+    const row = (try d.div(W, allocator)).w(px(74)).h(px(26)).fontFamily("Row").opacity(0.5)
+        .onMouseMove(&observed).cursorPointer().windowControlArea(.drag);
+    _ = try w.draw(row.child(canvas.sizeFull()));
+    try t.expectEqual(1, observed.paints);
+    try t.expectEqual(@as(f32, 1), w.elementOpacity());
+    try t.expectEqual(0, w.text_style_stack.items.len);
+    const previous = observed.moves;
+    try w.pointer.dispatchMouseMove(inside);
+    try t.expectEqual(previous + 1, observed.moves);
+    try t.expectEqual(.pointing_hand, w.pointer.cursorStyle().?);
+    try t.expectEqual(.drag, (try w.pointer.hitTestWindowControl(inside)).?);
+    try w.pointer.dispatchMouseMove(outside);
+    try t.expectEqual(previous + 1, observed.moves);
+    try t.expectEqual(null, try w.pointer.hitTestWindowControl(outside));
 }
 
 test "built-in Div preserves frame checks, a borrowed layout and live child scopes" {
