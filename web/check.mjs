@@ -195,6 +195,13 @@ async function run(backend,errors){
         assert(wasm.gpui_fetch(2)===0,"failed to start pending request");
         await tick();
         if(app.device)await app.device.queue.onSubmittedWorkDone();
+        // The observer runs once across two shutdown calls. Its cleanup
+        // future must yield, resume and be dropped before instance disposal.
+        const shutdown=wasm.gpui_shutdown();
+        assert(shutdown===0,"explicit shutdown failed at step "+shutdown);
+        const quitCounts=()=>wasm.gpui_shutdown_counts();
+        assert(quitCounts()===1,"shutdown blocked or observer count changed "+quitCounts());
+        await until(()=>quitCounts()===0x010201,()=>"expected one observer, two polls and one drop, got 0x"+quitCounts().toString(16));
         assert(!errors.length,errors.join("\n"));
         return backend+" verified "+snapshots.length+" frames, "+snapshots[0].white+" text pixels";
     }finally{

@@ -145,6 +145,8 @@ The application owns the host and its native callback registrations. Keep the su
 
 During an event or update callback, call `try window.root(MyView)` to obtain an owned entity for the current root. Release it with `deinit()`. A missing root returns null and a type mismatch returns `error.TypeMismatch`. Outside a callback, use `try handle.read(app)` or `try handle.update(app, callback)`. The handle rejects access while the window is already being updated.
 
+For native interoperation use `window.nativeWindowHandle()` or `window.nativeDisplayHandle()` on the owning thread. These handles are borrowed until surface replacement or teardown. An offscreen window can return `error.HandleUnavailable`. Use `window.windowHandle()` for the GPUI root.
+
 To host GPUI from another event loop, call `try application.runEmbedded(launch)` on a platform that returns after launch. Success transfers ownership to the returned `ApplicationHandle`. Release the handle with `deinit()` and avoid reusing the original application. A handle can open a window between updates. Inside an update use the supplied `App` instead. Weak async handles report `error.Released` after the last owner goes away.
 
 Quit handlers run once and can return a future with `Output = void`. Native teardown closes the windows and polls the futures under one 200 ms deadline. A timeout is reported through `application.check()` or `application.shutdown()`. The web host schedules the futures without blocking its event loop.
@@ -155,7 +157,11 @@ Use the [typed context hooks](src/app/context_hooks.zig) to observe focus, windo
 
 Declare `pub const gpui_hot_reload = true;` at the root of the executable. Call `gpui.hot_reload.install` on the UI thread with the build and process IDs. Register typed renderers with `Patch.view` or `Patch.component`. Between frames, pass the table to `publish` with both IDs and a newer revision. A successful publication consumes the table and invalidates cached views. An empty table restores the original renderers. Entity state stays in place.
 
-The [development host](src/hot_reload.zig) supplies already loaded Zig functions with the original state layout and keeps them loaded through shutdown. This API does not implement the Dioxus wire protocol or load code received over a network. See [the replacement tests](src/hot_reload/tests.zig) for working examples.
+The [development host](src/hot_reload.zig) supplies already loaded Zig functions with the original state layout and keeps them loaded through shutdown. See [the replacement tests](src/hot_reload/tests.zig) for working examples.
+
+A native application can also subscribe to a local Dioxus development server. Call `gpui.hot_reload.Endpoint.fromEnvironment(env, process_id)` with the process environment map and current PID. It reads `DIOXUS_DEVSERVER_IP`, `DIOXUS_DEVSERVER_PORT` and an optional `DIOXUS_BUILD_ID`. If an endpoint is present, call `try gpui.hot_reload.connect(cx, endpoint, host)` on the foreground thread. The application’s `std.Io` must support concurrent work and outlive the application.
+
+The [client](src/hot_reload/development.zig) filters notifications by build and process, then invokes `Host.prepare` between foreground updates with borrowed metadata and a fresh patch. Use a trusted local registry to select Zig functions. The library never loads paths or calls addresses received from the server. Rust Subsecond binaries are ABI-incompatible. Keep the host context alive through disconnect or application teardown. Call `gpui.hot_reload.disconnect(cx)` before reconnecting. Disconnect joins the worker and preserves the last published patch.
 
 ## Upgrading
 

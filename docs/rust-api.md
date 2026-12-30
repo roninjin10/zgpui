@@ -33,6 +33,8 @@ An `Entity(T)` owns a strong reference. Use `try handle.clone()` to keep a secon
 
 ### Development tools
 
-The built-in development host API checks build ID, process ID and monotonically increasing revision before updating the render table. The host must supply Zig functions compiled with compatible type layouts and keep the code loaded. The Rust Subsecond binary patch format and Dioxus server connection are outside this API. Rust property-test replay files are also incompatible with Zig replay tokens. These differences matter when migrating tooling.
+The built-in development host API checks build ID, process ID and monotonically increasing revision before updating the render table. The host must supply Zig functions compiled with compatible type layouts and keep the code loaded. The [native WebSocket client](../src/hot_reload/development.zig) receives Dioxus development notifications. A Zig host resolves replacement functions in `Host.prepare`. Rust Subsecond machine code has an incompatible ABI. Rust property-test replay files are also incompatible with Zig replay tokens. These differences matter when migrating tooling.
+
+Rust's `HasWindowHandle` and `HasDisplayHandle` correspond to the borrowed `Window.nativeWindowHandle` and `Window.nativeDisplayHandle`. Use `Window.windowHandle` for the GPUI root. Zig spells `defer` as `deferCallback`. For the deprecated `simulate_next_frame`, use `runNextFrameCallbacks`. For `Entity.cached`, use `Window.Views.cached`. The [context adapter](../src/app_context.zig) supplies shared context operations such as `readApp`, `backgroundSpawn` and `updateWindow`.
 
 A spelling match can still hide a signature or behavior difference. This inventory does not measure method coverage, visual fidelity or backend support. The [verification commands](../README.md#parity-target) and platform workflows check those separately.

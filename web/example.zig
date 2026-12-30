@@ -81,6 +81,48 @@ export fn gpui_count() u32 {
 export fn gpui_renders() u32 {
     return renders;
 }
+// Integration probe for explicit shutdown while the browser event loop is
+// still running. Synchronous instance disposal cancels outstanding tasks.
+const QuitProbe = struct {
+    waited: bool = false,
+
+    pub const Output = void;
+    var calls: u32 = 0;
+    var polls: u32 = 0;
+    var drops: u32 = 0;
+
+    fn observe(_: *ui.App) QuitProbe {
+        calls += 1;
+        return .{};
+    }
+    pub fn poll(self: *QuitProbe, waker: ui.scheduler.Waker) ui.scheduler.Poll(void) {
+        polls += 1;
+        if (!self.waited) {
+            self.waited = true;
+            waker.wakeByRef();
+            return .pending;
+        }
+        return .{ .ready = {} };
+    }
+    pub fn deinit(_: *QuitProbe) void {
+        drops += 1;
+    }
+};
+
+export fn gpui_shutdown() u32 {
+    const app = if (application) |*value| value else return 1;
+    const cx = app.runtime.appContext();
+    var observer = cx.onAppQuit(QuitProbe.observe) catch return 2;
+    defer observer.deinit();
+    cx.shutdown() catch return 3;
+    cx.shutdown() catch return 4;
+    return 0;
+}
+
+export fn gpui_shutdown_counts() u32 {
+    return QuitProbe.calls | (QuitProbe.polls << 8) | (QuitProbe.drops << 16);
+}
+
 export fn gpui_stop() void {
     web.entry.bind(null);
     if (request) |*task| {

@@ -54,9 +54,10 @@ cargo run --locked -p gpui_visual_tests --features test-support --bin render_sce
 
 The [visual workflow](../../.github/workflows/visual.yml) runs both renderers
 in each desktop job and saves captures, metadata, diffs and invariant failures.
-Manual runs default to failing on changed images. The optional report-only
-mode and pushes to `ci/visual-*` branches record every difference and keep
-build, rendering and invariant errors fatal.
+Pushes to `main`, `ci/visual-*` and `ci/full-*` fail on images outside
+the comparator tolerances. Manual runs use the same checks by default.
+For investigation, select `report_only` on a manual run. It records image
+differences and keeps build, rendering and invariant errors fatal.
 
 The render filters may repeat. Each platform directory contains PNGs and
 `manifest.json`. The comparator reads the platform name from each manifest.

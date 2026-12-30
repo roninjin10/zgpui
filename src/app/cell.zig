@@ -82,6 +82,9 @@ pub const Cell = struct {
             self.origin = null;
             if (self.app.runtime) |rt| {
                 rt.glyphs.resumeAfterBorrow();
+                if (@import("../hot_reload.zig").enabled) {
+                    if (self.app.hot_reload.connection) |connection| connection.resumeAfterBorrow();
+                }
                 if (self.pending_power) {
                     self.pending_power = false;
                     rt.events.resumePower(rt);

@@ -1102,3 +1102,39 @@ test "App.shutdown refuses live updates and closes each registered window once" 
     try f.cx.shutdown();
     try t.expectError(error.Quitting, f.open());
 }
+
+test "Window raw handles forward native capabilities and stay distinct from GPUI root handles" {
+    const p = @import("../platform.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    const host = f.application.runtime.lookup(handle.id).?;
+    const w = host.window;
+    try t.expectEqual(handle.id, w.windowHandle().?.id);
+    try t.expectError(error.HandleUnavailable, w.nativeWindowHandle());
+    try t.expectError(error.HandleUnavailable, w.nativeDisplayHandle());
+
+    // Supply just the optional native methods on the test platform.
+    const Handles = struct {
+        fn window(_: *anyopaque, _: std.meta.ArgsTuple(fn () anyerror!p.NativeWindowHandle)) anyerror!p.NativeWindowHandle {
+            return .{ .web = 34 };
+        }
+        fn display(_: *anyopaque, _: std.meta.ArgsTuple(fn () anyerror!p.NativeDisplayHandle)) anyerror!p.NativeDisplayHandle {
+            return .web;
+        }
+        fn denied(_: *anyopaque, _: std.meta.ArgsTuple(fn () anyerror!p.NativeDisplayHandle)) anyerror!p.NativeDisplayHandle {
+            return error.DisplayDenied;
+        }
+    };
+    const original = host.native.impl.methods;
+    var table = original.*;
+    table.windowHandle = Handles.window;
+    table.displayHandle = Handles.display;
+    host.native.impl.methods = &table;
+    defer host.native.impl.methods = original;
+    try t.expectEqual(34, (try w.nativeWindowHandle()).web);
+    try t.expect((try w.nativeDisplayHandle()) == .web);
+    table.displayHandle = Handles.denied;
+    try t.expectError(error.DisplayDenied, w.nativeDisplayHandle());
+    try t.expectEqual(handle.id, w.windowHandle().?.id);
+}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Receive Dioxus development notifications over WebSocket, dispatch typed replacements between updates and interrupt stalled connections at teardown.
+- Expose borrowed native handles. Check browser shutdown and asynchronous cleanup on both browser renderers.
+- Preserve half-unit glyph outlines in SVG text. Enforce the Rust comparison on Linux, Windows and macOS and run native FreeBSD checks in a disposable guest.
+
 - Expose window listeners, focus and view operations. Keep the current root available during dispatch. Drain Win32 timers before destroying the dispatcher and propagate deferred presentation on desktop platforms.
 - Match script fallback, word breaks, baseline rounding and automatic hinting on Linux. Add path coverage and mask handling for SVG sprites.
 - Use browser font metadata and contextual shaping for installed fonts, render scene effects on WebGL2, and restore textures when the browser restores a context.

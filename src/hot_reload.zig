@@ -11,8 +11,9 @@
 //! Replacement functions are normal Zig functions with the same state
 //! layout and ownership rules as the originals. They must remain loaded
 //! for the application lifetime, including callbacks and frame teardown.
-//! Code loading and the dev server transport belong to the development
-//! host. No addresses are accepted from serialized messages.
+//! connect runs the development protocol over a native WebSocket. The
+//! host resolves trusted artifacts into a typed Patch on the foreground.
+//! Received addresses are metadata and never invoked by the library.
 const std = @import("std");
 const app = @import("app.zig");
 const App = app.App;
@@ -23,6 +24,13 @@ const root = @import("root");
 
 pub const enabled = @import("builtin").is_test or
     (@hasDecl(root, "gpui_hot_reload") and root.gpui_hot_reload);
+
+const development = @import("hot_reload/development.zig");
+pub const Endpoint = @import("hot_reload/socket.zig").Endpoint;
+pub const Host = development.Host;
+pub const JumpTable = development.JumpTable;
+pub const connect = development.connect;
+pub const disconnect = development.disconnect;
 
 pub const Target = struct {
     build_id: u64,
@@ -84,11 +92,14 @@ pub const Patch = struct {
 pub const State = if (!enabled) void else struct {
     target: ?Target = null,
     revision: u64 = 0,
+    connection: ?*development.Connection = null,
+    generation: u64 = 0,
     rendering: usize = 0,
     active: ?Patch = null,
 
     pub fn deinit(self: *@This()) void {
         std.debug.assert(self.rendering == 0);
+        if (self.connection) |connection| connection.destroy();
         if (self.active) |*patch| patch.deinit();
         self.* = undefined;
     }
@@ -131,5 +142,7 @@ pub fn resolve(cx: *const App, function: anytype) @TypeOf(function) {
 }
 
 test {
+    _ = development;
+    _ = @import("hot_reload/socket.zig");
     _ = @import("hot_reload/tests.zig");
 }

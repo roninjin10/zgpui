@@ -10,6 +10,23 @@ const tasks = @import("../../window_context/tasks.zig");
 const capture = @import("../../window_context/callback.zig").capture;
 const rendering = @import("../../test_context/rendering.zig");
 const Update = @import("dispatch.zig").Update;
+const platform = @import("../../platform.zig");
+
+/// Borrow the platform window handle on its owning thread. This is distinct
+/// from the typed GPUI root returned by windowHandle. Do not retain it
+/// across window teardown or native surface replacement.
+pub fn nativeWindowHandle(w: *const Window) !platform.NativeWindowHandle {
+    const host = w.host orelse return error.HandleUnavailable;
+    if (host.closing) return error.WindowClosed;
+    return host.native.windowHandle();
+}
+
+/// The display handle has the same lifetime as the native window handle.
+pub fn nativeDisplayHandle(w: *const Window) !platform.NativeDisplayHandle {
+    const host = w.host orelse return error.HandleUnavailable;
+    if (host.closing) return error.WindowClosed;
+    return host.native.displayHandle();
+}
 
 /// Start a foreground closure with a pinned, weak WindowContext. The job
 /// retains its captures through future teardown and consumes them on success.
@@ -110,6 +127,8 @@ test "isolated window drawing retains typed states and owned snapshots without d
     try t.expectEqual(0, w.scene().quads.items.len);
     try t.expectEqual(40, quads[0].bounds.size.width.value);
     try t.expect(w.debugBounds("panel") == null);
+    try t.expectError(error.HandleUnavailable, w.nativeDisplayHandle());
+    try t.expectError(error.HandleUnavailable, w.nativeWindowHandle());
     try t.expectError(error.NoPlatformWindow, w.boundsChanged());
     try t.expectError(error.NoPlatformWindow, w.presentIfNeeded());
     try w.requestResize(.init(px(60), px(50)));
