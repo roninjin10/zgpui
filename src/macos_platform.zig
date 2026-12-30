@@ -120,7 +120,6 @@ pub fn MacPlatform(comptime p: type, comptime w: type, comptime apple: type) typ
         screen_views: [32]p.PlatformDisplay = undefined,
         stack: []const t.WindowId = &.{},
         debug_arena: std.heap.ArenaAllocator,
-        headless_appearance: ?t.WindowAppearance = null,
 
         /// Construct the Apple foreground session and pin its platform on main.
         /// The caller owns the returned pointer and releases it with deinit.
@@ -447,24 +446,18 @@ pub fn MacPlatform(comptime p: type, comptime w: type, comptime apple: type) typ
             if (options.window_bounds == .fullscreen) native.toggleFullscreen();
             return windows.Adapter(p, w).wrap(native, self.foreground);
         }
-        pub fn windowAppearance(self: *Self) t.WindowAppearance {
+        // GPUI shares the NSApplication appearance with virtual windows.
+        // This does not install a delegate or start the AppKit event loop.
+        pub fn windowAppearance(_: *Self) t.WindowAppearance {
             const pool = n.Pool.init();
             defer pool.deinit();
-            if (self.app.headless) {
-                if (self.headless_appearance) |value| return value;
-                return display.windowAppearanceFromNative(n.get(n.class("NSAppearance"), "currentAppearance"));
-            }
             const app = application.shared() catch |err| {
                 report(err);
-                return .light;
+                return display.windowAppearanceFromNative(n.get(n.class("NSAppearance"), "currentAppearance"));
             };
             return display.windowAppearanceFromNative(n.get(app, "effectiveAppearance"));
         }
-        pub fn setWindowAppearance(self: *Self, appearance: ?t.WindowAppearance) void {
-            if (self.app.headless) {
-                self.headless_appearance = appearance;
-                return;
-            }
+        pub fn setWindowAppearance(_: *Self, appearance: ?t.WindowAppearance) void {
             const pool = n.Pool.init();
             defer pool.deinit();
             send(void, application.shared() catch |err| return report(err), "setAppearance:", .{application.appearance(appearance)});
@@ -788,6 +781,25 @@ pub fn IntegrationTests(comptime p: type, comptime w: type, comptime apple: type
             try testing.expect(backend.app.app == null and backend.app.delegate == null);
         }
 
+        test "headless appearance follows the shared AppKit override and clears it" {
+            const pool = n.Pool.init();
+            defer pool.deinit();
+            const backend = try Backend.init(a, testing.io, true, store);
+            defer backend.deinit();
+            const native_app = try application.shared();
+            defer send(void, native_app, "setAppearance:", .{n.nil});
+            // A native host can change the effective appearance between
+            // requests, without starting an AppKit event loop.
+            send(void, native_app, "setAppearance:", .{application.appearance(.dark)});
+            try testing.expectEqual(t.WindowAppearance.dark, backend.windowAppearance());
+            backend.setWindowAppearance(.light);
+            try testing.expectEqual(t.WindowAppearance.light, display.windowAppearanceFromNative(n.get(native_app, "effectiveAppearance")));
+            backend.setWindowAppearance(null);
+            try testing.expect(n.get(native_app, "appearance") == null);
+            try testing.expectEqual(display.windowAppearanceFromNative(n.get(native_app, "effectiveAppearance")), backend.windowAppearance());
+            try testing.expect(backend.app.app == null and backend.app.delegate == null);
+        }
+
         test "real Apple dispatcher, portable headless window, reentrant callbacks and quit" {
             std.testing.refAllDecls(Backend);
             std.testing.refAllDecls(windows.Adapter(p, w));
@@ -803,6 +815,7 @@ pub fn IntegrationTests(comptime p: type, comptime w: type, comptime apple: type
             var request = platform.requestWindowing(.{ .windowed = .{} });
             try testing.expectError(error.NoApplication, request.poll(.noop).ready);
             platform.setWindowAppearance(.vibrant_dark);
+            defer platform.setWindowAppearance(null);
             const options: t.WindowOptions = .{
                 .window_bounds = .{ .fullscreen = .{} },
                 .show = false,

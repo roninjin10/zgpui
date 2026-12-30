@@ -54,6 +54,8 @@ xcrun --sdk macosx --show-sdk-path
 zig build hello_world -j1 -- hello.png
 ```
 
+Virtual and visible macOS windows read the shared AppKit appearance. Calling `setWindowAppearance` changes the process-wide override. Pass `null` to follow the system again. A virtual window does not start the AppKit event loop.
+
 The [capture path](../examples/hello_world.zig#L49-L78) writes a 1000 × 1000 PNG. With a desktop session, run `zig build appkit-test -j1` to check a hidden AppKit window, Metal readback and accessibility activation.
 
 - **A framework is missing.** Verify the selected developer directory and SDK. If several Xcode installations are available, point `DEVELOPER_DIR` at the intended developer directory for this shell.

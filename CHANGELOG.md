@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Read and clear the shared AppKit appearance override even when rendering to virtual macOS windows.
 - Fix repeated crops of one image in WebGL2 and stop animation requests when a browser device is lost during resize, transparency changes or draw. A restored WebGL context requests a fresh frame.
 - Skip paint setup on anonymous containers that draw only their children. Preserve inherited text, visibility, clipping, listener handling and debug scopes.
 - Preserve the Windows exit code and pending quit request when allocation failure forces synchronous window cleanup.
