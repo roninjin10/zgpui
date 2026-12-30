@@ -42,9 +42,10 @@ fn Index(comptime capacity: usize) type {
         known: usize = 0,
         cursor: usize = 0,
         live: usize = 0,
-        // Raw entries share one exact mask. It is immutable until the
-        // entire prefix has been invalidated. The flag fits Entry padding.
+        // Raw entries share one exact mask until the last raw entry is
+        // invalidated. A leading run of clipped entries has no such dependency.
         mask: ?Rect = null,
+        first_raw: usize = capacity,
 
         pub fn init(a: Allocator) Self {
             return .{ .tree = Tree.init(a) };
@@ -100,13 +101,14 @@ fn Index(comptime capacity: usize) type {
             const n = self.cursor;
             const order = try self.insert(clipped, kind, kind.maxSharedKind());
             if (n >= capacity) return order;
-            if (self.mask == null or (n == 0 and self.known == 1)) self.mask = mask;
+            if (self.mask == null) self.mask = mask;
             if (std.mem.eql(u8, std.mem.asBytes(&self.mask.?), std.mem.asBytes(&mask))) {
                 const entry = &self.buffer()[n];
                 const expected = bounds.intersect(mask);
                 std.debug.assert(std.mem.eql(u8, std.mem.asBytes(&expected), std.mem.asBytes(&clipped)));
                 entry.bounds = bounds;
                 entry.raw = true;
+                self.first_raw = @min(n, self.first_raw);
             }
             return order;
         }
@@ -121,6 +123,10 @@ fn Index(comptime capacity: usize) type {
                 }
                 // Every later result might depend on this change.
                 self.known = n;
+                if (n <= self.first_raw) {
+                    self.first_raw = capacity;
+                    self.mask = null;
+                }
             }
             return self.append(bounds, kind, limit);
         }
@@ -192,6 +198,26 @@ test "scene orders retain one mask through mixed prefix hits and change it only 
     try t.expectEqual(null, index.reuseDirect(&wide, &left, .underline));
     try t.expectEqual(1, index.reuseDirect(&wide, &right, .underline).?);
     try t.expectEqual(1, try index.insert(left, .quad, .quad));
+}
+
+test "raw mask follows the surviving prefix even after a leading clipped draw" {
+    var index = Index(8).init(t.allocator);
+    defer index.deinit();
+    const a = box(0, 0, 9, 12);
+    const b = box(11, 0, 9, 12);
+    const wide = box(-20, -2, 40, 32);
+    const lead = box(40, 0, 2, 2);
+    _ = try index.insertDirect(a, wide, a, .underline);
+    for ([_]Rect{ b, a, b }) |next| {
+        index.clear();
+        _ = try index.insert(lead, .quad, .quad);
+        _ = try index.insertDirect(next, wide, next, .underline);
+        index.clear();
+        _ = try index.insert(lead, .quad, .quad);
+        try t.expectEqual(1, index.reuseDirect(&wide, &next, .underline).?);
+        try t.expectEqual(0, index.live);
+        try t.expectEqual(2, try index.insert(next, .quad, .quad));
+    }
 }
 
 test "scene orders reuse only a bit-exact common prefix and materialize before divergence" {
