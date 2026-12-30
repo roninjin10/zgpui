@@ -34,3 +34,7 @@ The Linux glyph rasterizer adapts Zeno 0.3.3 and Swash 0.2, copyright 2020
 Chad Brokaw, and Skrifa 0.40.0, copyright the Fontations authors.
 These adaptations are distributed under the Apache License 2.0.
 See src/linux_text/coverage.zig and src/linux_text/raster.zig.
+
+The Linux shaping and fallback implementation adapts cosmic-text 0.19.0
+and unicode-linebreak 0.1.5 by Axel Forsman under the Apache License 2.0.
+See src/linux_text/word_break.zig, metrics.zig and fallback.zig.

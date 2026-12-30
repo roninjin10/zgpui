@@ -1,5 +1,7 @@
 //! Native regression tests for the Apache-2.0 Zig rewrite of
-//! gpui_renderer_wgpu/src/cosmic_text_system.rs and gpui_platform/tests/text_system.rs.
+//! crates/gpui_renderer_wgpu/src/cosmic_text_system.rs,
+//! crates/gpui_platform/tests/text_system.rs and the text samples in
+//! crates/gpui_visual_tests/src/scenes/text.rs.
 //! The unmodified OFL fixtures under fixtures/ come from the pinned upstream
 //! assets/fonts/ibm-plex-sans and crates/gpui_visual_tests/fonts/noto.
 const std = @import("std");
@@ -48,6 +50,8 @@ const bold = @embedFile("../apple_text/fixtures/GpuiTestFallback-Bold.ttf");
 const italic = @embedFile("fixtures/plex/IBMPlexSans-Italic.ttf");
 const arabic = @embedFile("fixtures/noto/NotoSansArabic-Regular.ttf");
 const hebrew = @embedFile("fixtures/noto/NotoSansHebrew-Regular.ttf");
+const devanagari = @embedFile("../visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
+const tofu = @embedFile("../visual_tests/fonts/GpuiVisualTofu.ttf");
 const Id = f.FontId;
 const Api = p.PlatformTextSystem;
 const ts = @import("../text_system.zig");
@@ -379,10 +383,47 @@ test "Linux separators clip straddling font runs and preserve absolute indices a
         var line = try api.layoutLine(a, text, px(16), &.{ run(id, boundary), run(other, text.len - boundary) });
         defer line.deinit(a);
         try t.expectEqual(text.len, line.len);
-        try expectClusters(&line, &.{ sep.len, sep.len + 1, index + 2, index, index + 4 + 2 * sep.len });
-        try t.expectEqual(other, line.runs.items[line.runs.items.len - 1].font_id);
+        // Each separator is its own paragraph, shaped with the clipped
+        // font and translated to the preceding paragraphs' combined width.
+        var prefix = try layout(api, id, sep, 16);
+        defer prefix.deinit(a);
+        var suffix = try layout(api, other, sep, 16);
+        defer suffix.deinit(a);
+        var latin = try layout(api, id, "ab", 16);
+        defer latin.deinit(a);
+        var rtl = try api.layoutLine(a, "אב", px(16), &.{ run(id, 2), run(other, 2) });
+        defer rtl.deinit(a);
+        var tail = try layout(api, other, "c", 16);
+        defer tail.deinit(a);
+        var offset: usize = 0;
+        var x: f32 = 0;
+        var count: usize = 0;
+        for ([_]*const l.LineLayout{ &prefix, &latin, &prefix, &rtl, &suffix, &suffix, &tail, &suffix }) |part| {
+            for (part.runs.items) |segment| {
+                for (segment.glyphs.items()) |glyph| {
+                    const at = line.glyphForIndex(offset + glyph.index).?;
+                    const actual = line.glyph(at);
+                    try t.expectEqual(offset + glyph.index, actual.index);
+                    try t.expectEqual(segment.font_id, line.runs.items[at.run_ix].font_id);
+                    try t.expectEqual(glyph.id, actual.id);
+                    try t.expectEqual(x + glyph.position.x.value, actual.position.x.value);
+                    count += 1;
+                }
+            }
+            offset += part.len;
+            x += part.width.value;
+        }
+        try t.expectEqual(line.width.value, x);
+        var actual_count: usize = 0;
+        for (line.runs.items) |part| actual_count += part.glyphs.items().len;
+        try t.expectEqual(count, actual_count);
+        try t.expectEqual(other, line.fontIdForIndex(index + 4 + 2 * sep.len).?);
     }
-    for ([_][]const u8{ "", "\u{1c}", "\u{1c}\u{1c}", "\r\n", "\u{2028}\u{2029}" }) |text| {
+    var cr = try layout(api, id, "\r", 16);
+    defer cr.deinit(a);
+    try t.expectEqual((try api.glyphForChar(id, '\r')).?, cr.runs.items[0].glyphs.items()[0].id);
+    try close(3.776, cr.width.value);
+    for ([_][]const u8{ "", "\u{2028}", "\u{2029}", "\u{2028}\u{2029}" }) |text| {
         var line = try layout(api, id, text, 14);
         defer line.deinit(a);
         try t.expectEqual(text.len, line.len);
@@ -433,7 +474,9 @@ test "Linux combining marks retain base indices and signed offsets, extended gra
     }
 }
 
-test "Linux tab stops span four spaces in the initial font, including runs and separators" {
+// The initial-font rule in gpui_platform/tests/text_system.rs is gated to
+// CoreText and DirectWrite. Linux uses the tab run's own shaped space.
+test "Linux tab stops use four spaces in the tab run and reset at paragraph breaks" {
     var backend = try init();
     defer backend.deinit();
     const api = backend.platform();
@@ -444,16 +487,26 @@ test "Linux tab stops span four spaces in the initial font, including runs and s
             var spaces = try layout(api, id, "    ", size);
             defer spaces.deinit(a);
             const step = spaces.width.value;
+            var other_spaces = try layout(api, ids[1 - i], "    ", size);
+            defer other_spaces.deinit(a);
+            const other_step = other_spaces.width.value;
+            try t.expect(step != other_step);
             for ([_][]const u8{ "\t\tb\t", "\t\u{2028}\tb\t", "\t\u{2029}\tb\t" }) |text| {
                 var line = try api.layoutLine(a, text, px(size), &.{ run(id, 1), run(ids[1 - i], text.len - 1) });
                 defer line.deinit(a);
+                const resets = std.mem.find(u8, text, "\u{2029}") != null;
+                const second = if (resets) step + other_step else (@floor(step / other_step) + 1) * other_step;
                 try close(step, line.xForIndex(text.len - 3).value);
-                try close(2 * step, line.xForIndex(text.len - 2).value);
-                try close(3 * step, line.width.value);
+                try close(second, line.xForIndex(text.len - 2).value);
+                try close(second + other_step, line.width.value);
+                try t.expectEqual(ids[1 - i], line.fontIdForIndex(text.len - 3).?);
             }
             var line = try layout(api, id, "    \t", size);
             defer line.deinit(a);
             try close(2 * step, line.width.value);
+            var punctuation = try layout(api, id, "a\t!", size);
+            defer punctuation.deinit(a);
+            try close(step, punctuation.xForIndex(2).value);
         }
     }
 }
@@ -580,6 +633,7 @@ test "Linux TTC members share owned data, retain indices and match independent w
 
 const Collector = struct {
     count: usize = 0,
+    batches: usize = 0,
     class: f.FallbackFontClass = .proportional,
     correct: bool = true,
     const uncovered = "\u{10ffff}\u{301}";
@@ -587,6 +641,7 @@ const Collector = struct {
     fn receive(ctx: *anyopaque, allocator: std.mem.Allocator, reports: []f.MissingGlyph) void {
         const self: *Collector = @ptrCast(@alignCast(ctx));
         defer f.MissingGlyph.deinitMany(allocator, reports);
+        self.batches += 1;
         for (reports) |report| {
             self.count += 1;
             self.class = report.font_class;
@@ -620,6 +675,30 @@ test "Linux missing glyph sink transfers whole graphemes in source order and det
     var line = try layout(api, try api.fontId(.{}), text, 16);
     defer line.deinit(a);
     try t.expectEqual(2, receiver.count);
+}
+
+test "Linux segment reports clip source font classes and partial runs use default attributes" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, lilex });
+    const sans = try api.fontId(font("IBM Plex Sans"));
+    const mono = try api.fontId(font("Lilex"));
+    var partial = try api.layoutLine(a, "i x", px(16), &.{run(mono, 1)});
+    defer partial.deinit(a);
+    try t.expectEqual(mono, partial.fontIdForIndex(0).?);
+    try t.expectEqual(sans, partial.fontIdForIndex(2).?);
+
+    var receiver: Collector = .{};
+    api.setMissingGlyphSink(.{ .context = &receiver, .report_fn = Collector.receive });
+    const prefix = Collector.uncovered ++ "\u{2029}";
+    const text = prefix ++ Collector.uncovered;
+    var line = try api.layoutLine(a, text, px(16), &.{ run(sans, prefix.len), run(mono, Collector.uncovered.len) });
+    defer line.deinit(a);
+    try t.expectEqual(3, receiver.batches);
+    try t.expectEqual(2, receiver.count);
+    try t.expect(receiver.correct);
+    try t.expectEqual(f.FallbackFontClass.monospace, receiver.class);
 }
 
 test "Linux malformed runs and scalars are rejected without invalidating subsequent layout" {
@@ -756,11 +835,14 @@ fn allocationExercise(allocator: std.mem.Allocator) !void {
     defer p.freeFontNames(allocator, names);
     const id = try api.fontId(.{ .features = .disableLigatures(), .fallbacks = .fromFonts(&.{ "not loaded", "GpuiTestWeightAxis" }), .weight = .BOLD });
     const fallback = (try api.fallbackFont(id, 'l', &.{})).?;
-    const text = "Al" ++ Collector.uncovered;
+    const text = "Al" ++ Collector.uncovered ++ "\u{2029}" ++ Collector.uncovered;
     var receiver: Collector = .{};
     api.setMissingGlyphSink(.{ .context = &receiver, .report_fn = Collector.receive });
     var line = try api.layoutLine(allocator, text, px(18), &.{run(id, text.len)});
     defer line.deinit(allocator);
+    const automatic = try api.fontId(font("GpuiTestColor"));
+    var second = try api.layoutLine(allocator, "Al\t", px(18), &.{run(automatic, 3)});
+    defer second.deinit(allocator);
     const key = try keyFor(api, fallback, 'l', 24);
     var bitmap = try api.rasterizeGlyph(allocator, key, try api.glyphRasterBounds(key));
     defer bitmap.deinit(allocator);
@@ -1148,4 +1230,411 @@ test "Linux feature settings survive borrowed input mutation and carry into a ne
     const glyph = line.glyph(line.glyphForIndex(1).?);
     try t.expect(!glyph.id.eql((try api.glyphForChar(fallback, 'i')).?));
     try t.expectEqual(id, try api.fontId(.{ .family = "GpuiTestColor", .fallbacks = .fromFonts(&.{"GpuiTestFeatures"}), .features = .init(&.{.{ .tag = .expectValid("dlig".*), .value = 1 }}) }));
+}
+
+test "Linux unhinted full-em advances fit twelve glyphs at exactly 192 pixels" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{plex});
+    const id = try api.fontId(font("IBM Plex Sans"));
+    // Plex has a 1000-unit em space. Multiplying the *accumulated* 12000
+    // units by f32(16 / 1000) instead produces 192.00001525878906.
+    const em_space = (try api.glyphForChar(id, 0x2003)).?;
+    try t.expectEqual(1000, (try api.advance(id, em_space)).width);
+    const spaces: [25][3]u8 = @splat("\u{2003}".*);
+    const sample = std.mem.asBytes(&spaces);
+    var line = try layout(api, id, sample, 16);
+    defer line.deinit(a);
+    try t.expectEqual(400, line.width.value);
+    for (0..25) |i| try t.expectEqual(@as(f32, @floatFromInt(16 * i)), line.xForIndex(3 * i).value);
+    var rows = try line.wrapped(a, sample, px(192), null);
+    defer rows.deinit(a);
+    try t.expectEqual(3, rows.rowCount());
+    try t.expectEqual(36, rows.row(0).endIndex());
+    try t.expectEqual(72, rows.row(1).endIndex());
+    var tight = try line.wrapped(a, sample, px(191.999), null);
+    defer tight.deinit(a);
+    try t.expectEqual(33, tight.row(0).endIndex());
+}
+
+test "Linux text_scripts Chinese sample wraps at the upstream full-em boundaries" {
+    // The large upstream OFL asset is provisioned by the visual test job.
+    const cjk = std.Io.Dir.cwd().readFileAlloc(t.io, "src/visual_tests/fonts/noto/NotoSansCJKsc-Regular.otf", a, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer a.free(cjk);
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, arabic, hebrew, devanagari, cjk, tofu });
+    const id = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{ "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari", "Noto Sans CJK SC", "GpuiVisualTofu" }) });
+    const rows = [_][]const u8{ "这是一段用于测试自动换行", "的中文文本，每个汉字之间", "都可以断行。" };
+    const sample = "这是一段用于测试自动换行的中文文本，每个汉字之间都可以断行。";
+    var line = try layout(api, id, sample, 16);
+    defer line.deinit(a);
+    var wrapped = try line.wrapped(a, sample, px(192), null);
+    defer wrapped.deinit(a);
+    try t.expectEqual(rows.len, wrapped.rowCount());
+    var offset: usize = 0;
+    for (rows, 0..) |expected, i| {
+        const row = wrapped.row(i);
+        try t.expectEqualStrings(expected, sample[offset..row.endIndex()]);
+        try t.expectEqual(@as(f32, @floatFromInt(expected.len / 3 * 16)), row.width().value);
+        offset = row.endIndex();
+    }
+    for (line.runs.items) |part| {
+        var data = (try api.fontData(part.font_id)).?;
+        defer data.deinit();
+        try t.expectEqualSlices(u8, cjk, data.data);
+        for (part.glyphs.items()) |glyph| try t.expect(glyph.id.value != 0);
+    }
+}
+
+test "Linux text_scripts private use pairs keep four distinct clusters on the format 13 face" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, arabic, hebrew, devanagari, tofu });
+    const id = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{ "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari", "Noto Sans CJK SC", "GpuiVisualTofu" }) });
+    const last = try api.fontId(font("GpuiVisualTofu"));
+    const text = "private use \u{e000}\u{e001}, \u{f0000}\u{f0001}";
+    var receiver: Collector = .{};
+    api.setMissingGlyphSink(.{ .context = &receiver, .report_fn = Collector.receive });
+    var line = try layout(api, id, text, 20);
+    defer line.deinit(a);
+    try t.expectEqual(0, receiver.count);
+    try t.expectEqual(4, line.runs.items.len);
+    for ([_]usize{ 12, 15, 20, 24 }) |index| {
+        const glyph = line.glyph(line.glyphForIndex(index).?);
+        try t.expectEqual(index, glyph.index);
+        try t.expectEqual(last, line.fontIdForIndex(index).?);
+        try t.expectEqual(1, glyph.id.value);
+        try t.expect(!glyph.is_emoji);
+    }
+    try t.expectEqual(id, line.fontIdForIndex(18).?);
+    try t.expectEqual(id, line.fontIdForIndex(19).?);
+    try t.expectEqual(line.xForIndex(12).value + 12, line.xForIndex(15).value);
+    try t.expectEqual(line.xForIndex(20).value + 12, line.xForIndex(24).value);
+}
+
+test "Linux Unix script preferences beat an earlier universal face and refresh cached coverage" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, tofu });
+    const id = try api.fontId(font("IBM Plex Sans"));
+    const last = try api.fontId(font("GpuiVisualTofu"));
+    try t.expectEqual(last, (try api.fallbackFont(id, 'א', &.{})).?);
+    try api.addFonts(&.{ hebrew, arabic, devanagari });
+    const manual = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{ "Noto Sans Arabic", "Noto Sans Hebrew", "Noto Sans Devanagari" }) });
+    const explicit_first = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{ "GpuiVisualTofu", "Noto Sans Hebrew" }) });
+    try t.expectEqual(last, (try api.fallbackFont(explicit_first, 'א', &.{})).?);
+    for ([_]struct { u21, []const u8, []const u8 }{
+        .{ 'ש', "שלום", hebrew },
+        .{ 'א', "אבגד", hebrew },
+        .{ 'م', "مرحبا", arabic },
+        .{ 'أ', "الأسطر", arabic },
+        .{ 'ن', "نَصّ", arabic },
+        .{ 'न', "नमस्ते", devanagari },
+        .{ 'द', "दुनिया", devanagari },
+    }) |sample| {
+        const cp, const text, const file = sample;
+        const selected = (try api.fallbackFont(id, cp, &.{})).?;
+        try t.expect(!selected.eql(last));
+        var data = (try api.fontData(selected)).?;
+        defer data.deinit();
+        try t.expectEqualSlices(u8, file, data.data);
+        try t.expectEqual(last, (try api.fallbackFont(id, cp, &.{selected})).?);
+        var shaped = try layout(api, id, text, 17.25);
+        defer shaped.deinit(a);
+        var configured = try layout(api, manual, text, 17.25);
+        defer configured.deinit(a);
+        try t.expectEqual(configured.width, shaped.width);
+        try t.expectEqual(1, shaped.runs.items.len);
+        try t.expectEqual(selected, shaped.runs.items[0].font_id);
+        const glyphs = shaped.runs.items[0].glyphs.items();
+        for (glyphs) |glyph| try t.expect(glyph.id.value != 0);
+        try t.expectEqualSlices(l.ShapedGlyph, configured.runs.items[0].glyphs.items(), glyphs);
+    }
+}
+
+test "Linux missing mark reshapes the full run, replaces the complete cluster and retains its neighbors" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ color, plex });
+    const primary = try api.fontId(font("GpuiTestColor"));
+    const secondary = try api.fontId(font("IBM Plex Sans"));
+    const text = "mA\u{301}m";
+    var line = try layout(api, primary, text, 18);
+    defer line.deinit(a);
+    try t.expectEqual(3, line.runs.items.len);
+    try t.expectEqual(primary, line.runs.items[0].font_id);
+    try t.expectEqual(secondary, line.runs.items[1].font_id);
+    try t.expectEqual(primary, line.runs.items[2].font_id);
+    const composed = line.runs.items[1].glyphs.items();
+    try t.expectEqual(1, composed.len);
+    try t.expectEqual(1, composed[0].index);
+    try t.expectEqual((try api.glyphForChar(secondary, 'Á')).?, composed[0].id);
+    try t.expectEqual(4, line.runs.items[2].glyphs.items()[0].index);
+}
+
+test "Linux color classification and fractional advances match the text_shaping scene" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ color, lilex });
+    const id = try api.fontId(.{ .family = "GpuiTestColor", .fallbacks = .fromFonts(&.{"Lilex"}) });
+    const fallback = try api.fontId(font("Lilex"));
+    for ([_]f32{ 16, 32, 48 }) |size| {
+        var line = try layout(api, id, "AmbAm", size);
+        defer line.deinit(a);
+        const advance = size * @as(f32, 0.6);
+        try t.expectEqual(3, line.runs.items.len);
+        var x: f32 = 0;
+        for ("AmbAm", 0..) |cp, i| {
+            const glyph = line.glyph(line.glyphForIndex(i).?);
+            try t.expectEqual(if (i == 2) fallback else id, line.fontIdForIndex(i).?);
+            try t.expectEqual(cp == 'A', glyph.is_emoji);
+            try t.expectEqual(x, glyph.position.x.value);
+            try t.expectEqual(0, glyph.position.y.value);
+            x += advance;
+        }
+        try t.expectEqual(x, line.width.value);
+        try t.expectEqual(size * @as(f32, 0.8), line.ascent.value);
+        try t.expectEqual(size * @as(f32, 0.2), line.descent.value);
+    }
+}
+
+test "Linux randomized fractional Lilex advances retain the unhinted f32 pen" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{lilex});
+    const id = try api.fontId(.{ .family = "Lilex", .features = .disableLigatures() });
+    var generator = std.Random.DefaultPrng.init(0x8033604e6b36262f);
+    const random = generator.random();
+    var digits: [96]u8 = undefined;
+    for (0..64) |_| {
+        const size = @as(f32, @floatFromInt(random.uintLessThan(u16, 1536))) / 16;
+        const text = digits[0 .. 1 + random.uintLessThan(usize, digits.len)];
+        for (text) |*byte| byte.* = '0' + random.uintLessThan(u8, 10);
+        var line = try layout(api, id, text, size);
+        defer line.deinit(a);
+        try t.expectEqual(1, line.runs.items.len);
+        const glyphs = line.runs.items[0].glyphs.items();
+        try t.expectEqual(text.len, glyphs.len);
+        var x: f32 = 0;
+        for (glyphs, 0..) |glyph, i| {
+            try t.expectEqual(i, glyph.index);
+            try t.expectEqual(x, glyph.position.x.value);
+            x += size * @as(f32, 0.6);
+        }
+        try t.expectEqual(x, line.width.value);
+    }
+}
+
+test "Linux RTL placement subtracts advances from the measured right edge" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, hebrew });
+    const base = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{"Noto Sans Hebrew"}) });
+    const alef = (try api.fallbackFont(base, 'א', &.{})).?;
+    const text = "א א א א א";
+    for ([_]f32{ 12, 17.375, 20, 39.75 }) |size| {
+        var line = try layout(api, base, text, size);
+        defer line.deinit(a);
+        try expectClusters(&line, &.{ 12, 11, 9, 8, 6, 5, 3, 2, 0 });
+        var x = line.width.value;
+        var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+        while (it.nextCodepointSlice()) |bytes| {
+            const index = it.i - bytes.len;
+            const space = bytes[0] == ' ';
+            const face = if (space) base else alef;
+            const units: f32 = if (space) 236 else 632;
+            x -= size * (units / 1000);
+            try t.expectEqual(face, line.fontIdForIndex(index).?);
+            try t.expectEqual(x, line.xForIndex(index).value);
+        }
+        try close(0, x);
+    }
+}
+
+test "Linux mixed metadata retains kerning, programming ligatures and automatic fallback features" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, lilex, color });
+    const base = try api.fontId(font("IBM Plex Sans"));
+    const same = try api.fontId(.{ .family = "IBM Plex Sans", .fallbacks = .fromFonts(&.{"Lilex"}) });
+    var kerned = try layout(api, base, "AV", 28);
+    defer kerned.deinit(a);
+    var mixed = try api.layoutLine(a, "AV", px(28), &.{ run(base, 1), run(same, 1) });
+    defer mixed.deinit(a);
+    try t.expectEqual(2, mixed.runs.items.len);
+    try t.expectEqual(same, mixed.fontIdForIndex(1).?);
+    try t.expectEqual(kerned.width, mixed.width);
+    try t.expectEqual(kerned.xForIndex(1), mixed.xForIndex(1));
+    const no_kern = try api.fontId(.{ .family = "IBM Plex Sans", .features = .init(&.{.{ .tag = .expectValid("kern".*), .value = 0 }}) });
+    var separate = try layout(api, no_kern, "AV", 28);
+    defer separate.deinit(a);
+    try t.expect(separate.width.value > kerned.width.value);
+
+    const mono = try api.fontId(font("Lilex"));
+    const plain = try api.fontId(.{ .family = "Lilex", .features = .disableLigatures() });
+    for ([_][]const u8{ "->", "!=", "=>" }) |pair| {
+        var enabled = try layout(api, mono, pair, 18);
+        defer enabled.deinit(a);
+        var disabled = try layout(api, plain, pair, 18);
+        defer disabled.deinit(a);
+        const glyphs = disabled.runs.items[0].glyphs.items();
+        try t.expectEqual(pair.len, glyphs.len);
+        for (glyphs, pair) |glyph, cp| try t.expectEqual((try api.glyphForChar(plain, cp)).?, glyph.id);
+        const active = enabled.runs.items[0].glyphs.items();
+        try t.expect(active.len != glyphs.len or !active[0].id.eql(glyphs[0].id) or !active[1].id.eql(glyphs[1].id));
+    }
+
+    var isolated = try init();
+    defer isolated.deinit();
+    try isolated.addFonts(&.{ color, features });
+    const target = try isolated.fontId(font("GpuiTestFeatures"));
+    const source = try isolated.fontId(.{ .family = "GpuiTestColor", .features = .init(&.{.{ .tag = .expectValid("dlig".*), .value = 1 }}) });
+    var automatic = try layout(isolated.platform(), source, "i", 18);
+    defer automatic.deinit(a);
+    try t.expectEqual(target, automatic.fontIdForIndex(0).?);
+    const nominal = (try isolated.glyphForChar(target, 'i')).?;
+    try t.expect(!nominal.eql(automatic.runs.items[0].glyphs.items()[0].id));
+}
+
+test "Linux metrics use raw design values and explicit run heights before fallback ink" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ plex, lilex, color, arabic });
+    const ibm = try api.fontId(font("IBM Plex Sans"));
+    const mono = try api.fontId(font("Lilex"));
+    for ([_]Id{ ibm, mono }, [_]f32{ -95, -140 }) |id, underline| {
+        const metrics = try api.fontMetrics(id);
+        try t.expectEqual(1000, metrics.units_per_em);
+        try t.expectEqual(1025, metrics.ascent);
+        try t.expectEqual(-275, metrics.descent);
+        try t.expectEqual(0, metrics.line_gap);
+        try t.expectEqual(underline, metrics.underline_position);
+        try t.expectEqual(60, metrics.underline_thickness);
+        try t.expectEqual(516, metrics.x_height);
+        try t.expectEqual(698, metrics.cap_height);
+        const size: f32 = 13.375;
+        var line = try layout(api, id, "السطر", size);
+        defer line.deinit(a);
+        try t.expectEqual(metrics.ascentPx(px(size)), line.ascent);
+        try t.expectEqual(-metrics.descentPx(px(size)).value, line.descent.value);
+    }
+    // A default (no explicit run) takes its metrics from the faces used.
+    var automatic = try api.layoutLine(a, "مرحبا", px(20), &.{});
+    defer automatic.deinit(a);
+    const actual = try api.fontMetrics(automatic.runs.items[0].font_id);
+    try t.expectEqual(actual.ascentPx(px(20)), automatic.ascent);
+    try t.expectEqual(-actual.descentPx(px(20)).value, automatic.descent.value);
+}
+
+test "Linux format 13 fallback uses unassigned hints at all four text_scripts scales" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{ tofu, regular, plex });
+    const id = try api.fontId(font("GpuiVisualTofu"));
+    const mapped = try api.fontId(font("GpuiTestFallback"));
+    const instructed = try api.fontId(font("IBM Plex Sans"));
+    try t.expect((try backend.state.get(mapped)).face.scaler_data == null);
+    try t.expect((try backend.state.get(instructed)).face.scaler_data == null);
+    const scaler = (try backend.state.get(id)).face.scaler_data.?;
+    var key = try keyFor(api, id, 0xe000, 20);
+    // Hinted outer stems in 26.6 at zero phase. Sampling the first
+    // scanline checks both horizontal hinting and the top alignment.
+    const Row = struct { scale: f32, left: i32, right: i32, top: i32 };
+    for ([_]Row{
+        .{ .scale = 1, .left = 116, .right = 694, .top = 896 },
+        .{ .scale = 1.25, .left = 128, .right = 832, .top = 1120 },
+        .{ .scale = 1.5, .left = 155, .right = 997, .top = 1344 },
+        .{ .scale = 2, .left = 197, .right = 1337, .top = 1792 },
+    }) |row| {
+        key.scale_factor = row.scale;
+        const box = try api.glyphRasterBounds(key);
+        var image = try api.rasterizeGlyph(a, key, box);
+        defer image.deinit(a);
+        const height = (row.top + 63) >> 6;
+        const width = ((row.right + 63) >> 6) - (row.left >> 6);
+        try t.expectEqual(row.left >> 6, box.origin.x.value);
+        try t.expectEqual(-height, box.origin.y.value);
+        try t.expectEqual(width, box.size.width.value);
+        try t.expectEqual(height, box.size.height.value);
+        for (image.data[0..@intCast(width)], 0..) |alpha, i| {
+            const x = ((row.left >> 6) + @as(i32, @intCast(i))) * 64;
+            const dx = @min(x + 64, row.right) - @max(x, row.left);
+            const dy = row.top - (height - 1) * 64;
+            try t.expectEqual(@as(u8, @intCast(@min(255, (dx * dy) >> 4))), alpha);
+        }
+        try t.expect((try backend.state.get(id)).face.scaler_data.?.ptr == scaler.ptr);
+    }
+    try t.expectEqual(key.glyph_id, (try api.glyphForChar(id, 0xf0001)).?);
+    var data = (try api.fontData(id)).?;
+    defer data.deinit();
+    try t.expectEqualSlices(u8, tofu, data.data);
+}
+
+test "Linux many-to-one Unicode maps keep independent outlines and supplementary-plane coverage" {
+    // Reuse real outlines with three distinct glyph IDs and disjoint
+    // ranges. A scaler-only substitution must never enter the shaper.
+    const ot = @import("../font/opentype.zig");
+    var bytes = regular[0..regular.len].*;
+    const table = ot.Directory.init(&bytes, 0).?.table("cmap".*).?;
+    const start = @intFromPtr(table.ptr) - @intFromPtr(&bytes);
+    const cmap = bytes[start..][0..table.len];
+    try t.expect(cmap.len >= 64);
+    @memcpy(cmap[0..12], &[_]u8{ 0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12 });
+    const words = [_]u32{
+        13 << 16, 52,   0,       3,
+        0x20,     0x20, 1,       'a',
+        'z',      2,    0xf0000, 0xffffd,
+        3,
+    };
+    for (words, 0..) |word, i| std.mem.writeInt(u32, cmap[12 + 4 * i ..][0..4], word, .big);
+    var retained = blk: {
+        var backend = try init();
+        defer backend.deinit();
+        const api = backend.platform();
+        try api.addFonts(&.{&bytes});
+        const id = try api.fontId(font("GpuiTestFallback"));
+        try t.expect((try backend.state.get(id)).face.scaler_data != null);
+        try t.expect(try api.glyphForChar(id, 'A') == null);
+        try t.expectEqual(1, (try api.glyphForChar(id, ' ')).?.value);
+        for ([_]u21{ 'a', 'm', 'z', 0xf0000, 0xf0081, 0xffffd }) |cp| {
+            const key = try keyFor(api, id, cp, 27);
+            try t.expectEqual(@as(u32, if (cp < 128) 2 else 3), key.glyph_id.value);
+            var image = try api.rasterizeGlyph(a, key, try api.glyphRasterBounds(key));
+            defer image.deinit(a);
+            try t.expect(image.data.len > 0);
+        }
+        var line = try layout(api, id, "m\u{f0000}z", 27);
+        defer line.deinit(a);
+        for ([_]usize{ 0, 1, 5 }, [_]u32{ 2, 3, 2 }) |index, glyph| {
+            try t.expectEqual(glyph, line.glyph(line.glyphForIndex(index).?).id.value);
+        }
+        break :blk (try api.fontData(id)).?;
+    };
+    defer retained.deinit();
+    try t.expectEqualSlices(u8, &bytes, retained.data);
+}
+
+fn registerAutohintFace(allocator: std.mem.Allocator) !void {
+    var backend = try Linux.initWithoutSystemFonts(allocator, t.io, "GpuiTestFormat13");
+    defer backend.deinit();
+    try backend.platform().addFonts(&.{format13});
+}
+
+test "Linux scaler-only charmap allocation rolls back with face registration" {
+    try t.checkAllAllocationFailures(a, registerAutohintFace, .{});
 }

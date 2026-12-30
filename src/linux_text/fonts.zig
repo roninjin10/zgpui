@@ -1,5 +1,6 @@
 //! Font database, matching and fallback for the Apache-2.0 Zig rewrite of
-//! crates/gpui_renderer_wgpu/src/cosmic_text_system.rs.
+//! crates/gpui_renderer_wgpu/src/cosmic_text_system.rs and cosmic-text
+//! 0.19.0 src/font/{system,fallback/mod}.rs.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const f = @import("../font.zig");
@@ -7,6 +8,7 @@ const p = @import("../text_system/platform.zig");
 const ot = @import("../font/opentype.zig");
 const n = @import("native.zig");
 const faces = @import("face.zig");
+const preferences = @import("fallback.zig");
 const Face = faces.Face;
 const Id = f.FontId;
 const eql = std.mem.eql;
@@ -23,10 +25,11 @@ pub const Loaded = struct {
     font: n.HbFont,
     features: []n.Feature,
     metrics: f.FontMetrics,
+    line_metrics: @import("metrics.zig").Line,
     chain: []Id = &.{},
     generation: ?usize = null,
     sorted: ?*n.FontSet = null,
-    automatic: std.AutoHashMapUnmanaged(u21, ?Id) = .empty,
+    automatic: std.AutoHashMapUnmanaged(u64, ?Id) = .empty,
 
     fn deinit(self: *Loaded, a: Allocator, api: *const n.Api) void {
         if (self.sorted) |set| api.fc.FontSetDestroy(set);
@@ -61,6 +64,7 @@ pub const State = struct {
     api: n.Api,
     library: n.Library,
     system_font_fallback: Bytes,
+    han: preferences.Han = .sc,
     config: ?n.Config = null,
     system: []const n.Pattern = &.{},
     generics: [5]?Bytes = @splat(null),
@@ -84,6 +88,7 @@ pub const State = struct {
         errdefer a.free(name);
         var self: State = .{ .allocator = a, .io = io, .api = api, .library = library, .system_font_fallback = name };
         if (desktop) {
+            self.han = preferences.Han.desktop();
             const fc = &api.fc;
             const cfg = fc.InitLoadConfigAndFonts() orelse return error.FontconfigInitFailed;
             errdefer fc.ConfigDestroy(cfg);
@@ -289,6 +294,25 @@ pub const State = struct {
         return null;
     }
 
+    /// Resolve the default AttrsList span when no run covers a byte. In
+    /// isolated databases the configured sans family may itself be absent.
+    pub fn defaultFont(self: *State) !*Loaded {
+        const families = [_]?Bytes{ self.generic(.sans_serif) orelse self.system_font_fallback, self.generic(.monospace) };
+        for (families) |family| {
+            const name = family orelse continue;
+            const id = self.select(.init(name)) catch |err| switch (err) {
+                error.FontNotFound => continue,
+                else => return err,
+            };
+            return self.get(id);
+        }
+        // Faces without a Latin 'm' can still shape unstyled text.
+        for (self.custom.items) |face| {
+            if (face.can_map) return self.get(try self.outputId(face, 400));
+        }
+        return error.FontNotFound;
+    }
+
     pub fn get(self: *const State, id: Id) !*Loaded {
         if (id.value >= self.loaded.items.len) return error.InvalidFontId;
         return self.loaded.items[id.value];
@@ -351,6 +375,7 @@ pub const State = struct {
         }
         const item = try a.create(Loaded);
         errdefer a.destroy(item);
+        const metrics = faces.instanceMetrics(hb, face, font);
         item.* = .{
             .id = .init(self.loaded.items.len),
             .face = face,
@@ -359,7 +384,8 @@ pub const State = struct {
             .requested = requested,
             .font = font,
             .features = features,
-            .metrics = faces.metrics(hb, face, font),
+            .metrics = metrics.font,
+            .line_metrics = metrics.line,
         };
         face.instances.putAssumeCapacityNoClobber(item.descriptor, item.id);
         self.loaded.appendAssumeCapacity(item);
@@ -482,37 +508,99 @@ pub const State = struct {
             const face = self.loaded.items[id.value].face;
             if (!self.excluded(base, face, skip) and self.covers(id, cp)) return id;
         }
-        if (skip.len == 0) {
-            if (base.automatic.get(cp)) |result| return result;
+        const hb = &self.api.hb;
+        const script = hb.unicode_script(hb.unicode_funcs_get_default(), cp);
+        return self.automatic(base, &.{cp}, &.{script}, skip);
+    }
+
+    /// Automatic fallback is a second pass after shaping a configured
+    /// span. Punctuation and marks inherit the scripts of the entire run.
+    /// Consider all unresolved clusters together so that a universal face
+    /// for the first one cannot displace a preferred font for later ones.
+    pub fn automatic(self: *State, base: *Loaded, missing: []const u21, scripts: []const u32, skip: []const Id) !?Id {
+        if (missing.len == 0) return null;
+        const cacheable = skip.len == 0 and scripts.len <= 1 and missing.len == 1;
+        const script: u64 = if (scripts.len == 0) 0 else scripts[0];
+        const key = (script << 32) | missing[0];
+        if (cacheable) {
+            if (base.automatic.get(key)) |result| return result;
         }
-        const result = try self.automatic(base, cp, skip);
-        if (skip.len == 0 and base.automatic.count() < 4096)
-            try base.automatic.put(self.allocator, cp, result);
+        const face = try self.chooseAutomatic(base, missing, scripts, skip);
+        const result: ?Id = if (face) |chosen| try self.outputId(chosen, base.weight) else null;
+        if (cacheable and base.automatic.count() < 4096)
+            try base.automatic.put(self.allocator, key, result);
         return result;
     }
 
-    fn automatic(self: *State, base: *Loaded, cp: u21, skip: []const Id) !?Id {
-        var best: ?*Face = null;
-        var score: u32 = std.math.maxInt(u32);
-        for (self.custom.items) |face| {
-            if (self.excluded(base, face, skip) or face.glyph(&self.api.hb, cp) == null) continue;
-            const rank = face.rank(base.weight, base.face.style, true);
-            if (rank < score) {
-                score = rank;
-                best = face;
+    // Like font_id_for_cosmic_id, output glyphs may reuse a loaded
+    // instance. Shaping still uses the input span's OpenType features.
+    fn outputId(self: *State, face: *Face, requested: u16) !Id {
+        const weight = face.drawnWeight(requested);
+        for (self.loaded.items) |loaded| {
+            if (loaded.face == face and loaded.weight == weight) return loaded.id;
+        }
+        return self.fallbackId(face, face.family, .{}, requested);
+    }
+
+    fn chooseAutomatic(self: *State, base: *Loaded, missing: []const u21, scripts: []const u32, skip: []const Id) !?*Face {
+        for (scripts) |script| {
+            for (preferences.familiesFor(script, self.han)) |family| {
+                if (try self.coveringFace(base, missing, skip, family)) |face| return face;
             }
         }
-        if (best) |face| return try self.fallbackId(face, face.family, base.descriptor.features, base.weight);
-        try self.warm(base);
-        const sorted = base.sorted orelse return null;
-        for (sorted.items()) |pat| {
-            var charset: n.CharSet = undefined;
-            const fc = &self.api.fc;
-            if (fc.PatternGetCharSet(pat, "charset", 0, &charset) == 0 and fc.CharSetHasChar(charset, cp) == 0) continue;
-            const face = try self.open(pat) orelse continue;
-            if (self.excluded(base, face, skip) or face.glyph(&self.api.hb, cp) == null) continue;
-            return try self.fallbackId(face, face.family, base.descriptor.features, base.weight);
+        for (preferences.common) |family| {
+            if (try self.coveringFace(base, missing, skip, family)) |face| return face;
         }
-        return null;
+        return self.coveringFace(base, missing, skip, null);
+    }
+
+    fn coversAny(self: *State, face: *Face, missing: []const u21) bool {
+        for (missing) |cp| if (face.glyph(&self.api.hb, cp) != null) return true;
+        return false;
+    }
+
+    /// Use the Fontconfig charset to avoid loading unrelated system faces.
+    /// The preset passes require an exact or attainable variable weight.
+    /// The final pass permits any weight, including fallback-only fonts.
+    fn coveringFace(self: *State, base: *Loaded, missing: []const u21, skip: []const Id, family: ?Bytes) !?*Face {
+        var best: ?*Face = null;
+        var score: u64 = std.math.maxInt(u64);
+        for (self.custom.items) |face| {
+            if (family) |name| if (!face.matches(name) or !face.supportsWeight(base.weight)) continue;
+            const rank = face.automaticRank(base.weight, base.face);
+            if (rank >= score) continue;
+            if (self.excluded(base, face, skip) or !self.coversAny(face, missing)) continue;
+            score = rank;
+            best = face;
+        }
+        try self.warm(base);
+        const sorted = base.sorted orelse return best;
+        const fc = &self.api.fc;
+        for (sorted.items()) |pat| {
+            if (family) |name| if (!self.systemMatches(pat, name)) continue;
+            var charset: n.CharSet = undefined;
+            if (fc.PatternGetCharSet(pat, "charset", 0, &charset) == 0) {
+                for (missing) |cp| {
+                    if (fc.CharSetHasChar(charset, cp) != 0) break;
+                } else continue;
+            }
+            // An exact style, stretch and weight wins over every later
+            // non-emoji candidate. Avoid mapping a whole desktop catalog.
+            if (best) |chosen| {
+                if (chosen.weight == base.weight and chosen.width == base.face.width and chosen.style == base.face.style) {
+                    if (chosen.emoji) break;
+                    const ps = fc.string(pat, "postscriptname", 0) orelse "";
+                    if (std.mem.find(u8, ps, "Emoji") == null) continue;
+                }
+            }
+            const face = try self.open(pat) orelse continue;
+            if (family != null and !face.supportsWeight(base.weight)) continue;
+            const rank = face.automaticRank(base.weight, base.face);
+            if (rank >= score) continue;
+            if (self.excluded(base, face, skip) or !self.coversAny(face, missing)) continue;
+            score = rank;
+            best = face;
+        }
+        return best;
     }
 };

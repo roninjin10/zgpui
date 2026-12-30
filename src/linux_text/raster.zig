@@ -170,11 +170,7 @@ const Metrics = struct {
         // for both formats. Skrifa's AutoFallback selects the interpreter
         // for CFF and instructed TrueType. For uninstructed glyf, LIGHT
         // preserves horizontal spacing in FreeType's automatic hinter.
-        const maxp = dir.table("maxp".*) orelse &.{};
-        const automatic = dir.table("glyf".*) != null and
-            (maxp.len < 28 or ot.be16(maxp, 26) == 0) and
-            (dir.table("fpgm".*) orelse @as([]const u8, &.{})).len == 0 and
-            (dir.table("prep".*) orelse @as([]const u8, &.{})).len == 0;
+        const automatic = @import("face.zig").usesAutoHinting(dir);
         const head = dir.table("head".*) orelse &.{};
         const integral = !automatic and head.len >= 18 and ot.be16(head, 16) & 8 != 0 and dir.table("glyf".*) != null;
         // Skrifa truncates ppem * 64, except for FORCE_INTEGER_PPEM where

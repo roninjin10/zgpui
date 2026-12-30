@@ -1,10 +1,12 @@
 //! Face identity, variable coordinates and metrics for the Apache-2.0 Zig
-//! rewrite of crates/gpui_renderer_wgpu/src/cosmic_text_system.rs.
+//! rewrite of crates/gpui_renderer_wgpu/src/cosmic_text_system.rs,
+//! zed-font-kit 0.3 src/matching.rs, cosmic-text 0.19 src/font/system.rs,
+//! and the metrics paths in swash and skrifa 0.40.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const n = @import("native.zig");
 const f = @import("../font.zig");
-const g = @import("../geometry.zig");
+const design = @import("metrics.zig");
 const ot = @import("../font/opentype.zig");
 const p = @import("../text_system/platform.zig");
 
@@ -66,20 +68,61 @@ fn distance(x: u16, y: u16) u32 {
     return @max(x, y) - @min(x, y);
 }
 
-// With a target from 400 to 500, CSS prefers up to 500, then lighter,
-// then heavier. Outside that range search away from normal first.
+// Linux enables GPUI's font-kit feature. Its CSS Fonts 3 matcher has a
+// specific 450 cutoff for the special choice between regular and medium.
 fn weightRank(weight: u16, target: u16) u32 {
-    const band: u32 = if (target < 400)
-        @intFromBool(weight > target)
-    else if (target > 500)
-        @intFromBool(weight < target)
-    else if (weight < target)
-        1
-    else if (weight > 500)
-        2
-    else
-        0;
+    if (weight == target) return 0;
+    if ((target >= 400 and target < 450 and weight == 500) or
+        (target >= 450 and target <= 500 and weight == 400)) return 1;
+    const band: u32 = if ((target <= 500) == (weight < target)) 1 else 2;
     return (band << 16) | distance(weight, target);
+}
+
+/// The AutoFallback rule in Skrifa's glyf scaler. Instructed TrueType
+/// and PostScript outlines go through their own interpreters.
+pub fn usesAutoHinting(dir: ot.Directory) bool {
+    const maxp = dir.table("maxp".*) orelse &.{};
+    return dir.table("glyf".*) != null and
+        (maxp.len < 28 or ot.be16(maxp, 26) == 0) and
+        (dir.table("fpgm".*) orelse @as([]const u8, &.{})).len == 0 and
+        (dir.table("prep".*) orelse @as([]const u8, &.{})).len == 0;
+}
+
+/// Skrifa 0.40 src/charmap.rs iterates only format 4 and 12 subtables
+/// when assigning autohint scripts. A format 13 last-resort glyph can
+/// cover every script in Unicode. Enumerating its mappings in FreeType
+/// assigns it an arbitrary script instead of the unassigned-glyph style.
+///
+/// Hide unsupported Unicode maps only from the scaler. A changed face
+/// owns one private copy for all sizes, instances and glyphs. Ordinary
+/// faces keep using the shared font bytes with no additional allocation.
+fn scalerData(a: Allocator, dir: ot.Directory) !?[]u8 {
+    if (!usesAutoHinting(dir)) return null;
+    const cmap = dir.table("cmap".*) orelse return null;
+    if (cmap.len < 4 or ot.be16(cmap, 0) != 0) return null;
+    const records = ot.records(cmap, 4, ot.be16(cmap, 2), 8) orelse return null;
+    var copy: ?[]u8 = null;
+    for (0..records.len / 8) |i| {
+        const record = records[i * 8 ..];
+        const platform = ot.be16(record, 0);
+        const encoding = ot.be16(record, 2);
+        if (platform != 0 and !(platform == 3 and (encoding <= 1 or encoding == 10))) continue;
+        const start = ot.be32(record, 4);
+        if (start < 4 + records.len) continue;
+        const subtable = ot.resolve(cmap, start) orelse continue;
+        if (subtable.len < 2) continue;
+        switch (ot.be16(subtable, 0)) {
+            // Format 14 augments a base map with variation selectors.
+            4, 12, 14 => continue,
+            else => {},
+        }
+        if (copy == null) copy = try a.dupe(u8, dir.file);
+        // An unknown platform is ignored by FT_Select_Charmap(UNICODE).
+        // Leave the shared subtable intact for any other encoding record.
+        const offset = @intFromPtr(record.ptr) - @intFromPtr(dir.file.ptr);
+        @memset(copy.?[offset..][0..2], 0xff);
+    }
+    return copy;
 }
 
 fn mapsUnicode(directory: ot.Directory) bool {
@@ -99,6 +142,7 @@ fn mapsUnicode(directory: ot.Directory) bool {
 pub const Face = struct {
     file: p.FontData,
     ft: *n.Face,
+    scaler_data: ?[]u8 = null,
     hb: n.HbFace,
     nominal: n.HbFont,
     family: []const u8,
@@ -111,6 +155,7 @@ pub const Face = struct {
     active_weight: ?u16 = null,
     can_map: bool,
     usable_primary: bool = false,
+    emoji: bool = false,
     mono: bool,
     // Keys borrow the loaded descriptors. The backend owns those instances.
     instances: std.HashMapUnmanaged(f.Font, f.FontId, f.Font.Context, 80) = .empty,
@@ -118,8 +163,11 @@ pub const Face = struct {
     pub fn init(a: Allocator, api: *const n.Api, library: n.Library, data: p.FontData) !Face {
         const dir = ot.Directory.init(data.data, data.index) orelse return error.InvalidFontData;
         if (data.data.len > std.math.maxInt(i32) or data.index > 0xffff) return error.InvalidFontData;
+        const owned = try scalerData(a, dir);
+        errdefer if (owned) |bytes| a.free(bytes);
+        const source: []const u8 = owned orelse data.data;
         var ft: *n.Face = undefined;
-        const status = api.ft.New_Memory_Face(library, data.data.ptr, @intCast(data.data.len), @intCast(data.index), &ft);
+        const status = api.ft.New_Memory_Face(library, source.ptr, @intCast(source.len), @intCast(data.index), &ft);
         if (status != 0) return if (status == 0x40) error.OutOfMemory else error.InvalidFontData;
         errdefer _ = api.ft.Done_Face(ft);
         const family = if (ft.family_name) |ptr| std.mem.span(ptr) else "";
@@ -139,6 +187,7 @@ pub const Face = struct {
         var result: Face = .{
             .file = data,
             .ft = ft,
+            .scaler_data = owned,
             .hb = face,
             .nominal = nominal,
             .family = family,
@@ -183,6 +232,7 @@ pub const Face = struct {
         }
         if (result.family.len == 0 or !std.unicode.utf8ValidateSlice(result.family)) return error.InvalidFontData;
         const ps = if (api.ft.Get_Postscript_Name(ft)) |ptr| std.mem.span(ptr) else "";
+        result.emoji = std.mem.find(u8, ps, "Emoji") != null;
         result.usable_primary = result.glyph(hb, 'm') != null or std.mem.eql(u8, ps, "SegoeFluentIcons") or std.mem.eql(u8, ps, "Segoe Fluent Icons");
         result.file = data.clone();
         return result;
@@ -200,6 +250,7 @@ pub const Face = struct {
         api.hb.font_destroy(self.nominal);
         api.hb.face_destroy(self.hb);
         _ = api.ft.Done_Face(self.ft);
+        if (self.scaler_data) |bytes| a.free(bytes);
         self.file.deinit();
     }
 
@@ -219,6 +270,21 @@ pub const Face = struct {
 
     pub fn drawnWeight(self: *const Face, requested: u16) u16 {
         return if (self.axis) |axis| axis.clamp(requested) else self.weight;
+    }
+
+    /// Only matching weights enter the script and common family passes.
+    pub fn supportsWeight(self: *const Face, requested: u16) bool {
+        return self.weight == requested or self.drawnWeight(requested) == requested;
+    }
+
+    /// Lexicographic FontMatchKey, with database order breaking ties.
+    /// Explicit user fallbacks instead use style first, then weight distance.
+    pub fn automaticRank(self: *const Face, weight: u16, primary: *const Face) u64 {
+        const style: u64 = if (self.style == primary.style) 0 else if (self.style == .normal or primary.style == .normal) 2 else 1;
+        return (@as(u64, @intFromBool(!self.emoji)) << 42) |
+            (@as(u64, distance(weight, self.weight)) << 26) |
+            (@as(u64, distance(primary.width, self.width)) << 22) |
+            (style << 20) | (@as(u64, self.weight) << 4) | self.width;
     }
 
     pub fn rank(self: *const Face, target: u16, style: f.FontStyle, fallback: bool) u32 {
@@ -274,41 +340,18 @@ pub fn instance(hb: *const n.HarfBuzz, face: *Face, weight: u16) !n.HbFont {
     return font;
 }
 
-fn metric(hb: *const n.HarfBuzz, font: n.HbFont, comptime name: *const [4]u8, default: i32) f32 {
-    var value: i32 = undefined;
-    return @floatFromInt(if (hb.ot_metrics_get_position(font, n.tag(name), &value) != 0) value else default);
+/// Resolve the unscaled public and shaping metrics together, once per
+/// physical instance. The HarfBuzz coordinates are borrowed during read.
+pub fn instanceMetrics(hb: *const n.HarfBuzz, face: *Face, font: n.HbFont) design.Metrics {
+    var count: u32 = 0;
+    const ptr = hb.font_get_var_coords_normalized(font, &count);
+    const coords: []const i32 = if (ptr == null or count == 0) &.{} else ptr[0..count];
+    const dir = ot.Directory.init(face.file.data, face.file.index).?;
+    return design.read(dir, hb.face_get_upem(face.hb), coords);
 }
 
 pub fn metrics(hb: *const n.HarfBuzz, face: *Face, font: n.HbFont) f.FontMetrics {
-    const ft = face.ft;
-    const em = hb.face_get_upem(face.hb);
-    const ascent = metric(hb, font, "hasc", ft.ascender);
-    const descent = metric(hb, font, "hdsc", ft.descender);
-    const dir = ot.Directory.init(face.file.data, face.file.index).?;
-    const head = dir.table("head".*) orelse &.{};
-    const hhea = dir.table("hhea".*) orelse &.{};
-    var bounds: g.Bounds(f32) = .{
-        .origin = .{ .y = descent },
-        .size = .{ .width = if (hhea.len >= 12) @floatFromInt(ot.be16(hhea, 10)) else @floatFromInt(em), .height = ascent - descent },
-    };
-    if (head.len >= 44) {
-        var corners: [4]f32 = undefined;
-        for (&corners, 0..) |*v, i| v.* = @floatFromInt(@as(i16, @bitCast(ot.be16(head, 36 + 2 * i))));
-        const x, const y, const right, const top = corners;
-        if (right > x and top > y)
-            bounds = .{ .origin = .{ .x = x, .y = y }, .size = .{ .width = right - x, .height = top - y } };
-    }
-    return .{
-        .units_per_em = em,
-        .ascent = ascent,
-        .descent = descent,
-        .line_gap = metric(hb, font, "hlgp", 0),
-        .underline_position = metric(hb, font, "undo", ft.underline_position),
-        .underline_thickness = metric(hb, font, "unds", ft.underline_thickness),
-        .cap_height = metric(hb, font, "cpht", 0),
-        .x_height = metric(hb, font, "xhgt", 0),
-        .bounding_box = bounds,
-    };
+    return instanceMetrics(hb, face, font).font;
 }
 
 test "Linux OpenType weight normalization and malformed axes" {
@@ -318,6 +361,10 @@ test "Linux OpenType weight normalization and malformed axes" {
     try t.expectEqual(400, weightOf(.init(std.math.nan(f32))));
     try t.expectEqual(551, weightOf(.init(550.5)));
     try t.expect(weightRank(500, 400) < weightRank(300, 400));
+    try t.expect(weightRank(500, 449) < weightRank(400, 449));
+    try t.expect(weightRank(400, 450) < weightRank(500, 450));
+    try t.expect(weightRank(400, 499) < weightRank(498, 499));
+    try t.expect(weightRank(499, 499) < weightRank(400, 499));
     try t.expect(weightRank(700, 550) < weightRank(500, 550));
     const data = @embedFile("../apple_text/fixtures/GpuiTestWeightAxis.ttf");
     const table = ot.Directory.init(data, 0).?.table("fvar".*).?;
