@@ -338,6 +338,58 @@ test "retained glyph spans agree with adapter replay through atlas misses, neste
     }
 }
 
+test "journal growth failure preserves the visible glyph prefix and its layer bounds for retry" {
+    const Native = @import("../frame_records.zig").FrameRecords(@import("../window.zig").Window.Payloads);
+    var fx: Fixture = .{};
+    try fx.init(t.allocator);
+    defer fx.deinit();
+    const painter = &fx.painter;
+    var state = painter.glyphPaintState();
+    const run = try painter.prepareGlyphRun(&state, .init(5), px(14), black);
+    // Prime the only raster before attaching the fallible journal.
+    try painter.paintGlyphWithState(&run, point(0, 10), .init(7));
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+    var records = try Native.init(failing.allocator());
+    defer records.deinit();
+    const child = try records.beginPrepaint();
+    records.endRecord();
+    try records.beginPaint(child);
+    painter.records = .init(&records);
+    defer painter.records = null;
+    try records.pushLayer();
+    const ops = &records.current().paint_operations;
+    try ops.ensureUnusedCapacity(failing.allocator(), 8);
+    const available = ops.capacity - ops.items.len;
+    const glyphs = try t.allocator.alloc(layout.ShapedGlyph, available + 2);
+    defer t.allocator.free(glyphs);
+    for (glyphs, 0..) |*glyph, i| glyph.* = .{
+        .id = .init(7),
+        .index = i,
+        .position = point(if (i == 1) 500 else if (i == available + 1) 40 else @floatFromInt(i % 4), 0),
+    };
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try t.expectError(error.OutOfMemory, painter.paintGlyphSpan(&run, &state, px(0), px(0), 10, glyphs));
+    // The clipped second glyph takes no slot. Growth begins at x = 40.
+    try eq(ops.capacity, ops.items.len);
+    const partial = records.glyphWriter().layer.?;
+    try eq(available, partial.len);
+    try eq(rect(-1, 3, 8, 9), partial.summary.bounds);
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try painter.paintGlyphSpan(&run, &state, px(0), px(0), 10, glyphs[available + 1 ..]);
+    try records.popLayer();
+    try eq(available + 1, ops.items[0].flat_layer.len);
+    try eq(rect(-1, 3, 45, 9), ops.items[0].flat_layer.bounds);
+    records.endRecord();
+    var replay = sc.Scene.init(t.allocator);
+    defer replay.deinit();
+    try records.flattenRecord(child, &replay);
+    try replay.finish();
+    try eq(available + 1, replay.monochrome_sprites.items.len);
+    try eq(1, fx.backend.raster_calls);
+}
+
 test "run state resolves font, mode, color and clip independently at fractional scale" {
     var fx: Fixture = .{};
     try fx.init(t.allocator);
