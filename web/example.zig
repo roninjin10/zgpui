@@ -51,8 +51,15 @@ const Demo = struct {
         var root = (try ui.div(W, a)).sizeFull().flex().flexCol().gap4().itemsCenter().justifyCenter()
             .id("browser").bg(ui.rgb(0x172238)).onClick(clicked).child(title).child(hint).child(button).child(prompt);
         if (show_image) {
-            const image = try ui.img(W, a, ui.SharedUri.newStatic("/badge.png"));
-            root = root.child(image.absolute().top2().left2().size12());
+            // Two perpendicular cover crops and the full image share one
+            // immutable atlas tile. The first crop is only its middle strip.
+            const source = ui.SharedUri.newStatic("/badge.png");
+            const vertical = try ui.img(W, a, source);
+            root = root.child(vertical.absolute().top(ui.px(8)).left(ui.px(8)).w(ui.px(16)).h(ui.px(48)).objectFit(.cover));
+            const horizontal = try ui.img(W, a, source);
+            root = root.child(horizontal.absolute().top(ui.px(8)).left(ui.px(32)).w(ui.px(48)).h(ui.px(16)).objectFit(.cover));
+            const image = try ui.img(W, a, source);
+            root = root.child(image.absolute().top(ui.px(8)).left(ui.px(88)).size(ui.px(48)));
         }
         return root;
     }

@@ -24,7 +24,13 @@ function counts(canvas){
         if(r===176&&g===181&&b===255)purple++;
         if(r===241&&g===93&&b===37)orange++;
     }
-    return {navy,white,mint,purple,orange,width:w,height:h,first:rgba.slice(0,4).join()};
+    // Sample the ends of each orthogonal crop and the full image. The
+    // centers alone would pass with just the intersecting texels uploaded.
+    const badges=[[16,14],[16,50],[38,16],[74,16],[94,14],[130,50]].map(([x,y])=>{
+        const i=4*(Math.floor(y*devicePixelRatio)*w+Math.floor(x*devicePixelRatio));
+        return rgba[i]===241&&rgba[i+1]===93&&rgba[i+2]===37;
+    });
+    return {navy,white,mint,purple,orange,badges,width:w,height:h,first:rgba.slice(0,4).join()};
 }
 function checkShape(wasm){
     const encoder=new TextEncoder();
@@ -182,14 +188,19 @@ async function workerChecks(app){
 }
 async function run(backend,errors,threads){
     const snapshots=[],events=new Set(),observed=[];
+    let losingDevice=false,lossReports=0,frameEvents=0;
     const canvas=document.createElement("canvas");
     document.querySelector("canvas").replaceWith(canvas);
     const requestThreads=threads||(!crossOriginIsolated&&backend==="webgl2");
     const app=await start({backend,canvas,threads:requestThreads,workerCount:2,onFrame:surface=>snapshots.push(counts(surface)),
         onEvent:(code,result,flags)=>{
             events.add(code);
+            if(code===2)frameEvents++;
             if(code===3&&(flags&1))observed.push({css:canvas.getBoundingClientRect().width,pixels:canvas.width});
-        },onLog:(level,msg)=>{if(level<=1)errors.push(msg);}});
+        },onLog:(level,msg)=>{
+            if(losingDevice&&level===1&&msg.includes("WebGPU device lost"))lossReports++;
+            else if(level<=1)errors.push(msg);
+        }});
     const wasm=app.exports;
     let active=false;
     app.device?.addEventListener("uncapturederror",e=>errors.push(e.error.message));
@@ -276,10 +287,22 @@ async function run(backend,errors,threads){
         assert(snapshots.at(-1).orange===0,"unexpected image before request");
         assert(wasm.gpui_fetch_image()===0,"failed to show image");
         await until(()=>snapshots.at(-1).orange>400,()=>"missing decoded URI image "+state());
+        await until(()=>snapshots.at(-1).badges.every(Boolean),()=>"incomplete shared atlas tile "+state());
         // Stop with an active request to cover cancellation and stale callbacks.
         assert(wasm.gpui_fetch(2)===0,"failed to start pending request");
         await tick();
-        if(app.device)await app.device.queue.onSubmittedWorkDone();
+        if(app.device){
+            await app.device.queue.onSubmittedWorkDone();
+            losingDevice=true;
+            app.device.destroy();
+            await app.device.lost;
+            canvas.dispatchEvent(new Event("gpui-redraw"));
+            await until(()=>lossReports>0,()=>"missing WebGPU device loss "+state());
+            const count=frameEvents;
+            canvas.dispatchEvent(new Event("gpui-redraw"));
+            for(let i=0;i<3;i++)await new Promise(resolve=>requestAnimationFrame(resolve));
+            assert(lossReports===1&&frameEvents===count,"WebGPU loss restarted the frame loop "+state());
+        }
         // The observer runs once across two shutdown calls. Its cleanup
         // future must yield, resume and be dropped before instance disposal.
         const shutdown=wasm.gpui_shutdown();

@@ -65,13 +65,16 @@ const Texture = struct {
     }
 
     /// A scene may request a subrectangle of the original allocation.
-    fn accepts(self: *const Texture, tile: Tile) bool {
-        const rect = self.rectangles.lookup(tile.tile_id) orelse return false;
+    fn allocationFor(self: *const Texture, tile: Tile) ?Tile {
+        const rect = self.rectangles.lookup(tile.tile_id) orelse return null;
         const bounds = tile.bounds.toGeometry();
-        return !bounds.isEmpty() and bounds.left().value >= rect.left().value and
-            bounds.top().value >= rect.top().value and
-            bounds.left().value <= rect.right().value - bounds.size.width.value and
-            bounds.top().value <= rect.bottom().value - bounds.size.height.value;
+        if (bounds.isEmpty() or bounds.left().value < rect.left().value or
+            bounds.top().value < rect.top().value or
+            bounds.left().value > rect.right().value - bounds.size.width.value or
+            bounds.top().value > rect.bottom().value - bounds.size.height.value) return null;
+        var allocation = tile;
+        allocation.bounds = .fromGeometry(rect);
+        return allocation;
     }
 
     fn copyRows(self: *const Texture, tile: Tile, buffer: anytype, comptime upload: bool) void {
@@ -166,8 +169,14 @@ pub const PackedAtlasBackend = struct {
     /// Use this before replaying a cached sprite. ID-only lookup cannot
     /// distinguish a texture slot that was reused after eviction.
     pub fn resolveTile(self: *const PackedAtlasBackend, tile: Tile) ?TextureInfo {
+        return (self.resolveForUpload(tile) orelse return null).page;
+    }
+
+    /// A cropped sprite keeps the original tile ID. A GPU cache keyed by
+    /// that ID must upload the complete allocation on a miss.
+    pub fn resolveForUpload(self: *const PackedAtlasBackend, tile: Tile) ?struct { page: TextureInfo, allocation: Tile } {
         const page = self.texture(tile.texture_id) orelse return null;
-        return if (page.accepts(tile)) page.info else null;
+        return .{ .page = page.info, .allocation = page.allocationFor(tile) orelse return null };
     }
 
     pub fn isTileLive(self: *const PackedAtlasBackend, tile: Tile) bool {
@@ -178,7 +187,7 @@ pub const PackedAtlasBackend = struct {
     /// storage escapes across eviction, slot reuse or a device reset.
     pub fn readTile(self: *const PackedAtlasBackend, tile: Tile, destination: []u8) !void {
         const page = self.texture(tile.texture_id) orelse return error.StaleTile;
-        if (!page.accepts(tile)) return error.StaleTile;
+        _ = page.allocationFor(tile) orelse return error.StaleTile;
         if (destination.len < try checkedByteCount(tile.texture_id.kind, tile.bounds.size.toGeometry())) return error.ShortBuffer;
         page.copyRows(tile, destination, false);
     }

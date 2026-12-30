@@ -71,6 +71,7 @@ pub const WebWindow = struct {
     dark: bool = false,
     hidden: bool = false,
     frame_pending: bool = false,
+    graphics_lost: bool = false,
     force_render: bool = true,
     closed: bool = false,
     pub fn open(owner: *owner_api.WebPlatform, id: t.WindowId) !p.PlatformWindow {
@@ -144,7 +145,7 @@ pub const WebWindow = struct {
         switch (op) {
             .frame => {
                 self.frame_pending = false;
-                if (self.hidden) return false;
+                if (self.hidden or self.graphics_lost) return false;
                 const changed = self.prepareFrame();
                 if (!self.viewport.sample.presentable()) return false;
                 const options = t.RequestFrameOptions{ .signal_at = h.timestamp(packet.time), .force_render = self.force_render or changed };
@@ -159,7 +160,7 @@ pub const WebWindow = struct {
                     // immediately to avoid stretching the previous framebuffer.
                     // Preserve any independently scheduled rAF wakeup.
                     if (!self.prepareFrame()) return false;
-                    if (self.hidden or !self.viewport.sample.presentable()) {
+                    if (self.hidden or self.graphics_lost or !self.viewport.sample.presentable()) {
                         self.force_render = true;
                         return false;
                     }
@@ -168,6 +169,9 @@ pub const WebWindow = struct {
                 }
             },
             .redraw => {
+                // WebGL recreates its context on webglcontextrestored and
+                // requests a full redraw. WebGPU requires a new device.
+                if (self.renderer == .gl) self.graphics_lost = false;
                 self.force_render = true;
                 try self.scheduleFrame();
             },
@@ -352,7 +356,7 @@ pub const WebWindow = struct {
         return .{ .context = self.anchor, .call = Anchor.wake, .release = Anchor.drop };
     }
     pub fn scheduleFrame(self: *W) !void {
-        if (self.frame_pending or self.closed or self.hidden) return;
+        if (self.frame_pending or self.closed or self.hidden or self.graphics_lost) return;
         self.frame_pending = true;
         if (self.host.call(.raf, .{}) == 0) {
             self.frame_pending = false;
@@ -399,16 +403,26 @@ pub const WebWindow = struct {
     pub fn onInsetsChanged(self: *W, v: p.InsetsCallback) void {
         self.callbacks.insets.replace(v);
     }
-    pub fn draw(self: *W, scene: *const p.Scene) t.DrawOutcome {
-        if (!self.viewport.sample.presentable()) return .deferred;
+    fn present(self: *W, scene: *const p.Scene) !void {
         const target = self.viewport.sample.physical();
         if (!std.meta.eql(target, self.physical)) {
-            self.renderer.resize(target) catch return .deferred;
+            try self.renderer.resize(target);
             self.physical = target;
         }
-        self.renderer.updateTransparency(self.background != .@"opaque") catch return .deferred;
-        self.renderer.draw(scene) catch |err| {
-            std.log.warn("Browser presentation failed ({s})", .{@errorName(err)});
+        try self.renderer.updateTransparency(self.background != .@"opaque");
+        try self.renderer.draw(scene);
+    }
+    pub fn draw(self: *W, scene: *const p.Scene) t.DrawOutcome {
+        if (self.graphics_lost or !self.viewport.sample.presentable()) return .deferred;
+        self.present(scene) catch |err| {
+            // The frame pacer retries every deferred draw. Stop requesting
+            // animation frames until restoration can make progress.
+            if (err == error.DeviceLost and self.renderer == .gpu) {
+                self.graphics_lost = true;
+                std.log.warn("WebGPU device lost. Reload the page to resume rendering.", .{});
+            } else if (err == error.GraphicsUnavailable and self.renderer == .gl) {
+                self.graphics_lost = true;
+            } else std.log.warn("Browser presentation failed ({s})", .{@errorName(err)});
             return .deferred;
         };
         self.host.send(.presented, .{});

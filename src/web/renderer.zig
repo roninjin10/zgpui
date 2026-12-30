@@ -226,8 +226,10 @@ const WebGL = struct {
 
     // The browser owns the GPU copy and may discard it on context loss.
     // Probe once per distinct immutable tile and only read back a cache miss.
-    fn ensureTile(self: *WebGL, tile: a.AtlasTile) !bool {
-        const info = self.store.backend.resolveTile(tile) orelse return false;
+    fn ensureTile(self: *WebGL, crop: a.AtlasTile) !bool {
+        const resolved = self.store.backend.resolveForUpload(crop) orelse return false;
+        const info = resolved.page;
+        const tile = resolved.allocation;
         if ((try self.seen.getOrPut(self.allocator, tile.tile_id.value)).found_existing) return true;
         var packet = h.Packet{
             .text = std.mem.asBytes(&tile),
@@ -370,4 +372,52 @@ test "web: depth pass clips opaque rectangles, preserves depth gaps and ignores 
     try t.expectEqual(0.625, probe.rectangles[0].depth);
     try t.expectEqual([4]f32{ 5, 4, 15, 8 }, probe.rectangles[0].bounds);
     try t.expectEqual(0.125, probe.rectangles[1].depth);
+}
+
+test "web: different crops of a shared image upload the complete allocation once" {
+    const Probe = struct {
+        uploads: usize = 0,
+        pixels: [12]u8 = @splat(0),
+        region: a.AtlasTile = undefined,
+        draws: usize = 0,
+
+        fn call(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (op) {
+                .render_tile => {
+                    if (packet.data.len == 0) return if (self.uploads > 0) 1 else 2;
+                    self.uploads += 1;
+                    @memcpy(self.pixels[0..packet.data.len], packet.data);
+                    self.region = std.mem.bytesToValue(a.AtlasTile, packet.text);
+                },
+                .render_sprite => self.draws += packet.text.len / @sizeOf(scene.PolychromeSprite),
+                else => {},
+            }
+            return 1;
+        }
+    };
+    const t = std.testing;
+    const alloc = t.allocator;
+    var probe = Probe{};
+    var renderer = try Renderer.init(alloc, .{ .context = &probe, .invoke = Probe.call }, 1, a.deviceSize(32, 32), .webgl2, null);
+    defer renderer.deinit(alloc);
+    const pixels = [_]u8{ 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255 };
+    const tile = try renderer.gl.store.backend.insert(.polychrome, true, a.deviceSize(3, 1), &pixels);
+    var left = tile;
+    left.bounds.size.width = .init(1);
+    var right = left;
+    right.bounds.origin.x.value += 2;
+    var frame = p.Scene.init(alloc);
+    defer frame.deinit();
+    for ([_]a.AtlasTile{ left, right }) |crop| {
+        try frame.polychrome_sprites.append(alloc, .{ .tile = crop, .bounds = .{}, .content_mask = .{} });
+    }
+    try renderer.draw(&frame);
+    try renderer.draw(&frame);
+    try t.expectEqual(1, probe.uploads);
+    try t.expectEqual(4, probe.draws);
+    try t.expectEqual(tile, probe.region);
+    try t.expectEqualSlices(u8, &pixels, &probe.pixels);
+    try t.expectEqual(left, frame.polychrome_sprites.items[0].tile);
+    try t.expectEqual(right, frame.polychrome_sprites.items[1].tile);
 }

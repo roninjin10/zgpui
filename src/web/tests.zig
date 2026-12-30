@@ -18,6 +18,7 @@ const Mock = struct {
     inputs: usize = 0,
     draws: usize = 0,
     opaque_canvas: bool = false,
+    lost: bool = false,
     gamma_bytes: usize = 0,
     launched: bool = false,
     fn invoke(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
@@ -26,6 +27,7 @@ const Mock = struct {
             .snapshot => @memcpy(packet.out, std.mem.asBytes(&self.sample.sample)),
             .raf => self.scheduled += 1,
             .render_begin => {
+                if (self.lost) return 0;
                 self.opaque_canvas = packet.flags != 0;
                 self.gamma_bytes = packet.data.len;
             },
@@ -294,4 +296,68 @@ test "web: application HTTP client owns its metadata and exposes a pollable body
     try t.expectEqual(1, stream.pollRead(.noop, &buf).ready);
     try t.expectEqual('c', buf[0]);
     try t.expectEqual(0, stream.pollRead(.noop, &buf).ready);
+}
+
+test "web: device loss stops retries but a restored WebGL context can repaint" {
+    const Graphics = @import("renderer.zig").Graphics;
+    const Stage = enum { resize, transparency, presentation, webgl };
+    inline for (std.enums.values(Stage)) |stage| {
+        const preference: api.WebBackendPreference = if (stage == .webgl) .webgl2 else .webgpu;
+        const LostDevice = struct {
+            pub fn init(_: std.mem.Allocator, _: u32, _: p.DeviceSize) !@This() {
+                return .{};
+            }
+            pub fn deinit(_: *@This()) void {}
+            pub fn draw(_: *@This(), _: *const p.Scene) !void {
+                if (stage != .presentation) return error.UnexpectedDraw;
+                return error.DeviceLost;
+            }
+            pub fn resize(_: *@This(), _: p.DeviceSize) !void {
+                if (stage == .resize) return error.DeviceLost;
+            }
+            pub fn updateTransparency(_: *@This(), _: bool) !void {
+                if (stage == .transparency) return error.DeviceLost;
+            }
+            pub fn spriteAtlas(_: *@This()) p.PlatformAtlas {
+                unreachable;
+            }
+            pub fn gpuSpecs(_: *@This()) !?p.GpuSpecs {
+                return null;
+            }
+        };
+        var mock = Mock{ .lost = true };
+        const backend = try api.WebPlatform.create(t.allocator, t.io, .{
+            .host = .{ .context = &mock, .invoke = Mock.invoke },
+            .backend = preference,
+            .factory = Graphics.factory(LostDevice),
+        });
+        defer backend.destroy();
+        const platform = backend.platform();
+        platform.run(.init(&mock, Mock.launch));
+        var params = (p.types.WindowOptions{}).toParams(null, p.types.DisplaySet{});
+        defer params.deinit();
+        var window = try platform.openWindow(@fromBackingInt(1), params);
+        defer window.deinit();
+        window.onRequestFrame(.init(&mock, Mock.frame));
+        // Losing a device while resizing or changing the surface alpha
+        // mode must stop the same retry loop as failure during draw.
+        mock.sample.sample.physical_w = 768;
+        mock.sample.sample.physical_h = 580;
+        _ = try backend.deliver(.frame, .{});
+        var scene = p.Scene.init(t.allocator);
+        defer scene.deinit();
+        try t.expectEqual(.deferred, window.draw(&scene));
+        try window.scheduleFrame();
+        try t.expectEqual(1, mock.scheduled);
+        mock.lost = false;
+        _ = try backend.deliver(.redraw, .{});
+        if (preference == .webgl2) {
+            try t.expectEqual(2, mock.scheduled);
+            _ = try backend.deliver(.frame, .{});
+            try t.expect(mock.last_frame.force_render);
+            try t.expectEqual(.presented, window.draw(&scene));
+        } else {
+            try t.expectEqual(1, mock.scheduled);
+        }
+    }
 }
