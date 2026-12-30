@@ -115,6 +115,19 @@ pub fn ElementBox(comptime T: type) type {
             return .{ .heap = .{ .owner = &storage.owner, .ptr = &storage.value } };
         }
 
+        /// Initialize directly into the arena or heap destination slot.
+        pub fn initInPlace(heap_allocator: Allocator, context: anytype, comptime initialize: anytype) !Self {
+            if (current) |arena| {
+                if (arena.fitsInChunk(T)) return .{ .arena = try arena.allocInPlace(T, context, initialize) };
+            }
+            const storage = try heap_allocator.create(HeapValue(T));
+            errdefer heap_allocator.destroy(storage);
+            storage.owner = .{ .allocator = heap_allocator, .destroy = HeapValue(T).destroy };
+            const result = initialize(&storage.value, context);
+            if (@typeInfo(@TypeOf(result)) == .error_union) try result;
+            return .{ .heap = .{ .owner = &storage.owner, .ptr = &storage.value } };
+        }
+
         pub fn deinit(self: *Self) void {
             switch (self.*) {
                 .arena => |*box| box.deinit(),
@@ -284,4 +297,70 @@ test "heap element views preserve alignment and ownership through repeated proje
         }
     };
     try t.checkAllAllocationFailures(t.allocator, Object.exercise, .{});
+}
+
+test "initInPlace constructs arena and heap boxes directly and rolls back initializer errors" {
+    const t = std.testing;
+    const Item = struct {
+        id: u64,
+        padding: [40]u8 = undefined,
+        drops: *usize,
+
+        fn initOk(dst: *@This(), ctx: anytype) void {
+            dst.id = ctx.id;
+            dst.drops = ctx.drops;
+        }
+        fn initFail(_: *@This(), _: void) error{InitFailed}!void {
+            return error.InitFailed;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += @intCast(self.id);
+        }
+
+        fn exerciseOom(allocator: Allocator) !void {
+            var drops: usize = 0;
+            var heap = try ElementBox(@This()).initInPlace(allocator, .{ .id = 3, .drops = &drops }, initOk);
+            try t.expect(heap == .heap);
+            heap.deinit();
+            try t.expectEqual(3, drops);
+        }
+    };
+    var drops: usize = 0;
+    var small = try ElementArena.init(t.allocator, 32);
+    defer small.deinit();
+    var large = try ElementArena.init(t.allocator, 256);
+    defer large.deinit();
+
+    // Outside draw scope: heap path + error rollback.
+    try t.expectError(error.InitFailed, ElementBox(Item).initInPlace(t.allocator, {}, Item.initFail));
+    {
+        var heap = try ElementBox(Item).initInPlace(t.allocator, .{ .id = 11, .drops = &drops }, Item.initOk);
+        try t.expect(heap == .heap);
+        try t.expectEqual(11, heap.get().id);
+        heap.deinit();
+    }
+    try t.expectEqual(11, drops);
+
+    // Inside arena scope that fits Item: arena path + error rollback.
+    {
+        var scope = ElementArenaScope.enter(&large);
+        defer scope.deinit();
+        try t.expectError(error.InitFailed, ElementBox(Item).initInPlace(t.allocator, {}, Item.initFail));
+        var in_arena = try ElementBox(Item).initInPlace(t.allocator, .{ .id = 17, .drops = &drops }, Item.initOk);
+        defer in_arena.deinit();
+        try t.expect(in_arena == .arena);
+        try t.expectEqual(17, in_arena.get().id);
+    }
+    try t.expectEqual(28, drops);
+
+    // Inside arena scope too small for Item: falls back to heap cleanly.
+    {
+        var scope = ElementArenaScope.enter(&small);
+        defer scope.deinit();
+        var fallback_box = try ElementBox(Item).initInPlace(t.allocator, .{ .id = 5, .drops = &drops }, Item.initOk);
+        try t.expect(fallback_box == .heap);
+        fallback_box.deinit();
+    }
+    try t.expectEqual(33, drops);
+    try t.checkAllAllocationFailures(t.allocator, Item.exerciseOom, .{});
 }

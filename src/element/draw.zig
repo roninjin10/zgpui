@@ -69,6 +69,19 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             return .{ .element = element };
         }
 
+        /// Write only initialized fields directly into the destination slot,
+        /// leaving scratch/layout fields uninitialized until requestLayout.
+        pub fn initInPlace(dst: *Self, element: *const E) void {
+            dst.element = element.*;
+            dst.phase = .start;
+            dst.busy = false;
+            dst.global_id = null;
+            if (store_inspector) dst.inspector_id = null;
+            dst.request = null;
+            dst.prepared = null;
+            dst.state_allocator = null;
+        }
+
         pub fn deinit(self: *Self, allocator: Allocator) void {
             if (self.busy) @panic("cannot release an active GPUI element");
             const a = self.state_allocator orelse allocator;

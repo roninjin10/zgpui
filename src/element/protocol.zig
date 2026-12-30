@@ -121,7 +121,7 @@ pub fn Elements(comptime W: type) type {
             const allocator = storage.activeAllocator() orelse std.heap.page_allocator;
             var owned = value;
             errdefer common.drop(allocator, &owned);
-            var boxed = try storage.ElementBox(Ops.D).initWith(allocator, owned, Ops.D.init);
+            var boxed = try storage.ElementBox(Ops.D).initInPlace(allocator, &owned, Ops.D.initInPlace);
             return .{ .box = boxed.map(anyopaque, Ops.erase), .vtable = &Ops.table };
         }
 

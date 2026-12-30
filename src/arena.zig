@@ -247,6 +247,22 @@ pub const Arena = struct {
     /// or an error union containing T. A failed initializer consumes no space.
     /// Like GPUI's element initializer, it must not reenter the same arena.
     pub fn allocWith(self: *Arena, comptime T: type, context: anytype, comptime initialize: anytype) !ArenaBox(T) {
+        const Result = @TypeOf(initialize(context));
+        const fallible = Result != T and @typeInfo(Result) == .error_union;
+        const SlotReturn = if (fallible) blk: {
+            const Err = @typeInfo(Result).error_union.error_set;
+            break :blk Err!void;
+        } else void;
+        return self.allocInPlace(T, context, struct {
+            fn initSlot(ptr: *T, ctx: @TypeOf(context)) SlotReturn {
+                ptr.* = if (fallible) try initialize(ctx) else initialize(ctx);
+            }
+        }.initSlot);
+    }
+
+    /// Reserve space in the arena and call initialize(ptr, context) in place,
+    /// avoiding copying large element values through a stack temporary.
+    pub fn allocInPlace(self: *Arena, comptime T: type, context: anytype, comptime initialize: anytype) !ArenaBox(T) {
         if (self.phase != .idle) return error.ArenaBusy;
         if (@sizeOf(T) > self.chunk_size) return error.ChunkTooSmall;
         self.phase = .initializing;
@@ -267,8 +283,8 @@ pub const Arena = struct {
         };
         const chunk = &self.chunks.items[index];
         const ptr: *T = @ptrCast(@alignCast(chunk.bytes.ptr + pos));
-        const result = initialize(context);
-        ptr.* = if (@TypeOf(result) != T and @typeInfo(@TypeOf(result)) == .error_union) try result else result;
+        const result = initialize(ptr, context);
+        if (@typeInfo(@TypeOf(result)) == .error_union) try result;
         chunk.offset = pos + @sizeOf(T);
         self.current = index;
         if (std.meta.hasFn(T, "deinit")) self.elements.appendAssumeCapacity(Element.init(T, ptr));
@@ -572,4 +588,36 @@ test "error unions can be stored as values independently of initializer errors" 
     var box = try arena.alloc(@as(Result, error.Canceled));
     defer box.deinit();
     try testing.expectError(error.Canceled, box.get().*);
+}
+
+test "allocInPlace constructs directly, rolls back failures and preserves alignment" {
+    const Big = struct {
+        tag: u64 align(32),
+        scratch: [48]u8 = undefined,
+        drops: *usize,
+
+        fn initOk(dst: *@This(), ctx: anytype) void {
+            dst.tag = ctx.tag;
+            dst.drops = ctx.drops;
+        }
+        fn initFail(_: *@This(), fail: bool) error{Boom}!void {
+            if (fail) return error.Boom;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += @intCast(self.tag);
+        }
+    };
+    var arena = try Arena.init(testing.allocator, 128);
+    defer arena.deinit();
+    var drops: usize = 0;
+    try testing.expectError(error.Boom, arena.allocInPlace(Big, true, Big.initFail));
+    try testing.expectEqual(0, arena.chunks.items[0].offset);
+    var box = try arena.allocInPlace(Big, .{ .tag = 7, .drops = &drops }, Big.initOk);
+    defer box.deinit();
+    try testing.expectEqual(0, @intFromPtr(box.get()) % 32);
+    try testing.expectEqual(7, box.get().tag);
+    try testing.expectEqual(0, drops);
+    arena.clear();
+    try testing.expectEqual(7, drops);
+    try testing.expectError(error.InvalidArenaBox, box.tryGet());
 }
