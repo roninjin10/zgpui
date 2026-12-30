@@ -373,6 +373,10 @@ pub const MetalAtlasTextures = struct {
     /// IDs are monotonic across pages and never wrap. Retirement, including
     /// removal during an active frame, is visible before reclaiming space.
     /// Completion threads only update Frames, never the set of live IDs.
+    // This is a renderer-thread field read with no callbacks. A resident
+    // atlas entry newer than this watermark can be copied without a lease.
+    pub const borrowed_hits = true;
+
     pub inline fn highestRetiredId(self: *const MetalAtlasTextures) u32 {
         return self.highest_retired;
     }

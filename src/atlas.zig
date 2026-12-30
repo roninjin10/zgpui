@@ -217,12 +217,29 @@ pub const AtlasKey = union(enum) {
         };
     }
 
+    // Compare short icon paths in two unaligned words, both entirely
+    // within each slice. The overlap is intentional and leaves no gap.
+    inline fn pathEql(lhs: []const u8, rhs: []const u8) bool {
+        if (lhs.len != rhs.len) return false;
+        inline for (.{ u64, u128, u32, u16 }) |Word| {
+            const width = @sizeOf(Word);
+            if (lhs.len -% width <= width) {
+                const last = lhs.len - width;
+                const head = std.mem.readInt(Word, lhs[0..width], .little) ^ std.mem.readInt(Word, rhs[0..width], .little);
+                const tail = std.mem.readInt(Word, lhs[last..][0..width], .little) ^ std.mem.readInt(Word, rhs[last..][0..width], .little);
+                return head | tail == 0;
+            }
+        }
+        return std.mem.eql(u8, lhs, rhs);
+    }
+
     pub fn eql(self: AtlasKey, other: AtlasKey) bool {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
         return switch (self) {
             .glyph => |p| p.eql(other.glyph),
-            .svg => |p| p.size.eql(other.svg.size) and std.mem.eql(u8, p.path, other.svg.path),
-            .image => |p| std.meta.eql(p, other.image),
+            .svg => |p| p.size.width.value == other.svg.size.width.value and
+                p.size.height.value == other.svg.size.height.value and pathEql(p.path, other.svg.path),
+            .image => |p| p.image_id == other.image.image_id and p.frame_index == other.image.frame_index,
         };
     }
 

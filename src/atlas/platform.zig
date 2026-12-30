@@ -462,9 +462,33 @@ pub fn AtlasState(comptime Backend: type) type {
             self.previous = index;
         }
 
+        const borrowed_hits = @hasDecl(Backend, "borrowed_hits") and Backend.borrowed_hits;
+
+        // Only a fully validated, callback-free hit can bypass the regular
+        // adapter. Reentrancy and potentially retired IDs take the usual path.
+        inline fn residentEntry(self: *Self, key: Key) ?*const Entry {
+            if (self.busy) return null;
+            const index = self.cursor;
+            const map = &self.tiles_by_key;
+            if (index >= map.count()) return null;
+            const entry = &map.values()[index];
+            if (entry.tile.tile_id.value <= self.backend.highestRetiredId()) return null;
+            if (!@call(.always_inline, Key.eql, .{ key, map.keys()[index] })) return null;
+            self.remember(index);
+            return entry;
+        }
+
         // The public wrappers copy the requested value immediately. No
         // borrowed map slot survives another cache operation.
         inline fn getOrInsertEntry(self: *Self, key: Key, builder: anytype) !?*const Entry {
+            if (comptime borrowed_hits) {
+                // Keep the miss on this same adapter call. The full lookup
+                // below still checks retirement and all non-cursor keys.
+                if (self.residentEntry(key)) |entry| return entry;
+                self.enter();
+                defer self.busy = false;
+                return self.lookupOrBuild(key, builder);
+            }
             self.enter();
             defer self.busy = false;
             const map = &self.tiles_by_key;
@@ -951,4 +975,112 @@ test "atlas cursor checks the entire key, SVG metadata and independently retired
     view.remove(key);
     try testing.expect(try view.getOrInsertWith(key, .none) == null);
     try testing.expectEqual(second, (try view.getOrInsertWith(frame, .none)).?);
+}
+
+test "atlas key equality checks each byte of unaligned SVG paths and both dimensions" {
+    var rng = std.Random.DefaultPrng.init(0x98babc ^ @as(u64, testing.random_seed));
+    var source: [151]u8 = undefined;
+    var copy: [151]u8 = undefined;
+    rng.random().bytes(&source);
+    for (0..130) |len| {
+        const left = source[len % 13 ..][0..len];
+        const right = copy[len % 17 ..][0..len];
+        @memcpy(right, left);
+        const first = Key{ .svg = .{ .path = left, .size = a.deviceSize(11, 7) } };
+        var other = Key{ .svg = .{ .path = right, .size = first.svg.size } };
+        try testing.expect(first.eql(other));
+        for (right) |*byte| {
+            byte.* ^= 0xff;
+            try testing.expect(!first.eql(other));
+            byte.* ^= 0xff;
+        }
+        other.svg.size.width = .init(10);
+        try testing.expect(!first.eql(other));
+        other.svg.size = a.deviceSize(11, 8);
+        try testing.expect(!first.eql(other));
+        other.svg.size = first.svg.size;
+        other.svg.path = copy[len % 17 ..][0 .. len + 1];
+        try testing.expect(!first.eql(other));
+    }
+}
+
+test "atlas resident view follows map growth, overrides, stale slots and independent retirement" {
+    const Backend = struct {
+        inner: HeadlessAtlasBackend,
+        retired: u32 = 0,
+
+        pub fn deinit(self: *@This()) void {
+            self.inner.deinit();
+        }
+        pub fn reset(self: *@This()) void {
+            self.retired = self.inner.next_id;
+            self.inner.reset();
+        }
+        pub fn insert(self: *@This(), kind: Kind, image: bool, size: Size, bytes: []const u8) !Tile {
+            return self.inner.insert(kind, image, size, bytes);
+        }
+        pub fn remove(self: *@This(), tile: Tile) void {
+            self.retired = @max(self.retired, tile.tile_id.value);
+            self.inner.remove(tile);
+        }
+        pub fn textureBytes(self: *const @This(), id: TextureId) usize {
+            return self.inner.textureBytes(id);
+        }
+        pub fn isTileLive(self: *const @This(), tile: Tile) bool {
+            return self.inner.isTileLive(tile);
+        }
+        pub fn highestRetiredId(self: *const @This()) u32 {
+            return self.retired;
+        }
+        pub const borrowed_hits = true;
+    };
+    var state = try AtlasState(Backend).initWithBackend(testing.allocator, .{ .inner = .init(testing.allocator) });
+    defer state.deinit();
+    const first = state.platform();
+    const second = state.platform();
+    var path = "icons/arrow-down.svg".*;
+    const svg = a.RenderSvgParams{ .path = &path, .size = a.deviceSize(7, 9) };
+    const mask = SvgAlphaMask{ .size = pixel.size, .intrinsic_size = .init(11, 3), .bytes = &.{99} };
+    const entry = (try first.getOrInsertSvgWith(svg, .borrowed(&mask))).?;
+    const key = Key{ .svg = svg };
+    for (0..1200) |i| _ = try second.getOrInsertWith(imageKey(i), .borrowed(&pixel));
+    try testing.expectEqual(entry, (try first.getOrInsertSvgWith(svg, .none)).?);
+    try testing.expectEqual(entry.tile, (try second.getOrInsertWith(key, .none)).?);
+    try testing.expect(AtlasState(Backend).borrowed_hits);
+    try testing.expect(!state.busy);
+    try testing.expectEqual(0, state.cursor);
+    try testing.expect(entry.tile.tile_id.value > state.backend.highestRetiredId());
+    try testing.expectEqual(entry, (state.residentEntry(key) orelse return error.MissingResidentEntry).*);
+    path[7] = 'x';
+    try testing.expect(try first.getOrInsertSvgWith(svg, .none) == null);
+    path[7] = 'r';
+    try testing.expectEqual(entry, (try second.getOrInsertSvgWith(svg, .none)).?);
+
+    state.busy = true;
+    const reentrant = state.residentEntry(key);
+    state.busy = false;
+    try testing.expect(reentrant == null);
+    var override = first.vtable.*;
+    override.get = struct {
+        fn get(_: *anyopaque, _: Key, _: AtlasBuilder) anyerror!?Tile {
+            return error.CustomLookup;
+        }
+    }.get;
+    override.svg = null;
+    var custom = first;
+    custom.vtable = &override;
+    try testing.expectError(error.CustomLookup, custom.getOrInsertWith(key, .none));
+    try testing.expectError(error.CustomLookup, custom.getOrInsertSvgWith(svg, .none));
+    state.backend.remove(entry.tile);
+    try testing.expect(state.residentEntry(key) == null);
+    try testing.expect(try second.getOrInsertSvgWith(svg, .none) == null);
+    const moved = (try first.getOrInsertWith(imageKey(1199), .none)).?;
+    var other_frame = imageKey(1199);
+    other_frame.image.frame_index = 1;
+    try testing.expect(try second.getOrInsertWith(other_frame, .none) == null);
+    try testing.expectEqual(moved, (try second.getOrInsertWith(imageKey(1199), .none)).?);
+    state.backend.reset();
+    try testing.expect(try first.getOrInsertWith(imageKey(1199), .none) == null);
+    const fresh = (try second.getOrInsertWith(imageKey(1199), .borrowed(&pixel))).?;
+    try testing.expect(!fresh.eql(moved));
 }
