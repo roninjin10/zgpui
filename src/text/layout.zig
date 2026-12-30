@@ -226,10 +226,10 @@ pub const TextLayout = struct {
 
     /// Snapshot all layout inputs, including inherited styles and fallbacks.
     pub fn measurement(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !TextMeasure {
-        return self.measurementFor(input, .{ .runs = runs }, window);
+        return self.measurementFor(input, .{ .runs = runs }, window, false);
     }
 
-    fn measurementFor(self: TextLayout, input: *const SharedString, source: RunSource, window: anytype) !TextMeasure {
+    inline fn measurementFor(self: TextLayout, input: *const SharedString, source: RunSource, window: anytype, comptime derive_run: bool) !TextMeasure {
         const inherited: style.TextStyle = window.textStyle();
         const rem = window.remSize();
         const size = inherited.font_size.toPixels(rem);
@@ -237,7 +237,7 @@ pub const TextLayout = struct {
         const system = window.textSystem();
         if (@TypeOf(system) == *ts.WindowTextSystem and source == .highlights)
             return TextMeasure.initHighlights(self, input, source.highlights, inherited, size, height, window.scaleFactor(), system);
-        return TextMeasure.initSource(self, input, source, inherited, size, height, window.scaleFactor(), system.fontGeneration());
+        return TextMeasure.initForRequest(self, input, source, &inherited, size, height, window.scaleFactor(), system.fontGeneration(), derive_run);
     }
 
     pub fn request(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !lay.LayoutId {
@@ -251,7 +251,10 @@ pub const TextLayout = struct {
     }
 
     fn requestSource(self: TextLayout, input: *const SharedString, source: RunSource, window: anytype) !lay.LayoutId {
-        var key = try self.measurementFor(input, source, window);
+        // Only the built-in layout engine treats the key as opaque.
+        // Public measurements and custom hosts receive materialized runs.
+        const builtin_window = @TypeOf(window) == *@import("../window.zig").Window;
+        var key = try self.measurementFor(input, source, window, builtin_window);
         errdefer key.deinit();
         const callback = Callback{ .system = window.textSystem() };
         if (comptime std.meta.hasMethod(@TypeOf(window), "requestDefaultKeyedMeasure"))
@@ -431,6 +434,11 @@ pub const TextMeasure = struct {
     // key already owns a deep copy of all the inherited font slices.
     runs_borrow_font: bool = false,
     inline_label: bool = false,
+    // An unstyled run is exactly text_style.toRun(text.len). In the
+    // engine's private key we can derive it on a real shape, avoiding a
+    // second copy and comparison of the same descriptor on retained hits.
+    // Explicit empty run arrays are distinct from an absent run list.
+    derived_run: bool = false,
     highlight_key: ?*HighlightKey = null,
 
     fn inheritFontData(runs: []const f.TextRun, base: f.Font) bool {
@@ -447,7 +455,7 @@ pub const TextMeasure = struct {
         return initSource(layout, input, .{ .runs = input_runs }, inherited, size, height, scale, generation);
     }
 
-    fn initHighlights(layout: TextLayout, input: *const SharedString, spans: []const style.HighlightSpan, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, system: *ts.WindowTextSystem) !TextMeasure {
+    noinline fn initHighlights(layout: TextLayout, input: *const SharedString, spans: []const style.HighlightSpan, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, system: *ts.WindowTextSystem) !TextMeasure {
         const generation = system.fontGeneration();
         const a = layout.state.allocator;
         // A shared descriptor must not extend a temporary allocator's lifetime.
@@ -509,8 +517,10 @@ pub const TextMeasure = struct {
     }
 
     fn initSource(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
-        const a = layout.state.allocator;
-        var owned_style = inherited;
+        return initForRequest(layout, input, source, &inherited, size, height, scale, generation, false);
+    }
+
+    inline fn initForRequest(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: *const style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize, comptime derive_run: bool) !TextMeasure {
         if (layout.state.label == .available and source == .runs and source.runs == null and
             inherited.font_features.items.len == 0 and inherited.font_fallbacks == null and
             inherited.text_overflow == null and inherited.font_family.len <= @sizeOf(@FieldType(Label, "family")))
@@ -518,15 +528,12 @@ pub const TextMeasure = struct {
             const label: *Label = @fieldParentPtr("state", layout.state);
             const family = label.family[0..inherited.font_family.len];
             @memcpy(family, inherited.font_family);
-            owned_style.font_family = family;
-            owned_style.font_features = .{};
-            label.single[0] = owned_style.toRun(input.asStr().len);
             layout.state.label = .borrowed;
             layout.state.next_key +%= 1;
-            return .{
+            var result = TextMeasure{
                 .text = input.clone(),
-                .runs = &label.single,
-                .text_style = owned_style,
+                .runs = if (derive_run) &.{} else &label.single,
+                .text_style = inherited.*,
                 .font_size = size,
                 .line_height = height,
                 .scale_factor = scale,
@@ -535,8 +542,21 @@ pub const TextMeasure = struct {
                 .key = layout.state.next_key,
                 .inline_label = true,
                 .runs_borrow_font = true,
+                .derived_run = derive_run,
             };
+            result.text_style.font_family = family;
+            result.text_style.font_features = .{};
+            if (!derive_run) label.single[0] = result.text_style.toRun(input.asStr().len);
+            return result;
         }
+        return initOwned(layout, input, source, inherited.*, size, height, scale, generation, derive_run and source == .runs and source.runs == null);
+    }
+
+    // Keep deep cloning, run validation and their failure cleanup out of
+    // the ordinary label request. Both paths snapshot the same style.
+    noinline fn initOwned(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize, derive_run: bool) !TextMeasure {
+        const a = layout.state.allocator;
+        var owned_style = inherited;
         var descriptor = try inherited.font().clone(a);
         errdefer descriptor.deinit(a);
         owned_style.font_family = descriptor.family;
@@ -553,6 +573,7 @@ pub const TextMeasure = struct {
             // Highlights can override weight and style, never font slices.
             .highlights => |spans| try @import("../text.zig").StyledText.computeRuns(a, input.asStr(), owned_style, spans),
             .runs => |provided| blk: {
+                if (derive_run) break :blk @as([]f.TextRun, &.{});
                 const input_runs = provided orelse break :blk try a.dupe(f.TextRun, &.{owned_style.toRun(input.asStr().len)});
                 borrow_font = inheritFontData(input_runs, inherited.font());
                 if (!borrow_font) break :blk try cloneRuns(a, input_runs);
@@ -578,6 +599,7 @@ pub const TextMeasure = struct {
             .element_state = layout.clone(),
             .key = layout.state.next_key,
             .runs_borrow_font = borrow_font,
+            .derived_run = derive_run,
         };
     }
 
@@ -605,12 +627,30 @@ pub const TextMeasure = struct {
         self.* = undefined;
     }
 
+    fn resolvedRuns(self: *const TextMeasure, single: *[1]f.TextRun) []const f.TextRun {
+        if (!self.derived_run) return self.runs;
+        single[0] = self.text_style.toRun(self.text.asStr().len);
+        return single;
+    }
+
+    // A layout slot can move between plain, highlighted and explicitly
+    // styled text. Compare the actual run when only one side derives it.
+    noinline fn sameRuns(self: *const TextMeasure, previous: *const TextMeasure) bool {
+        std.debug.assert(!self.derived_run or !previous.derived_run);
+        var single: [1]f.TextRun = undefined;
+        const next = self.resolvedRuns(&single);
+        const old = previous.resolvedRuns(&single);
+        if (next.len != old.len) return false;
+        for (next, old) |*a, *b| if (!a.eql(b.*)) return false;
+        return true;
+    }
+
     pub fn reuseMeasurement(self: *TextMeasure, previous: *TextMeasure) bool {
         if (self.highlight_key == null or self.highlight_key != previous.highlight_key) {
             if (!self.text.eql(previous.text) or !self.font_size.eql(previous.font_size) or !self.line_height.eql(previous.line_height) or
                 self.scale_factor != previous.scale_factor or self.font_generation != previous.font_generation or
-                self.runs.len != previous.runs.len or !self.text_style.eql(previous.text_style)) return false;
-            for (self.runs, previous.runs) |next, old| if (!next.eql(old)) return false;
+                !self.text_style.eql(previous.text_style)) return false;
+            if (!(self.derived_run and previous.derived_run) and !self.sameRuns(previous)) return false;
         }
         const previous_state = previous.element_state.state;
         const m = previous_state.measured orelse return false;
@@ -665,7 +705,9 @@ pub const TextMeasure = struct {
                 }
             }
         }
-        var clipped = try self.truncated(system, hard_break, wrap_width, trunc_width);
+        var single: [1]f.TextRun = undefined;
+        const runs = self.resolvedRuns(&single);
+        var clipped = try self.truncated(system, hard_break, wrap_width, trunc_width, runs);
         defer clipped.deinit(system.text_system.allocator);
         const shaped = system.shapeText(clipped.text, self.font_size, clipped.runs, wrap_width, s.line_clamp) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -728,11 +770,11 @@ pub const TextMeasure = struct {
         return null;
     }
 
-    fn truncated(self: *const TextMeasure, system: *ts.WindowTextSystem, hard_break: ?usize, wrap_width: ?Pixels, trunc_width: ?Pixels) !w.TruncatedLine {
+    fn truncated(self: *const TextMeasure, system: *ts.WindowTextSystem, hard_break: ?usize, wrap_width: ?Pixels, trunc_width: ?Pixels, runs: []const f.TextRun) !w.TruncatedLine {
         const s = self.text_style;
         if (s.line_clamp == 0) return .{ .text = "", .runs = &.{} };
         const bytes = self.text.asStr();
-        const original = w.TruncatedLine{ .text = bytes, .runs = self.runs };
+        const original = w.TruncatedLine{ .text = bytes, .runs = runs };
         const overflow = s.text_overflow orelse return original;
         if (hard_break == null and trunc_width == null) return original;
         const affix = switch (overflow) {
@@ -746,19 +788,19 @@ pub const TextMeasure = struct {
         var handle = try system.text_system.lineWrapper(s.font(), self.font_size);
         defer handle.deinit();
         const wrapper = &handle.wrapper;
-        if (hard_break) |index| return wrapper.truncateAtHardBreak(bytes, index, trunc_width, affix, self.runs);
+        if (hard_break) |index| return wrapper.truncateAtHardBreak(bytes, index, trunc_width, affix, runs);
         if (s.line_clamp) |limit| {
-            if (wrap_width) |wrap| return wrapper.truncateWrappedLine(bytes, wrap, limit, affix, self.runs, direction);
+            if (wrap_width) |wrap| return wrapper.truncateWrappedLine(bytes, wrap, limit, affix, runs, direction);
         }
         const limit = trunc_width.?;
         // Summed scalar advances can overestimate shaped width due to kerning.
-        if (system.shapeText(bytes, self.font_size, self.runs, null, null)) |unclipped| {
+        if (system.shapeText(bytes, self.font_size, runs, null, null)) |unclipped| {
             defer ts.WrappedLine.deinitMany(system.allocator, unclipped);
             for (unclipped) |line| {
                 if (line.layout.size(self.line_height).width.value > limit.value) break;
             } else return original;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        return wrapper.truncateLine(bytes, limit, affix, self.runs, direction);
+        return wrapper.truncateLine(bytes, limit, affix, runs, direction);
     }
 };
 
@@ -915,6 +957,168 @@ fn exerciseLabel(a: Allocator) !void {
 
 test "plain text snapshots stay independent across shared layouts and failed allocations" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseLabel, .{});
+}
+
+test "deferred inherited runs match public snapshots across shaping, wrapping, truncation and reflow" {
+    const t = std.testing;
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(t.allocator, &system);
+    defer window.deinit();
+
+    const input = SharedString.newStatic("e\u{301}通 hello world\nsecond line");
+    for (0..6) |variant| {
+        var family = "Mutable family".*;
+        var fallback = "Fallback".*;
+        var marker = "...".*;
+        var base = style.TextStyle{
+            .font_family = &family,
+            .font_style = .italic,
+            .font_weight = .BOLD,
+            .color = f.Hsla.blue(),
+            .underline = .{},
+            .strikethrough = .{},
+            .background_color = f.Hsla.black(),
+        };
+        switch (variant) {
+            0 => {},
+            1 => {
+                base.font_fallbacks = .fromFonts(&.{&fallback});
+                base.font_features = .disableLigatures();
+            },
+            2 => {
+                base.text_overflow = .{ .truncate = &marker };
+                base.white_space = .nowrap;
+                base.line_clamp = 1;
+            },
+            3 => base.text_overflow = .{ .truncate_middle = &marker },
+            4 => base.text_overflow = .{ .truncate_start = &marker },
+            5 => base.line_clamp = 0,
+            else => unreachable,
+        }
+        var reference = try TextLayout.initLabel(t.allocator);
+        defer reference.deinit();
+        var target = try TextLayout.initLabel(t.allocator);
+        defer target.deinit();
+        var eager = try TextMeasure.init(reference, &input, null, base, px(12), px(17), 1, 0);
+        defer eager.deinit();
+        var lazy = try TextMeasure.initForRequest(target, &input, .{ .runs = null }, &base, px(12), px(17), 1, 0, true);
+        defer lazy.deinit();
+        try t.expect(lazy.derived_run and lazy.runs.len == 0);
+        try t.expect(!eager.derived_run and eager.runs.len == 1);
+        family[0] = 'X';
+        fallback[0] = 'X';
+        marker[0] = 'X';
+        try t.expect(lazy.sameRuns(&eager));
+        try t.expect(eager.sameRuns(&lazy));
+        try t.expect(lazy.text_style.eql(eager.text_style));
+        try t.expectEqualStrings("Mutable family", lazy.text_style.font_family);
+        if (lazy.text_style.font_fallbacks) |list| try t.expectEqualStrings("Fallback", list.families[0]);
+        for ([_]f32{ 36, 300, 24 }) |width| {
+            const space = lay.Constraints{ .width = .fromPixels(px(width)), .height = .max_content };
+            const expected = try eager.measure(.{}, space, true, &window);
+            const actual = try lazy.measure(.{}, space, true, &window);
+            try t.expectEqual(expected, actual);
+            try t.expectEqual(reference.len(), target.len());
+            try t.expectEqual(reference.lines().len, target.lines().len);
+            for (reference.lines(), target.lines()) |a, b| {
+                try t.expectEqualStrings(a.text, b.text);
+                try t.expectEqualSlices(ts.DecorationRun, a.decoration_runs, b.decoration_runs);
+                try t.expectEqualSlices(l.WrapBoundary, a.layout.wrap_boundaries, b.layout.wrap_boundaries);
+            }
+        }
+    }
+}
+
+test "retained label reuse distinguishes absent, empty, equivalent and changed runs" {
+    const t = std.testing;
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(t.allocator, &system);
+    defer window.deinit();
+    const input = SharedString.newStatic("plain");
+    const base = style.TextStyle{ .font_family = "UI", .underline = .{} };
+    var previous = try TextLayout.initLabel(t.allocator);
+    defer previous.deinit();
+    var old = try TextMeasure.initForRequest(previous, &input, .{ .runs = null }, &base, px(12), px(17), 1, 0, true);
+    defer old.deinit();
+    const measured = try old.measure(.{}, lay.AvailableSpace.maxSize(), true, &window);
+    try previous.prepaint(.{ .size = measured.size }, .left);
+    for (0..7) |variant| {
+        var next_layout = try TextLayout.initLabel(t.allocator);
+        defer next_layout.deinit();
+        var next_style = base;
+        var explicit = [_]f.TextRun{base.toRun(input.asStr().len)};
+        var runs: ?[]const f.TextRun = null;
+        switch (variant) {
+            0 => {},
+            1 => runs = &.{},
+            2 => runs = &explicit,
+            3 => {
+                explicit[0].color = f.Hsla.blue();
+                runs = &explicit;
+            },
+            4 => next_style.underline = null,
+            5 => next_style.line_clamp = 1,
+            6 => next_style.font_family = "Other",
+            else => unreachable,
+        }
+        var next = try TextMeasure.initForRequest(next_layout, &input, .{ .runs = runs }, &next_style, px(12), px(17), 1, 0, true);
+        defer next.deinit();
+        try t.expectEqual(runs == null, next.derived_run);
+        const equal = variant == 0 or variant == 2;
+        try t.expectEqual(equal, next.reuseMeasurement(&old));
+        try t.expectEqual(equal, next_layout.isMeasured());
+        try t.expect(!next_layout.isPlaced() and previous.isPlaced());
+        if (equal) {
+            try t.expectEqual(previous.state.measured, next_layout.state.measured);
+            try t.expectEqual(measured, try next.measure(.{}, lay.AvailableSpace.maxSize(), true, &window));
+        }
+    }
+}
+
+test "custom text hosts still receive materialized runs on failed submissions" {
+    const t = std.testing;
+    const Host = struct {
+        system: *ts.WindowTextSystem,
+        pub fn textStyle(_: *@This()) style.TextStyle {
+            return .{ .font_family = "Public" };
+        }
+        pub fn remSize(_: *@This()) Pixels {
+            return px(16);
+        }
+        pub fn pixelSnap(_: *@This(), size: Pixels) Pixels {
+            return size;
+        }
+        pub fn textSystem(self: *@This()) *ts.WindowTextSystem {
+            return self.system;
+        }
+        pub fn scaleFactor(_: *@This()) f32 {
+            return 1;
+        }
+        pub fn requestDefaultKeyedMeasure(_: *@This(), key: TextMeasure, _: anytype, _: anytype) !lay.LayoutId {
+            try t.expect(!key.derived_run);
+            try t.expectEqual(1, key.runs.len);
+            try t.expectEqualStrings("Public", key.runs[0].font.family);
+            return error.Refused;
+        }
+    };
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(t.allocator, &system);
+    defer window.deinit();
+    var host = Host{ .system = &window };
+    var layout = try TextLayout.initLabel(t.allocator);
+    defer layout.deinit();
+    const input = SharedString.newStatic("measure");
+    try t.expectError(error.Refused, layout.request(&input, null, &host));
+    var snapshot = try layout.measurement(&input, null, &host);
+    defer snapshot.deinit();
+    try t.expect(snapshot.inline_label and !snapshot.derived_run);
+    try t.expectEqual(input.asStr().len, snapshot.runs[0].len);
 }
 
 test "one allocation holds the layout and a plain label snapshot" {
