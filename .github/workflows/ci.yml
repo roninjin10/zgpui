@@ -69,6 +69,9 @@ jobs:
       - run: zig build web --summary all
         if: runner.os == 'Linux'
       - run: zig build check test --summary all
+      - name: Exercise native AppKit window, accessibility and Metal
+        if: runner.os == 'macOS'
+        run: zig build appkit-test -j2 --summary all
       - name: Test benchmark fixtures and sampling
         if: runner.os == 'macOS'
         run: |

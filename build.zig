@@ -72,6 +72,17 @@ pub fn build(b: *std.Build) void {
     });
     configure(b, gpui);
     @import("build/ios.zig").add(b, gpui);
+    if (target.result.os.tag == .macos) {
+        const appkit = b.createModule(.{
+            .root_source_file = b.path("src/appkit_test.zig"),
+            .imports = &.{.{ .name = "zafi", .module = zafi }},
+            .target = target,
+            .optimize = optimize,
+        });
+        configure(b, appkit);
+        const native = b.addTest(.{ .root_module = appkit, .filters = &.{"AppKit native integration"} });
+        b.step("appkit-test", "Check a hidden NSWindow through AppKit, accessibility and Metal").dependOn(&b.addRunArtifact(native).step);
+    }
     if (target.result.os.tag == .linux or target.result.os.tag == .freebsd) {
         // Type-check all tests, including real display bindings, without
         // resolving a cross target's system libraries. Only the unlinked

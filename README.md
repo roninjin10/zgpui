@@ -117,6 +117,8 @@ defer app.deinit();
 try app.run(launch);
 ```
 
+On a Mac with a display server, run `zig build appkit-test` to check a hidden NSWindow. The test verifies the title, borrowed AppKit handles, Metal readback, accessibility activation, a button press and teardown. It queries the application's own accessibility objects directly.
+
 For a headless process use `gpui.headless(allocator, io)`. The native factory owns the platform and keeps its address stable through the last release. The macOS factory uses GPUI’s internet-password Keychain schema for explicit credential operations. To use an app-specific generic-password service, pass `gpui.apple_keychain.store` to `MacPlatform.init` and supply the resulting platform to `Application.init`. Tests use synthetic credentials only.
 
 Call `cx.setMenus(menus)` with borrowed menus. The application copies them, validates commands against the current key context and sends actions to the active window. Opening a menu clears pending shortcuts. Window actions run at the end of the current update. Without an active window, dispatch goes directly to global listeners.
