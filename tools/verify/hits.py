@@ -123,7 +123,15 @@ def check(binary):
     print("Lean 4.35.0 and Zig agree on 16385 signed glyph placements")
     atlas = vectors(HERE / "Atlas.lean")
     subprocess.run([binary, "atlas"], input=atlas, text=True, timeout=60, check=True)
-    print("Lean 4.35.0 and Zig agree on 2564 atlas transitions across bucket saturation")
+    # Removing tile 4 after tile 508 must leave the high-water mark at 508.
+    # A backend tracking just the most recent retirement would report 4.
+    rows = atlas.splitlines()
+    rows[rows.index("2,1,251,251,508")] = "2,1,251,251,4"
+    mutant = subprocess.run([binary, "atlas"], input="\n".join(rows) + "\n", text=True,
+                            timeout=60, stderr=subprocess.PIPE)
+    if mutant.returncode <= 0 or "error: AtlasRetirementMismatch" not in mutant.stderr:
+        raise ValueError("The compiled verifier failed to reject a decreasing retirement bound")
+    print("Lean 4.35.0 and Zig agree on 2564 atlas transitions per backend, including saturation and retirement")
     sprites = vectors(HERE / "SpriteRuns.lean")
     subprocess.run([binary, "sprites"], input=sprites, text=True, timeout=60, check=True)
     # A run of nine full tiles consumes two consecutive groups. Flip the

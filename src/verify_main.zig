@@ -326,7 +326,7 @@ fn campaign(seed: u64, traces: usize) !void {
         try atlas_trace.replay(&actions);
     }
     if (seen != 0xff) return error.IncompleteAtlasCoverage;
-    std.debug.print("atlas seed {d}, {d} traces, {d} transitions, all 8 opcodes\n", .{ seed, traces, traces * actions.len });
+    std.debug.print("atlas seed {d}, {d} traces, {d} transitions per atlas backend, all 8 opcodes\n", .{ seed, traces, traces * actions.len });
 
     var scene_random = std.Random.DefaultPrng.init(seed ^ 0xe712_55b8);
     var edited: u8 = 0;
@@ -412,8 +412,8 @@ fn verifyAtlas(init: std.process.Init) !void {
     const a = @import("atlas.zig");
     var state = try a.HeadlessAtlas.init(init.gpa);
     defer state.deinit();
-    const atlas = state.platform();
-    const pixel = a.AtlasData{ .size = a.deviceSize(1, 1), .bytes = &.{ 0, 0, 0, 255 } };
+    var retiring = try atlas_trace.RetiringAtlas.init(init.gpa);
+    defer retiring.deinit();
     var buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
     var rows: usize = 0;
@@ -423,41 +423,55 @@ fn verifyAtlas(init: std.process.Init) !void {
         var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
         var v: [4]usize = undefined;
         for (&v) |*value| value.* = try std.fmt.parseInt(usize, fields.next() orelse return error.ShortRow, 10);
+        const retired = try std.fmt.parseInt(u32, fields.next() orelse return error.ShortRow, 10);
         const op, const id, const count, const hint = v;
         if (fields.next() != null or id >= 511 or count > 511 or hint > 255) return error.InvalidAtlasTrace;
-        const key: a.AtlasKey = .{ .image = .{ .image_id = @fromBackingInt(@intCast(33 + id * state.population.len)) } };
-        switch (op) {
-            0 => {
-                state.handleDeviceLost();
-                if (!std.mem.allEqual(u8, &state.population, 0)) return error.IncompleteAtlasReset;
-                resets += 1;
-            },
-            1 => {
-                if (atlas.contains(key)) return error.DuplicateAtlasKey;
-                const tile = try atlas.getOrInsertWith(key, .borrowed(&pixel)) orelse return error.MissingAtlasTile;
-                const cached = try atlas.getOrInsertWith(key, .none) orelse return error.MissingCachedTile;
-                if (!tile.eql(cached)) return error.ChangedAtlasTile;
-                if (bucket == null) {
-                    for (state.population, 0..) |n, j| {
-                        if (n != 0) bucket = j;
-                    }
-                }
-            },
-            2 => {
-                if (!atlas.contains(key)) return error.MissingRemovalTarget;
-                atlas.remove(key);
-                atlas.remove(key);
-                if (atlas.contains(key)) return error.StaleAtlasTile;
-            },
-            else => return error.InvalidAtlasTrace,
-        }
-        if (state.tiles_by_key.count() != count or state.backend.texture_bytes.count() != count)
-            return error.AtlasCountMismatch;
-        for (state.population, 0..) |observed, j| {
-            if (observed != (if (bucket == j) hint else 0)) return error.AtlasBucketMismatch;
-        }
+        if (op == 0) resets += 1;
+        try checkAtlasRow(&state, &bucket, v);
+        try checkAtlasRow(&retiring, &bucket, v);
+        if (retiring.backend.highestRetiredId() != retired) return error.AtlasRetirementMismatch;
     }
     if (rows != 2564 or resets != 4) return error.IncompleteAtlasTrace;
+}
+
+fn checkAtlasRow(state: anytype, bucket: *?usize, row: [4]usize) !void {
+    const a = @import("atlas.zig");
+    const op, const id, const count, const hint = row;
+    const atlas = state.platform();
+    const pixel = a.AtlasData{ .size = a.deviceSize(1, 1), .bytes = &.{ 0, 0, 0, 255 } };
+    const key: a.AtlasKey = .{ .image = .{ .image_id = @fromBackingInt(@intCast(33 + id * state.population.len)) } };
+    switch (op) {
+        0 => {
+            state.handleDeviceLost();
+            if (!std.mem.allEqual(u8, &state.population, 0)) return error.IncompleteAtlasReset;
+        },
+        1 => {
+            if (atlas.contains(key)) return error.DuplicateAtlasKey;
+            const tile = try atlas.getOrInsertWith(key, .borrowed(&pixel)) orelse return error.MissingAtlasTile;
+            const cached = try atlas.getOrInsertWith(key, .none) orelse return error.MissingCachedTile;
+            // Insertion advances the cursor. A second lookup of the same
+            // tile primes it for a direct hit on the third lookup.
+            const repeated = try atlas.getOrInsertWith(key, .none) orelse return error.MissingCachedTile;
+            if (!tile.eql(cached) or !tile.eql(repeated)) return error.ChangedAtlasTile;
+            if (bucket.* == null) {
+                for (state.population, 0..) |n, j| {
+                    if (n != 0) bucket.* = j;
+                }
+            }
+        },
+        2 => {
+            if (!atlas.contains(key)) return error.MissingRemovalTarget;
+            atlas.remove(key);
+            atlas.remove(key);
+            if (atlas.contains(key)) return error.StaleAtlasTile;
+        },
+        else => return error.InvalidAtlasTrace,
+    }
+    if (state.tiles_by_key.count() != count or atlas_trace.liveCount(state) != count)
+        return error.AtlasCountMismatch;
+    for (state.population, 0..) |observed, j| {
+        if (observed != (if (bucket.* == j) hint else 0)) return error.AtlasBucketMismatch;
+    }
 }
 
 fn verifyGrid(init: std.process.Init) !void {

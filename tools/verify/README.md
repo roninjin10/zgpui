@@ -79,7 +79,9 @@ The verifier checks the production `Baseline.axisX` at all 16,385 sixteenth-pixe
 
 [Atlas.lean](Atlas.lean) proves that a zero bucket count excludes any key in the bucket after arbitrary insertion, removal and reset sequences. Once a counter saturates it stays at 255 until reset. The model assumes that inserts and removals are recorded in the correct bucket, with removals restricted to present keys.
 
-The Zig verifier drives the production headless cache with 2,564 transitions from Lean. It uses 254, 255, 256 and 511 colliding keys, alternating removals from the two ends, repeated hits, duplicate removals, reuse of an empty bucket and device loss. After every step it compares the entire counter table, key count and live backend texture count with the expected state. The proof covers the counter invariant. Pixel upload and GPU lifetime are tested separately.
+The same file proves that an issued ID above the highest retired ID is live, assuming strictly increasing IDs without wraparound and retirement recorded on removal and reset. The proof permits gaps between issued IDs. This rule applies only to an original tile from the same backend. A lower ID still requires a liveness check.
+
+The Zig verifier replays 2,564 transitions from Lean through two configurations of the production cache. Both use headless storage. One enables the cursor and retirement checks used by Metal. The traces use 254, 255, 256 and 511 colliding keys, alternating removals from the two ends, repeated hits, duplicate removals, reuse of an empty bucket and device loss. After every step the verifier compares both counter tables, key counts and live texture counts with the expected state. It also checks the highest retired ID in the second configuration. Pixel upload and GPU lifetime are tested separately.
 
 ## Stateful scene testing
 
@@ -91,7 +93,7 @@ Each of up to 128 bytes represents one frame. Its low three bits select repeat, 
 
 The [atlas model](../../src/verification/atlas.zig) stores up to 32 live tiles in a flat array. Operations check builder invocation, tile identity, immutable SVG keys, cache presence and the number of live textures. The model also checks every key at the end of the trace. Each byte selects a key with its low five bits and an operation with the remaining three bits. In order these are insert, replace, empty builder, failing builder, remove, independent eviction, lookup and group removal or device loss. The maximum length is 128 bytes.
 
-The verifier uses a separate random stream so the same seed still yields the previous list traces. To reproduce a failure use the printed `atlas-replay` command. Reduce a trace by removing whole bytes and add it to the Smith corpus with the four-byte length prefix.
+The verifier uses a separate random stream so the same seed still yields the previous list traces. It checks each trace against both cache configurations. The Smith corpus includes repeated hits followed by independent eviction for image, SVG and glyph keys. To reproduce a failure use the printed `atlas-replay` command. Reduce a trace by removing whole bytes and add it to the Smith corpus with the four-byte length prefix.
 
 ## Stateful list testing
 

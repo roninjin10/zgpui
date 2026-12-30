@@ -1043,35 +1043,7 @@ test "atlas key equality checks each byte of unaligned SVG paths and both dimens
 }
 
 test "atlas resident view follows map growth, overrides, stale slots and independent retirement" {
-    const Backend = struct {
-        inner: HeadlessAtlasBackend,
-        retired: u32 = 0,
-
-        pub fn deinit(self: *@This()) void {
-            self.inner.deinit();
-        }
-        pub fn reset(self: *@This()) void {
-            self.retired = self.inner.next_id;
-            self.inner.reset();
-        }
-        pub fn insert(self: *@This(), kind: Kind, image: bool, size: Size, bytes: []const u8) !Tile {
-            return self.inner.insert(kind, image, size, bytes);
-        }
-        pub fn remove(self: *@This(), tile: Tile) void {
-            self.retired = @max(self.retired, tile.tile_id.value);
-            self.inner.remove(tile);
-        }
-        pub fn textureBytes(self: *const @This(), id: TextureId) usize {
-            return self.inner.textureBytes(id);
-        }
-        pub fn isTileLive(self: *const @This(), tile: Tile) bool {
-            return self.inner.isTileLive(tile);
-        }
-        pub fn highestRetiredId(self: *const @This()) u32 {
-            return self.retired;
-        }
-        pub const borrowed_hits = true;
-    };
+    const Backend = @import("../verification/atlas.zig").RetiringBackend;
     var state = try AtlasState(Backend).initWithBackend(testing.allocator, .{ .inner = .init(testing.allocator) });
     defer state.deinit();
     const first = state.platform();

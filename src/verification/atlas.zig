@@ -53,10 +53,57 @@ fn sameKind(target: *const a.AtlasKey, key: a.AtlasKey) bool {
     return std.meta.activeTag(target.*) == std.meta.activeTag(key);
 }
 
+/// Use the production cursor and monotone retirement checks with deterministic
+/// CPU storage. A stale key can outlive its tile, even after a cursor hit.
+pub const RetiringBackend = struct {
+    inner: a.HeadlessAtlasBackend,
+    retired: u32 = 0,
+
+    pub fn init(allocator: std.mem.Allocator) @This() {
+        return .{ .inner = .init(allocator) };
+    }
+    pub fn deinit(self: *@This()) void {
+        self.inner.deinit();
+    }
+    pub fn reset(self: *@This()) void {
+        self.retired = self.inner.next_id;
+        self.inner.reset();
+    }
+    pub fn insert(self: *@This(), kind: a.AtlasTextureKind, image: bool, size: a.DeviceSize, bytes: []const u8) !a.AtlasTile {
+        return self.inner.insert(kind, image, size, bytes);
+    }
+    pub fn remove(self: *@This(), tile: a.AtlasTile) void {
+        self.retired = @max(self.retired, tile.tile_id.value);
+        self.inner.remove(tile);
+    }
+    pub fn textureBytes(self: *const @This(), id: a.AtlasTextureId) usize {
+        return self.inner.textureBytes(id);
+    }
+    pub fn isTileLive(self: *const @This(), tile: a.AtlasTile) bool {
+        return self.inner.isTileLive(tile);
+    }
+    pub fn highestRetiredId(self: *const @This()) u32 {
+        return self.retired;
+    }
+    pub const borrowed_hits = true;
+};
+
+pub const RetiringAtlas = a.AtlasState(RetiringBackend);
+
+pub fn liveCount(state: anytype) usize {
+    if (@TypeOf(state.*) == RetiringAtlas) return state.backend.inner.texture_bytes.count();
+    return state.backend.texture_bytes.count();
+}
+
 pub fn replay(input: []const u8) !void {
     if (input.len > trace_limit) return error.TraceTooLong;
+    try check(a.HeadlessAtlas, input);
+    try check(RetiringAtlas, input);
+}
+
+fn check(comptime State: type, input: []const u8) !void {
     const allocator = if (builtin.is_test) std.testing.allocator else if (builtin.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
-    var state = try a.HeadlessAtlas.init(allocator);
+    var state = try State.init(allocator);
     defer state.deinit();
     const atlas = state.platform();
     var live: [32]?a.AtlasTile = @splat(null);
@@ -119,7 +166,7 @@ pub fn replay(input: []const u8) !void {
         if (atlas.contains(keyFor(slot, &scratch)) != (expected.* != null)) return error.WrongPresence;
         var count: usize = 0;
         for (live) |tile| count += @intFromBool(tile != null);
-        if (state.backend.texture_bytes.count() != count) return error.WrongLiveCount;
+        if (liveCount(&state) != count) return error.WrongLiveCount;
     }
     for (live, 0..) |expected, i| {
         if (!std.meta.eql(expected, try atlas.getOrInsertWith(keyFor(i, &scratch), .none)))
@@ -135,9 +182,15 @@ fn fuzzAtlas(_: void, smith: *std.testing.Smith) !void {
 
 test "verification atlas fuzz with mutable paths, stale entries and failed builders" {
     const all = "\xff\xff\xff\xff";
-    try std.testing.fuzz({}, fuzzAtlas, .{ .corpus = &.{
-        all ++ "\x00\x02\x04\x80\x42\xa4\x64\xc2\x24\xe1",
-        all ++ "\x0c\x15\x16\x17\xb5\x15\xb6\x56\xb7\x77\xf1",
-        all ++ "\x18\x1a\x1f\xd8\xa0\x38\x98\xe0\xda\x1f",
-    } });
+    try std.testing.fuzz({}, fuzzAtlas, .{
+        .corpus = &.{
+            // Repeated hits prime the cursor before independent eviction.
+            all ++ "\x00\x00\x00\xa0\xc0\x00",
+            all ++ "\x0e\x0e\x0e\xae\x6e\x0e",
+            all ++ "\x18\x18\x18\xb8\x58\x18",
+            all ++ "\x00\x02\x04\x80\x42\xa4\x64\xc2\x24\xe1",
+            all ++ "\x0c\x15\x16\x17\xb5\x15\xb6\x56\xb7\x77\xf1",
+            all ++ "\x18\x1a\x1f\xd8\xa0\x38\x98\xe0\xda\x1f",
+        },
+    });
 }
