@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in browser workers with shared WebAssembly memory, priority scheduling, dedicated tasks, Fetch streaming and cooperative shutdown.
+- Align GPU atlas placement with GPUI and check tile origins across 131,072 operations.
+- Compare runtime event traces to Rust. Verify hidden AppKit and Win32 application windows, accessibility actions and teardown. Revoke Win32 frame wakers during close.
+
 - Receive Dioxus development notifications over WebSocket, dispatch typed replacements between updates and interrupt stalled connections at teardown.
 - Expose borrowed native handles. Check browser shutdown and asynchronous cleanup on both browser renderers.
 - Preserve half-unit glyph outlines in SVG text. Enforce the Rust comparison on Linux, Windows and macOS and run native FreeBSD checks in a disposable guest.

@@ -1,13 +1,29 @@
 // Small browser adapter for the synchronous ABI in src/web/host.zig.
 // A Uint8Array borrowed from WASM cannot survive reentry or an await.
+import {canThread,sharedMemoryOptions,workers} from "./threads.mjs";
 import {bindDOM} from "./events.mjs";
 import {createImports} from "./wgpu.mjs";
 import {createWebGL} from "./webgl.mjs";
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
 const bytes=value=>typeof value==="string"?encoder.encode(value):value;
-const text=value=>decoder.decode(value);
-function random(out){
+export const text=value=>decoder.decode(value.buffer instanceof ArrayBuffer?value:value.slice());
+// Chrome's TextEncoder.encodeInto and Web Crypto require unshared output.
+function encode(value,out){
+    const target=out.buffer instanceof ArrayBuffer?out:new Uint8Array(out.length);
+    const {written}=encoder.encodeInto(value,target);
+    if(out!==target)out.set(target.subarray(0,written));
+    return written;
+}
+export function random(out){
+    if(!(out.buffer instanceof ArrayBuffer)){
+        const tmp=new Uint8Array(Math.min(65536,out.length));
+        for(let i=0;i<out.length;i+=65536){
+            const chunk=tmp.subarray(0,out.length-i);
+            crypto.getRandomValues(chunk);out.set(chunk,i);
+        }
+        return;
+    }
     for(let i=0;i<out.length;i+=65536)crypto.getRandomValues(out.subarray(i,i+65536));
 }
 function bindings(getMemory) {
@@ -33,6 +49,19 @@ function bindings(getMemory) {
         },
         proc_exit(status){throw new Error("GPUI exited with status "+status);},
     };
+}
+export function wasiBindings(module,memory){
+    const wasi=bindings(memory);
+    wasi.clock_res_get=(clock,p)=>{new DataView(memory().buffer).setBigUint64(p,1000000n,true);return 0;};
+    wasi.environ_sizes_get=(p,s)=>{const v=new DataView(memory().buffer);v.setUint32(p,0,true);v.setUint32(s,0,true);return 0;};
+    wasi.environ_get=()=>0;
+    for(const entry of WebAssembly.Module.imports(module)){
+        if(entry.module==="wasi_snapshot_preview1" && !Object.hasOwn(wasi,entry.name)){
+            // Browser has no preopened descriptors or blocking wait.
+            if(/^(fd_|path_|poll_oneoff$)/.test(entry.name))wasi[entry.name]=()=>52;
+        }
+    }
+    return wasi;
 }
 function timers(send){
     const jobs=new Map();
@@ -355,10 +384,11 @@ function textSystem(send){
  * Stop the old application before replacing a canvas.
  */
 export async function start({canvas=document.querySelector("canvas"),wasm=new URL("./hello_web.wasm",import.meta.url),
-    backend="auto",onFrame,onLog,onEvent}={}){
+    backend="auto",onFrame,onLog,onEvent,threads=false,workerCount=Math.min(256,Math.max(2,navigator.hardwareConcurrency||2)),
+    threadedWasm=new URL("./hello_web_threads.wasm",import.meta.url)}={}){
     if(!canvas)throw Error("GPUI needs a canvas element");
     if(!["webgpu","webgl2","auto"].includes(backend))throw Error("Unknown graphics backend");
-    let exports,gl,device,stopped=false,started=false,presented=false;
+    let exports,gl,device,pool,completion,stopped=false,started=false,presented=false;
     const memory=()=>exports.memory;
     // Zero-length Zig slices may have an undefined pointer.
     const view=(ptr,len)=>new Uint8Array(memory().buffer,len?ptr>>>0:0,len>>>0);
@@ -382,26 +412,43 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
         return result;
     }
     const dom=bindDOM(canvas,send),clock=timers(send),fetches=requests(send),clip=clipboard(send),fonts=textSystem(send);
+    function log(flags,message){
+        onLog?.(flags,message);
+        [console.error,console.warn,console.info,console.debug][flags]?.(message);
+    }
+    function post({op,id,flags,x,y,message,url,body}){
+        if(stopped)return;
+        switch(op){
+        case 2:log(flags,message);break;
+        case 20:clock.schedule(id,flags,x,y);break;
+        case 21:clock.cancel(id);break;
+        case 50:case 51:case 52:case 53:case 54:
+            // A worker can drop a stream before the document receives
+            // its init packet. Also handle cancellation from another worker.
+            if(op!==54&&!exports.gpui_request_live(id)){
+                fetches.command(54,id);break;
+            }
+            if(!fetches.command(op,id,flags,x,url,body))send(62,{id,flags:1});
+            break;
+        }
+    }
     function host(op,id,flags,x,y,w,h,time,extra,tp,tn,dp,dn,optr,on){
         id>>>=0;
         const t=view(tp,tn),d=view(dp,dn),out=view(optr,on);
         switch(op){
         case 1:return flags?Date.now():performance.now();
-        case 2:{
-            const message=text(t);
-            onLog?.(flags,message);
-            [console.error,console.warn,console.info,console.debug][flags]?.(message);
-            return 1;
-        }
+        case 2:log(flags,text(t));return 1;
+        case 80:return pool?.count()??0;
+        case 81:return pool?.request(id,text(t))??0;
         case 3:random(out);return 1;
         case 4:
-            encoder.encodeInto(navigator.userAgent+"\0"+navigator.platform+"\0",out);
+            encode(navigator.userAgent+"\0"+navigator.platform+"\0",out);
             return navigator.maxTouchPoints;
         case 5:case 6:case 7:case 8:case 9:case 10:case 12:case 14:case 23:case 24:case 30:case 31:case 32:case 33:
             return dom.command(op,{flags,x,y,w,h,text:text(t),data:text(d),out});
         case 11:
             if(flags===1)return bytes(document.title).length;
-            if(flags===2)return encoder.encodeInto(document.title,out).written;
+            if(flags===2)return encode(document.title,out);
             document.title=text(t);return 1;
         case 13:window.open(text(t),"_blank","noopener,noreferrer");return 1;
         case 15:{
@@ -432,37 +479,65 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
             return 0;
         }
     }
+    function disposeBindings(){
+        gl?.dispose();gpu.discard(1);dom.dispose();clock.stop();fetches.stop();clip.stop();fonts.stop();
+    }
+    function disposeGuest(){if(started)exports.gpui_stop();}
     function stop(){
-        if(stopped)return;
+        if(stopped)return completion;
         stopped=true;
-        try{if(started)exports.gpui_stop();}
-        finally{
-            gl?.dispose();gpu.discard(1);dom.dispose();clock.stop();fetches.stop();clip.stop();fonts.stop();
-        }
+        if(pool)completion=pool.close().then(disposeGuest).finally(disposeBindings);
+        else try{disposeGuest();}finally{disposeBindings();}
+        return completion;
+    }
+    async function load(source){
+        if(source instanceof WebAssembly.Module)return source;
+        const response=await fetch(source);
+        if(!response.ok)throw Error("WebAssembly download failed ("+response.status+")");
+        return WebAssembly.compile(await response.arrayBuffer());
     }
     try{
-        const response=wasm instanceof WebAssembly.Module?null:await fetch(wasm);
-        if(response && !response.ok)throw Error("WebAssembly download failed ("+response.status+")");
-        const module=response?await WebAssembly.compile(await response.arrayBuffer()):wasm;
-        const wasi=bindings(memory);
-        wasi.clock_res_get=(clock,p)=>{new DataView(memory().buffer).setBigUint64(p,1000000n,true);return 0;};
-        wasi.environ_sizes_get=(p,s)=>{const v=new DataView(memory().buffer);v.setUint32(p,0,true);v.setUint32(s,0,true);return 0;};
-        wasi.environ_get=()=>0;
-        for(const entry of WebAssembly.Module.imports(module)){
-            if(entry.module==="wasi_snapshot_preview1" && !Object.hasOwn(wasi,entry.name)){
-                // Browser has no preopened descriptors or blocking wait.
-                if(/^(fd_|path_|poll_oneoff$)/.test(entry.name))wasi[entry.name]=()=>52;
+        if(threads && canThread()){
+            if(!Number.isInteger(workerCount)||workerCount<1||workerCount>256)throw RangeError("Invalid worker count");
+            try{
+                const module=await load(threadedWasm);
+                const shared=new WebAssembly.Memory(sharedMemoryOptions);
+                pool=workers({module,memory:shared,getExports:()=>exports,post,onFault:()=>{
+                    // A trapped worker may have held a lock. Release browser
+                    // bindings without reentering the affected Wasm instance.
+                    stop().catch(error=>globalThis.reportError(error));
+                }});
+                const instance=await WebAssembly.instantiate(module,{
+                    wasi_snapshot_preview1:wasiBindings(module,()=>shared),wasi:{"thread-spawn":pool.spawn},
+                    gpui:{host},env:{...gpu.imports,memory:shared},
+                });
+                exports=instance.exports;
+                if(exports.memory!==shared || !exports.wasi_thread_start)throw Error("Missing WASI threads support");
+                await pool.prepare(workerCount);
+            }catch(err){
+                await pool?.close();
+                exports=pool=undefined;
+                console.warn("GPUI worker startup failed, using the single-thread module",err);
             }
         }
-        const instance=await WebAssembly.instantiate(module,{wasi_snapshot_preview1:wasi,gpui:{host},env:gpu.imports});
-        exports=instance.exports;
+        if(!exports){
+            const module=await load(wasm);
+            const instance=await WebAssembly.instantiate(module,{
+                wasi_snapshot_preview1:wasiBindings(module,memory),gpui:{host},env:gpu.imports,
+            });
+            exports=instance.exports;
+        }
         if(backend!=="webgl2"){
             try{device=await gpu.prepare(1);}
             catch(err){if(backend==="webgpu")throw err;}
         }
-        if(exports.gpui_start(device?1:2)!==0)throw Error("GPUI startup failed");
+        const result=exports.gpui_start(device?1:2);
         started=true;
+        if(result!==0)throw Error("GPUI startup failed");
+        // The guest can opt out via Options.allow_threads.
+        pool?.discardPrepared();
         if(presented){presented=false;onFrame?.(canvas);}
-        return {stop,canvas,ime:dom.ime,exports,backend:device?"webgpu":"webgl2",device,liveHandles:gpu.liveHandles};
-    }catch(err){stop();throw err;}
+        return {stop,canvas,ime:dom.ime,exports,backend:device?"webgpu":"webgl2",device,liveHandles:gpu.liveHandles,
+            threaded:!!pool?.live(),liveWorkers:pool?.live??(()=>0)};
+    }catch(err){await stop();throw err;}
 }

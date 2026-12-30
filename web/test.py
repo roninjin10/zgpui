@@ -12,16 +12,24 @@ HERE = Path(__file__).resolve().parent
 DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
-def main(binary, browser=None):
+def main(binary, browser=None, *, threads=None):
+    page = "/?test&threads" if threads else "/?test"
     browser = browser or shutil.which("chromium") or shutil.which("google-chrome") or DEFAULT
     files = {
-        "/?test": ("text/html; charset=utf-8", (HERE / "index.html").read_bytes()),
+        page: ("text/html; charset=utf-8", (HERE / "index.html").read_bytes()),
         "/hello_web.wasm": ("application/wasm", Path(binary).read_bytes()),
         "/wgpu.mjs": ("text/javascript", (HERE.parent / "src/wgpu/web.mjs").read_bytes()),
         "/payload": ("text/plain", "hello, GPUI 🌐".encode()),
         "/slow": ("text/plain", b"delayed"),
     }
-    for module in ["events", "host", "webgl", "check"]:
+    if threads:
+        for path in ["/stalled-body", "/dropped", "/dropped-before-fetch"]:
+            files[path] = ("application/octet-stream", b"\x01\x02")
+        # Same sequence and stream length as the pinned worker-fetch test.
+        files["/stream"] = ("application/octet-stream", bytes(
+            value for i in range(32768) for value in (i % 251, i % 239, i % 227)))
+        files["/hello_web_threads.wasm"] = ("application/wasm", Path(threads).read_bytes())
+    for module in ["events", "host", "worker", "threads", "webgl", "check"]:
         files["/" + module + ".mjs"] = ("text/javascript", (HERE / (module + ".mjs")).read_bytes())
     for style in ["Regular", "Bold"]:
         font = HERE.parent / "src/apple_text/fixtures" / f"GpuiTestFallback-{style}.ttf"
@@ -41,11 +49,23 @@ def main(binary, browser=None):
             mime, body = files[self.path]
             try:
                 self.send_response(200)
+                if threads:
+                    self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                    self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(body)
+                if self.path in ["/stalled-body", "/dropped", "/dropped-before-fetch"]:
+                    self.wfile.write(body[:1])
+                    time.sleep(.4)
+                    self.wfile.write(body[1:])
+                elif self.path == "/stream":
+                    for offset in range(0, len(body), 2047):
+                        self.wfile.write(body[offset:offset + 2047])
+                        time.sleep(.001)
+                else:
+                    self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass  # expected for cancelled requests
 
@@ -66,7 +86,7 @@ def main(binary, browser=None):
             with subprocess.Popen([
                 browser, "--headless", "--no-first-run", "--no-default-browser-check",
                 "--use-mock-keychain", "--disable-background-networking", "--disable-extensions", "--window-size=800,600",
-                "--user-data-dir=" + profile, origin + "/?test",
+                "--user-data-dir=" + profile, origin + page,
             ]) as proc:
                 try:
                     if not done.wait(45):
@@ -81,4 +101,9 @@ def main(binary, browser=None):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("browser", nargs="?")
+    parser.add_argument("--threads")
+    main(**vars(parser.parse_intermixed_args()))

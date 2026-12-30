@@ -595,7 +595,10 @@ export function createWebGL(canvas){
             // Respect browser privacy masking. Never request the debug
             // extension to retrieve an unmasked driver or renderer name.
             const info=gl.getParameter(gl.RENDERER)+"\0"+gl.getParameter(gl.VERSION);
-            return new TextEncoder().encodeInto(info,out).written;
+            const dst=out.buffer instanceof ArrayBuffer?out:new Uint8Array(out.length);
+            const {written}=new TextEncoder().encodeInto(info,dst);
+            if(dst!==out)out.set(dst.subarray(0,written));
+            return written;
         }
         default:return 0;
         }

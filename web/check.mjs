@@ -103,21 +103,90 @@ async function checkFonts(wasm){
         assert(wasm.gpui_font_probe()===0,"font fallback changed after loading feature aliases");
     }
 }
-async function run(backend,errors){
+async function workerFailure(){
+    // Deny the second Worker after the first has begun initialization.
+    // Its pending startup must be cancelled before the ordinary module runs.
+    const Native=window.Worker;
+    let created=0,terminated=0,app;
+    window.Worker=class extends Native{
+        constructor(...args){
+            if(++created===2)throw new DOMException("denied by test policy","SecurityError");
+            super(...args);
+        }
+        terminate(){++terminated;super.terminate();}
+    };
+    try{
+        const canvas=document.createElement("canvas");
+        document.querySelector("canvas").replaceWith(canvas);
+        app=await start({backend:"webgl2",canvas,threads:true,workerCount:2});
+        assert(!app.threaded&&!app.liveWorkers()&&created===2&&terminated===1,"worker startup fallback failed");
+        assert(app.exports.memory.buffer instanceof ArrayBuffer,"fallback did not load the single-thread module");
+    }finally{
+        window.Worker=Native;
+        await app?.stop();
+    }
+}
+async function workerChecks(app){
+    const wasm=app.exports,read=wasm.gpui_worker_read;
+    const state=()=>JSON.stringify(Array.from({length:14},(_,i)=>read(i)));
+    const wait=condition=>until(()=>{
+        assert(read(0)===0,"worker check failed "+state());
+        return condition();
+    },()=>"worker check timed out "+state());
+    const submit=stage=>assert(wasm.gpui_worker_test(stage)===0,"worker submission failed "+stage);
+    // Model a suspended tab. Timers, foreground and idle callbacks posted
+    // from the workers must wait for restoration, then run exactly once.
+    window.dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true}));
+    try{
+        submit(0);
+        await wait(()=>read(2)===32&&read(11)===1);
+        await tick();
+        assert(read(1)===2&&read(3)===0&&read(4)===0&&read(10)===0,"suspended mailbox "+state());
+    }finally{
+        window.dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true}));
+    }
+    await wait(()=>read(3)===32&&read(4)===32&&read(5)===1&&read(10)===1&&app.liveWorkers()===2);
+    submit(1);
+    await wait(()=>read(6)===8);
+    const signals=new Map(),fetch=window.fetch;
+    window.fetch=function(url,options){
+        if(typeof url==="string")signals.set(url,options.signal);
+        return fetch.call(window,url,options);
+    };
+    try{
+        submit(4);
+        await wait(()=>read(12)===4);
+        await wait(()=>["/slow","/stalled-body","/dropped"].every(path=>signals.get(path)?.aborted));
+        const immediate=signals.get("/dropped-before-fetch");
+        assert(!immediate||immediate.aborted,"worker drop failed to cancel fetch");
+    }finally{
+        window.fetch=fetch;
+    }
+    submit(2);
+    await wait(()=>read(7)===4&&app.liveWorkers()===3);
+    assert(read(8)===0,"shutdown probe dropped before stop");
+    submit(5);
+}
+async function run(backend,errors,threads){
     const snapshots=[],events=new Set(),observed=[];
     const canvas=document.createElement("canvas");
     document.querySelector("canvas").replaceWith(canvas);
-    const app=await start({backend,canvas,onFrame:surface=>snapshots.push(counts(surface)),
+    const requestThreads=threads||(!crossOriginIsolated&&backend==="webgl2");
+    const app=await start({backend,canvas,threads:requestThreads,workerCount:2,onFrame:surface=>snapshots.push(counts(surface)),
         onEvent:(code,result,flags)=>{
             events.add(code);
             if(code===3&&(flags&1))observed.push({css:canvas.getBoundingClientRect().width,pixels:canvas.width});
         },onLog:(level,msg)=>{if(level<=1)errors.push(msg);}});
     const wasm=app.exports;
+    let active=false;
     app.device?.addEventListener("uncapturederror",e=>errors.push(e.error.message));
     const state=()=>JSON.stringify({backend,events:[...events],renders:wasm.gpui_renders(),clicks:wasm.gpui_count(),frames:snapshots.length,
         first:snapshots[0],last:snapshots.at(-1),errors});
     const {ime}=app;
     try{
+        assert(app.threaded===threads,"unexpected worker fallback");
+        assert(app.liveWorkers()===(threads?2:0),"incorrect worker count");
+        if(threads)assert(wasm.memory.buffer instanceof SharedArrayBuffer,"expected shared memory");
         await until(()=>snapshots.some(s=>s.navy>10000 && s.mint>250 && s.white>50),()=> "no rendered application "+state());
         checkShape(wasm);
         await checkFonts(wasm);
@@ -134,7 +203,7 @@ async function run(backend,errors){
         ime.dispatchEvent(new KeyboardEvent("keyup",{key:"ArrowLeft",bubbles:true,cancelable:true}));
         function field(expected,start,end=start,marked=false){
             const len=wasm.gpui_field(1);
-            const value=len?new TextDecoder().decode(new Uint8Array(wasm.memory.buffer,wasm.gpui_field(0),len)):"";
+            const value=len?new TextDecoder().decode(new Uint8Array(wasm.memory.buffer,wasm.gpui_field(0),len).slice()):"";
             const actual=[value,wasm.gpui_field(2),wasm.gpui_field(3),!!wasm.gpui_field(4)];
             assert(JSON.stringify(actual)===JSON.stringify([expected,start,end,marked]),"editor "+JSON.stringify(actual)+" "+state());
         }
@@ -202,10 +271,20 @@ async function run(backend,errors){
         const quitCounts=()=>wasm.gpui_shutdown_counts();
         assert(quitCounts()===1,"shutdown blocked or observer count changed "+quitCounts());
         await until(()=>quitCounts()===0x010201,()=>"expected one observer, two polls and one drop, got 0x"+quitCounts().toString(16));
+        if(threads){await workerChecks(app);active=true;}
         assert(!errors.length,errors.join("\n"));
-        return backend+" verified "+snapshots.length+" frames, "+snapshots[0].white+" text pixels";
+        return backend+(threads?" threaded":"")+" verified "+snapshots.length+" frames, "+snapshots[0].white+" text pixels";
     }finally{
-        app.stop();
+        const stopping=app.stop();
+        // Two running polls cannot return until after stop() returns to JS.
+        // The other background task and a dedicated root are parked.
+        if(active)assert(wasm.gpui_worker_test(3)===0,"failed to release in-flight poll");
+        await Promise.all([stopping,app.stop()]);
+        if(active){
+            const read=wasm.gpui_worker_read;
+            assert(read(8)===4&&read(13)===33&&!read(0),"worker cleanup "+[read(0),read(8),read(13)]);
+        }
+        assert(!app.liveWorkers(),"worker leak");
         assert(app.liveHandles()===0,"leaked GPU handles");
         assert(!ime.isConnected,"IME not released");
         assert(![...document.fonts].some(face=>face.family==="GpuiTestFallback"||face.family.startsWith("gpui-feature-")),"font leak");
@@ -443,7 +522,12 @@ export async function check(){
     window.addEventListener("error",e=>errors.push(e.message+(e.error?.stack||"")));
     window.addEventListener("unhandledrejection",e=>errors.push(String(e.reason)));
     try{
-        for(const backend of ["webgl2","webgpu"])lines.push(await run(backend,errors));
+        const variants=new URLSearchParams(location.search).has("threads")?[false,true]:[false];
+        if(variants.length===2)await workerFailure();
+        for(const threads of variants){
+            for(const backend of ["webgl2","webgpu"])lines.push(await run(backend,errors,threads));
+        }
+        if(variants.length===2)lines.push("worker TLS, timers, mailbox, dedicated tasks, 8 concurrent streams, abort, startup fallback and shutdown");
         await tick();
         assert(!errors.length,errors.join("\n"));
     }catch(err){

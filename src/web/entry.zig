@@ -3,15 +3,22 @@
 const std = @import("std");
 const h = @import("host.zig");
 const T = @import("platform.zig").WebPlatform;
-const a = std.heap.wasm_allocator;
+pub const allocator = @import("heap.zig").allocator;
+const a = allocator;
 var active: ?*T = null;
 pub fn bind(platform: ?*T) void {
     active = platform;
 }
 pub fn exportHost() void {
+    @import("threads.zig").exportHost();
+    if (@import("threads.zig").enabled) @export(&alive, .{ .name = "gpui_request_live" });
     @export(&allocate, .{ .name = "gpui_allocate" });
     @export(&release, .{ .name = "gpui_release" });
     @export(&event, .{ .name = "gpui_event" });
+}
+fn alive(id: u32) callconv(.c) u32 {
+    const platform = active orelse return 0;
+    return @intFromBool(platform.hub.contains(id));
 }
 fn allocate(len: usize) callconv(.c) usize {
     if (len == 0) return 0;
@@ -39,6 +46,7 @@ pub fn io() std.Io {
         }
         const table = blk: {
             var dispatch_table = std.Io.failing.vtable.*;
+            @import("threads.zig").install(&dispatch_table);
             dispatch_table.now = now;
             dispatch_table.random = random;
             break :blk dispatch_table;

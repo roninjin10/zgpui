@@ -17,7 +17,7 @@ bounds: Bounds = .{},
 
 pub fn deinit(self: *Editor) void {
     self.focus.deinit();
-    std.heap.wasm_allocator.free(self.value);
+    ui.web.entry.allocator.free(self.value);
 }
 pub fn prepare(_: Bounds, _: *W, _: *App) void {}
 pub fn call(self: *Editor, bounds: Bounds, _: void, w: *W, cx: *App) !void {
@@ -72,7 +72,7 @@ const Handler = struct {
         const target = r orelse e.marked orelse e.selection;
         const lo = e.offset(target.start);
         const hi = e.offset(target.end);
-        const a = std.heap.wasm_allocator;
+        const a = ui.web.entry.allocator;
         const next = try std.mem.concat(a, u8, &.{ e.value[0..lo.byte], text, e.value[hi.byte..] });
         a.free(e.value);
         e.value = next;

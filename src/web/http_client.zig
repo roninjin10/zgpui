@@ -56,6 +56,11 @@ pub const FetchHttpClient = struct {
     pub fn sendAsync(self: FetchHttpClient, request: http.Request) !s.Task(http.Response) {
         const stream = try self.send(request);
         errdefer stream.deinit();
+        if (!@import("threads.zig").onMain()) {
+            const background = self.executor.backgroundExecutor();
+            defer background.deinit();
+            return background.spawn(Collect{ .stream = stream });
+        }
         return self.executor.spawn(Collect{ .stream = stream });
     }
 };
@@ -98,6 +103,9 @@ pub const Stream = struct {
         return self.used < capacity;
     }
     pub fn pollHeaders(self: *Stream, w: s.Waker) s.Poll(http.StatusCode) {
+        const owner = self.pending.owner;
+        if (owner) |hub| hub.lock();
+        defer if (owner) |hub| hub.unlock();
         if (self.status) |status| return .{ .ready = status };
         if (self.pending.failed) |err| return .{ .failed = err };
         self.pending.wait(w);
@@ -105,6 +113,9 @@ pub const Stream = struct {
     }
     pub fn pollRead(self: *Stream, w: s.Waker, out: []u8) s.Poll(usize) {
         if (out.len == 0) return .{ .ready = 0 };
+        const owner = self.pending.owner;
+        if (owner) |hub| hub.lock();
+        defer if (owner) |hub| hub.unlock();
         if (self.used == 0) {
             if (self.pending.failed) |err| return .{ .failed = err };
             if (self.done) return .{ .ready = 0 };
@@ -125,8 +136,10 @@ pub const Stream = struct {
         return .{ .ready = n };
     }
     pub fn deinit(self: *Stream) void {
-        if (!self.done) if (self.pending.owner) |hub| hub.host.send(.fetch_cancel, .{ .id = self.pending.id });
+        const owner = self.pending.owner;
         self.pending.deinit();
+        // Removal is a barrier against an in-progress document callback.
+        if (!self.done) if (owner) |hub| hub.host.send(.fetch_cancel, .{ .id = self.pending.id });
         for (0..self.used) |i| self.a.free(self.chunks[(self.read_index + i) % capacity]);
         self.headers.deinit();
         self.a.destroy(self);

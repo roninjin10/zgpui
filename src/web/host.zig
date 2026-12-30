@@ -58,6 +58,8 @@ pub const Op = enum(u32) {
     render_tile,
     render_info,
     render_opaque,
+    worker_count = 80,
+    worker_request,
 };
 pub const Event = enum(u32) {
     job = 1,

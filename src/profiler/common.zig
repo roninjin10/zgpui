@@ -8,10 +8,11 @@ const Allocator = std.mem.Allocator;
 const Instant = std.Io.Timestamp;
 const Duration = std.Io.Duration;
 
-/// wasm32 in a single-threaded browser cannot issue native 64-bit
-/// atomic operations. Preserve the full sequence number and trace flag.
-pub const AtomicU64 = if (!builtin.single_threaded) std.atomic.Value(u64) else struct {
+/// Zig permits atomics up to pointer width on wasm32. Serialize the
+/// full sequence number and trace flag in shared-memory browser builds.
+pub const AtomicU64 = if (!builtin.single_threaded and builtin.cpu.arch != .wasm32) std.atomic.Value(u64) else struct {
     raw: u64,
+    guard: if (builtin.single_threaded) void else SpinLock = if (builtin.single_threaded) {} else .{},
 
     pub fn init(value: u64) @This() {
         return .{ .raw = value };
@@ -19,11 +20,15 @@ pub const AtomicU64 = if (!builtin.single_threaded) std.atomic.Value(u64) else s
 
     pub fn load(self: *const @This(), comptime order: std.builtin.AtomicOrder) u64 {
         _ = order;
+        if (!builtin.single_threaded) @constCast(&self.guard).lock();
+        defer if (!builtin.single_threaded) @constCast(&self.guard).unlock();
         return self.raw;
     }
 
     pub fn store(self: *@This(), value: u64, comptime order: std.builtin.AtomicOrder) void {
         _ = order;
+        if (!builtin.single_threaded) self.guard.lock();
+        defer if (!builtin.single_threaded) self.guard.unlock();
         self.raw = value;
     }
 };

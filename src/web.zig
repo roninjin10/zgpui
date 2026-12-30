@@ -11,6 +11,7 @@ pub const WebKeyboardLayout = @import("web/keyboard.zig").WebKeyboardLayout;
 pub const WebViewport = @import("web/viewport.zig").WebViewport;
 pub const ImeMirror = @import("web/ime_mirror.zig").ImeMirror;
 pub const FetchHttpClient = @import("web/http_client.zig").FetchHttpClient;
+pub const FetchStream = @import("web/http_client.zig").Stream;
 pub const FetchCredentials = @import("web/http_client.zig").FetchCredentials;
 pub const logging = @import("web/logging.zig");
 pub const initLogging = logging.initLogging;

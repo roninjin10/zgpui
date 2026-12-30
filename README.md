@@ -137,7 +137,7 @@ The [WebGPU backend](src/wgpu/README.md) supports offscreen readback, native sur
 
 On [FreeBSD](src/linux_native/README.md#freebsd) or Linux, install the [X11 and Wayland development packages](src/linux_native/README.md#build-requirements) before building. For a visible window install the matching WebGPU runtime. The native factory selects a display using the process environment. To run without a compositor pass `--headless`. The [isolated desktop test](src/linux_native/README.md#isolated-linux-ci) uses Xvfb and Weston.
 
-Run `zig build web` to create the [browser example](web/README.md). Run `zig build web-test` with Chrome available to exercise both browser renderers. The web build uses single-threaded WebAssembly. The default browser host uses Canvas to shape text and FontFace to load installed fonts. OpenType feature support depends on the browser. WebGL2 uses grayscale glyph coverage and restores the atlas after context loss.
+Run `zig build web` to create the [browser example](web/README.md). Run `zig build web-test` with Chrome available to exercise both browser renderers. The default build uses single-threaded WebAssembly. For the [shared-memory build](web/README.md#optional-webassembly-threads), use `zig build web-test -Dweb-threads=true` and serve the application with cross-origin isolation. The default browser host uses Canvas to shape text and FontFace to load installed fonts. OpenType feature support depends on the browser. WebGL2 uses grayscale glyph coverage and restores the atlas after context loss.
 
 ## Lifecycle and embedding
 

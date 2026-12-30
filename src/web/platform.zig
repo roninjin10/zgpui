@@ -23,6 +23,7 @@ pub const WebWindowLifecycle = enum { pending, available, open, closed, unavaila
 pub const WebWindowError = error{ AlreadyOpen, ReopeningUnsupported, UnsupportedWindowKind, PopupNotSupported, GraphicsInitializationPending, GraphicsUnavailable };
 pub const Options = struct {
     canvas_id: u32 = 1,
+    allow_threads: bool = true,
     backend: graphics.WebBackendPreference = .auto,
     factory: ?graphics.Graphics.Factory = if (h.wasm) graphics.Graphics.factory(@import("../wgpu.zig").WebRenderer) else null,
     native_text: ?p.PlatformTextSystem = null,
@@ -59,7 +60,7 @@ pub const WebPlatform = struct {
     } = .{},
     pub fn create(a: A, io: std.Io, options: Options) !*T {
         const host = options.host;
-        const d = try dispatcher_api.WebDispatcher.init(a, io, host);
+        const d = try dispatcher_api.WebDispatcher.initWithOptions(a, io, host, options.allow_threads);
         errdefer d.deinit();
         const fg = try d.foreground();
         errdefer fg.deinit();

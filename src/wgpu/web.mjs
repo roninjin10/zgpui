@@ -34,8 +34,18 @@ export function createImports({ getMemory, getCanvas, gpu = globalThis.navigator
     const release = id => { objects.delete(id >>> 0); };
     const bytes = (ptr, n) => new Uint8Array(getMemory().buffer, ptr >>> 0, n >>> 0);
     const words = (ptr, n) => new Uint32Array(getMemory().buffer, ptr >>> 0, n >>> 0);
-    const text = (ptr, n) => decoder.decode(bytes(ptr, n));
-    const write = (ptr, n, value) => encoder.encodeInto(value, bytes(ptr, n)).written;
+    const text = (ptr, n) => {
+        const src = bytes(ptr, n);
+        return decoder.decode(src.buffer instanceof ArrayBuffer ? src : src.slice());
+    };
+    const write = (ptr, n, value) => {
+        const out = bytes(ptr, n);
+        // encodeInto cannot write directly into shared Wasm memory.
+        const dst = out.buffer instanceof ArrayBuffer ? out : new Uint8Array(n);
+        const {written} = encoder.encodeInto(value, dst);
+        if (dst !== out) out.set(dst.subarray(0, written));
+        return written;
+    };
 
     async function prepare(id) {
         if (!gpu) throw new Error("WebGPU is unavailable");

@@ -3,7 +3,12 @@ const std = @import("std");
 const ui = @import("zgpui");
 const web = ui.web;
 const W = ui.Window;
-const A = std.heap.wasm_allocator;
+pub const os = struct {
+    pub const heap = struct {
+        pub const page_allocator = web.entry.allocator;
+    };
+};
+const A = web.entry.allocator;
 pub const std_options = web.logging.options;
 pub const panic = web.logging.panic;
 comptime {
@@ -67,7 +72,7 @@ fn start(preference: u32) !void {
 export fn gpui_start(preference: u32) u32 {
     start(preference) catch |err| {
         std.log.err("Browser launch failed ({s})", .{@errorName(err)});
-        gpui_stop();
+        // The host calls gpui_stop after any live workers have exited.
         return 1;
     };
     return 0;
@@ -252,5 +257,16 @@ export fn gpui_font_probe() u32 {
     for (line.runs.items, [_]ui.FontId{ regular, heavy, regular }) |run, expected| {
         if (!run.font_id.eql(expected)) return 12;
     }
+    return 0;
+}
+
+comptime {
+    if (!@import("builtin").single_threaded) {
+        @export(&workerTest, .{ .name = "gpui_worker_test" });
+        @export(&@import("worker_checks.zig").read, .{ .name = "gpui_worker_read" });
+    }
+}
+fn workerTest(stage: u32) callconv(.c) u32 {
+    @import("worker_checks.zig").run(backend orelse return 1, stage) catch return 2;
     return 0;
 }

@@ -19,7 +19,7 @@ try {
         await check();
     }else{
         const {start}=await import("./host.mjs");
-        const app=await start({backend:options.get("backend")||"auto"});
+        const app=await start({threads:options.has("threads"),backend:options.get("backend")||"auto"});
         window.addEventListener("pagehide",e=>{if(!e.persisted)app.stop();});
     }
 }catch(error){
