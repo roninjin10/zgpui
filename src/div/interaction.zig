@@ -381,6 +381,16 @@ pub fn Interactivity(comptime W: type) type {
         }
 
         pub fn requestLayout(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+            return self.requestLayoutImpl(false, global_id, inspector_id, window, cx, callback);
+        }
+
+        /// As requestLayout, but pass the resolved style as *const Style.
+        /// The reference is valid for the duration of the callback only.
+        pub fn requestLayoutRef(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+            return self.requestLayoutImpl(true, global_id, inspector_id, window, cx, callback);
+        }
+
+        fn requestLayoutImpl(self: *Self, comptime borrow: bool, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
             try self.check();
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
                 if (try window.divInspectorState(inspector_id, self.base_style)) |state| self.base_style = state.base_style;
@@ -396,7 +406,7 @@ pub fn Interactivity(comptime W: type) type {
                     if (state) |s| try item.initializeState(s, w, context.app);
                     var style: Style = undefined;
                     try item.resolve(state, null, w, context.app, &style);
-                    return entity.invoke(if (function) callback else context.body, .{ style, w, context.app });
+                    return entity.invoke(if (function) callback else context.body, .{ if (borrow) &style else style, w, context.app });
                 }
             };
             var request = Request{ .item = self, .app = cx, .body = if (function) {} else callback };

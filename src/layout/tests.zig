@@ -977,3 +977,106 @@ test "an auto absolute box measures both dimensions before applying its aspect r
     try engine.computeLayout(root, available(173.5, 131.25), 1, {});
     try t.expectEqual(size(0, 118), (try engine.layoutBounds(child, 1)).size);
 }
+
+test "layout style equality preserves every edge and size tag and pixel payload" {
+    const nan1: f32 = @bitCast(@as(u32, 0x7fc00001));
+    const nan2: f32 = @bitCast(@as(u32, 0x7fc00002));
+    inline for (.{ "inset", "margin", "padding", "border_widths", "size", "min_size", "max_size", "gap" }) |field| {
+        const Record = @FieldType(Style, field);
+        inline for (@typeInfo(Record).@"struct".field_names) |name| {
+            const T = @FieldType(Record, name);
+            var a = Style{};
+            var b = Style{};
+            const x = &@field(@field(a, field), name);
+            const y = &@field(@field(b, field), name);
+            x.* = T.from(px(-0.0));
+            y.* = T.from(px(0));
+            try t.expect(a.eql(&b));
+            x.* = T.from(px(nan1));
+            y.* = T.from(px(nan1));
+            try t.expect(a.eql(&b));
+            y.* = T.from(px(nan2));
+            try t.expect(!a.eql(&b));
+            x.* = T.from(px(3));
+            y.* = T.from(g.rems(3));
+            try t.expect(!a.eql(&b) and !b.eql(&a));
+            if (T != g.AbsoluteLength) {
+                y.* = T.from(g.relative(3));
+                try t.expect(!a.eql(&b));
+                x.* = y.*;
+                try t.expect(a.eql(&b));
+                if (T == g.Length) {
+                    y.* = .auto;
+                    try t.expect(!a.eql(&b) and !b.eql(&a));
+                }
+            }
+        }
+    }
+}
+
+test "last layout scope survives growth, failed insertion, removal and ordinal reuse" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const first = try engine.requestLayout(0, .{}, rem, 1, &.{});
+    for (1..100) |scope| _ = try engine.requestLayout(scope, .{}, rem, 1, &.{});
+    const last = try engine.requestLayout(100, .{}, rem, 1, &.{});
+    try t.expectError(error.DuplicateChild, engine.requestLayout(101, .{}, rem, 1, &.{ first, first }));
+    const next = try engine.requestLayout(100, .{}, rem, 1, &.{});
+    engine.clearDropping(&.{});
+    engine.clearDropping(&.{0});
+    try t.expectEqual(last, try engine.requestLayout(100, .{}, rem, 1, &.{}));
+    try t.expectEqual(next, try engine.requestLayout(100, .{}, rem, 1, &.{}));
+    try t.expectEqual(1, engine.requestedScopeCount());
+    engine.clearLayoutCache();
+    const fresh = try engine.requestLayout(100, fixed(10, 20), rem, 1, &.{});
+    try t.expect(fresh != last);
+    try engine.computeLayout(fresh, max_space, 1, {});
+    try t.expectEqual(bounds(0, 0, 10, 20), try engine.layoutBounds(fresh, 1));
+}
+
+test "borrowed GPUI styles cache only the requested layout, including on measured leaves" {
+    const Resolved = @import("../style.zig").Style;
+    const Callbacks = struct {
+        fn measure(_: l.KnownDimensions, _: l.Constraints, counter: *Counter) Size {
+            counter.finals += 1;
+            return size(8, 11);
+        }
+    };
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    const content = Content{ .width = 32, .height = 13 };
+    var style = Resolved{};
+    var root_style = Resolved{ .display = .flex, .align_items = .start };
+    var first: ?Id = null;
+    for (0..4) |frame| {
+        var counter = Counter{};
+        style.opacity = @as(f32, @floatFromInt(frame)) / 4;
+        const leaf = if (frame == 3)
+            try engine.requestKeyedMeasure(0, .fromStyle(&style), rem, 1, content, Content.same, Content.measure)
+        else
+            try engine.requestStyledKeyedMeasure(0, &style, rem, 1, content, Content.same, Content.measure);
+        if (first) |id| try t.expectEqual(id, leaf) else first = leaf;
+        const parent = try engine.requestStyledLayout(0, &root_style, rem, 1, &.{leaf});
+        // Mutating the caller's style cannot affect the outstanding request.
+        if (frame == 1) {
+            style.padding = .all(.from(px(2)));
+            root_style.padding.left = .from(px(5));
+        }
+        try engine.computeLayout(parent, available(100, 50), 1, &counter);
+        try t.expectEqual(frame % 2 == 0, counter.probes + counter.finals > 0);
+        try t.expectEqual(if (frame < 2) bounds(0, 0, 32, 13) else bounds(5, 0, 36, 17), try engine.layoutBounds(leaf, 1));
+        engine.clear();
+    }
+    for (0..3) |frame| {
+        var counter = Counter{};
+        const leaf = if (frame < 2)
+            try engine.requestStyledKeyedMeasuredLayout(0, &style, rem, 1, 12, Callbacks.measure)
+        else
+            try engine.requestStyledMeasuredLayout(0, &style, rem, 1, Callbacks.measure);
+        try t.expectEqual(first.?, leaf);
+        try engine.computeLayout(leaf, max_space, 1, &counter);
+        try t.expectEqual(frame != 1, counter.finals > 0);
+        try t.expectEqual(size(12, 15), (try engine.layoutBounds(leaf, 1)).size);
+        engine.clear();
+    }
+}

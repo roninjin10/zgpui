@@ -55,6 +55,7 @@ pub const LayoutStyle = struct {
     pub fn fromStyle(style: anytype) LayoutStyle {
         const S = @TypeOf(style);
         if (S == LayoutStyle) return style;
+        if (S == *const LayoutStyle or S == *LayoutStyle) return style.*;
         const Record = if (@typeInfo(S) == .pointer) @typeInfo(S).pointer.child else S;
         var result: LayoutStyle = .{};
         inline for (@typeInfo(LayoutStyle).@"struct".field_names) |name| {
@@ -64,14 +65,49 @@ pub const LayoutStyle = struct {
         return result;
     }
 
+    // Compare only active payloads. Taking pointers to the component
+    // fields avoids passing large edge records by value on every cache hit.
+    inline fn sameLength(comptime T: type, a: *const T, b: *const T) bool {
+        if (T == g.Length) return switch (a.*) {
+            .auto => b.* == .auto,
+            .definite => |*v| b.* == .definite and sameLength(g.DefiniteLength, v, &b.definite),
+        };
+        if (T == g.DefiniteLength) return switch (a.*) {
+            .fraction => |f| b.* == .fraction and f == b.fraction,
+            .absolute => |*v| b.* == .absolute and sameLength(g.AbsoluteLength, v, &b.absolute),
+        };
+        return switch (a.*) {
+            // Fast path for ordinary values, preserving canonical pixel
+            // equality for identical NaN payloads as well.
+            .pixels => |p| b.* == .pixels and (p.value == b.pixels.value or p.eql(b.pixels)),
+            .rems => |r| b.* == .rems and r.eql(b.rems),
+        };
+    }
+
     pub fn eql(self: *const LayoutStyle, other: *const LayoutStyle) bool {
+        return self.matches(other);
+    }
+
+    /// Compare with a borrowed Style or LayoutStyle without first making a
+    /// copy. Enumerating the snapshot fields excludes all paint-only data.
+    /// Keeping this out of line also keeps the request's other arguments
+    /// out of each branch of the generated union comparisons.
+    pub noinline fn matches(self: *const LayoutStyle, other: anytype) bool {
         inline for (@typeInfo(LayoutStyle).@"struct".field_names) |name| {
-            const a = @field(self, name);
-            const b = @field(other, name);
-            // Preserve the geometry module's canonical pixel equality.
-            if (comptime std.meta.hasFn(@TypeOf(a), "eql")) {
-                if (!a.eql(b)) return false;
-            } else if (!std.meta.eql(a, b)) return false;
+            const T = @FieldType(LayoutStyle, name);
+            const a = &@field(self, name);
+            const b = &@field(other, name);
+            if (T == g.Edges(g.Length) or T == g.Edges(g.AbsoluteLength) or T == g.Edges(g.DefiniteLength) or
+                T == g.Size(g.Length) or T == g.Size(g.DefiniteLength))
+            {
+                inline for (@typeInfo(T).@"struct".field_names) |component| {
+                    if (!sameLength(@FieldType(T, component), &@field(a, component), &@field(b, component))) return false;
+                }
+            } else if (T == g.Length or T == g.AbsoluteLength or T == g.DefiniteLength) {
+                if (!sameLength(T, a, b)) return false;
+            } else if (comptime std.meta.hasFn(T, "eql")) {
+                if (!a.eql(b.*)) return false;
+            } else if (!std.meta.eql(a.*, b.*)) return false;
         }
         return true;
     }

@@ -816,23 +816,28 @@ pub const Window = struct {
     pub fn textSystem(self: *Window) *text.WindowTextSystem {
         return &self.layouts;
     }
-    pub fn requestLayout(self: *Window, style: s.Style, children: []const LayoutId, _: *App) !LayoutId {
+    pub fn requestLayout(self: *Window, style: s.Style, children: []const LayoutId, cx: *App) !LayoutId {
+        return self.requestLayoutRef(&style, children, cx);
+    }
+    /// Borrow the resolved style during this request only. This also lets
+    /// callers avoid copying paint fields that layout never reads.
+    pub fn requestLayoutRef(self: *Window, style: *const s.Style, children: []const LayoutId, _: *App) !LayoutId {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), children);
+        return self.engine.requestStyledLayout(self.element_id_stack.hash().value, style, self.remSize(), self.scaleFactor(), children);
     }
     pub fn requestKeyedMeasure(self: *Window, style: s.Style, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestKeyedMeasure(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), key, reuse, measure);
+        return self.engine.requestStyledKeyedMeasure(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), key, reuse, measure);
     }
     /// As requestMeasuredLayout, but reuse a measurement while all of its
     /// dependencies outside the constraints compare equal through key.
     pub fn requestKeyedMeasuredLayout(self: *Window, style: s.Style, key: anytype, measure: anytype) !LayoutId {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestKeyedMeasuredLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), key, measure);
+        return self.engine.requestStyledKeyedMeasuredLayout(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), key, measure);
     }
     pub fn requestMeasuredLayout(self: *Window, style: s.Style, measure: anytype) !LayoutId {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestMeasuredLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), measure);
+        return self.engine.requestStyledMeasuredLayout(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), measure);
     }
     pub fn computeLayout(self: *Window, id: LayoutId, available: layout.Constraints, cx: *App) !void {
         try self.engine.computeLayout(id, available, self.scaleFactor(), .{ .window = self, .app = cx });

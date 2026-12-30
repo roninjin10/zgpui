@@ -13,6 +13,7 @@ const std = @import("std");
 const z = @import("zafi");
 const g = @import("geometry.zig");
 const styles = @import("layout/style.zig");
+const Style = @import("style.zig").Style;
 const rounding = @import("layout/rounding.zig");
 
 pub const LayoutStyle = styles.LayoutStyle;
@@ -85,8 +86,8 @@ const CachedNode = struct {
     absolute_epoch: u64 = 0,
     absolute: AbsoluteLayout = undefined,
 
-    fn matches(self: *const CachedNode, style: *const LayoutStyle, rem_size: Pixels, scale_factor: f32) bool {
-        return !self.stretched and self.scale_factor == scale_factor and self.rem_size.eql(rem_size) and self.style.eql(style);
+    fn matches(self: *const CachedNode, style: anytype, rem_size: Pixels, scale_factor: f32) bool {
+        return !self.stretched and self.scale_factor == scale_factor and self.rem_size.eql(rem_size) and self.style.matches(style);
     }
 
     fn releaseTemplates(self: *CachedNode, allocator: Allocator) void {
@@ -144,6 +145,9 @@ pub fn LayoutEngine(comptime Context: type) type {
         allocator: Allocator,
         tree: z.Tree,
         scopes: std.AutoArrayHashMapUnmanaged(PathHash, LayoutScope) = .empty,
+        // Consecutive anonymous siblings share a scope. Keep its index
+        // across map growth and forget it before any swap-removal.
+        last_scope: ?usize = null,
         requested_scopes: std.ArrayList(PathHash) = .empty,
         nodes: std.ArrayList(CachedNode) = .empty,
         free_nodes: std.ArrayList(LayoutId) = .empty,
@@ -197,6 +201,7 @@ pub fn LayoutEngine(comptime Context: type) type {
             std.debug.assert(!self.computing);
             self.releaseNodes();
             self.tree.clear();
+            self.last_scope = null;
             self.scopes.clearRetainingCapacity();
             self.nodes.clearRetainingCapacity();
             self.free_nodes.clearRetainingCapacity();
@@ -244,8 +249,23 @@ pub fn LayoutEngine(comptime Context: type) type {
         /// Request in postorder. Children can move from another parent.
         /// The ordinal within a scope selects a possible cached node.
         pub fn requestLayout(self: *Self, scope: PathHash, style: LayoutStyle, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
-            const id = try self.acquireNode(scope, &style, rem_size, scale_factor, children);
-            self.dropContext(id);
+            return self.requestContainer(scope, &style, rem_size, scale_factor, children);
+        }
+
+        /// As requestLayout, borrowing a resolved GPUI style. Cache hits
+        /// compare the layout fields in place. Only a new or changed node
+        /// needs a layout snapshot, and no paint data or pointers are kept.
+        pub fn requestStyledLayout(self: *Self, scope: PathHash, style: *const Style, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+            return self.requestContainer(scope, style, rem_size, scale_factor, children);
+        }
+
+        fn requestContainer(self: *Self, scope: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+            const pending = try self.nextRequest(scope, children);
+            const id = try self.acquireNode(&pending, scope, style, rem_size, scale_factor, children);
+            if (pending.previous) |header| {
+                self.tree.set_node_context(id, null) catch unreachable;
+                header.destroy(header, self.allocator);
+            }
             return id;
         }
 
@@ -263,6 +283,11 @@ pub fn LayoutEngine(comptime Context: type) type {
             return self.requestMeasure(false, scope, &style, rem_size, scale_factor, key, reuse, measure);
         }
 
+        /// As requestKeyedMeasure, borrowing a resolved style as in requestStyledLayout.
+        pub fn requestStyledKeyedMeasure(self: *Self, scope: PathHash, style: *const Style, rem_size: Pixels, scale_factor: f32, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
+            return self.requestMeasure(false, scope, style, rem_size, scale_factor, key, reuse, measure);
+        }
+
         /// A simple callback takes (KnownDimensions, Constraints, Context)
         /// and returns Size(Pixels), optionally in an error union. Always
         /// remeasure on the next request.
@@ -270,10 +295,20 @@ pub fn LayoutEngine(comptime Context: type) type {
             return self.requestMeasure(true, scope, &style, rem_size, scale_factor, {}, neverReuse, measure);
         }
 
+        /// As requestMeasuredLayout, borrowing a resolved style as in requestStyledLayout.
+        pub fn requestStyledMeasuredLayout(self: *Self, scope: PathHash, style: *const Style, rem_size: Pixels, scale_factor: f32, measure: anytype) !LayoutId {
+            return self.requestMeasure(true, scope, style, rem_size, scale_factor, {}, neverReuse, measure);
+        }
+
         /// As requestMeasuredLayout, with reuse based on key equality. Byte
         /// slice keys compare by content. Define Key.eql for custom equality.
         pub fn requestKeyedMeasuredLayout(self: *Self, scope: PathHash, style: LayoutStyle, rem_size: Pixels, scale_factor: f32, key: anytype, measure: anytype) !LayoutId {
             return self.requestMeasure(true, scope, &style, rem_size, scale_factor, key, keysEqual, measure);
+        }
+
+        /// As requestKeyedMeasuredLayout, borrowing a resolved style as in requestStyledLayout.
+        pub fn requestStyledKeyedMeasuredLayout(self: *Self, scope: PathHash, style: *const Style, rem_size: Pixels, scale_factor: f32, key: anytype, measure: anytype) !LayoutId {
+            return self.requestMeasure(true, scope, style, rem_size, scale_factor, key, keysEqual, measure);
         }
 
         fn neverReuse(_: *void, _: *void) bool {
@@ -291,8 +326,8 @@ pub fn LayoutEngine(comptime Context: type) type {
             return std.meta.eql(next.*, previous.*);
         }
 
-        fn requestMeasure(self: *Self, comptime simple: bool, scope: PathHash, style: *const LayoutStyle, rem_size: Pixels, scale_factor: f32, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
-            if (self.computing) return error.LayoutInProgress;
+        fn requestMeasure(self: *Self, comptime simple: bool, scope: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
+            const pending = try self.nextRequest(scope, &.{});
             const K = switch (@typeInfo(@TypeOf(key))) {
                 .comptime_int => isize,
                 .comptime_float => f64,
@@ -301,60 +336,115 @@ pub fn LayoutEngine(comptime Context: type) type {
             const Box = M.Box(K, @TypeOf(measure), simple);
             // Reserve a replacement before committing the request. In steady
             // state even a different key reuses the same allocation.
-            if (self.scopes.getPtr(scope)) |entry| {
-                const index = if (entry.frame == self.frame) entry.requested else 0;
-                if (index < entry.len) {
-                    const id = entry.at(index);
-                    if (self.contextOf(id)) |header| {
-                        if (Box.cast(header)) |box| {
-                            const acquired = try self.acquireNode(scope, style, rem_size, scale_factor, &.{});
-                            std.debug.assert(acquired == id);
-                            if (!box.replace(self.allocator, key, reuse, measure)) self.tree.mark_dirty(id);
-                            return id;
-                        }
-                    }
+            if (pending.previous) |header| {
+                if (Box.cast(header)) |box| {
+                    const id = try self.acquireNode(&pending, scope, style, rem_size, scale_factor, &.{});
+                    if (!box.replace(self.allocator, key, reuse, measure)) self.tree.mark_dirty(id);
+                    return id;
                 }
             }
             if (self.pass == null) self.pass = try self.allocator.create(M.Pass);
             const box = try self.allocator.create(Box);
             errdefer self.allocator.destroy(box);
-            const id = try self.acquireNode(scope, style, rem_size, scale_factor, &.{});
+            const id = try self.acquireNode(&pending, scope, style, rem_size, scale_factor, &.{});
             box.* = .init(self.pass.?, key, measure);
-            const previous = self.contextOf(id);
             self.tree.set_node_context(id, &box.header) catch unreachable;
-            if (previous) |header| header.destroy(header, self.allocator);
+            if (pending.previous) |header| header.destroy(header, self.allocator);
             return id;
         }
 
-        fn acquireNode(self: *Self, hash: PathHash, style: *const LayoutStyle, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+        fn lookupScope(self: *Self, hash: PathHash) ?*LayoutScope {
+            if (self.last_scope) |i| {
+                if (self.scopes.keys()[i] == hash) return &self.scopes.values()[i];
+            }
+            const index = self.scopes.getIndex(hash) orelse return null;
+            self.last_scope = index;
+            return &self.scopes.values()[index];
+        }
+
+        // Inspect a request once, before any allocation or change to the
+        // ordinal. The scope pointer stays valid until acquireNode returns:
+        // that function grows the map only when the pointer is null.
+        const Pending = struct {
+            scope: ?*LayoutScope,
+            ordinal: usize = 0,
+            cached: ?LayoutId = null,
+            previous: ?*M.Header = null,
+            replace_children: bool = false,
+        };
+
+        fn nextRequest(self: *Self, hash: PathHash, children: []const LayoutId) !Pending {
             if (self.computing) return error.LayoutInProgress;
-            // A pooled node is still live in Zafi, but no longer belongs to
-            // the view that used to hold its id.
+            var pending = Pending{ .scope = self.lookupScope(hash) };
+            if (pending.scope) |scope| {
+                if (scope.frame == self.frame) pending.ordinal = scope.requested;
+                if (pending.ordinal < scope.len) {
+                    const id = scope.at(pending.ordinal);
+                    const data = self.tree.raw_node_const(id) orelse return error.InvalidParentNode;
+                    pending.cached = id;
+                    if (data.has_context) pending.previous = M.Header.fromPtr(data.context);
+                    // Compare against current Zafi edges, since other parents
+                    // can claim a child earlier in this frame. Every retained
+                    // edge is live: eviction detaches pooled nodes first.
+                    const old = data.children.slice();
+                    if (old.len == children.len and switch (old.len) {
+                        0 => true,
+                        1 => old[0] == children[0],
+                        else => std.mem.eql(LayoutId, old, children),
+                    }) return pending;
+                }
+            }
             for (children) |child| self.checkLive(child) catch return error.InvalidChildNode;
-            const result = try self.scopes.getOrPutValue(self.allocator, hash, .{});
-            const scope = result.value_ptr;
-            errdefer if (!result.found_existing) {
-                scope.extra.deinit(self.allocator);
-                self.scopes.swapRemoveAt(result.index);
-            };
-            const first = scope.frame != self.frame;
+            pending.replace_children = true;
+            return pending;
+        }
+
+        fn acquireNode(self: *Self, pending: *const Pending, hash: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+            const first = pending.ordinal == 0;
             if (first) try self.requested_scopes.ensureUnusedCapacity(self.allocator, 1);
-            const ordinal = if (first) 0 else scope.requested;
-            const hit = ordinal < scope.len;
-            if (!hit) try scope.reserve(self.allocator);
-            const reusable = if (hit) scope.at(ordinal) else self.free_nodes.last();
-            const id = if (reusable) |id| blk: {
-                const node = self.nodeFor(id);
-                std.debug.assert(node.frame != self.frame);
-                try self.updateNode(node, id, style, rem_size, scale_factor, children, !hit);
-                if (!hit) _ = self.free_nodes.pop();
-                break :blk id;
-            } else try self.createNode(style, rem_size, scale_factor, children);
-            if (!hit) scope.append(id);
-            if (first) self.requested_scopes.appendAssumeCapacity(hash);
-            scope.frame = self.frame;
+            const id = pending.cached orelse return self.appendNode(pending, hash, style, rem_size, scale_factor, children);
+            const node = self.nodeFor(id);
+            std.debug.assert(node.frame != self.frame);
+            if (!node.matches(style, rem_size, scale_factor)) {
+                try self.replaceStyle(node, id, &LayoutStyle.fromStyle(style), rem_size, scale_factor, children, false, pending.replace_children);
+            } else if (pending.replace_children) {
+                try self.tree.set_children(id, children);
+            }
+            self.finishRequest(pending.scope.?, pending.ordinal, hash, id);
+            return id;
+        }
+
+        fn finishRequest(self: *Self, scope: *LayoutScope, ordinal: usize, hash: PathHash, id: LayoutId) void {
+            if (ordinal == 0) {
+                self.requested_scopes.appendAssumeCapacity(hash);
+                scope.frame = self.frame;
+            }
             scope.requested = ordinal + 1;
             self.nodeFor(id).frame = self.frame;
+        }
+
+        noinline fn appendNode(self: *Self, pending: *const Pending, hash: PathHash, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId) !LayoutId {
+            const scope = pending.scope orelse blk: {
+                try self.scopes.putNoClobber(self.allocator, hash, .{});
+                const index = self.scopes.count() - 1;
+                self.last_scope = index;
+                break :blk &self.scopes.values()[index];
+            };
+            errdefer if (pending.scope == null) {
+                scope.extra.deinit(self.allocator);
+                self.scopes.swapRemoveAt(self.scopes.count() - 1);
+                self.last_scope = null;
+            };
+            try scope.reserve(self.allocator);
+            const projected = LayoutStyle.fromStyle(style);
+            const id = if (self.free_nodes.last()) |id| blk: {
+                // A pooled slot has already dropped its children and context.
+                try self.replaceStyle(self.nodeFor(id), id, &projected, rem_size, scale_factor, children, true, children.len != 0);
+                _ = self.free_nodes.pop();
+                break :blk id;
+            } else try self.createNode(&projected, rem_size, scale_factor, children);
+            scope.append(id);
+            self.finishRequest(scope, pending.ordinal, hash, id);
             return id;
         }
 
@@ -391,12 +481,7 @@ pub fn LayoutEngine(comptime Context: type) type {
             return id;
         }
 
-        fn updateNode(self: *Self, node: *CachedNode, id: LayoutId, style: *const LayoutStyle, rem_size: Pixels, scale_factor: f32, children: []const LayoutId, recycled: bool) !void {
-            const replace_children = !std.mem.eql(LayoutId, try self.tree.children(id), children);
-            if (!recycled and node.matches(style, rem_size, scale_factor)) {
-                if (replace_children) try self.tree.set_children(id, children);
-                return;
-            }
+        noinline fn replaceStyle(self: *Self, node: *CachedNode, id: LayoutId, style: *const LayoutStyle, rem_size: Pixels, scale_factor: f32, children: []const LayoutId, recycled: bool, replace_children: bool) !void {
             const same_grid = std.meta.eql(style.grid_rows, node.style.grid_rows) and std.meta.eql(style.grid_cols, node.style.grid_cols);
             const templates = if (same_grid) node.templates else try self.makeTemplates(style);
             errdefer if (!same_grid) {
@@ -449,6 +534,7 @@ pub fn LayoutEngine(comptime Context: type) type {
 
         fn evictUnrequested(self: *Self, dropped: ?[]const PathHash) void {
             std.debug.assert(!self.computing);
+            self.last_scope = null;
             // Unused slots get exactly one frame in which to find a new owner.
             for (self.free_nodes.items) |id| {
                 const node = self.nodeFor(id);
@@ -562,26 +648,32 @@ pub fn LayoutEngine(comptime Context: type) type {
             return px((roundHalfTowardZero(end) - roundHalfTowardZero(start)) / scale_factor);
         }
 
-        fn absoluteLayout(self: *Self, id: LayoutId) !AbsoluteLayout {
+        fn absoluteLayout(self: *Self, id: LayoutId) !*const AbsoluteLayout {
             if (self.computing) return error.LayoutInProgress;
             try self.checkLive(id);
-            // Walk to the nearest cached ancestor, then accumulate in parent
-            // order. This preserves f32 addition order without recursion.
+            const target = self.nodeFor(id);
+            if (target.absolute_epoch == self.absolute_epoch) return &target.absolute;
+
+            // A top-down walk usually needs just this node. Save a child
+            // on the preallocated stack only if its parent is unresolved.
+            // Use one Zafi lookup for both the parent and unrounded box.
             const stack = &self.scratch;
             stack.clearRetainingCapacity();
-            var cursor: ?LayoutId = id;
+            var current = id;
             var origin: Point(f32) = .{};
-            while (cursor) |current| {
-                const node = self.nodeFor(current);
-                if (node.absolute_epoch == self.absolute_epoch) {
-                    origin = node.absolute.outer_origin;
+            var data = self.tree.raw_node_const(current) orelse return error.InvalidInputNode;
+            while (data.parent) |parent| {
+                const ancestor = self.nodeFor(parent);
+                if (ancestor.absolute_epoch == self.absolute_epoch) {
+                    origin = ancestor.absolute.outer_origin;
                     break;
                 }
                 stack.appendAssumeCapacity(current);
-                cursor = try self.tree.parent(current);
+                current = parent;
+                data = self.tree.raw_node_const(current) orelse return error.InvalidInputNode;
             }
-            while (stack.pop()) |current| {
-                const layout = try self.tree.layout_of(current);
+            while (true) {
+                const layout = if (self.tree.use_rounding) &data.final_layout else &data.unrounded_layout;
                 origin = origin.add(.init(layout.location.x, layout.location.y));
                 const far = origin.add(.init(layout.size.width, layout.size.height));
                 const node = self.nodeFor(current);
@@ -590,8 +682,9 @@ pub fn LayoutEngine(comptime Context: type) type {
                     .snapped = .fromCorners(origin.map(roundHalfTowardZero), far.map(roundHalfTowardZero)),
                 };
                 node.absolute_epoch = self.absolute_epoch;
+                current = stack.pop() orelse return &target.absolute;
+                data = self.tree.raw_node_const(current).?;
             }
-            return self.nodeFor(id).absolute;
         }
 
         const Stats = struct { count: usize = 0, depth: usize = 1 };

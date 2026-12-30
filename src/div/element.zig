@@ -188,16 +188,17 @@ pub fn Div(comptime W: type) type {
             const Request = struct {
                 container: *Self,
                 layouts: []W.LayoutId,
-                pub fn call(body: *@This(), resolved: styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
+                pub fn call(body: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
                     const text_patch = resolved.textStyle();
                     if (text_patch != null) try common.unwrap(win.pushTextStyle(text_patch));
                     defer if (text_patch != null) win.popTextStyle();
                     for (body.container.items.items, body.layouts) |*item, *layout| layout.* = try item.requestLayout(win, app);
-                    return win.requestLayout(resolved, body.layouts, app);
+                    if (comptime std.meta.hasFn(W, "requestLayoutRef")) return win.requestLayoutRef(resolved, body.layouts, app);
+                    return win.requestLayout(resolved.*, body.layouts, app);
                 }
             };
             var request = Request{ .container = self, .layouts = ids };
-            return .{ .layout_id = try self.interactivity().requestLayout(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids } };
+            return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids } };
         }
 
         fn prepaintOne(item: *UI.AnyElement, window: *W, cx: *App) !void {
