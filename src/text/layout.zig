@@ -107,12 +107,10 @@ const RunSource = union(enum) {
     runs: ?[]const f.TextRun,
     highlights: []const style.HighlightSpan,
 };
-// The initial measurement of an ordinary label usually has one run and
-// no feature list or fallback stack. Keep that run and the family's bytes
-// beside the stable placement. Styled text keeps the smaller state.
+// A label can keep a short font family beside its placement. The
+// public single run and the built-in engine snapshot share storage.
 const Label = struct {
     state: State,
-    single: [1]f.TextRun,
     family: [32]u8,
     pool: ?*LabelPool.Owner,
 };
@@ -154,7 +152,7 @@ pub const LabelPool = struct {
         owner.spare = null;
         owner.refs += 1;
         label.pool = owner;
-        label.state = .{ .allocator = owner.a, .label = .available };
+        label.state.reset(owner.a, true);
         return .{ .state = &label.state };
     }
 
@@ -167,13 +165,33 @@ pub const LabelPool = struct {
 };
 
 const State = struct {
-    label: enum { none, available, borrowed } = .none,
+    label: enum { none, available, borrowed },
     allocator: Allocator,
-    refs: usize = 1,
-    next_key: u64 = 0,
-    measured_key: u64 = 0,
-    measured: ?*Measurement = null,
-    placement: ?Placement = null,
+    refs: usize,
+    next_key: u64,
+    measured_key: u64,
+    measured: ?*Measurement,
+    placement: ?Placement,
+
+    // One immutable engine key normally owns the layout. Reuse the space
+    // for the public single-run borrow only while the key is absent.
+    has_submission: bool,
+    slot: union {
+        single: [1]f.TextRun,
+        submitted: TextMeasure,
+    },
+
+    // Avoid clearing the inactive slot on every pooled acquisition.
+    fn reset(self: *State, allocator: Allocator, label: bool) void {
+        self.allocator = allocator;
+        self.label = if (label) .available else .none;
+        self.refs = 1;
+        self.next_key = 0;
+        self.measured_key = 0;
+        self.measured = null;
+        self.placement = null;
+        self.has_submission = false;
+    }
 
     fn replace(self: *State, key: u64, measured: *Measurement) void {
         if (self.measured) |old| old.release();
@@ -191,7 +209,7 @@ pub const TextLayout = struct {
 
     pub fn init(allocator: Allocator) !TextLayout {
         const state = try allocator.create(State);
-        state.* = .{ .allocator = allocator };
+        state.reset(allocator, false);
         return .{ .state = state };
     }
 
@@ -200,7 +218,7 @@ pub const TextLayout = struct {
     pub fn initLabel(allocator: Allocator) !TextLayout {
         const label = try allocator.create(Label);
         label.pool = null;
-        label.state = .{ .allocator = allocator, .label = .available };
+        label.state.reset(allocator, true);
         return .{ .state = &label.state };
     }
 
@@ -214,6 +232,7 @@ pub const TextLayout = struct {
         self.* = undefined;
         state.refs -= 1;
         if (state.refs != 0) return;
+        std.debug.assert(!state.has_submission);
         if (state.measured) |m| m.release();
         if (state.label == .none) {
             state.allocator.destroy(state);
@@ -254,7 +273,12 @@ pub const TextLayout = struct {
         // Only the built-in layout engine treats the key as opaque.
         // Public measurements and custom hosts receive materialized runs.
         const builtin_window = @TypeOf(window) == *@import("../window.zig").Window;
-        var key = try self.measurementFor(input, source, window, builtin_window);
+        if (builtin_window) {
+            var submitted = try Submission.take(try self.measurementFor(input, source, window, true));
+            errdefer submitted.deinit();
+            return window.requestDefaultKeyedMeasure(submitted, Submission.reuse, Submission.EngineCallback{ .system = window.textSystem() });
+        }
+        var key = try self.measurementFor(input, source, window, false);
         errdefer key.deinit();
         const callback = Callback{ .system = window.textSystem() };
         if (comptime std.meta.hasMethod(@TypeOf(window), "requestDefaultKeyedMeasure"))
@@ -521,7 +545,8 @@ pub const TextMeasure = struct {
     }
 
     inline fn initForRequest(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: *const style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize, comptime derive_run: bool) !TextMeasure {
-        if (layout.state.label == .available and source == .runs and source.runs == null and
+        if (layout.state.label == .available and (derive_run or !layout.state.has_submission) and
+            source == .runs and source.runs == null and
             inherited.font_features.items.len == 0 and inherited.font_fallbacks == null and
             inherited.text_overflow == null and inherited.font_family.len <= @sizeOf(@FieldType(Label, "family")))
         {
@@ -530,9 +555,10 @@ pub const TextMeasure = struct {
             @memcpy(family, inherited.font_family);
             layout.state.label = .borrowed;
             layout.state.next_key +%= 1;
+            if (!derive_run) layout.state.slot = .{ .single = undefined };
             var result = TextMeasure{
                 .text = input.clone(),
-                .runs = if (derive_run) &.{} else &label.single,
+                .runs = if (derive_run) &.{} else &layout.state.slot.single,
                 .text_style = inherited.*,
                 .font_size = size,
                 .line_height = height,
@@ -546,7 +572,7 @@ pub const TextMeasure = struct {
             };
             result.text_style.font_family = family;
             result.text_style.font_features = .{};
-            if (!derive_run) label.single[0] = result.text_style.toRun(input.asStr().len);
+            if (!derive_run) layout.state.slot.single[0] = result.text_style.toRun(input.asStr().len);
             return result;
         }
         return initOwned(layout, input, source, inherited.*, size, height, scale, generation, derive_run and source == .runs and source.runs == null);
@@ -609,7 +635,7 @@ pub const TextMeasure = struct {
         };
     }
 
-    pub fn deinit(self: *TextMeasure) void {
+    fn releaseDescriptor(self: *TextMeasure) void {
         const a = self.element_state.state.allocator;
         if (self.highlight_key) |key| {
             key.release(a);
@@ -622,6 +648,10 @@ pub const TextMeasure = struct {
             descriptor.deinit(a);
             freeOverflow(a, self.text_style);
         }
+    }
+
+    pub fn deinit(self: *TextMeasure) void {
+        self.releaseDescriptor();
         self.element_state.deinit();
         self.text.deinit();
         self.* = undefined;
@@ -802,6 +832,66 @@ pub const TextMeasure = struct {
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         return wrapper.truncateLine(bytes, limit, affix, runs, direction);
     }
+};
+
+// Keep the retained layout-engine key pointer-sized. Measurement erasure,
+// replacement, and ownership transfer no longer copy the entire font and
+// style descriptor. The key still owns a layout reference, so the slot
+// survives both element teardown and destruction of the window's pool.
+const Submission = struct {
+    key: *TextMeasure,
+
+    // Takes ownership, including on failure to reserve an overlapping key.
+    inline fn take(value: TextMeasure) !Submission {
+        const state = value.element_state.state;
+        std.debug.assert(!value.inline_label or value.derived_run);
+        if (!state.has_submission and (state.label != .borrowed or value.inline_label)) {
+            state.slot = .{ .submitted = value };
+            state.has_submission = true;
+            return .{ .key = &state.slot.submitted };
+        }
+        return takeOverlapping(state.allocator, value);
+    }
+
+    // A second request through a cloned handle may overlap an earlier
+    // submission or a public run borrow. Neither snapshot may be moved.
+    noinline fn takeOverlapping(a: Allocator, value: TextMeasure) !Submission {
+        const key = a.create(TextMeasure) catch |err| {
+            var failed = value;
+            failed.deinit();
+            return err;
+        };
+        key.* = value;
+        return .{ .key = key };
+    }
+
+    pub fn deinit(self: *Submission) void {
+        const key = self.key;
+        var layout = key.element_state;
+        var text = key.text;
+        const state = layout.state;
+        key.releaseDescriptor();
+        if (state.has_submission and self.key == &state.slot.submitted) {
+            state.has_submission = false;
+        } else {
+            state.allocator.destroy(key);
+        }
+        // Releasing this reference can recycle or destroy the slot itself.
+        layout.deinit();
+        text.deinit();
+        self.* = undefined;
+    }
+
+    fn reuse(next: *Submission, previous: *Submission) bool {
+        return next.key.reuseMeasurement(previous.key);
+    }
+
+    const EngineCallback = struct {
+        system: *ts.WindowTextSystem,
+        pub fn measure(self: *const @This(), submitted: *const Submission, known: lay.KnownDimensions, space: lay.Constraints, final: bool, _: anytype) !lay.LeafMeasurement {
+            return submitted.key.measure(known, space, final, self.system);
+        }
+    };
 };
 
 /// The engine stores this callback while the window and text system remain
@@ -1392,4 +1482,107 @@ test "highlight collisions, invalid UTF-8 boundaries and transient backend failu
         return;
     }
     return error.NoCollisionFound;
+}
+
+fn exerciseSubmissionOverlap(a: Allocator) !void {
+    const t = std.testing;
+    var layout = try TextLayout.initLabel(a);
+    defer layout.deinit();
+    var text = try SharedString.init(a, "Long enough to own shared text across every failure");
+    defer text.deinit();
+    var family = "Original".*;
+    const base = style.TextStyle{ .font_family = &family };
+    const Key = struct {
+        fn build(target: TextLayout, input: *const SharedString, inherited: *const style.TextStyle) !Submission {
+            return Submission.take(try TextMeasure.initForRequest(target, input, .{ .runs = null }, inherited, px(12), px(18), 1, 0, true));
+        }
+    };
+    var first = try Key.build(layout, &text, &base);
+    var first_live = true;
+    defer if (first_live) first.deinit();
+    try t.expect(first.key == &layout.state.slot.submitted);
+    family[0] = 'A';
+    var second = try Key.build(layout, &text, &base);
+    defer second.deinit();
+    try t.expect(first.key != second.key);
+    try t.expectEqualStrings("Original", first.key.text_style.font_family);
+    first.deinit();
+    first_live = false;
+    try t.expect(!layout.state.has_submission);
+
+    // An engine request while a public run is borrowed must leave the
+    // latter intact. Both overlapping submissions outlive the first key.
+    family[0] = 'B';
+    var public = try TextMeasure.init(layout, &text, null, base, px(12), px(18), 1, 0);
+    defer public.deinit();
+    try t.expect(public.inline_label);
+    family[0] = 'C';
+    var third = try Key.build(layout, &text, &base);
+    defer third.deinit();
+    try t.expect(!layout.state.has_submission);
+    try t.expectEqualStrings("Ariginal", second.key.text_style.font_family);
+    try t.expectEqualStrings("Briginal", public.runs[0].font.family);
+    try t.expectEqualStrings("Criginal", third.key.text_style.font_family);
+}
+
+test "text submissions preserve overlapping snapshots and public run borrows through allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseSubmissionOverlap, .{});
+}
+
+test "text submission retains a pooled label without a second key allocation" {
+    const t = std.testing;
+    var counted = t.FailingAllocator.init(t.allocator, .{ .fail_index = 2 });
+    var pool: LabelPool = .{};
+    defer pool.deinit();
+    var layout = try pool.acquire(counted.allocator());
+    var owned = true;
+    defer if (owned) layout.deinit();
+    const input = SharedString.newStatic("Label");
+    var submitted = try Submission.take(try TextMeasure.initForRequest(layout, &input, .{ .runs = null }, &.{}, px(12), px(18), 1, 0, true));
+    defer submitted.deinit();
+    layout.deinit();
+    owned = false;
+    pool.deinit();
+    try t.expectEqual(2, counted.allocations);
+    try t.expectEqual(@sizeOf(usize), @sizeOf(Submission));
+    try t.expectEqualStrings("Label", submitted.key.text.asStr());
+    try t.expect(submitted.key.inline_label and submitted.key.derived_run);
+}
+
+test "text submissions reuse measured lines across plain, highlighted and explicit runs with separate placements" {
+    const t = std.testing;
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(t.allocator, &system);
+    defer window.deinit();
+    const cb = Submission.EngineCallback{ .system = &window };
+    const input = SharedString.newStatic("Combining e\u{301} and 通");
+    const base = style.TextStyle{ .font_family = "UI", .underline = .{} };
+    const epoch = window.fontGeneration();
+    var plain = try TextLayout.initLabel(t.allocator);
+    defer plain.deinit();
+    var styled = try TextLayout.init(t.allocator);
+    defer styled.deinit();
+    var explicit = try TextLayout.init(t.allocator);
+    defer explicit.deinit();
+    var first = try Submission.take(try TextMeasure.initForRequest(plain, &input, .{ .runs = null }, &base, px(12), px(18), 1, epoch, true));
+    defer first.deinit();
+    const size = try cb.measure(&first, .{}, lay.AvailableSpace.maxSize(), true, {});
+    try plain.prepaint(.{ .size = size.size }, .left);
+    var second = try Submission.take(try TextMeasure.initHighlights(styled, &input, &.{}, base, px(12), px(18), 1, &window));
+    defer second.deinit();
+    try t.expect(second.key.highlight_key != null);
+    try t.expect(Submission.reuse(&second, &first));
+    try t.expect(plain.isPlaced() and !styled.isPlaced());
+    try t.expect(plain.state.measured == styled.state.measured);
+    const runs = [_]f.TextRun{base.toRun(input.asStr().len)};
+    var third = try Submission.take(try TextMeasure.init(explicit, &input, &runs, base, px(12), px(18), 1, epoch));
+    defer third.deinit();
+    try t.expect(Submission.reuse(&third, &second));
+    const narrow = lay.Constraints{ .width = .fromPixels(px(20)), .height = .max_content };
+    _ = try cb.measure(&third, .{}, narrow, true, {});
+    try t.expect(explicit.state.measured != plain.state.measured);
+    try t.expectEqual(size.size, plain.bounds().?.size);
+    try t.expectEqual(size, try cb.measure(&second, .{}, lay.AvailableSpace.maxSize(), true, {}));
 }
