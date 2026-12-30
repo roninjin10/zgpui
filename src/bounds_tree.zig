@@ -117,13 +117,16 @@ const NodeBounds = struct {
     max_x: i32,
     max_y: i32,
 
-    fn fromBounds(b: ScaledBounds) NodeBounds {
-        return .{
-            .min_x = encode(b.left()),
-            .min_y = encode(b.top()),
-            .max_x = encode(b.right()),
-            .max_y = encode(b.bottom()),
-        };
+    inline fn fromBounds(b: ScaledBounds) NodeBounds {
+        // Encode four corners together. Only -0 needs canonicalization,
+        // and comparing the raw bits leaves every NaN payload intact.
+        const Corners = @Vector(4, i32);
+        const values = @Vector(4, f32){ b.left().value, b.top().value, b.right().value, b.bottom().value };
+        const raw: Corners = @bitCast(values);
+        const negative_zero: Corners = @splat(std.math.minInt(i32));
+        const bits = @select(i32, raw == negative_zero, @as(Corners, @splat(0)), raw);
+        const keys = bits ^ ((bits >> @splat(31)) & @as(Corners, @splat(0x7fff_ffff)));
+        return .{ .min_x = keys[0], .min_y = keys[1], .max_x = keys[2], .max_y = keys[3] };
     }
 
     fn halfPerimeter(self: NodeBounds) f32 {
@@ -154,6 +157,7 @@ const NodeBounds = struct {
 
 const IntLanes = @Vector(page_capacity, i32);
 const FloatLanes = @Vector(page_capacity, f32);
+const Matches = @Vector(page_capacity, bool);
 
 inline fn broadcast(value: i32) IntLanes {
     return @splat(value);
@@ -169,7 +173,12 @@ inline fn extentLanes(low: IntLanes, high: IntLanes) FloatLanes {
     return @select(f32, length > zero, length, zero);
 }
 
-inline fn slotMask(bits: @Vector(page_capacity, bool)) u8 {
+/// Combine all four tests in SIMD lanes before packing a single bit mask.
+inline fn slotMask(left: Matches, right: Matches, top: Matches, bottom: Matches) u8 {
+    const none: Matches = @splat(false);
+    const x = @select(bool, left, right, none);
+    const y = @select(bool, top, bottom, none);
+    const bits = @select(bool, x, y, none);
     const mask: u8 = @bitCast(bits);
     return if (@import("builtin").target.cpu.arch.endian() == .big) @bitReverse(mask) else mask;
 }
@@ -199,17 +208,21 @@ const BoundsLanes = struct {
     }
 
     inline fn intersectionMask(self: *const BoundsLanes, q: NodeBounds) u8 {
-        return slotMask(@as(IntLanes, self.min_x) < broadcast(q.max_x)) &
-            slotMask(@as(IntLanes, self.max_x) > broadcast(q.min_x)) &
-            slotMask(@as(IntLanes, self.min_y) < broadcast(q.max_y)) &
-            slotMask(@as(IntLanes, self.max_y) > broadcast(q.min_y));
+        return slotMask(
+            @as(IntLanes, self.min_x) < broadcast(q.max_x),
+            @as(IntLanes, self.max_x) > broadcast(q.min_x),
+            @as(IntLanes, self.min_y) < broadcast(q.max_y),
+            @as(IntLanes, self.max_y) > broadcast(q.min_y),
+        );
     }
 
     inline fn containedMask(self: *const BoundsLanes, outer: NodeBounds) u8 {
-        return slotMask(@as(IntLanes, self.min_x) >= broadcast(outer.min_x)) &
-            slotMask(@as(IntLanes, self.max_x) <= broadcast(outer.max_x)) &
-            slotMask(@as(IntLanes, self.min_y) >= broadcast(outer.min_y)) &
-            slotMask(@as(IntLanes, self.max_y) <= broadcast(outer.max_y));
+        return slotMask(
+            @as(IntLanes, self.min_x) >= broadcast(outer.min_x),
+            @as(IntLanes, self.max_x) <= broadcast(outer.max_x),
+            @as(IntLanes, self.min_y) >= broadcast(outer.min_y),
+            @as(IntLanes, self.max_y) <= broadcast(outer.max_y),
+        );
     }
 };
 
@@ -579,31 +592,39 @@ pub const BoundsTree = struct {
     /// unchanged on allocation failure, u32 order overflow or page exhaustion.
     pub fn insert(self: *BoundsTree, bounds: ScaledBounds, kind: PrimitiveKind, max_shared_kind: PrimitiveKind) InsertError!u32 {
         const b = NodeBounds.fromBounds(bounds);
-        const best = self.findMaxKey(b);
+        // An order-one hit below our kind and within the sharing limit
+        // neither advances the order nor subsumes this entry. Seed pruning
+        // with that bound so entire background tiers can be skipped.
+        const floor = @min(makeKey(1, kind) - 1, makeKey(1, max_shared_kind));
+        const best = self.findMaxKeyAbove(b, floor);
         var ordering: u32 = 1;
         if (best.key != 0) {
             ordering = keyOrdering(best.key);
-            if (best.key > makeKey(ordering, max_shared_kind)) {
+            const winner_kind: u8 = @truncate(best.key);
+            if (winner_kind > @backingInt(max_shared_kind)) {
                 if (ordering == std.math.maxInt(u32)) return error.DrawOrderOverflow;
                 ordering += 1;
+            } else if (@backingInt(kind) <= winner_kind) {
+                // The order is shared, so only the low kind byte can differ.
+                // Any later query touching b must also touch its container,
+                // or a replacement covering it with at least the same key.
+                const winner = if (best.lanes) |lanes| lanes.get(best.slot) else self.max_leaf.?.bounds;
+                if (winner.contains(b)) return ordering;
             }
         }
-        const key = makeKey(ordering, kind);
+        try self.store(b, makeKey(ordering, kind));
+        return ordering;
+    }
 
-        // Future queries touching b must also touch its container. A
-        // replacement of that container must cover it with at least its key.
-        if (key <= best.key) {
-            const winner = if (best.lanes) |lanes| lanes.get(best.slot) else self.max_leaf.?.bounds;
-            if (winner.contains(b)) return ordering;
-        }
-
+    /// Keep page traversal and allocation off the cached containment path.
+    /// Publish both summaries only after the selected tier has committed.
+    fn store(self: *BoundsTree, b: NodeBounds, key: Key) InsertError!void {
         const scene = if (self.scene_bounds) |old| old.unite(b) else b;
         try self.tiers[tierFor(b, scene)].insert(self.allocator, b, key);
         self.scene_bounds = scene;
         if (self.max_leaf == null or key >= self.max_leaf.?.key) {
             self.max_leaf = .{ .bounds = b, .key = key };
         }
-        return ordering;
     }
 
     fn tierFor(b: NodeBounds, scene: NodeBounds) usize {
@@ -614,16 +635,20 @@ pub const BoundsTree = struct {
         return 2;
     }
 
-    fn findMaxKey(self: *const BoundsTree, query: NodeBounds) SearchResult {
+    inline fn findMaxKeyAbove(self: *const BoundsTree, query: NodeBounds, floor: Key) SearchResult {
         const greatest = self.max_leaf orelse return .{};
+        if (greatest.key <= floor) return .{};
         if (greatest.bounds.intersects(query)) return .{ .key = greatest.key };
+        return self.searchTiers(query, floor, greatest.key);
+    }
 
-        var best: SearchResult = .{};
+    fn searchTiers(self: *const BoundsTree, query: NodeBounds, floor: Key, upper_bound: Key) SearchResult {
+        var best: SearchResult = .{ .key = floor };
         for (&self.tiers) |*tier| {
             tier.search(query, &best);
-            if (best.key == greatest.key) break;
+            if (best.key == upper_bound) break;
         }
-        return best;
+        return if (best.key == floor) .{} else best;
     }
 };
 
@@ -718,10 +743,37 @@ test "tier thresholds are strict and the cached maximum can miss a winning leaf"
     try testing.expectEqual(1, try tree.insert(rect(0, 0, 8, 8), .path, .path));
     try testing.expectEqual(1, try tree.insert(rect(120, 120, 8, 8), .path, .path));
     const query = rect(1, 1, 5, 5);
-    try testing.expect(tree.findMaxKey(NodeBounds.fromBounds(query)).lanes != null);
+    try testing.expect(tree.findMaxKeyAbove(NodeBounds.fromBounds(query), 0).lanes != null);
     try testing.expectEqual(1, try tree.insert(query, .path, .path));
     try testing.expectEqual(4, (try checkInvariants(&tree, 5)).count);
     try testing.expectEqual(2, try tree.insert(query, .quad, .quad));
+}
+
+test "covered inserts honor the sharing limit for both cached and searched winners" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    const outer = rect(-20, -30, 80, 120);
+    const inner = rect(-20, 0, 15, 20);
+    const elsewhere = rect(200, 300, 80, 120);
+    for ([_]bool{ false, true }) |miss| {
+        for (all_kinds) |winner| {
+            for (all_kinds) |kind| {
+                for (all_kinds) |limit| {
+                    tree.clear();
+                    _ = try tree.insert(outer, winner, winner.maxSharedKind());
+                    if (miss) _ = try tree.insert(elsewhere, .native_view, .native_view);
+                    const shared = @backingInt(winner) <= @backingInt(limit);
+                    const expected: u32 = if (shared) 1 else 2;
+                    try testing.expectEqual(expected, try tree.insert(inner, kind, limit));
+                    // An insert that advances the order or raises the winning
+                    // kind must remain discoverable even inside the container.
+                    const top = if (shared) winner.max(kind) else kind;
+                    const hit = tree.findMaxKeyAbove(NodeBounds.fromBounds(inner), 0);
+                    try testing.expectEqual(makeKey(expected, top), hit.key);
+                }
+            }
+        }
+    }
 }
 
 const Stats = struct {
@@ -1010,7 +1062,7 @@ const OracleEntry = struct {
     fn check(tree: *BoundsTree, entries: []OracleEntry, i: usize, b: ScaledBounds, kind: PrimitiveKind, limit: PrimitiveKind) !void {
         errdefer std.debug.print("item {d}, {any}, kind {s}, sharing through {s}\n", .{ i, b, @tagName(kind), @tagName(limit) });
         const best = maximum(entries[0..i], b);
-        const hit = tree.findMaxKey(NodeBounds.fromBounds(b));
+        const hit = tree.findMaxKeyAbove(NodeBounds.fromBounds(b), 0);
         try testing.expectEqual(best.order, keyOrdering(hit.key));
         try testing.expectEqual(@backingInt(best.kind), @as(u8, @truncate(hit.key)));
         const order = best.next(limit);
@@ -1129,7 +1181,7 @@ test "every page growth can fail, retry cleanly and reuse all capacity after cle
                 try testing.expect(std.meta.eql(max_before, tree.max_leaf));
                 try testing.expectEqual(i, (try checkInvariants(&tree, i)).count);
                 const expected_key = if (i == 0) 0 else makeKey(@intCast(i), .quad);
-                try testing.expectEqual(expected_key, tree.findMaxKey(NodeBounds.fromBounds(b)).key);
+                try testing.expectEqual(expected_key, tree.findMaxKeyAbove(NodeBounds.fromBounds(b), 0).key);
                 failing.has_induced_failure = false;
                 failing.fail_index += 1;
                 failures += 1;
@@ -1192,6 +1244,25 @@ test "signed corner keys match scaled pixel order and preserve NaN payloads" {
         const key = encode(.init(a));
         try testing.expectEqual(geometry.canonicalFloatBits(a), @as(u32, @bitCast(decode(key))));
         try testing.expectEqual(geometry.canonicalFloatCmp(a, b), std.math.order(key, encode(.init(b))));
+    }
+}
+
+test "vector corner encoding matches four scalar encodings including inverted extents" {
+    var gen = std.Random.DefaultPrng.init(0x4289_7ca5);
+    const rng = gen.random();
+    for (0..4096) |i| {
+        const b = rect(
+            edge_values[i % edge_values.len],
+            @bitCast(rng.int(u32)),
+            uniform(rng, -30, 30),
+            uniform(rng, -30, 30),
+        );
+        try testing.expectEqual(NodeBounds{
+            .min_x = encode(b.left()),
+            .min_y = encode(b.top()),
+            .max_x = encode(b.right()),
+            .max_y = encode(b.bottom()),
+        }, NodeBounds.fromBounds(b));
     }
 }
 

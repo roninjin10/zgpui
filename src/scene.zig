@@ -54,6 +54,56 @@ fn isSprite(comptime kind: PrimitiveKind) bool {
     };
 }
 
+fn Instance(comptime kind: PrimitiveKind) type {
+    return @FieldType(Primitive, @tagName(kind));
+}
+
+fn instanceKind(comptime T: type) PrimitiveKind {
+    inline for (kinds) |k| {
+        if (Instance(k) == T) return k;
+    }
+    @compileError(@typeName(T) ++ " is not a scene primitive");
+}
+
+inline fn transformedBounds(comptime kind: PrimitiveKind, p: *const Instance(kind)) Rect {
+    return switch (kind) {
+        .monochrome_sprite, .subpixel_sprite => p.transformation.transformBounds(p.bounds),
+        else => p.bounds,
+    };
+}
+
+inline fn instanceMask(comptime kind: PrimitiveKind, p: *const Instance(kind)) Mask {
+    return if (kind == .path) p.paint.content_mask else p.content_mask;
+}
+
+/// Clip and discard empty instances in one pass. Finite far corners imply
+/// finite origins and sizes, so ordinary comparisons agree with ScaledPixels.
+/// Preserve the subtraction in Rect.fromCorners even for a fully visible
+/// primitive. A rounded far corner may give a different extent than the input.
+inline fn visibleIntersection(bounds: Rect, mask: Rect) ?Rect {
+    const Pair = @Vector(2, f32);
+    const a: Pair = .{ bounds.left().value, bounds.top().value };
+    const b: Pair = .{ mask.left().value, mask.top().value };
+    const a_end = a + Pair{ bounds.size.width.value, bounds.size.height.value };
+    const b_end = b + Pair{ mask.size.width.value, mask.size.height.value };
+    const ends: @Vector(4, f32) = .{ a_end[0], a_end[1], b_end[0], b_end[1] };
+    if (!@reduce(.And, @abs(ends) < @as(@Vector(4, f32), @splat(std.math.inf(f32))))) {
+        return exceptionalIntersection(bounds, mask);
+    }
+    const first = @select(f32, a > b, a, b);
+    const last = @select(f32, a_end <= b_end, a_end, b_end);
+    const size = last - first;
+    if (@reduce(.Or, size <= @as(Pair, @splat(0)))) return null;
+    return .init(.init(.init(first[0]), .init(first[1])), .init(.init(size[0]), .init(size[1])));
+}
+
+/// Preserve total ordering of NaNs, including their signs and payloads.
+noinline fn exceptionalIntersection(bounds: Rect, mask: Rect) ?Rect {
+    @branchHint(.cold);
+    const clipped = bounds.intersect(mask);
+    return if (clipped.isEmpty()) null else clipped;
+}
+
 /// The depth step is an exactly representable power of two. Beyond 24
 /// bits adjacent quad indices can no longer have distinct f32 depths.
 pub fn quadDepthScale(quad_count: usize) f32 {
@@ -83,10 +133,8 @@ pub const Primitive = union(PrimitiveKind) {
         const T = @TypeOf(value);
         if (T == Primitive) return value;
         if (@typeInfo(T) == .pointer) return from(value.*);
-        inline for (@typeInfo(Primitive).@"union".field_names) |name| {
-            if (@FieldType(Primitive, name) == T) return @unionInit(Primitive, name, value);
-        }
-        @compileError(@typeName(T) ++ " is not a scene primitive");
+        const k = comptime instanceKind(T);
+        return @unionInit(Primitive, @tagName(k), value);
     }
 
     pub fn clone(self: *const Primitive) Primitive {
@@ -118,8 +166,7 @@ pub const Primitive = union(PrimitiveKind) {
 
     pub fn contentMask(self: *const Primitive) Mask {
         return switch (self.*) {
-            .path => |*p| p.paint.content_mask,
-            inline else => |*p| p.content_mask,
+            inline else => |*p, k| instanceMask(k, p),
         };
     }
 
@@ -133,7 +180,9 @@ pub const Primitive = union(PrimitiveKind) {
 
     /// Transform the complete rectangle before applying the window clip.
     pub fn clippedBounds(self: *const Primitive) Rect {
-        return self.transformation().transformBounds(self.bounds()).intersect(self.contentMask().bounds);
+        return switch (self.*) {
+            inline else => |*p, k| transformedBounds(k, p).intersect(instanceMask(k, p).bounds),
+        };
     }
 };
 
@@ -280,6 +329,9 @@ pub const Scene = struct {
     native_views: std.ArrayList(PaintNativeView) = .empty,
     animations: std.ArrayList(SpriteAnimation) = .empty,
     sort_keys: std.ArrayList(SortKey) = .empty,
+    /// Length known to be sorted in each list. Appending an inversion
+    /// freezes the prefix until finish has successfully sorted that kind.
+    sorted_prefix: [kinds.len]usize = @splat(0),
 
     pub const InsertError = BoundsTree.InsertError;
     pub const AnimationError = InsertError || error{TooManyAnimations};
@@ -323,6 +375,7 @@ pub const Scene = struct {
         inline for (kinds) |k| @field(self, listName(k)).clearRetainingCapacity();
         self.animations.clearRetainingCapacity();
         self.sort_keys.clearRetainingCapacity();
+        self.sorted_prefix = @splat(0);
     }
 
     pub fn primitiveCounts(self: *const Scene) PrimitiveCounts {
@@ -410,54 +463,85 @@ pub const Scene = struct {
     /// Insert a borrowed Primitive or concrete instance. A clipped instance
     /// neither affects the draw order nor retains any resources.
     pub fn insertPrimitive(self: *Scene, value: anytype) InsertError!void {
-        _ = try self.tryInsertPrimitive(Primitive.from(value));
+        const T = @TypeOf(value);
+        if (@typeInfo(T) == .pointer) return self.insertPrimitive(value.*);
+        if (T == Primitive) {
+            _ = try self.tryInsertPrimitive(value);
+        } else {
+            _ = try self.insertInstance(comptime instanceKind(T), &value);
+        }
     }
 
     /// Reports whether a borrowed primitive survived clipping.
     pub fn tryInsertPrimitive(self: *Scene, primitive: Primitive) InsertError!bool {
-        const clipped = primitive.clippedBounds();
-        if (clipped.isEmpty()) return false;
-        try self.insertVisible(&primitive, clipped);
+        return switch (primitive) {
+            inline else => |*p, k| self.insertInstance(k, p),
+        };
+    }
+
+    inline fn insertInstance(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind)) InsertError!bool {
+        const clipped = visibleIntersection(transformedBounds(kind, p), instanceMask(kind, p).bounds) orelse return false;
+        try self.insertVisible(kind, p, clipped);
         return true;
     }
 
-    fn insertVisible(self: *Scene, primitive: *const Primitive, clipped: Rect) InsertError!void {
-        const kind = primitive.kind();
-        const placement: ?Placement = if (primitive.* == .native_view) blk: {
-            const view = &primitive.native_view;
+    /// Keep concrete instances typed through the final copy. Only an open
+    /// layer needs a tagged Primitive in its heterogeneous pending list.
+    fn insertVisible(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
+        const placement: ?Placement = if (kind == .native_view) blk: {
             for (self.native_view_paint_order.items) |seen| {
-                if (seen.id.eql(view.id)) break :blk null;
+                if (seen.id.eql(p.id)) break :blk null;
             }
             try self.native_view_paint_order.ensureUnusedCapacity(self.allocator, 1);
-            break :blk .{ .id = view.id, .hitbox_id = view.hitbox_id };
+            break :blk .{ .id = p.id, .hitbox_id = p.hitbox_id };
         } else null;
 
         if (self.layer_stack.getLastOrNull()) |layer_ix| {
-            try self.layer_primitives.ensureUnusedCapacity(self.allocator, 1);
-            switch (kind) {
-                inline else => |k| {
-                    const pending = &@field(self.pending_counts, listName(k));
-                    try @field(self, listName(k)).ensureUnusedCapacity(self.allocator, pending.* + 1);
-                    pending.* += 1;
-                },
-            }
-            const layer = &self.layers.items[layer_ix];
-            layer.summary.include(kind, clipped);
-            layer.has_native_view = layer.has_native_view or kind == .native_view;
-            const ix = self.layer_primitives.items.len;
-            self.layer_primitives.appendAssumeCapacity(.{ .primitive = primitive.clone() });
-            if (layer.first == null) {
-                layer.first = ix;
-            } else {
-                self.layer_primitives.items[layer.last].next = ix;
-            }
-            layer.last = ix;
+            try self.queuePrimitive(layer_ix, .from(p.*), clipped);
         } else {
-            try self.reserveOne(kind);
-            const order = try self.primitive_bounds.insert(clipped, kind, kind.maxSharedKind());
-            self.pushOwned(primitive.clone(), order);
+            const list = &@field(self, listName(kind));
+            // A caller can borrow an existing instance from this list.
+            // Snapshot it before growth can invalidate the borrow.
+            var saved: Instance(kind) = undefined;
+            const source = if (list.items.len == list.capacity) blk: {
+                saved = p.*;
+                try list.ensureUnusedCapacity(self.allocator, 1);
+                break :blk &saved;
+            } else p;
+            // Only this call site has both kinds at compile time. Specialize
+            // the cached containment check and the search threshold here.
+            const order = try @call(.always_inline, BoundsTree.insert, .{
+                &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
+            });
+            self.appendOwned(kind, switch (kind) {
+                .path, .surface => source.clone(),
+                else => source.*,
+            }, order);
         }
-        if (placement) |p| self.native_view_paint_order.appendAssumeCapacity(p);
+        if (placement) |first| self.native_view_paint_order.appendAssumeCapacity(first);
+    }
+
+    fn queuePrimitive(self: *Scene, layer_ix: usize, primitive: Primitive, clipped: Rect) Allocator.Error!void {
+        const kind = primitive.kind();
+        try self.layer_primitives.ensureUnusedCapacity(self.allocator, 1);
+        switch (kind) {
+            inline else => |k| {
+                const pending = &@field(self.pending_counts, listName(k));
+                try @field(self, listName(k)).ensureUnusedCapacity(self.allocator, pending.* + 1);
+                pending.* += 1;
+            },
+        }
+        const layer = &self.layers.items[layer_ix];
+        layer.summary.include(kind, clipped);
+        layer.has_native_view = layer.has_native_view or kind == .native_view;
+        const ix = self.layer_primitives.items.len;
+        self.layer_primitives.appendAssumeCapacity(.{ .primitive = primitive.clone() });
+        if (layer.first == null) {
+            layer.first = ix;
+        } else {
+            self.layer_primitives.items[layer.last].next = ix;
+        }
+        layer.last = ix;
     }
 
     fn reserveOne(self: *Scene, kind: PrimitiveKind) Allocator.Error!void {
@@ -468,26 +552,35 @@ pub const Scene = struct {
 
     fn pushOwned(self: *Scene, primitive: Primitive, order: DrawOrder) void {
         switch (primitive) {
-            inline else => |instance, k| {
-                const p = @field(self, listName(k)).addOneAssumeCapacity();
-                p.* = instance;
-                p.order = order;
-            },
+            inline else => |instance, k| self.appendOwned(k, instance, order),
+        }
+    }
+
+    /// All output paths, including flat replay and layer draining, commit
+    /// here once reservation and draw-order assignment have succeeded.
+    inline fn appendOwned(self: *Scene, comptime kind: PrimitiveKind, instance: Instance(kind), order: DrawOrder) void {
+        const list = &@field(self, listName(kind));
+        const n = list.items.len;
+        const p = list.addOneAssumeCapacity();
+        p.* = instance;
+        p.order = order;
+        const prefix = &self.sorted_prefix[@backingInt(kind)];
+        if (prefix.* == n and (n == 0 or sortKey(kind, &list.items[n - 1]) <= sortKey(kind, p))) {
+            prefix.* = n + 1;
         }
     }
 
     /// Only visible sprites receive an animation slot. Scene-local IDs
     /// replace any IDs from a previous replay of the same recording.
     pub fn insertAnimatedSprite(self: *Scene, sprite: MonochromeSprite, animation: SpriteAnimation) AnimationError!void {
-        var primitive = Primitive.from(sprite);
-        const clipped = primitive.clippedBounds();
-        if (clipped.isEmpty()) return;
+        const clipped = visibleIntersection(transformedBounds(.monochrome_sprite, &sprite), sprite.content_mask.bounds) orelse return;
         if (self.animations.items.len >= SpriteAnimationId.NONE.value) return error.TooManyAnimations;
-        try self.animations.ensureUnusedCapacity(self.allocator, 1);
-        primitive.monochrome_sprite.animation.value = @intCast(self.animations.items.len);
-        try self.insertVisible(&primitive, clipped);
         var retained = animation;
         retained.base_color = sprite.color;
+        try self.animations.ensureUnusedCapacity(self.allocator, 1);
+        var animated = sprite;
+        animated.animation.value = @intCast(self.animations.items.len);
+        try self.insertVisible(.monochrome_sprite, &animated, clipped);
         self.animations.appendAssumeCapacity(retained);
     }
 
@@ -536,9 +629,15 @@ pub const Scene = struct {
     pub fn finish(self: *Scene) (Allocator.Error || error{UnbalancedLayers})!void {
         if (self.layer_stack.items.len != 0) return error.UnbalancedLayers;
         inline for (kinds) |k| {
-            try sortInPlace(k, self.allocator, @field(self, listName(k)).items, &self.sort_keys);
+            const items = @field(self, listName(k)).items;
+            const prefix = &self.sorted_prefix[@backingInt(k)];
+            if (prefix.* != items.len) {
+                try sortInPlace(k, self.allocator, items, &self.sort_keys, prefix.*);
+                prefix.* = items.len;
+            }
         }
         self.keepFirstPaintedNativeViews();
+        self.sorted_prefix[@backingInt(PrimitiveKind.native_view)] = self.native_views.items.len;
         if (self.animations.items.len != 0) {
             for (self.monochrome_sprites.items, 0..) |*sprite, index| {
                 const id = sprite.animation.value;
@@ -583,16 +682,56 @@ fn sortKey(comptime kind: PrimitiveKind, instance: anytype) u64 {
     return (@as(u64, instance.order) << 32) | minor;
 }
 
-/// Compare compact keys, breaking ties by insertion index. Follow cycles
-/// to move each displaced instance just once, without retaining its payload.
+/// A small range of draw orders and textures can be sorted in one stable
+/// counting pass. Drop bits identical across the whole list and concatenate
+/// the two remaining low fields, keeping order more significant than texture.
+/// Wide keys use the full comparison with insertion index as the tie breaker.
+fn orderIndices(keys: []SortKey, varying: u64) void {
+    const texture_bits = 32 - @clz(@as(u32, @truncate(varying)));
+    const order_bits = 32 - @clz(@as(u32, @truncate(varying >> 32)));
+    const width = @as(u7, texture_bits) + order_bits;
+    if (width > 8 or keys.len < 32) {
+        std.mem.sortUnstable(SortKey, keys, {}, SortKey.less);
+        return;
+    }
+
+    var offsets: [256]usize = undefined;
+    const buckets = offsets[0 .. @as(usize, 1) << @intCast(width)];
+    @memset(buckets, 0);
+    for (keys) |*item| {
+        const bits = item.key & varying;
+        const bucket = ((bits >> 32) << texture_bits) | @as(u32, @truncate(bits));
+        item.key = bucket;
+        buckets[@intCast(bucket)] += 1;
+    }
+    var start: usize = 0;
+    for (buckets) |*offset| {
+        const count = offset.*;
+        offset.* = start;
+        start += count;
+    }
+    // Read keys in paint order and write only the independent index field.
+    // This reuses the comparison-sort scratch without a second allocation.
+    for (keys, 0..) |*item, source| {
+        const offset = &buckets[@intCast(item.key)];
+        keys[offset.*].index = source;
+        offset.* += 1;
+    }
+}
+
+/// Follow cycles to move each displaced instance just once, without
+/// retaining its payload. A failed reservation leaves the list untouched.
 fn sortInPlace(
     comptime kind: PrimitiveKind,
     allocator: Allocator,
-    instances: []@FieldType(Primitive, @tagName(kind)),
+    instances: []Instance(kind),
     scratch: *std.ArrayList(SortKey),
+    prefix: usize,
 ) Allocator.Error!void {
-    var previous: u64 = 0;
-    for (instances) |*p| {
+    // Also accept lists populated directly, for which no prefix is known.
+    const known = if (prefix <= instances.len) prefix else 0;
+    var previous: u64 = if (known == 0) 0 else sortKey(kind, &instances[known - 1]);
+    for (instances[known..]) |*p| {
         const key = sortKey(kind, p);
         if (key < previous) break;
         previous = key;
@@ -600,8 +739,14 @@ fn sortInPlace(
 
     try scratch.resize(allocator, instances.len);
     const keys = scratch.items;
-    for (keys, instances, 0..) |*key, *p, i| key.* = .{ .key = sortKey(kind, p), .index = i };
-    std.mem.sortUnstable(SortKey, keys, {}, SortKey.less);
+    const first = sortKey(kind, &instances[0]);
+    var varying: u64 = 0;
+    for (keys, instances, 0..) |*key, *p, i| {
+        const value = sortKey(kind, p);
+        varying |= value ^ first;
+        key.* = .{ .key = value, .index = i };
+    }
+    orderIndices(keys, varying);
     for (keys, 0..) |*key, start| {
         if (key.index == start) continue;
         const displaced = instances[start];
@@ -1176,6 +1321,46 @@ test "scene transforms before clipping and uses clipped bounds for ordering" {
     try testing.expect(!try scene.tryInsertPrimitive(.from(empty)));
 }
 
+test "scene visible intersection agrees with geometry for rounded, clipped and nonfinite corners" {
+    const Check = struct {
+        fn compare(bounds: Rect, mask: Rect) !void {
+            const reference = bounds.intersect(mask);
+            const actual = visibleIntersection(bounds, mask);
+            try testing.expectEqual(!reference.isEmpty(), actual != null);
+            if (actual) |rect| try testing.expect(rect.eql(reference));
+        }
+    };
+    var narrow = square(0x1p24);
+    narrow.size.width = .init(1);
+    try Check.compare(narrow, square(0x1p24));
+    try testing.expect(visibleIntersection(narrow, square(0x1p24)) == null);
+    for ([_]f32{
+        -0.0,                   0,                       10,                              -10,                             std.math.inf(f32), -std.math.inf(f32),
+        std.math.floatMax(f32), -std.math.floatMax(f32), @bitCast(@as(u32, 0x7fc0_0012)), @bitCast(@as(u32, 0xffc0_0034)),
+    }) |edge| {
+        var b = square(edge);
+        try Check.compare(b, square(0));
+        try Check.compare(square(-0.0), b);
+        b = square(-3);
+        b.size.height = .init(edge);
+        try Check.compare(b, square(0));
+        try Check.compare(square(0), b);
+    }
+    var generator = std.Random.DefaultPrng.init(0xcc44_32ab);
+    const rng = generator.random();
+    for (0..4096) |_| {
+        var pair: [2]Rect = undefined;
+        for (&pair) |*r| {
+            const scale: f32 = if (rng.boolean()) 1234.5 else 0.001;
+            r.* = .init(
+                .init(.init((rng.float(f32) - 0.5) * scale), .init((rng.float(f32) - 0.5) * scale)),
+                .init(.init((rng.float(f32) - 0.1) * scale), .init((rng.float(f32) - 0.1) * scale)),
+            );
+        }
+        try Check.compare(pair[0], pair[1]);
+    }
+}
+
 test "scene animations survive replay and texture sorting, sample original alpha, and choose the fastest interval" {
     const clock = Timed.init(.fromSeconds(2)).to(.{
         .translation = .init(.init(2), .init(6)),
@@ -1368,6 +1553,47 @@ test "scene maximum draw order is distinct from an exhausted iterator" {
     try expectBatches(&scene, &.{ "quads (1)", "underlines (1)" });
 }
 
+test "scene compact and wide sort keys match a stable reference including constant high bits" {
+    const Entry = struct {
+        order: u32,
+        texture: u32,
+        source: u32,
+
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return if (a.order == b.order) a.texture < b.texture else a.order < b.order;
+        }
+    };
+    var generator = std.Random.DefaultPrng.init(0x7603_accd);
+    const rng = generator.random();
+    var scratch: std.ArrayList(SortKey) = .empty;
+    defer scratch.deinit(testing.allocator);
+    var sprites: [513]MonochromeSprite = undefined;
+    var expected: [sprites.len]Entry = undefined;
+    // Vary just one field, both fields up to the histogram boundary, a
+    // ninth bit, and both full-width fields. Include low-bit holes and ties.
+    for ([_][2]u32{
+        .{ 0, 7 }, .{ 15, 0 }, .{ 13, 15 }, .{ 31, 15 }, .{ 0xffff_ffff, 0xffff_ffff },
+    }) |masks| {
+        for ([_]usize{ 31, 32, sprites.len }) |n| {
+            for (sprites[0..n], expected[0..n], 0..) |*sprite, *entry, i| {
+                const order = rng.int(u32) | ~masks[0];
+                const texture = rng.int(u32) | ~masks[1];
+                sprite.* = mono(0, texture);
+                sprite.order = order;
+                sprite.tile.tile_id.value = @intCast(i);
+                entry.* = .{ .order = order, .texture = texture, .source = @intCast(i) };
+            }
+            std.mem.sort(Entry, expected[0..n], {}, Entry.less);
+            try sortInPlace(.monochrome_sprite, testing.allocator, sprites[0..n], &scratch, 0);
+            for (sprites[0..n], expected[0..n]) |*sprite, entry| {
+                try testing.expectEqual(entry.order, sprite.order);
+                try testing.expectEqual(entry.texture, sprite.tile.texture_id.index);
+                try testing.expectEqual(entry.source, sprite.tile.tile_id.value);
+            }
+        }
+    }
+}
+
 fn exerciseSceneAllocations(allocator: Allocator, path: PaintedPath) !void {
     var buffer: TestBuffer = .{};
     defer std.debug.assert(buffer.refs == 0);
@@ -1467,4 +1693,78 @@ test "scene failed sort can retry and sorted instances do not need scratch alloc
     failing.fail_index += 1;
     try scene.finish();
     try testing.expectEqual(4, scene.monochrome_sprites.items[0].tile.texture_id.index);
+}
+
+test "scene partial finish retries unsorted kinds and tracks appends after finish and clear" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var scene = Scene.init(failing.allocator());
+    defer scene.deinit();
+    const q = @backingInt(PrimitiveKind.quad);
+    const m = @backingInt(PrimitiveKind.monochrome_sprite);
+    try scene.quads.ensureTotalCapacityPrecise(scene.allocator, 3);
+    try scene.sort_keys.ensureTotalCapacityPrecise(scene.allocator, 2);
+    try scene.insertPrimitive(underline(0));
+    try scene.insertPrimitive(quad(0));
+    try scene.insertPrimitive(quad(20));
+    try scene.pushLayer();
+    for (0..64) |i| try scene.insertPrimitive(mono(40, @intCast(3 - i % 4)));
+    try scene.popLayer();
+    try testing.expectEqual(1, scene.sorted_prefix[q]);
+    try testing.expectEqual(1, scene.sorted_prefix[m]);
+
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, scene.finish());
+    try testing.expectEqual(2, scene.sorted_prefix[q]);
+    try testing.expectEqual(1, scene.sorted_prefix[m]);
+    try testing.expectEqual(20, scene.quads.items[0].bounds.left().value);
+    try testing.expectEqual(3, scene.monochrome_sprites.items[0].tile.texture_id.index);
+    failing.fail_index += 1;
+    try scene.finish();
+    try testing.expectEqual(64, scene.sorted_prefix[m]);
+    for (scene.monochrome_sprites.items, 0..) |sprite, i| {
+        try testing.expectEqual(@as(u32, @intCast(i / 16)), sprite.tile.texture_id.index);
+    }
+    // A second finish and a new, smaller inversion both fit existing storage.
+    try scene.finish();
+    try scene.insertPrimitive(quad(21));
+    try testing.expectEqual(2, scene.sorted_prefix[q]);
+    try scene.finish();
+    try testing.expectEqual(21, scene.quads.items[1].bounds.left().value);
+    try testing.expectEqual(3, scene.sorted_prefix[q]);
+    scene.clear();
+    for (scene.sorted_prefix) |prefix| try testing.expectEqual(0, prefix);
+    try scene.insertPrimitive(quad(0));
+    try scene.finish();
+    try testing.expectEqual(1, scene.sorted_prefix[q]);
+}
+
+test "scene typed path insert retains only after reservation and survives borrowing across growth" {
+    var path = try paintedSquare(testing.allocator, 0, color.red());
+    defer path.deinit();
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var scene = Scene.init(failing.allocator());
+    defer scene.deinit();
+    try scene.paths.ensureTotalCapacityPrecise(scene.allocator, 1);
+    // Fail the first tree page after reserving the destination.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, scene.insertPrimitive(&path));
+    try testing.expectEqual(0, scene.len());
+    try testing.expectEqual(1, path.shared.refs);
+    failing.fail_index += 1;
+    try scene.insertPrimitive(&path);
+    try testing.expectEqual(2, path.shared.refs);
+    // The next reservation must relocate the very array we borrowed from.
+    try testing.expectError(error.OutOfMemory, scene.insertPrimitive(&scene.paths.items[0]));
+    try testing.expectEqual(1, scene.len());
+    try testing.expectEqual(2, path.shared.refs);
+    failing.fail_index += 1;
+    try scene.insertPrimitive(&scene.paths.items[0]);
+    try scene.finish();
+    try testing.expectEqual(3, path.shared.refs);
+    for (scene.paths.items) |*p| {
+        try testing.expectEqual(path.shared, p.shared);
+        try testing.expectEqual(1, p.order);
+    }
+    scene.clear();
+    try testing.expectEqual(1, path.shared.refs);
 }
