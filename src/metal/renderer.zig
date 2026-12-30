@@ -162,6 +162,7 @@ pub const MetalRenderer = struct {
         return .{
             .device = m.retain(device),
             .metal_layer = if (layer_obj) |obj| m.retain(obj) else null,
+            .transaction = if (layer_obj) |obj| send(bool, obj, "presentsWithTransaction", .{}) else false,
             .apple_gpu = apple,
             .unified_memory = m.ios or send(bool, device, "hasUnifiedMemory", .{}),
             .context = context.retain(),
@@ -251,6 +252,15 @@ pub const MetalRenderer = struct {
         if (self.metal_layer) |obj| send(void, obj, "setOpaque:", .{self.is_opaque and !self.shows_native_views});
     }
 
+    fn checkSubmission(self: *MetalRenderer, command: Id, require_completion: bool) !void {
+        const phase = buffers.commandPhase(command) catch |err| {
+            if (err == error.DeviceLost) self.atlas.markDeviceLost();
+            return err;
+        };
+        if (self.deviceLost()) return error.DeviceLost;
+        if (phase == .pending or (require_completion and phase != .completed)) return error.CommandBufferIncomplete;
+    }
+
     /// Wait for earlier presentations before joining a resize transaction.
     pub fn flush(self: *MetalRenderer) !void {
         const pool = m.objc_autoreleasePoolPush();
@@ -258,8 +268,7 @@ pub const MetalRenderer = struct {
         const command = send(?Id, self.command_queue, "commandBuffer", .{}) orelse return error.CommandBufferCreationFailed;
         send(void, command, "commit", .{});
         send(void, command, "waitUntilCompleted", .{});
-        if (send(usize, command, "status", .{}) != 4) return error.CommandBufferFailed;
-        if (self.deviceLost()) return error.DeviceLost;
+        try self.checkSubmission(command, true);
     }
 
     pub fn draw(self: *MetalRenderer, scene: anytype) !void {
@@ -274,10 +283,17 @@ pub const MetalRenderer = struct {
         const pool = m.objc_autoreleasePoolPush();
         defer m.objc_autoreleasePoolPop(pool);
         const native_views = scene.native_views.items.len != 0;
-        if (native_views != self.shows_native_views) {
+        const previous_views = self.shows_native_views;
+        if (native_views != previous_views) {
             self.shows_native_views = native_views;
             send(void, obj, "setOpaque:", .{self.is_opaque and !native_views});
         }
+        // Until a frame is submitted the existing presentation remains on
+        // screen. Keep the layer's compositing mode in sync with that frame.
+        errdefer if (native_views != previous_views) {
+            self.shows_native_views = previous_views;
+            send(void, obj, "setOpaque:", .{self.is_opaque and !previous_views});
+        };
         if (self.transaction) try self.flush();
         if (acquired) |drawable| {
             if (send(?Id, drawable, "layer", .{}) != obj) return error.WrongDrawableLayer;
@@ -289,6 +305,7 @@ pub const MetalRenderer = struct {
         if (self.transaction) {
             frame.commit();
             send(void, frame.command, "waitUntilScheduled", .{});
+            try self.checkSubmission(frame.command, false);
             send(void, drawable, "present", .{});
         } else {
             send(void, frame.command, "presentDrawable:", .{drawable});
@@ -378,7 +395,9 @@ pub const MetalRenderer = struct {
         if (!shared) try synchronize(frame.command, target);
         frame.commit();
         try frame.wait();
-        return BgraImage.read(self.context.allocator, target, self.is_opaque);
+        // The native-view pass punches transparent holes even on an opaque
+        // window. Overlays drawn into those holes still need straight alpha.
+        return BgraImage.read(self.context.allocator, target, self.is_opaque and scene.native_views.items.len == 0);
     }
 };
 

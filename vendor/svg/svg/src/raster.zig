@@ -177,15 +177,16 @@ pub const Limits = struct {
     }
 };
 
-/// How to draw.
-/// Optional pre-resolved platform faces, including collection indices.
-/// A fallback may be selected per character of a mixed-font text run.
+/// Pre-resolved faces remain owned by the document. Layout and drawing
+/// share the same choice, even when a fallback covers an entire text chunk.
 pub const PlatformFonts = struct {
+    pub const Face = struct { id: usize, font: *const z2d.font.Font };
     ctx: *const anyopaque,
-    primary: *const fn (*const anyopaque, document.Shape) ?z2d.font.Font,
-    fallback: *const fn (*const anyopaque, document.Shape, []const u8) ?z2d.font.Font,
+    primary: *const fn (*const anyopaque, document.Shape) ?Face,
+    select: *const fn (*const anyopaque, []const u8, []const FontChunks.Span, []?*const z2d.font.Font) void,
 };
 
+/// How to draw.
 pub const Options = struct {
     platform_fonts: ?PlatformFonts = null,
     omit_missing_resources: bool = false,
@@ -3958,6 +3959,7 @@ const TextLayout = struct {
     };
 
     const GlyphPlace = struct {
+        face: ?*const z2d.font.Font = null,
         /// Its origin, on its baseline with any shift.
         x: f64,
         y: f64,
@@ -4052,6 +4054,98 @@ fn readPositionLists(gpa: Allocator, doc: *const document.Document, node: ztree.
     return lists;
 }
 
+/// Each SVG text chunk is shaped as a unit, across changes of style.
+/// Use one splitter for the face-loading walk and the later immutable
+/// layout. Coordinates on any ancestor apply to the collapsed characters
+/// of all its descendants, including nested tspans.
+pub const FontChunks = struct {
+    pub const Span = struct {
+        id: ?usize,
+        first: usize,
+        start: usize,
+        end: usize,
+    };
+    owner: ?ztree.NodeId = null,
+    first_run: ?TextLayout.RunKey = null,
+    path_node: ?ztree.NodeId = null,
+    remaining: std.AutoHashMapUnmanaged(ztree.NodeId, usize) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(Span) = .empty,
+    index: usize = 0,
+
+    pub fn deinit(self: *FontChunks, gpa: Allocator) void {
+        self.remaining.deinit(gpa);
+        self.bytes.deinit(gpa);
+        self.spans.deinit(gpa);
+    }
+
+    pub fn flush(self: *FontChunks, visitor: anytype) !void {
+        if (self.bytes.items.len != 0) try visitor.call(self.bytes.items, self.spans.items);
+        self.bytes.clearRetainingCapacity();
+        self.spans.clearRetainingCapacity();
+    }
+
+    fn positions(doc: *const document.Document, node: ztree.NodeId) usize {
+        var count: usize = 0;
+        for ([_][]const u8{ "x", "y" }) |name| {
+            const raw = doc.tree.attributeValue(node, "", name) orelse continue;
+            var tokens = std.mem.tokenizeAny(u8, raw, " \t\r\n,");
+            var n: usize = 0;
+            while (tokens.next() != null) n += 1;
+            count = @max(count, n);
+        }
+        return count;
+    }
+
+    pub fn append(self: *FontChunks, gpa: Allocator, doc: *const document.Document, run: shapes.Text, text: []const u8, id: ?usize, visitor: anytype) !void {
+        const path_node = if (run.on_path) |on_path| on_path.node else null;
+        // Consecutive <use> instances can share an owner. The first direct
+        // run of the <text> is not necessarily its first content, since a
+        // leading <tspan> may already have consumed a position.
+        const key = TextLayout.keyOf(run);
+        if (run.owner != self.owner or (self.first_run != null and std.meta.eql(self.first_run.?, key))) {
+            try self.flush(visitor);
+            self.owner = run.owner;
+            self.first_run = key;
+            self.remaining.clearRetainingCapacity();
+        } else if (path_node != self.path_node) try self.flush(visitor);
+        self.path_node = path_node;
+        if (text.len == 0) return;
+
+        const count = std.unicode.utf8CountCodepoints(text) catch return error.BadFont;
+        var starts: usize = 0;
+        var node = run.element;
+        while (true) {
+            const entry = try self.remaining.getOrPut(gpa, node);
+            if (!entry.found_existing) entry.value_ptr.* = positions(doc, node);
+            starts = @max(starts, @min(count, entry.value_ptr.*));
+            entry.value_ptr.* -|= count;
+            if (node == run.owner) break;
+            node = doc.tree.node(node).parent orelse break;
+        }
+        const begin = self.index;
+        var rest = text;
+        while (rest.len != 0) {
+            if (starts > 0) try self.flush(visitor);
+            const len = if (starts > 1) std.unicode.utf8ByteSequenceLength(rest[0]) catch return error.BadFont else rest.len;
+            const start = self.bytes.items.len;
+            try self.bytes.appendSlice(gpa, rest[0..len]);
+            try self.spans.append(gpa, .{ .id = id, .first = self.index, .start = start, .end = self.bytes.items.len });
+            self.index = if (starts > 1) self.index + 1 else begin + count;
+            rest = rest[len..];
+            starts -|= 1;
+        }
+    }
+};
+
+const FontAssignment = struct {
+    provider: PlatformFonts,
+    faces: []?*const z2d.font.Font,
+    fn call(self: *FontAssignment, text: []const u8, spans: []const FontChunks.Span) Error!void {
+        self.provider.select(self.provider.ctx, text, spans, self.faces);
+    }
+};
+
 /// Lay out the whole of the `<text>` at `owner`. See `TextLayout`.
 fn layoutText(gpa: Allocator, doc: *const document.Document, owner: ztree.NodeId, opts: Options) Error!TextLayout {
     const tree = doc.tree;
@@ -4134,6 +4228,20 @@ fn layoutText(gpa: Allocator, doc: *const document.Document, owner: ztree.NodeId
         total += n;
     }
 
+    const faces = try gpa.alloc(?*const z2d.font.Font, if (opts.platform_fonts != null) total else 0);
+    defer gpa.free(faces);
+    @memset(faces, null);
+    if (opts.platform_fonts) |provider| {
+        var chunks: FontChunks = .{};
+        defer chunks.deinit(gpa);
+        var assignment = FontAssignment{ .provider = provider, .faces = faces };
+        for (runs.items) |*r| {
+            const primary = provider.primary(provider.ctx, r.shape);
+            try chunks.append(gpa, doc, r.run, r.text, if (primary) |face| face.id else null, &assignment);
+        }
+        try chunks.flush(&assignment);
+    }
+
     // Which glyph each character became; null for one laid along a path.
     const glyph_of = try gpa.alloc(?usize, total);
     defer gpa.free(glyph_of);
@@ -4189,10 +4297,11 @@ fn layoutText(gpa: Allocator, doc: *const document.Document, owner: ztree.NodeId
             continue;
         }
         var font = r.font.?;
+        const selected = if (faces.len == 0) faces else faces[r.index..][0..n];
         const shift = baselineShift(r.run, &font, r.size);
         const text_opts: z2d.text.ShowTextOptions = .{ .size = r.size };
         if (r.run.on_path) |on_path| {
-            try placeOnPath(gpa, doc, &out, r.run, on_path, &font, text_opts, r.text, r.bounds, shift, opts);
+            try placeOnPath(gpa, doc, &out, r.run, on_path, &font, text_opts, r.text, r.bounds, shift, opts, selected);
             // It takes a character's place in the count and none of the
             // line: what follows carries on from where the line had got to.
             place.count = n;
@@ -4229,20 +4338,18 @@ fn layoutText(gpa: Allocator, doc: *const document.Document, owner: ztree.NodeId
             const glyph = r.text[r.bounds[i]..r.bounds[i + 1]];
             const spacing = spacingAfter(r.run, glyph);
             if (spacing != 0) place.whole = false;
-            const alternate = if (opts.platform_fonts) |fonts| fonts.fallback(fonts.ctx, r.shape, glyph) else null;
-            const step = if (alternate) |face| blk: {
-                place.whole = false;
-                var alt = face;
-                break :blk try measureText(gpa, &alt, glyph, text_opts) + spacing;
-            } else try glyphStep(gpa, &font, r.text, r.bounds, i, n, text_opts) + spacing;
+            const alternate = if (selected.len == 0) null else selected[i];
+            if (selected.len != 0 and alternate != selected[0]) place.whole = false;
+            const step = try selectedStep(gpa, &font, r.text, r.bounds, i, selected, text_opts) + spacing;
             glyph_of[g] = out.glyphs.items.len;
             try out.glyphs.append(gpa, .{
+                .face = alternate,
                 .x = pen_x,
                 .y = pen_y - shift,
                 .advance = step,
                 .trail = r.run.letter_spacing,
                 .rotate = rotate,
-                .chunk = out.glyphs.items.len == 0 or abs_x != null,
+                .chunk = out.glyphs.items.len == 0 or abs_x != null or abs_y != null,
                 .anchor = r.shape.text_anchor orelse .start,
                 .start = r.bounds[i],
                 .end = r.bounds[i + 1],
@@ -4439,6 +4546,7 @@ fn placeOnPath(
     bounds: []const usize,
     shift: f64,
     opts: Options,
+    selected: []const ?*const z2d.font.Font,
 ) Error!void {
     var arc: Arc = .{};
     defer arc.deinit(gpa);
@@ -4451,15 +4559,18 @@ fn placeOnPath(
     var along = start;
     for (0..n) |i| {
         const glyph = text[bounds[i]..bounds[i + 1]];
-        const step = try glyphStep(gpa, font, text, bounds, i, n, text_opts);
+        const alternate = if (selected.len == 0) null else selected[i];
+        var face = if (alternate) |other| other.* else font.*;
+        const step = try selectedStep(gpa, font, text, bounds, i, selected, text_opts);
         // The point that sits on the curve is the middle of the glyph
         // itself -- its own width, not the step to the next, which carries
         // the kerning with its neighbor and the spacing after it -- and the
         // glyph is turned about it. That is resvg's placement, and it keeps a
         // kerned pair from pushing a glyph off its own midpoint.
-        const width = try measureText(gpa, font, glyph, text_opts);
+        const width = try measureText(gpa, &face, glyph, text_opts);
         const advance = step + spacingAfter(run, glyph);
         var place: TextLayout.GlyphPlace = .{
+            .face = alternate,
             .x = 0,
             .y = 0,
             .advance = advance,
@@ -4533,6 +4644,7 @@ fn buildText(
 
     const glyphs = layout.glyphs.items[place.first..][0..place.count];
     if (place.whole) {
+        if (glyphs[0].face) |chosen| font = chosen.*;
         // §10.4: a `<text>`'s `y` is the **baseline**, so z2d is asked to
         // put its origin there. Left to its default it places a run by the
         // top of the ascender, which puts every line most of a font-size down
@@ -4568,7 +4680,7 @@ fn buildText(
         if (g.rotate != 0) placement = placement.rotate(g.rotate * std.math.pi / 180.0);
         if (g.scale != 1) placement = placement.scale(g.scale, 1);
         const glyph = collapsed[g.start..g.end];
-        var face = if (opts.platform_fonts) |fonts| fonts.fallback(fonts.ctx, shape, glyph) orelse font else font;
+        var face = if (g.face) |chosen| chosen.* else font;
         var shaped = z2d.text.shape(gpa, &face, glyph, 0, 0, .{
             .mode = .path_only,
             .size = size,
@@ -4690,6 +4802,17 @@ fn spacingAfter(run: shapes.Text, glyph: []const u8) f64 {
         }
     }
     return gap;
+}
+
+/// Use the drawing face for every advance. Only kern a pair if both
+/// glyphs came from that face. A missing glyph in the primary face must
+/// never contribute its .notdef kerning to its replacement.
+fn selectedStep(gpa: Allocator, primary: *z2d.font.Font, text: []const u8, bounds: []const usize, i: usize, selected: []const ?*const z2d.font.Font, opts: z2d.text.ShowTextOptions) Error!f64 {
+    const n = bounds.len - 1;
+    if (selected.len == 0) return glyphStep(gpa, primary, text, bounds, i, n, opts);
+    var face = if (selected[i]) |other| other.* else primary.*;
+    const end = if (i + 1 < n and selected[i] != selected[i + 1]) i + 1 else n;
+    return glyphStep(gpa, &face, text, bounds, i, end, opts);
 }
 
 /// How far `utf8` advances in `font`: z2d's measurement, with running out of
@@ -4926,7 +5049,7 @@ fn missingFace(shape: document.Shape, opts: Options) bool {
 }
 
 fn faceFor(shape: document.Shape, opts: Options) Error!z2d.font.Font {
-    if (opts.platform_fonts) |fonts| return fonts.primary(fonts.ctx, shape) orelse error.NoFontSupplied;
+    if (opts.platform_fonts) |fonts| return (fonts.primary(fonts.ctx, shape) orelse return error.NoFontSupplied).font.*;
     const resolver = opts.fonts orelse return error.NoFontSupplied;
     const bytes = resolver.faceFor(shape) orelse return error.NoFontSupplied;
     // The first face of a collection, which is the only one a resolver
@@ -4952,7 +5075,7 @@ fn faceFor(shape: document.Shape, opts: Options) Error!z2d.font.Font {
 /// A run's characters as they are drawn: collapsed, or under
 /// `xml:space="preserve"` every space kept and each newline and tab turned
 /// into one more, which is §10.15's treatment.
-fn runText(gpa: Allocator, run: shapes.Text) Error![]u8 {
+pub fn runText(gpa: Allocator, run: shapes.Text) Error![]u8 {
     if (!run.preserve_space) return collapseWhitespace(gpa, run.utf8, run.lead_space, run.trail_space);
     const out = try gpa.dupe(u8, run.utf8);
     for (out) |*c| switch (c.*) {

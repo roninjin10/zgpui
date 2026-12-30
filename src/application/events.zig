@@ -273,7 +273,13 @@ const Routes = struct {
                 else
                     @unionInit(Signal, @tagName(kind), args[0]);
                 const request = Dispatch{ .event = value };
-                routes.weak.tryUpdate(&request) catch {};
+                routes.weak.tryUpdate(&request) catch |err| {
+                    // A platform may synchronously announce a power change
+                    // during a read or update. Coalesce until the borrow ends.
+                    if (kind == .power and err == error.Borrowed) {
+                        if (routes.weak.cell) |cell| cell.pending_power = true;
+                    }
+                };
             }
             fn inactive(_: ?*anyopaque, _: Callback.Args) Callback.Result {
                 if (kind == .quit) return true;
@@ -342,6 +348,16 @@ pub const Events = struct {
         const routes = try a.create(Routes);
         routes.* = .{ .a = a, .weak = owner.toAsync() };
         return .{ .listeners = listeners, .displays = displays, .routes = routes };
+    }
+
+    pub fn observesPower(self: *const Events) bool {
+        return self.routes.live.contains(.power);
+    }
+
+    pub fn resumePower(self: *Events, rt: *gp.Runtime) void {
+        if (!self.observesPower() or rt.shutting_down) return;
+        const request = Dispatch{ .event = .power };
+        rt.owner.tryUpdate(&request) catch {};
     }
 
     pub fn install(self: *Events, platform: p.Platform) void {

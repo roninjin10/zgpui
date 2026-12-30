@@ -89,6 +89,7 @@ pub const Application = struct {
         var prefs = if (options.clipboard_image_preferences) |formats| try @import("clipboard.zig").ClipboardImagePreferences.init(a, formats) else null;
         defer if (prefs) |*value| value.deinit();
         cx.runtime = runtime;
+        owner.cell.?.session = fg.clone();
         errdefer cx.runtime = null;
         if (options.restart_arguments.len != 0) try signals.setRestartArguments(cx, options.restart_arguments);
         try commands.install(cx, platform);
@@ -239,7 +240,7 @@ pub fn RootType(comptime B: type) type {
 
 /// Stable storage borrowed by the App and by its registered windows.
 pub const Runtime = struct {
-    pub const Opening = struct { id: t.WindowId, previous: ?*const Opening };
+    pub const Opening = struct { id: t.WindowId, previous: ?*const Opening, display_id: ?t.DisplayId = null };
 
     owner: app.ApplicationHandle,
     platform: p.Platform,
@@ -306,13 +307,14 @@ pub const Runtime = struct {
         cx.startUpdate();
         defer cx.finishUpdate();
         const id = try allocateId();
-        const registration = Opening{ .id = id, .previous = self.opening };
+        var registration = Opening{ .id = id, .previous = self.opening };
         self.opening = &registration;
         defer self.opening = registration.previous;
         var params = options.toParams(self.placement(), self.platform.displayContext());
         defer params.deinit();
         const host = try Host.create(self, id, options, params);
         errdefer host.destroy();
+        registration.display_id = host.window.displayId();
         const scope = @import("window_context/routes.zig").CreationScope.init(cx, host.id);
         defer scope.deinit();
         const value = try common.unwrap(entity.invoke(builder, .{ host.window, cx }));
@@ -324,9 +326,12 @@ pub const Runtime = struct {
         try host.attach();
         try host.draw(true);
         if (host.closing) return error.WindowClosed;
-        host.busy = false;
+        // Keep the lease through native scheduling. A synchronous close
+        // must leave rollback exclusively to this function.
         host.pacer.needs_present = true;
         try host.native.scheduleFrame();
+        if (host.closing) return error.WindowClosed;
+        host.busy = false;
         return .{ .id = id };
     }
 

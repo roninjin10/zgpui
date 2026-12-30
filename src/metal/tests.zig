@@ -217,6 +217,7 @@ pub fn SceneTests(comptime scene: type) type {
             try s.insertPrimitive(scene.Shadow{ .bounds = shadow, .shape_bounds = shadow, .content_mask = mask, .color = .blue() });
             try s.insertPrimitive(scene.Underline{ .bounds = rect(40, 24, 8, 2), .content_mask = mask, .color = .red(), .thickness = .init(2) });
             try s.insertPrimitive(scene.PaintNativeView{ .bounds = rect(48, 16, 16, 16), .content_mask = .{ .bounds = rect(48, 16, 8, 16) }, .id = .FIRST, .hitbox_id = .FIRST });
+            try s.insertPrimitive(solid(rect(48, 16, 3, 16), .{ .l = 1, .a = 0.5 }));
             try s.finish();
             var result = try driver.renderSceneToImage(&s, dims(64, 32));
             defer result.deinit();
@@ -230,6 +231,7 @@ pub fn SceneTests(comptime scene: type) type {
             try t.expectEqual(white, px[10 * 64 + 48]);
             try t.expectEqual(blue, px[20 * 64 + 36]);
             try t.expectEqual(red, px[24 * 64 + 44]);
+            try t.expectEqual([4]u8{ 255, 255, 255, 128 }, px[20 * 64 + 49]);
             try t.expectEqual([4]u8{ 0, 0, 0, 0 }, px[20 * 64 + 52]);
             try t.expectEqual(white, px[20 * 64 + 60]);
         }
@@ -399,9 +401,13 @@ pub fn SceneTests(comptime scene: type) type {
                     try t.expectError(error.InvalidRenderTargetSize, first.renderToImage(&s));
                 }
                 first.updateDrawableSize(dims(16, 16));
+                first.setPresentsWithTransaction(true);
                 break :blk try metal.Renderer.fromLayer(context, first.layerPtr().?, true);
             };
             defer second.deinit();
+            try t.expect(second.presentsWithTransaction());
+            second.setPresentsWithTransaction(false);
+            try t.expect(!m.send(bool, second.layer().?, "presentsWithTransaction", .{}));
             second.setPresentsWithTransaction(true);
             try t.expect(second.presentsWithTransaction());
             try t.expect(m.send(bool, second.layer().?, "presentsWithTransaction", .{}));

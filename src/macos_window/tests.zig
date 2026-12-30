@@ -37,7 +37,12 @@ const Probe = struct {
     size: atlas.DeviceSize = .{},
     transaction: bool = false,
     frame_count: usize = 0,
+    forced_frames: usize = 0,
     draws: usize = 0,
+    draw_error: ?anyerror = null,
+    lost: bool = false,
+    recoveries: usize = 0,
+    fail_recovery: bool = false,
     drops: usize = 0,
     resizes: usize = 0,
     first: ?Id = null,
@@ -71,6 +76,7 @@ const Probe = struct {
         std.debug.assert(self.transaction);
         std.debug.assert(options.signal_source == .native_callback);
         self.frame_count += 1;
+        if (options.force_render) self.forced_frames += 1;
         send(void, self.w.view, "displayLayer:", .{self.w.renderer.layer});
     }
     fn receive(ctx: ?Id, event: interactive.PlatformInput) root.DispatchEventResult {
@@ -136,6 +142,18 @@ const TestMetal = struct {
         pub fn drawWithDrawable(self: *@This(), _: *const Scene, drawable: ?Id) !void {
             try t.expect(drawable == null);
             self.probe.draws += 1;
+            if (self.probe.draw_error) |err| {
+                if (err == error.DeviceLost) self.probe.lost = true;
+                return err;
+            }
+        }
+        pub fn deviceLost(self: *@This()) bool {
+            return self.probe.lost;
+        }
+        pub fn recoverDevice(self: *@This()) !void {
+            self.probe.recoveries += 1;
+            if (self.probe.fail_recovery) return error.NoMetalDevice;
+            self.probe.lost = false;
         }
         pub fn setPresentsWithTransaction(self: *@This(), value: bool) void {
             self.probe.transaction = value;
@@ -176,6 +194,9 @@ const TestMetal = struct {
 const Host = struct {
     fn itself(obj: Id, _: n.Sel) callconv(.c) Id {
         return obj;
+    }
+    fn mouseLocation(_: Id, _: n.Sel) callconv(.c) n.Point {
+        return .{};
     }
     fn none(_: Id, _: n.Sel) callconv(.c) ?Id {
         return null;
@@ -226,6 +247,7 @@ const Host = struct {
         errdefer n.objc_disposeClassPair(c);
         try n.addSlot(c);
         try n.add(c, "contentView", &itself, "@@:");
+        try n.add(c, "mouseLocationOutsideOfEventStream", &mouseLocation, n.point_encoding ++ "@:");
         try n.add(c, "screen", &none, "@@:");
         try n.add(c, "setDelegate:", &ignore, "v@:@");
         try n.add(c, "setBackgroundColor:", &ignore, "v@:@");
@@ -504,6 +526,55 @@ test "macwindow offscreen NSView clips, restacks, focuses, hides and detaches af
     Host.teardown(w);
     closed = true;
     try t.expect(n.get(front, "superview") == null and n.get(back, "superview") == null);
+}
+
+test "macwindow failed submissions retain native placement and recovery forces one redraw" {
+    const pool = n.pool.init();
+    defer pool.deinit();
+    var probe: Probe = .{};
+    const w = try Host.init(&probe);
+    defer Host.teardown(w);
+    const view = n.get(n.class("NSView"), "new").?;
+    defer n.release(view);
+    var token = try w.attachNativeView(.FIRST, view);
+    defer token.deinit();
+    const backend = w.standaloneNativeViewBackend();
+    try backend.present.?(w, &.{paint(0)});
+    const parent = n.get(view, "superview").?;
+    var scene = Scene.init(a);
+    defer scene.deinit();
+    try scene.finish();
+
+    probe.draw_error = error.DrawableUnavailable;
+    try t.expectEqual(p.DrawOutcome.deferred, try w.draw(&scene));
+    try t.expectEqual(1, probe.errors);
+    try t.expectEqual(0, probe.recoveries);
+    try t.expect(!n.yes(parent, "isHidden"));
+    try t.expectEqual(1, w.views.stacking.items.len);
+
+    // Synchronous failure, followed by an unsuccessful recovery. A later
+    // attempt sees the loss before drawing and refreshes the whole scene.
+    probe.draw_error = error.DeviceLost;
+    probe.fail_recovery = true;
+    try t.expectEqual(p.DrawOutcome.deferred, try w.draw(&scene));
+    try t.expectEqual(2, probe.errors);
+    try t.expectEqual(1, probe.recoveries);
+    try t.expect(!w.loop.force_render);
+    probe.draw_error = null;
+    probe.fail_recovery = false;
+    try t.expectEqual(p.DrawOutcome.deferred, try w.draw(&scene));
+    try t.expectEqual(2, probe.draws);
+    try t.expectEqual(2, probe.recoveries);
+    try t.expect(w.loop.force_render and !probe.lost);
+    try t.expect(!n.yes(parent, "isHidden"));
+    send(void, w.view, "displayLayer:", .{w.renderer.layer});
+    send(void, w.view, "displayLayer:", .{w.renderer.layer});
+    try t.expectEqual(1, probe.forced_frames);
+    try t.expectEqual(2, probe.frame_count);
+    try t.expectEqual(p.DrawOutcome.presented, try w.draw(&scene));
+    try t.expectEqual(3, probe.draws);
+    try t.expect(n.yes(parent, "isHidden"));
+    try t.expectEqual(0, w.views.stacking.items.len);
 }
 
 test "macwindow layout allocation failure leaves the old presentation intact" {

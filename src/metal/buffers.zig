@@ -309,16 +309,48 @@ const Resources = struct {
             const autorelease = m.objc_autoreleasePoolPush();
             defer m.objc_autoreleasePoolPop(autorelease);
             const err = send(?Id, command, "error", .{});
-            if (deviceRemoved(err)) self.guard.markDeviceLost();
+            if (deviceRemoved(errorCode(err))) self.guard.markDeviceLost();
             m.logError("Metal command failed", err);
         }
         self.drop();
     }
 };
 
-fn deviceRemoved(err: ?Id) bool {
-    const code = send(isize, err orelse return false, "code", .{});
+fn errorCode(err: ?Id) ?isize {
+    return send(isize, err orelse return null, "code", .{});
+}
+
+fn deviceRemoved(code: ?isize) bool {
     return code == 11 or code == 4; // DeviceRemoved or AccessRevoked
+}
+
+pub const CommandPhase = enum { pending, scheduled, completed };
+
+fn phase(status: usize, code: ?isize) !CommandPhase {
+    return switch (status) {
+        3 => .scheduled,
+        4 => .completed,
+        5 => if (deviceRemoved(code)) error.DeviceLost else error.CommandBufferFailed,
+        else => .pending,
+    };
+}
+
+/// Both waitUntilScheduled and waitUntilCompleted can return after failure.
+/// Only inspect the NSError when the command reports a terminal error.
+pub fn commandPhase(command: Id) !CommandPhase {
+    const status = send(usize, command, "status", .{});
+    return phase(status, if (status == 5) errorCode(send(?Id, command, "error", .{})) else null);
+}
+
+test "Metal submission distinguishes scheduled and complete from failure or device loss" {
+    const t = std.testing;
+    try t.expectEqual(CommandPhase.pending, try phase(2, null));
+    try t.expectEqual(CommandPhase.scheduled, try phase(3, null));
+    try t.expectEqual(CommandPhase.completed, try phase(4, null));
+    try t.expectError(error.DeviceLost, phase(5, 11));
+    try t.expectError(error.DeviceLost, phase(5, 4));
+    try t.expectError(error.CommandBufferFailed, phase(5, 8));
+    try t.expectError(error.CommandBufferFailed, phase(5, null));
 }
 
 /// Move-only command. deinit cancels an uncommitted frame or releases the
@@ -351,11 +383,7 @@ pub const Frame = struct {
     }
 
     pub fn completed(self: *const Frame) !bool {
-        return switch (send(usize, self.command, "status", .{})) {
-            4 => true,
-            5 => if (deviceRemoved(send(?Id, self.command, "error", .{}))) error.DeviceLost else error.CommandBufferFailed,
-            else => false,
-        };
+        return try commandPhase(self.command) == .completed;
     }
 
     pub fn wait(self: *const Frame) !void {

@@ -8,10 +8,15 @@ const BgraImage = @import("../assets.zig").BgraImage;
 const GpuStats = @import("../platform_types.zig").GpuStats;
 const Allocator = std.mem.Allocator;
 
-pub fn submit(ctx: *Context, encoder: c.WGPUCommandEncoder) !void {
+/// Validation may report an error while recording or return a non-null
+/// error object from finish. Neither may reach the queue or a blocking map.
+pub fn submit(ctx: *Context, encoder: c.WGPUCommandEncoder, generation: *u64) !void {
+    try ctx.check(generation);
     const cmd = ctx.api.commandEncoderFinish(encoder, null) orelse return error.CommandCreationFailed;
     defer ctx.api.commandBufferRelease(cmd);
+    try ctx.check(generation);
     ctx.api.queueSubmit(ctx.queue, 1, @ptrCast(&cmd));
+    try ctx.check(generation);
 }
 
 const MapRequest = struct {
@@ -41,10 +46,11 @@ pub fn image(a: Allocator, ctx: *Context, target: resources.Texture, unpremultip
     const size = try std.math.mul(usize, pitch, target.height);
     const buffer = try resources.buffer(ctx, "gpui_readback", size, c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_MapRead);
     defer g.bufferRelease(buffer);
+    var generation = ctx.errors.currentGeneration();
     const encoder = g.deviceCreateCommandEncoder(ctx.device, null) orelse return error.CommandCreationFailed;
     defer g.commandEncoderRelease(encoder);
     g.native.?.commandEncoderCopyTextureToBuffer(encoder, &.{ .texture = target.texture, .aspect = c.WGPUTextureAspect_All }, &.{ .buffer = buffer, .layout = .{ .bytesPerRow = @intCast(pitch), .rowsPerImage = target.height } }, &.{ .width = target.width, .height = target.height, .depthOrArrayLayers = 1 });
-    try submit(ctx, encoder);
+    try submit(ctx, encoder, &generation);
     const data = try map(ctx, buffer, size);
     defer g.native.?.bufferUnmap(buffer);
     const pixels = try a.alloc(u8, row * target.height);
@@ -64,13 +70,18 @@ const Page = struct {
     used: u32 = 0,
 
     fn init(ctx: *Context, time: bool) !Page {
+        var generation = ctx.errors.currentGeneration();
         var result = Page{};
         errdefer result.deinit(ctx);
-        if (time) result.timestamps = ctx.api.native.?.deviceCreateQuerySet(ctx.device, &.{ .type = c.WGPUQueryType_Timestamp, .count = frames * 2 }) orelse return error.QueryCreationFailed;
+        if (time) {
+            result.timestamps = ctx.api.native.?.deviceCreateQuerySet(ctx.device, &.{ .type = c.WGPUQueryType_Timestamp, .count = frames * 2 }) orelse return error.QueryCreationFailed;
+            try ctx.check(&generation);
+        }
         if (ctx.statistics) {
             const names = [_]c.WGPUPipelineStatisticName{ c.WGPUPipelineStatisticName_VertexShaderInvocations, c.WGPUPipelineStatisticName_FragmentShaderInvocations };
             var extras = c.WGPUQuerySetDescriptorExtras{ .chain = .{ .sType = c.WGPUSType_QuerySetDescriptorExtras }, .pipelineStatisticCount = names.len, .pipelineStatistics = &names };
             result.statistics = ctx.api.native.?.deviceCreateQuerySet(ctx.device, &.{ .nextInChain = &extras.chain, .type = c.WGPUNativeQueryType_PipelineStatistics, .count = frames }) orelse return error.QueryCreationFailed;
+            try ctx.check(&generation);
         }
         return result;
     }
@@ -90,12 +101,13 @@ const Page = struct {
         defer g.bufferRelease(resolved);
         const staging = try resources.buffer(ctx, "gpui_staging", size, c.WGPUBufferUsage_CopyDst | c.WGPUBufferUsage_MapRead);
         defer g.bufferRelease(staging);
+        var generation = ctx.errors.currentGeneration();
         const encoder = g.deviceCreateCommandEncoder(ctx.device, null) orelse return error.CommandCreationFailed;
         defer g.commandEncoderRelease(encoder);
         if (self.timestamps != null) g.native.?.commandEncoderResolveQuerySet(encoder, self.timestamps, 0, self.used * 2, resolved, 0);
         if (self.statistics != null) g.native.?.commandEncoderResolveQuerySet(encoder, self.statistics, 0, self.used, resolved, offset);
         g.native.?.commandEncoderCopyBufferToBuffer(encoder, resolved, 0, staging, 0, size);
-        try submit(ctx, encoder);
+        try submit(ctx, encoder, &generation);
         const bytes = try map(ctx, staging, size);
         defer g.native.?.bufferUnmap(staging);
         for (0..self.used) |i| {
@@ -173,3 +185,88 @@ pub const Profiler = struct {
         return .{ .frame_times = times, .vertex_shader_invocations = vertex, .fragment_shader_invocations = fragment };
     }
 };
+
+test "wgpu invalid command buffers never submit and failed query pages can be retried" {
+    const t = std.testing;
+    const Mock = struct {
+        const Self = @This();
+        ctx: *Context,
+        failure: enum { finish, queue, timestamps, statistics, none },
+        finished: usize = 0,
+        submitted: usize = 0,
+        commands_released: usize = 0,
+        queries_released: usize = 0,
+
+        fn owner(handle: anytype) *Self {
+            return @ptrCast(@alignCast(handle.?));
+        }
+        fn finish(handle: c.WGPUCommandEncoder, _: [*c]const c.WGPUCommandBufferDescriptor) callconv(.c) c.WGPUCommandBuffer {
+            const self = owner(handle);
+            self.finished += 1;
+            if (self.failure == .finish) self.ctx.errors.record("invalid command buffer");
+            return @ptrCast(self);
+        }
+        fn queue(handle: c.WGPUQueue, _: usize, _: [*c]const c.WGPUCommandBuffer) callconv(.c) void {
+            const self = owner(handle);
+            self.submitted += 1;
+            if (self.failure == .queue) self.ctx.errors.record("queue rejected commands");
+        }
+        fn releaseCommand(handle: c.WGPUCommandBuffer) callconv(.c) void {
+            owner(handle).commands_released += 1;
+        }
+        fn query(handle: c.WGPUDevice, desc: [*c]const c.WGPUQuerySetDescriptor) callconv(.c) c.WGPUQuerySet {
+            const self = owner(handle);
+            const time = desc.*.type == c.WGPUQueryType_Timestamp;
+            if ((time and self.failure == .timestamps) or (!time and self.failure == .statistics)) self.ctx.errors.record("invalid query set");
+            return @ptrCast(self);
+        }
+        fn releaseQuery(handle: c.WGPUQuerySet) callconv(.c) void {
+            owner(handle).queries_released += 1;
+        }
+    };
+    var ctx = Context{ .allocator = t.allocator, .api = undefined, .statistics = true };
+    var mock = Mock{ .ctx = &ctx, .failure = .finish };
+    ctx.device = @ptrCast(&mock);
+    ctx.queue = @ptrCast(&mock);
+    ctx.api.commandEncoderFinish = &Mock.finish;
+    ctx.api.commandBufferRelease = &Mock.releaseCommand;
+    ctx.api.queueSubmit = &Mock.queue;
+    var native: @import("api.zig").Api.Native = undefined;
+    native.deviceCreateQuerySet = &Mock.query;
+    native.querySetRelease = &Mock.releaseQuery;
+    ctx.api.native = native;
+
+    var generation = ctx.errors.currentGeneration();
+    const encoder: c.WGPUCommandEncoder = @ptrCast(&mock);
+    ctx.errors.record("invalid encoder");
+    try t.expectError(error.WebGpuError, submit(&ctx, encoder, &generation));
+    try t.expectEqual(0, mock.finished);
+    try t.expectError(error.WebGpuError, submit(&ctx, encoder, &generation));
+    try t.expectEqual(1, mock.commands_released);
+    try t.expectEqual(0, mock.submitted);
+    mock.failure = .queue;
+    try t.expectError(error.WebGpuError, submit(&ctx, encoder, &generation));
+    try t.expectEqual(2, mock.commands_released);
+    try t.expectEqual(1, mock.submitted);
+    mock.failure = .none;
+    try submit(&ctx, encoder, &generation);
+    try t.expectEqual(3, mock.commands_released);
+    try t.expectEqual(2, mock.submitted);
+
+    {
+        var profiler = Profiler{ .period = 1, .enabled = true };
+        defer profiler.deinit(t.allocator, &ctx);
+        mock.failure = .timestamps;
+        try t.expectError(error.WebGpuError, profiler.reserve(t.allocator, &ctx));
+        try t.expectEqual(1, mock.queries_released);
+        mock.failure = .statistics;
+        try t.expectError(error.WebGpuError, profiler.reserve(t.allocator, &ctx));
+        try t.expectEqual(3, mock.queries_released);
+        try t.expectEqual(0, profiler.pages.items.len);
+        mock.failure = .none;
+        const queries = (try profiler.reserve(t.allocator, &ctx)).?;
+        try t.expectEqual(1, profiler.pages.items.len);
+        try t.expectEqual(0, queries.page.used);
+    }
+    try t.expectEqual(5, mock.queries_released);
+}

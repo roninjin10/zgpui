@@ -378,3 +378,105 @@ test "app parity queued window creation retains options and releases cancelled b
     try t.expectEqual(2, drops);
     try cx.checkEffects();
 }
+
+test "app parity direct window updates retain the old root and guard typed reads" {
+    const Window = @import("../window.zig").Window;
+    const Empty = @import("../test_context.zig").Empty;
+    const Root = struct {
+        fn new(w: *Window, context: *app.Context(Empty)) !Empty {
+            w.activateWindow();
+            const display = context.app.activeDisplay() orelse return error.MissingActiveDisplay;
+            try t.expectEqual(w.displayId(), display.id());
+            return .{};
+        }
+        fn replace(view: *const Window.Views.AnyView, w: *Window, cx: *App) !void {
+            const handle = w.windowHandle().?.downcast(Empty).?;
+            try t.expectError(error.WindowBusy, handle.entity(cx));
+            const previous = view.entityId();
+            var next = try w.replaceRoot(cx, Empty, new);
+            defer next.deinit();
+            try t.expectEqual(previous, view.entityId());
+            try t.expect(!next.entityId().eql(previous));
+            try t.expectEqual(w.root_view, next.entityId());
+            try t.expectEqual(w.displayId(), cx.activeDisplay().?.id());
+        }
+    };
+    var session = try Test.single(a, t.io);
+    defer session.deinit();
+    const cx = session.state.application.runtime.appContext();
+    const handle = try session.addWindow(Root.new);
+    try t.expectEqualStrings(@typeName(Empty), handle.erase().rootEntityTypeName());
+    try handle.erase().update(cx, Root.replace);
+    try cx.checkEffects();
+}
+
+test "app parity embedded handle release keeps scheduler access but rejects queued and later windows" {
+    const Empty = @import("../test_context.zig").Empty;
+    const Window = @import("../window.zig").Window;
+    const Root = struct {
+        fn launch(_: *App) void {}
+        fn forbidden(_: *Window, _: *App) !@import("../entity.zig").Entity(Empty) {
+            return error.UnexpectedBuild;
+        }
+        fn query(_: *const App) void {}
+        fn queue(cx: *App) !s.Task(gp.WindowHandle(Empty)) {
+            var weak = cx.toAsync();
+            defer weak.deinit();
+            try t.expectError(error.Borrowed, weak.openWindowTask(.{}, forbidden));
+            return cx.openWindowTask(.{}, forbidden);
+        }
+    };
+    var runtime = try s.TestRuntime.init(a, t.io, .{});
+    defer runtime.deinit();
+    const fg = @import("../executor.zig").ForegroundExecutor.fromLocal(runtime.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    var strong = application.runEmbedded(Root.launch) catch |err| {
+        application.deinit();
+        return err;
+    };
+    defer strong.deinit();
+    var weak = strong.toAsync();
+    defer weak.deinit();
+    var queued = try strong.tryUpdate(Root.queue);
+    defer queued.deinit();
+    strong.deinit();
+    try t.expectError(error.Released, weak.tryRead(Root.query));
+    try t.expectError(error.Released, weak.openWindowTask(.{}, Root.forbidden));
+    try t.expectError(error.Released, weak.textSystem());
+    const executor = try weak.foregroundExecutor();
+    defer executor.deinit();
+    try t.expectEqual(fg.inner.sessionId(), executor.inner.sessionId());
+    try t.expect(weak.isTest());
+    try t.expectError(error.Released, runtime.scheduler().run());
+    try t.expectEqual(error.Released, queued.poll(.noop).failed);
+}
+
+test "app parity default global reads update observers even for initialized values" {
+    const Item = struct {
+        n: usize = 123,
+        fn read(self: *const @This(), _: *const App) usize {
+            return self.n;
+        }
+    };
+    const Probe = struct {
+        count: usize = 0,
+        pub fn call(self: *@This(), _: *App) void {
+            self.count += 1;
+        }
+    };
+    var session = try Test.single(a, t.io);
+    defer session.deinit();
+    const cx = session.state.application.runtime.appContext();
+    var weak = cx.toAsync();
+    defer weak.deinit();
+    var probe: Probe = .{};
+    var subsc = try cx.observeGlobal(Item, &probe);
+    defer subsc.deinit();
+    try cx.flush();
+    try t.expectEqual(123, try weak.readDefaultGlobal(Item, Item.read));
+    try t.expectEqual(123, try weak.readDefaultGlobal(Item, Item.read));
+    try t.expectEqual(2, probe.count);
+}

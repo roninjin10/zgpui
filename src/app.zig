@@ -588,7 +588,9 @@ pub const App = struct {
         return self.platform().thermalState();
     }
     pub fn powerMode(self: *const App) t.PowerMode {
-        return (self.runtime orelse @panic("a hosted application is required")).power_mode;
+        const rt = self.runtime orelse @panic("a hosted application is required");
+        // A backend can report power state without supporting callbacks.
+        return if (rt.events.observesPower()) rt.power_mode else rt.platform.powerMode();
     }
     pub fn preventAppNap(self: *const App, reason: []const u8) t.ActivityGuard {
         return self.platform().preventAppNap(reason);
@@ -749,9 +751,13 @@ pub const App = struct {
     }
     pub fn activeDisplay(self: *const App) ?p.PlatformDisplay {
         const rt = self.runtime orelse return null;
-        const host = rt.active() orelse return null;
-        const screen = host.native.display() orelse return null;
-        return self.findDisplay(screen.id());
+        const id = rt.platform.activeWindow() orelse return null;
+        var opening = rt.opening;
+        while (opening) |entry| : (opening = entry.previous) {
+            if (entry.id == id) return self.findDisplay(entry.display_id orelse return null);
+        }
+        const host = rt.lookup(id) orelse return null;
+        return self.findDisplay(host.window.displayId() orelse return null);
     }
 
     /// Return the native front-to-back order, omitting closed or foreign
@@ -884,7 +890,7 @@ pub const App = struct {
             const id = host.id;
             const busy = host.busy;
             host.busy = true;
-            host.window.refresh();
+            host.window.invalidateForRefresh();
             if (!busy) host.leave();
             // Native scheduling can close windows or grow the registry.
             cursor = if (rt.windows.getIndex(id)) |i| i + 1 else 0;
@@ -1138,7 +1144,7 @@ pub const App = struct {
     }
 
     pub fn isActionAvailable(self: *const App, command: Action) bool {
-        if (self.runtime) |rt| if (rt.active()) |host| return host.window.keyboard.isActionAvailable(command);
+        if (self.runtime) |rt| if (rt.active()) |host| if (!host.busy) return host.window.keyboard.isActionAvailable(command);
         return self.hasGlobalActionListener(command);
     }
 
@@ -1158,6 +1164,11 @@ pub const App = struct {
         self.startUpdate();
         defer self.finishUpdate();
         if (self.runtime) |rt| if (rt.active()) |host| {
+            // App actions target the active window through a fresh window
+            // update. A handler already in that window uses Window.dispatchAction.
+            if (host.busy) return;
+            host.busy = true;
+            defer host.leave();
             host.window.keyboard.dispatchAction(command) catch |err| self.recordEffectError(err);
             return;
         };
@@ -1315,7 +1326,8 @@ pub const App = struct {
     }
 
     pub fn tryNotify(self: *App, id: EntityId) !void {
-        try self.schedule(&self.notifications, id, .{ .notify = id });
+        if (self.window_dependencies.shouldNotify(id))
+            try self.schedule(&self.notifications, id, .{ .notify = id });
         self.window_dependencies.notify(id);
     }
 
@@ -1576,6 +1588,7 @@ test {
     _ = @import("app/focus_tests.zig");
     _ = @import("app/parity_tests.zig");
     _ = @import("app/hooks_tests.zig");
+    _ = @import("app/invalidations_tests.zig");
 }
 
 test "application focus handles share identity and survive registry teardown" {

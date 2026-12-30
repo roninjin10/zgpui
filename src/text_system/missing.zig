@@ -136,7 +136,17 @@ pub const MissingGlyphReceiver = struct {
     pub fn pollRecv(self: *MissingGlyphReceiver, waker: Waker) !?[]Glyph {
         if (self.channel.exchangeWaiter(waker.clone())) |old| old.deinit();
         errdefer self.cancelWait();
-        const result = try self.tryRecv() orelse return null;
+        var exhausted = false;
+        const result = try self.pollBatch(false, &exhausted) orelse {
+            if (exhausted) {
+                // The bounded batch consisted only of stale or duplicate
+                // glyphs. A sender that closed before we armed the waiter
+                // can no longer wake us. Yield once and probe for closure.
+                self.cancelWait();
+                waker.wakeByRef();
+            }
+            return null;
+        };
         self.cancelWait();
         return result;
     }
@@ -146,6 +156,11 @@ pub const MissingGlyphReceiver = struct {
     }
 
     fn poll(self: *MissingGlyphReceiver, wait: bool) !?[]Glyph {
+        var exhausted = false;
+        return self.pollBatch(wait, &exhausted);
+    }
+
+    fn pollBatch(self: *MissingGlyphReceiver, wait: bool, exhausted: *bool) !?[]Glyph {
         const c = self.channel;
         const a = c.allocator;
         var batch: std.ArrayList(Glyph) = .empty;
@@ -174,8 +189,41 @@ pub const MissingGlyphReceiver = struct {
             if (record.generation == generation and try self.state.record(a, record.glyph)) {
                 try batch.append(a, record.glyph);
             } else record.glyph.deinit(a);
-        }
+        } else exhausted.* = true;
         if (batch.items.len == 0) return null;
         return try batch.toOwnedSlice(a);
     }
 };
+
+test "app parity full stale glyph batch rechecks a sender closed before waiter registration" {
+    const Probe = struct {
+        wakes: usize = 0,
+        fn clone(w: Waker) Waker {
+            return w;
+        }
+        fn wake(w: Waker) void {
+            const self: *@This() = @ptrCast(@alignCast(w.context));
+            self.wakes += 1;
+        }
+        fn drop(_: Waker) void {}
+    };
+    const a = std.testing.allocator;
+    var probe: Probe = .{};
+    const waker: Waker = .{ .context = &probe, .vtable = &.{ .clone = Probe.clone, .wake = Probe.wake, .drop = Probe.drop } };
+    const channel = try Channel.create(a, std.testing.io);
+    var receiver = channel.takeReceiver().?;
+    defer receiver.deinit();
+    {
+        defer channel.closeSender();
+        for (0..limit) |_| {
+            var entry = Queued{ .generation = 0, .glyph = try Glyph.init("a", .proportional).clone(a) };
+            errdefer entry.glyph.deinit(a);
+            try std.testing.expectEqual(1, try channel.queue.putUncancelable(channel.io, &.{entry}, 0));
+        }
+        channel.reset();
+    }
+    try std.testing.expect(try receiver.pollRecv(waker) == null);
+    try std.testing.expectEqual(1, probe.wakes);
+    try std.testing.expect(channel.waiter == null);
+    try std.testing.expectError(error.Closed, receiver.pollRecv(waker));
+}

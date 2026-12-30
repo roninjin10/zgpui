@@ -132,6 +132,7 @@ pub const Host = struct {
     check_focus_on_leave: bool = false,
     closing: bool = false,
     rendering: bool = false,
+    servicing_frame: bool = false,
     scheduled: bool = false,
     pending_resize: ?struct { size: p.Size, scale: f32 } = null,
 
@@ -398,6 +399,9 @@ pub const Host = struct {
             self.wakePlatform();
             return;
         }
+        const serving = self.servicing_frame;
+        self.servicing_frame = true;
+        defer self.servicing_frame = serving;
         const w = self.window;
         _ = w.a11y.drainCallbacks(.{
             .window = w,
@@ -412,6 +416,12 @@ pub const Host = struct {
         }
         if (self.closing) return;
         _ = self.pacer.onRequestFrame(&w.sprite_painter, request, self) catch |err| w.app.recordEffectError(err);
+    }
+
+    /// A completed scene outside frame dispatch still needs presentation.
+    pub fn sceneReady(self: *Host) void {
+        self.pacer.needs_present = true;
+        if (!self.servicing_frame) self.wakePlatform();
     }
 
     pub fn scheduleFrame(self: *Host) void {
@@ -448,13 +458,14 @@ pub const Host = struct {
     pub fn hasNextFrameCallbacks(self: *const Host) bool {
         return self.window.next_frame.items.len > 0 or self.window.pointer.momentum_requested;
     }
-    pub fn frameDemand(self: *const Host, _: std.Io.Timestamp) sprites.FrameDemand {
+    pub fn frameDemand(self: *const Host, at: std.Io.Timestamp) sprites.FrameDemand {
         return .{
             .dirty = self.isDirty(),
             .active = self.window.isWindowActive(),
+            .high_rate_input = self.window.pointer.input_rate.isHighRate(at),
             .has_next_frame_callbacks = self.hasNextFrameCallbacks(),
             .thermal_state = self.rt.platform.thermalState(),
-            .power_mode = self.rt.power_mode,
+            .power_mode = self.window.app.powerMode(),
         };
     }
     pub fn runNextFrameCallbacks(self: *Host) !void {

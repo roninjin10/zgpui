@@ -29,12 +29,20 @@ Trailing whitespace in license files has been normalized.
   generated picture fixtures. The VP8 chroma clamps in `rgb.zig` use
   explicit checked conversions to signed dimensions on 32-bit targets.
 * `svg/src/raster.zig` adds optional callbacks for preselected platform
-  faces and per-character fallbacks. It also adds a mode for omitting
+  faces and fallback selection. Text chunks span adjacent styles and end
+  at absolute character positions. As in usvg 0.51.0, each span's
+  fallback sees the complete chunk. A face covering the entire chunk
+  replaces the original face for that span. Partial matches supply only
+  missing characters. Measurement, anchor placement, path positioning and
+  glyph drawing all use the selected face. It also adds a mode for omitting
   unavailable fonts and unresolved or malformed image resources. Other
   errors, including resource limit and allocation errors, still propagate.
+* `z2d/src/text.zig` exposes character coverage from the retained
+  font file for SVG font selection and preserves zero-width advances.
 * `z2d/src/font.zig` and `z2d/src/internal/Glyph.zig` add the Unicode
-  many-to-one encoding and format 13 character map lookup. Both modified
-  files remain under MPL-2.0. Distributors should make these files and
+  many-to-one encoding and format 13 character map lookup. Format 4 applies
+  the glyph delta modulo 65536 in both addressing modes. All three modified
+  z2d files remain under MPL-2.0. Distributors should make these files and
   the rest of the covered z2d source available under the accompanying MPL.
 
 The GPUI entry point accepts SVG and bounded SVGZ. Rendering is static.

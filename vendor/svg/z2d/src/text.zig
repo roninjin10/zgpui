@@ -195,6 +195,13 @@ pub const ShapeTextResult = union(ShapeMode) {
     }
 };
 
+/// Coverage of the retained file, independent of any fallback the
+/// platform might apply to a character query on the originating font.
+pub fn hasGlyph(font: *Font, ch: u21) bool {
+    const glyph = Glyph.init(font, ch) catch return false;
+    return glyph.index != 0;
+}
+
 /// Shapes the supplied UTF-8 string and returns the resulting path and/or
 /// extents, depending on the value supplied to `opts.mode`. The details can be
 /// used to determine where to place text and/or defer drawing to a later time.
@@ -344,10 +351,9 @@ pub fn shape(
             @floatFromInt(try Glyph.getKernAdvance(font, current_glyph.index, next_glyph.index))
         else
             0.0;
-        advance += (@as(Float, @floatFromInt(if (current_glyph.advance > 0)
-            current_glyph.advance
-        else
-            font.meta.advance_width_max)) + kern) * scale;
+        // Combining marks and zero-width characters legitimately have a
+        // zero horizontal advance. Keep that value for anchor measurement.
+        advance += (@as(Float, @floatFromInt(current_glyph.advance)) + kern) * scale;
     }
 
     // For modes that returns a path, asserts a non-null path (should always be set).

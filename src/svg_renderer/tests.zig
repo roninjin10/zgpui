@@ -359,3 +359,87 @@ test "SVG parsed handles can be retained after the source and renderer are gone"
     defer pixel.deinit();
     try t.expectEqualSlices(u8, &.{ 0, 0, 255, 255, 255, 0, 0, 255 }, pixel.bytes[0..8]);
 }
+
+// Mirror the real faces in gpui_visual_tests::scenes::images::TEXT_SVG
+// without depending on a host font database or a desktop session.
+const SvgFontFixture = struct {
+    const f = @import("../font.zig");
+    fn select(_: *anyopaque, descriptor: f.Font) anyerror!f.FontId {
+        if (std.mem.eql(u8, descriptor.family, "IBM Plex Sans")) return .init(1);
+        if (std.mem.eql(u8, descriptor.family, "Lilex")) return .init(2);
+        return error.FontUnavailable;
+    }
+    fn data(_: *anyopaque, id: f.FontId) anyerror!?ts.FontData {
+        const file: []const u8 = switch (id.value) {
+            1 => @embedFile("../visual_tests/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+            2 => @embedFile("../visual_tests/fonts/lilex/Lilex-Regular.ttf"),
+            3 => @embedFile("../apple_text/fixtures/GpuiTestFormat13.ttf"),
+            else => return null,
+        };
+        return try ts.FontData.init(a, file, 0);
+    }
+    fn fallback(_: *anyopaque, id: f.FontId, ch: u21, excluded: []const f.FontId) anyerror!?f.FontId {
+        if (id.value != 1 or excluded.len == 0 or excluded[0].value != 1) return null;
+        if (ch == '│' and excluded.len == 1) return .init(2);
+        if (ch == 0xe087 and excluded.len == 2 and excluded[1].value == 2) return .init(3);
+        // A host returning an already tried face ends the search.
+        return .init(1);
+    }
+
+    const options = s.SvgTextFont{ .family = "IBM Plex Sans, Lilex", .size = 16 };
+    const svg_start = "<svg width='120' height='48' font-size='16' font-family='IBM Plex Sans, Lilex' text-anchor='middle'>";
+    fn compare(renderer: *s.SvgRenderer, comptime sample: []const u8, comptime control: []const u8) !void {
+        var parsed = try renderer.parseSvg(svg_start ++ sample ++ "</svg>");
+        defer parsed.deinit();
+        var reference = try renderer.parseSvg(svg_start ++ control ++ "</svg>");
+        defer reference.deinit();
+        for ([_]i32{ 120, 150, 180, 240 }) |width| {
+            const mask = try parsed.renderAlphaMask(size(width, 48), .init(512));
+            defer mask.deinit();
+            const expected = try reference.renderAlphaMask(size(width, 48), .init(512));
+            defer expected.deinit();
+            try t.expect(!std.mem.allEqual(u8, expected.bytes, 0));
+            try t.expectEqualSlices(u8, expected.bytes, mask.bytes);
+        }
+    }
+};
+
+test "SVG chunk fallback selects a complete face across tspan boundaries and measures the resulting advances" {
+    const fixture = SvgFontFixture;
+    var noop: ts.NoopTextSystem = .{};
+    var api: ts.PlatformTextSystem = .init(&noop);
+    var table = api.vtable.*;
+    table.fontId = fixture.select;
+    table.fontData = fixture.data;
+    table.fallbackFont = fixture.fallback;
+    api.vtable = &table;
+    var system = try ts.TextSystem.init(a, t.io, api);
+    defer system.deinit();
+    var renderer = s.SvgRenderer.init(a, .empty, &system);
+    defer renderer.deinit();
+
+    // Plex Å = 641 units. Lilex Å and │ = 600 each. Only Plex has ﬁ.
+    // GpuiTestFormat13 maps U+E087 but neither Å nor │. The last
+    // mixed sample keeps Plex for Å, Lilex for │ and 600 for U+E087.
+    for ([_]struct { []const u8, f32 }{
+        .{ "Å", 641 },
+        .{ "Å│Å", 1800 },
+        .{ "Å│ﬁ", 1808 },
+        .{ "ﬁ", 567 },
+        .{ "Å\u{0301}", 641 },
+        .{ "Å│\u{e087}", 1841 },
+        .{ "Å", 641 },
+    }) |case| {
+        try t.expectApproxEqAbs(case[1] * 16 / 1000, try renderer.measureTextWidth(case[0], fixture.options), 0.001);
+    }
+    const mono = "<text x='60' y='24' font-family='Lilex'>Å│Å</text>";
+    try fixture.compare(&renderer, "<text x='60' y='24'>Å│Å</text>", mono);
+    try fixture.compare(&renderer, "<text x='60' y='24'><tspan>Å</tspan>│Å</text>", mono);
+    try fixture.compare(&renderer, "<text x='60' y='24'>Å<tspan font-family='Lilex'>│</tspan>Å</text>", mono);
+
+    // An absolute coordinate starts a new chunk. A sibling's fallback
+    // must not replace the Plex glyphs in the other chunks.
+    const separate = "<text x='20' y='24'>Å</text><text x='60' y='24' font-family='Lilex'>│</text><text x='100' y='24'>Å</text>";
+    try fixture.compare(&renderer, "<text x='20 60 100' y='24'>Å│Å</text>", separate);
+    try fixture.compare(&renderer, "<text x='20' y='24'>Å<tspan x='60'>│</tspan><tspan x='100'>Å</tspan></text>", separate);
+}

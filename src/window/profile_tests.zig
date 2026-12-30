@@ -289,7 +289,11 @@ const TimedView = struct {
         }
         pub fn prepaint(self: *Leaf, _: Global, _: Inspector, _: g.Bounds(g.Pixels), _: *void, w: *W, _: *App) void {
             self.view.clock.advance(3);
+            // Ordinary refresh is suppressed inside a draw. Exercise the
+            // explicit refresh effect so it participates in failed-frame
+            // recovery, without counting the suppressed request.
             w.refresh();
+            w.invalidateForRefresh();
         }
         pub fn paint(self: *Leaf, _: Global, _: Inspector, _: g.Bounds(g.Pixels), _: *void, _: *void, _: *W, _: *App) !void {
             self.view.clock.advance(4);

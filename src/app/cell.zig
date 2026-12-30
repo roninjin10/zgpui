@@ -20,6 +20,9 @@ pub const BorrowConflict = struct { origin: BorrowOrigin, attempted: BorrowOrigi
 pub const Cell = struct {
     allocator: std.mem.Allocator,
     app: App,
+    // AsyncApp keeps its scheduler session, never the platform, windows or
+    // text system. This field remains alive past the last strong reference.
+    session: ?@import("../executor.zig").ForegroundExecutor = null,
     strong: usize = 1,
     // One implicit weak reference remains through the last strong release.
     weak: usize = 1,
@@ -27,6 +30,7 @@ pub const Cell = struct {
     origin: ?BorrowOrigin = null,
     last_conflict: ?BorrowConflict = null,
     quitting: bool = false,
+    pending_power: bool = false,
     // Set only when runEmbedded transfers the application's owner to
     // its caller. The hook consumes the last strong reference.
     finalize: ?*const fn (*App) void = null,
@@ -38,7 +42,10 @@ pub const Cell = struct {
 
     fn releaseWeak(self: *Cell) void {
         self.weak -= 1;
-        if (self.weak == 0) self.allocator.destroy(self);
+        if (self.weak == 0) {
+            if (self.session) |session| session.deinit();
+            self.allocator.destroy(self);
+        }
     }
 
     fn release(self: *Cell) void {
@@ -73,7 +80,13 @@ pub const Cell = struct {
         if (self.origin.?.kind == .shared) self.readers -= 1;
         if (self.readers == 0) {
             self.origin = null;
-            if (self.app.runtime) |rt| rt.glyphs.resumeAfterBorrow();
+            if (self.app.runtime) |rt| {
+                rt.glyphs.resumeAfterBorrow();
+                if (self.pending_power) {
+                    self.pending_power = false;
+                    rt.events.resumePower(rt);
+                }
+            }
         }
         self.release();
     }
@@ -178,12 +191,17 @@ fn Handle(comptime weak: bool) type {
             if (cell.quitting) return error.Quitting;
             return cell.app.runtime orelse error.NoApplication;
         }
-        /// Owned executor. Can be obtained even during an App update.
+        /// Owned executors. These do not borrow the app and remain accessible
+        /// to weak handles after shutdown, even though app access has ended.
         pub fn foregroundExecutor(self: *const Self) !@import("../executor.zig").ForegroundExecutor {
-            return (try self.runtime()).foreground.clone();
+            const cell = self.cell orelse return error.Released;
+            const session = cell.session orelse return error.NoApplication;
+            return session.clone();
         }
         pub fn backgroundExecutor(self: *const Self) !@import("../executor.zig").BackgroundExecutor {
-            return (try self.runtime()).foreground.backgroundExecutor();
+            const cell = self.cell orelse return error.Released;
+            const session = cell.session orelse return error.NoApplication;
+            return session.backgroundExecutor();
         }
         /// Borrowed. A strong handle must outlive its use.
         pub fn textSystem(self: *const Self) !*@import("../text_system.zig").TextSystem {
@@ -249,13 +267,13 @@ fn Handle(comptime weak: bool) type {
         }
 
         pub fn readDefaultGlobal(self: *const Self, comptime T: type, callback: anytype) anyerror!@import("../element/common.zig").Payload(@TypeOf(invoke(callback, .{ @as(*const T, undefined), @as(*const App, undefined) }))) {
-            if (!try self.hasGlobal(T)) {
-                try self.tryUpdate(struct {
-                    fn create(cx: *App) !void {
-                        try cx.setGlobal(T{});
-                    }
-                }.create);
-            }
+            // Upstream takes a mutable default_global access even when
+            // initialized, then reads after its observers have flushed.
+            try self.tryUpdate(struct {
+                fn access(cx: *App) !void {
+                    _ = try cx.defaultGlobal(T);
+                }
+            }.access);
             return self.readGlobal(T, callback);
         }
 

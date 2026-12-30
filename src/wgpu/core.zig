@@ -183,7 +183,6 @@ pub fn render(self: *Core, atlas: *Atlas, s: *const scene.Scene, view: c.WGPUTex
     }
     if (queries) |q| q.end(ctx, pass);
     g.renderPassEncoderEnd(pass);
-    try readback.submit(ctx, encoder);
-    try ctx.check(&self.generation);
+    try readback.submit(ctx, encoder, &self.generation);
     if (queries) |q| q.commit();
 }

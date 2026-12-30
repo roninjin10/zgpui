@@ -18,6 +18,10 @@ pub const AnyWindowHandle = struct {
         return self.id;
     }
 
+    pub fn rootEntityTypeName(self: AnyWindowHandle) []const u8 {
+        return self.root_type.name;
+    }
+
     pub fn downcast(self: AnyWindowHandle, comptime T: type) ?WindowHandle(T) {
         if (!self.root_type.eql(.of(T))) return null;
         return .{ .id = self.id };
@@ -55,13 +59,17 @@ pub const AnyWindowHandle = struct {
     }))) {
         const host = try self.resolve(cx);
         if (host.busy) return error.WindowBusy;
+        // A root replacement in the callback must not invalidate or change
+        // the argument that was passed into this update.
+        var snapshot = try host.root.?.clone();
         cx.startUpdate();
         defer cx.finishUpdate();
+        defer snapshot.deinit();
         host.busy = true;
         defer host.leave();
         const scope = @import("../window_context/routes.zig").CreationScope.init(cx, host.id);
         defer scope.deinit();
-        return e.invoke(callback, .{ @as(*const AnyView, &host.root.?), host.window, cx });
+        return e.invoke(callback, .{ @as(*const AnyView, &snapshot), host.window, cx });
     }
 };
 
@@ -88,6 +96,7 @@ pub fn WindowHandle(comptime V: type) type {
         }
         pub fn entity(self: Self, cx: *const App) !e.Entity(V) {
             const host = try self.erase().resolve(cx);
+            if (host.busy) return error.WindowBusy;
             var copy = try host.root.?.clone();
             errdefer copy.deinit();
             return copy.downcast(V);
@@ -106,9 +115,9 @@ pub fn WindowHandle(comptime V: type) type {
             const host = try self.erase().resolve(cx);
             if (host.busy) return error.WindowBusy;
             var root = try self.entity(cx);
-            defer root.deinit();
             cx.startUpdate();
             defer cx.finishUpdate();
+            defer root.deinit();
             host.busy = true;
             defer host.leave();
             const scope = @import("../window_context/routes.zig").CreationScope.init(cx, host.id);

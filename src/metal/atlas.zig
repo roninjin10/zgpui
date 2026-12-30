@@ -346,6 +346,12 @@ pub const MetalAtlas = struct {
         return self.state.backend.frames.device_lost.load(.acquire);
     }
 
+    /// A queue fence has no frame guard. Propagate its device failures
+    /// through the same generation-specific tracker as rendered frames.
+    pub fn markDeviceLost(self: *MetalAtlas) void {
+        self.state.backend.frames.device_lost.store(true, .release);
+    }
+
     pub fn beginFrame(self: *MetalAtlas) !FrameGuard {
         if (self.deviceLost()) return error.DeviceLost;
         const guard = try self.state.backend.frames.begin();

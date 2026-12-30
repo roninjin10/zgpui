@@ -205,7 +205,7 @@ pub const Window = struct {
     pub const PlatformInputHandler = @import("application/text_input.zig").Handler;
     pub const Payloads = frames.PointerPayloads(input, @import("platform.zig").AnyInputHandler, AnyElement);
     pub const Frame = frames.Frame(Payloads);
-    pub const DrawPhase = enum { idle, layout, prepaint, paint, publishing };
+    pub const DrawPhase = enum { idle, callbacks, layout, prepaint, paint, publishing };
     pub const Hitbox = input.Hitbox;
     pub const HitboxBehavior = input.HitboxBehavior;
     pub const installNativeViewAdapter = hosted_views.installNativeViewAdapter;
@@ -252,6 +252,9 @@ pub const Window = struct {
     reload_revision: if (@import("hot_reload.zig").enabled) u64 else void = if (@import("hot_reload.zig").enabled) 0 else {},
     refreshing: bool = true,
     refresh_pending: bool = false,
+    // Notifications issued while drawing refer to the frame being published.
+    // Resolve their ancestor paths against it only on the following draw.
+    invalidated_during_draw: entity.EntitySet = .empty,
     dirty: bool = true,
     autoscroll: ?Bounds = null,
     transaction_depth: usize = 0,
@@ -305,7 +308,7 @@ pub const Window = struct {
             .allocator = a,
             .app = cx,
             .root_view = config.root_view,
-            .invalidator = .{ .context = self, .invalidate = invalidateView },
+            .invalidator = .{ .context = self, .invalidate = invalidateView, .not_drawing = notDrawing },
             .state = .{ .allocator = a, .scale = config.scale_factor, .viewport = config.viewport, .base_text = config.text_style, .root_rem = config.rem_size },
             .element_id_stack = .init(a),
             .element_states = .init(a),
@@ -348,6 +351,7 @@ pub const Window = struct {
             owned.deinit();
         }
         self.app.window_dependencies.detach(a, &self.invalidator);
+        self.invalidated_during_draw.deinit(a);
         image_caches.unregisterWindow(self);
         for (self.next_frame.items) |job| job.deinit(a);
         self.next_frame.deinit(a);
@@ -399,7 +403,8 @@ pub const Window = struct {
         fromContext(ctx).refresh();
     }
     fn handleRequestFrame(ctx: ?*anyopaque) void {
-        fromContext(ctx).requestAnimationFrame();
+        // Momentum is a next-frame callback, not a view invalidation.
+        fromContext(ctx).requestCallbackFrame();
     }
     fn validateSize(size: Size, scale: f32) !void {
         if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidScaleFactor;
@@ -449,22 +454,70 @@ pub const Window = struct {
         return @import("hot_reload.zig").resolve(self.app, function);
     }
 
+    fn notDrawing(ctx: *anyopaque) bool {
+        const phase = fromContext(ctx).phase;
+        return phase == .idle or phase == .callbacks;
+    }
     pub fn refresh(self: *Window) void {
+        if (!notDrawing(self)) return;
+        self.invalidateForRefresh();
+    }
+    /// Full refresh effects and a focus change at publication bypass the
+    /// normal suppression of refresh calls during a draw.
+    pub fn invalidateForRefresh(self: *Window) void {
         self.refreshing = true;
         if (self.phase != .idle) self.refresh_pending = true;
-        self.requestAnimationFrame();
+        self.markDirty();
     }
-    pub fn requestAnimationFrame(self: *Window) void {
+    fn markDirty(self: *Window) void {
         const newly_dirty = !self.dirty;
         self.dirty = true;
         self.update_count +%= 1;
         if (profiler.enabled) self.frame_dirty.invalidate(self, newly_dirty);
-        if (newly_dirty) if (self.host) |host| host.scheduleFrame();
+        if (newly_dirty) if (self.host) |host| host.wakePlatform();
+    }
+    fn requestCallbackFrame(self: *Window) void {
+        // Offscreen windows use dirty to drive their explicit callback pump.
+        const host = self.host orelse return self.markDirty();
+        host.scheduleFrame();
+        host.wakePlatform();
+    }
+    pub fn requestAnimationFrame(self: *Window) void {
+        if (self.host == null) return self.markDirty();
+        const Notify = struct {
+            view: EntityId,
+            pub fn call(job: *@This(), _: *Window, cx: *App) !void {
+                try cx.tryNotify(job.view);
+            }
+        };
+        self.onNextFrame(Notify{ .view = self.currentView() }) catch |err| {
+            self.app.recordEffectError(err);
+            self.invalidateForRefresh();
+        };
     }
     fn invalidateView(ctx: *anyopaque, id: EntityId) void {
         const self = fromContext(ctx);
-        if (self.phase != .idle or !self.wasViewRendered(id)) return self.refresh();
+        if (!notDrawing(ctx)) {
+            self.update_count +%= 1;
+            self.invalidated_during_draw.put(self.allocator, id, {}) catch {
+                // Conservatively rebuild all caches on the next independent
+                // draw. Never schedule a new frame just for this callback.
+                self.refresh_pending = true;
+            };
+            return;
+        }
+        if (!self.wasViewRendered(id)) return self.refresh();
         self.markViewDirty(id) catch self.refresh();
+    }
+    fn applyDrawInvalidations(self: *Window) void {
+        defer self.invalidated_during_draw.clearRetainingCapacity();
+        var items = self.invalidated_during_draw.keyIterator();
+        while (items.next()) |id| {
+            self.invalidateCachedView(id.*) catch {
+                self.refreshing = true;
+                return;
+            };
+        }
     }
     pub fn invalidateCachedView(self: *Window, id: EntityId) !void {
         // Bare root elements have no view dispatch node. Their asynchronous
@@ -474,7 +527,7 @@ pub const Window = struct {
     }
     pub fn markViewDirty(self: *Window, id: EntityId) !void {
         try self.invalidateCachedView(id);
-        self.requestAnimationFrame();
+        self.markDirty();
     }
     pub fn isViewDirty(self: *const Window, id: EntityId) bool {
         return self.rendered_frame.dirty_views.contains(id);
@@ -506,7 +559,7 @@ pub const Window = struct {
         const ptr = try self.allocator.create(C);
         ptr.* = callback;
         self.next_frame.appendAssumeCapacity(.{ .ptr = @ptrCast(ptr), .invoke = Owned.invoke, .drop = Owned.drop });
-        self.requestAnimationFrame();
+        self.requestCallbackFrame();
     }
 
     pub fn runHostedCallbacks(self: *Window) !void {
@@ -1032,18 +1085,22 @@ pub const Window = struct {
         defer cx.finishUpdate();
         var timing = if (profiler.enabled) try profile.Draw.begin(self) else {};
         errdefer if (profiler.enabled) timing.abort(self);
-        self.phase = .layout;
+        self.phase = .callbacks;
         defer self.phase = .idle;
         self.dirty = false;
         errdefer self.dirty = true;
         self.draw_error = null;
         self.refresh_pending = false;
-        if (self.host_delivered_callbacks) {
+        if (self.host_delivered_callbacks or self.host != null) {
+            // Hosted callbacks are dispatched by the frame request, never
+            // as a side effect of opening a window or drawing manually.
             self.host_delivered_callbacks = false;
-            if (self.next_frame.items.len > 0) self.requestAnimationFrame();
+            if (self.host == null and self.next_frame.items.len > 0) self.markDirty();
         } else try self.runCallbacks();
         try self.interactions.pollTooltips(self, cx, .{ .nanoseconds = self.pointer.hooks.now_ns(self.pointer.hooks.context) });
-        if (self.interactions.nextTooltipDeadline() != null) self.requestAnimationFrame();
+        if (self.interactions.nextTooltipDeadline() != null) self.markDirty();
+        self.applyDrawInvalidations();
+        self.phase = .layout;
         const frame = &self.rendered_frame;
         const previous_focus = try frame.focusPath();
         defer self.allocator.free(previous_focus);
@@ -1118,12 +1175,14 @@ pub const Window = struct {
         self.tree_update = update;
         update = null;
         self.generation +%= 1;
-        self.refreshing = self.refresh_pending;
         published = true;
         self.previous_scene.clear();
         const current = try frame.focusPath();
         defer self.allocator.free(current);
-        _ = try self.focus_state.dispatchFocusEvents(previous_focus, was_active, current, frame.window_active);
+        const before = try self.focus_state.dispatchFocusEvents(previous_focus, was_active, current, frame.window_active);
+        self.refreshing = self.refresh_pending;
+        if (self.focusedId() != before) self.invalidateForRefresh();
+        if (self.host) |host| host.sceneReady();
         if (profiler.enabled) try timing.end(self);
         return &frame.scene;
     }

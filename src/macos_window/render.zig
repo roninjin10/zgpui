@@ -64,12 +64,20 @@ pub const RetainedAtlas = struct {
     }
 };
 
+/// Recovery replaces GPU resources while preserving the layer and atlas
+/// identities that AppKit and the window's sprite painter have borrowed.
+const Recovery = struct {
+    lost: *const fn (Id) bool,
+    reset: *const fn (Id) anyerror!void,
+};
+
 /// Owns one renderer. layer and sprite_atlas are borrowed through destruction.
 /// draw borrows both a finished scene and the optional retained drawable.
 pub const Renderer = struct {
     context: Id,
     layer: Id,
     destroy: *const fn (Id) void,
+    recovery: ?Recovery = null,
     draw: *const fn (Id, *const Scene, ?Id) anyerror!void,
     resize: *const fn (Id, atlas.DeviceSize) void,
     transparency: *const fn (Id, bool) void,
@@ -94,6 +102,12 @@ pub const Renderer = struct {
             }
             fn render(ctx: Id, scene: *const Scene, drawable: ?Id) !void {
                 try cast(ctx).renderer.drawWithDrawable(scene, drawable);
+            }
+            fn lost(ctx: Id) bool {
+                return cast(ctx).renderer.deviceLost();
+            }
+            fn reset(ctx: Id) !void {
+                try cast(ctx).renderer.recoverDevice();
             }
             fn size(ctx: Id, value: atlas.DeviceSize) void {
                 cast(ctx).renderer.updateDrawableSize(value);
@@ -136,6 +150,7 @@ pub const Renderer = struct {
             .context = box,
             .layer = box.renderer.layer() orelse return error.MissingMetalLayer,
             .destroy = Box.drop,
+            .recovery = if (@hasDecl(metal.MetalRenderer, "deviceLost") and @hasDecl(metal.MetalRenderer, "recoverDevice")) .{ .lost = Box.lost, .reset = Box.reset } else null,
             .draw = Box.render,
             .resize = Box.size,
             .transparency = Box.transparent,
@@ -172,6 +187,7 @@ pub const Loop = struct {
     profile: bool = false,
     transaction: bool = false,
     drawing: bool = false,
+    force_render: bool = false,
 
     pub fn init(w: *W, executor: Executor, profile: bool) !Loop {
         var loop: Loop = .{ .profile = profile };
@@ -206,13 +222,21 @@ pub const Loop = struct {
     pub fn signal(self: *const Loop, w: *W) p.RequestFrameOptions {
         return .{ .signal_at = if (self.profile) .now(w.io, .awake) else null };
     }
+    fn emitFrame(self: *Loop, w: *W, options: p.RequestFrameOptions) void {
+        var requested = options;
+        requested.force_render = requested.force_render or self.force_render;
+        // Clear before invoking application code. A new loss in this draw
+        // must survive until the following frame.
+        self.force_render = false;
+        _ = w.emit("request_frame", .{requested});
+    }
     pub fn nativeFrame(self: *Loop, w: *W, options: p.RequestFrameOptions) void {
         if (!w.ready("request_frame") or self.transaction) return;
         self.transaction = true;
         const r = &w.renderer;
         r.transaction(r.context, true);
         self.stop();
-        _ = w.emit("request_frame", .{options});
+        self.emitFrame(w, options);
         r.transaction(r.context, false);
         self.transaction = false;
         self.start(w) catch |err| w.report(err);
@@ -224,7 +248,7 @@ pub const Loop = struct {
         var options = self.signal(w);
         options.signal_source = .local_schedule;
         link.clearPendingWake();
-        _ = w.emit("request_frame", .{options});
+        self.emitFrame(w, options);
         w.views.afterFrame(w);
     }
     fn tick(ctx: ?Id) void {
@@ -235,7 +259,7 @@ pub const Loop = struct {
         const link = if (w.loop.ca) |*value| value else return;
         const options = w.loop.signal(w);
         link.beginFrame();
-        _ = w.emit("request_frame", .{options});
+        w.loop.emitFrame(w, options);
         if (w.closed) return;
         if (link.hasPendingWake()) {
             w.loop.request.?.prefetch(w.renderer.layer, w.loop.executor.?) catch |err| w.report(err);
@@ -250,7 +274,7 @@ pub const Loop = struct {
         if (!w.ready("request_frame")) return;
         const signal_value = w.loop.cv.?.takeSignal();
         const options: p.RequestFrameOptions = if (signal_value) |s| .{ .signal_at = s.at, .signal_source = s.source } else .{};
-        _ = w.emit("request_frame", .{options});
+        w.loop.emitFrame(w, options);
         w.views.afterFrame(w);
     }
     pub fn updateSize(_: *Loop, w: *W, new_size: ?g.Size(g.Pixels)) void {
@@ -260,6 +284,20 @@ pub const Loop = struct {
         r.resize(r.context, (new_size orelse w.contentSize()).toDevicePixels(scale));
         _ = w.emit("resize", .{ w.contentSize(), scale });
     }
+    fn recover(self: *Loop, w: *W, acquired: *display.Acquired, recovery: Recovery) p.DrawOutcome {
+        // The mailbox has finished nextDrawable. Drop its old drawable
+        // before changing the device on the same CAMetalLayer.
+        acquired.deinit();
+        acquired.* = .synchronous;
+        recovery.reset(w.renderer.context) catch |err| {
+            w.report(err);
+            return .deferred;
+        };
+        // A simple presentation retry would reuse stale atlas tile IDs.
+        self.force_render = true;
+        return .deferred;
+    }
+
     pub fn draw(self: *Loop, w: *W, scene: *const Scene) !p.DrawOutcome {
         if (w.closed) return error.WindowClosed;
         if (self.drawing) return error.ReentrantDraw;
@@ -272,17 +310,25 @@ pub const Loop = struct {
             .synchronous;
         defer acquired.deinit();
         if (acquired == .pending) return .deferred;
-        var plan = try w.views.plan(w, scene.native_views.items);
-        defer plan.deinit();
-        w.views.updateBackground(w, scene.native_views.items);
+        // A lost device can stop returning drawables altogether.
+        if (r.recovery) |recovery| {
+            if (recovery.lost(r.context)) return self.recover(w, &acquired, recovery);
+        }
         if (acquired == .failed) {
             w.report(error.DrawableUnavailable);
-        } else {
-            if (self.ca) |*link| link.didPresent();
-            r.draw(r.context, scene, if (acquired == .drawable) acquired.drawable else null) catch |err| {
-                w.report(err);
-            };
+            return .deferred;
         }
+        var plan = try w.views.plan(w, scene.native_views.items);
+        defer plan.deinit();
+        r.draw(r.context, scene, if (acquired == .drawable) acquired.drawable else null) catch |err| {
+            if (err == error.DeviceLost) {
+                if (r.recovery) |recovery| return self.recover(w, &acquired, recovery);
+            }
+            w.report(err);
+            return .deferred;
+        };
+        if (self.ca) |*link| link.didPresent();
+        if (!w.closed) w.views.updateBackground(w, scene.native_views.items);
         if (!w.closed) plan.apply(w);
         return .presented;
     }

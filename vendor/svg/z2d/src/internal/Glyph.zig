@@ -146,18 +146,20 @@ fn findGlyphIndexBMP(
         return 0;
     }
 
+    // Format 4 adds idDelta modulo 65536 in both addressing modes.
+    // A zero entry in glyphIdArray explicitly means a missing glyph.
+    try readerSeek(file, end_count_offset + segment_count * 4 + 2 + 2 * item);
+    const delta = try readerInt(file, u16, .big);
     try readerSeek(file, end_count_offset + segment_count * 6 + 2 + 2 * item);
     const offset = try readerInt(file, u16, .big);
-    if (offset == 0) {
-        try readerSeek(file, end_count_offset + segment_count * 4 + 2 + 2 * item);
-        return @intCast(@as(i32, @intCast(codepoint)) + try readerInt(file, i16, .big));
-    }
+    if (offset == 0) return @as(u16, @intCast(codepoint)) +% delta;
 
     try readerSeek(
         file,
         offset + (codepoint - start) * 2 + end_count_offset + segment_count * 6 + 2 + 2 * item,
     );
-    return try readerInt(file, u16, .big);
+    const glyph = try readerInt(file, u16, .big);
+    return if (glyph == 0) 0 else glyph +% delta;
 }
 
 fn findGlyphIndexFull(
