@@ -239,6 +239,12 @@ pub const Cache = struct {
     }
 
     pub inline fn get(self: *Cache, input: layout.LayoutInput) ?layout.LayoutOutput {
+        return self.getWithParentWidthOnly(input, false);
+    }
+
+    /// Taffy 0.16.1 compares only the parent's width on ComputeSize lookups.
+    /// Final layout and cache replacement always compare both dimensions.
+    pub inline fn getWithParentWidthOnly(self: *Cache, input: layout.LayoutInput, width_only: bool) ?layout.LayoutOutput {
         if (self.empty) return null;
         if (input.run_mode == .perform_layout) {
             if (!self.isValid(final_slot)) return null;
@@ -247,10 +253,10 @@ pub const Cache = struct {
         } else {
             return null;
         }
-        return self.getNonEmpty(input);
+        return self.getNonEmpty(input, width_only);
     }
 
-    fn getNonEmpty(self: *Cache, input: layout.LayoutInput) ?layout.LayoutOutput {
+    fn getNonEmpty(self: *Cache, input: layout.LayoutInput, width_only: bool) ?layout.LayoutOutput {
         if (input.run_mode == .perform_hidden_layout) return null;
         if (!self.mode.eql(CacheMode.from(input))) return null;
         const full = cache_key(input);
@@ -265,13 +271,14 @@ pub const Cache = struct {
                 return self.final_output.expand();
             },
             .compute_size => {
+                const parent_mask: u64 = if (width_only) 0x7fff_ffff_0000_0000 else std.math.maxInt(u64);
                 var mask: u16 = self.valid & ((@as(u16, 1) << max_entries) - 1);
                 while (mask != 0) : (mask &= mask - 1) {
                     const index: usize = @ctz(mask);
                     const entry = self.flagsAt(index);
-                    // The full parent size must match (Taffy compares only its
-                    // width, which reuses sizes that depend on the parent's height).
-                    if (self.measure_keys[index].eql(key) and
+                    const saved = self.measure_keys[index];
+                    if (saved.kd_available_space == key.kd_available_space and
+                        (saved.parent_size ^ key.parent_size) & parent_mask == 0 and
                         @as(u2, @truncate(entry)) == definite and
                         axisServes(@truncate(entry >> 2), full.axis))
                     {

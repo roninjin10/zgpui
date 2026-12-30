@@ -124,6 +124,11 @@ const LayoutScope = struct {
     }
 };
 
+/// The pinned GPUI uses parent width for cached size measurements. Opt in
+/// to comparing height as well for percentage constraints on a changing parent.
+/// Either policy uses both dimensions when laying out the final positions.
+pub const MeasurementCache = enum { gpui, include_parent_height };
+
 /// Use this specialization when callbacks need no per-pass state.
 pub const TaffyLayoutEngine = LayoutEngine(void);
 
@@ -152,7 +157,15 @@ pub fn LayoutEngine(comptime Context: type) type {
         /// Zafi's own rounding stays off. GPUI snaps absolute edges after
         /// the entire subtree has been positioned in device pixels.
         pub fn init(allocator: Allocator) Self {
-            return .{ .allocator = allocator, .tree = z.Tree.init_with_config(allocator, .{ .use_rounding = false, .taffy_0_16_1 = true }) };
+            return initWithMeasurementCache(allocator, .gpui);
+        }
+
+        pub fn initWithMeasurementCache(allocator: Allocator, policy: MeasurementCache) Self {
+            return .{ .allocator = allocator, .tree = z.Tree.init_with_config(allocator, .{
+                .use_rounding = false,
+                .taffy_0_16_1 = true,
+                .measure_by_parent_width_only = policy == .gpui,
+            }) };
         }
 
         pub fn deinit(self: *Self) void {

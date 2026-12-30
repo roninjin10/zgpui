@@ -82,8 +82,13 @@ fn measure(key: *const u8, known: l.KnownDimensions, space: l.Constraints, _: bo
 }
 
 test "layout differential against pinned GPUI" {
+    try compare("cases.bin", .gpui);
+    try compare("height-aware.bin", .include_parent_height);
+}
+
+fn compare(file: []const u8, policy: l.MeasurementCache) !void {
     const alloc = std.testing.allocator;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "cases.bin", alloc, .limited(512 * 1024 * 1024));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, file, alloc, .limited(512 * 1024 * 1024));
     defer alloc.free(bytes);
     var reader = Stream{ .bytes = bytes };
     const seed = reader.read(u64);
@@ -92,7 +97,6 @@ test "layout differential against pinned GPUI" {
     var failed: usize = 0;
     var errors: usize = 0;
     while (reader.bytes.len != 0) {
-        const case_start = reader.bytes;
         const case = reader.read(u32);
         const family = reader.take(reader.read(u8));
         const scale = reader.read(f32);
@@ -103,35 +107,19 @@ test "layout differential against pinned GPUI" {
         errdefer std.debug.print("seed {d} case {d} {s} scale {d}\n", .{ seed, case, family, scale });
         var items: [255]Node = undefined;
         for (items[0..count]) |*item| item.* = reader.read(Node);
-        // This exact tree hits the parent-height cache collision even on a
-        // cold pass. Check the original bytes and the independent probe, each
-        // pinned by SHA-256 in compare.py. Other cases use only GPUI.
-        const probe = if (seed == 42 and case == 2063)
-            try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "probe.bin", alloc, .limited(64 * 1024))
-        else
-            null;
-        defer if (probe) |data| alloc.free(data);
-        var witness: ?Stream = null;
-        var collisions: usize = 0;
-        if (probe) |data| {
-            const metadata = case_start.len - reader.bytes.len;
-            const record = metadata + @as(usize, count) * 3 * 8 * @sizeOf(f32);
-            const length = @sizeOf(u64) + record;
-            try std.testing.expectEqual(length * 2, data.len);
-            try std.testing.expectEqualSlices(u8, case_start[0..record], data[8..length]);
-            try std.testing.expectEqualSlices(u8, case_start[0..metadata], data[length + 8 ..][0..metadata]);
-            witness = .{ .bytes = data[length + 8 + metadata ..] };
-        }
         var ids: [255]l.LayoutId = undefined;
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        var engine = l.TaffyLayoutEngine.init(arena.allocator());
+        var engine = if (policy == .gpui) l.TaffyLayoutEngine.init(arena.allocator()) else l.TaffyLayoutEngine.initWithMeasurementCache(arena.allocator(), policy);
         defer engine.deinit();
         const previous = errors;
-        for (0..3) |frame| {
-            if (frame != 0) engine.clear();
+        for (0..4) |frame| {
+            if (frame == 3) {
+                engine.deinit();
+                engine = l.TaffyLayoutEngine.initWithMeasurementCache(arena.allocator(), policy);
+            } else if (frame != 0) engine.clear();
             engine.clearIfScaleFactorChanged(scale);
-            const current_rem = if (frame == 2) g.px(rem.value + 1.25) else rem;
+            const current_rem = if (frame >= 2) g.px(rem.value + 1.25) else rem;
             var remaining: usize = count;
             while (remaining > 0) {
                 remaining -= 1;
@@ -148,10 +136,10 @@ test "layout differential against pinned GPUI" {
                 ids[i] = if (node.text == 0)
                     try engine.requestLayout(i, node.style, current_rem, scale, children[0..n])
                 else
-                    try engine.requestKeyedMeasure(i, node.style, current_rem, scale, node.text + @as(u8, @intFromBool(frame == 2)), reuse, measure);
+                    try engine.requestKeyedMeasure(i, node.style, current_rem, scale, node.text + @as(u8, @intFromBool(frame >= 2)), reuse, measure);
             }
             if (stretch) |viewport| {
-                if (frame != 2) try engine.stretchAutoSizeToFill(ids[0], viewport, scale);
+                if (frame < 2) try engine.stretchAutoSizeToFill(ids[0], viewport, scale);
             }
             try engine.computeLayout(ids[0], available, scale, {});
             for (ids[0..count], 0..) |id, i| {
@@ -160,12 +148,7 @@ test "layout differential against pinned GPUI" {
                 const values = [_]g.Pixels{ b.origin.x, b.origin.y, b.size.width, b.size.height, p.top, p.right, p.bottom, p.left };
                 const names = [_][]const u8{ "x", "y", "width", "height", "padding.top", "padding.right", "padding.bottom", "padding.left" };
                 for (values, names) |value, name| {
-                    const original = reader.read(f32);
-                    const expected = if (witness) |*other| other.read(f32) else original;
-                    if (original != expected) {
-                        collisions += 1;
-                        std.debug.print("GPUI height cache collision in frame {d}, node {d}, {s}: original {d}, full parent key {d}\n", .{ frame, i, name, original, expected });
-                    }
+                    const expected = reader.read(f32);
                     if (expected != value.value) {
                         if (errors == previous and failed < 30)
                             std.debug.print("seed {d} case {d} {s} scale {d} frame {d} node {d} ({s}) {s}: reference {d}, Zig {d}\n", .{ seed, case, family, scale, frame, i, @tagName(items[i].style.display), name, expected, value.value });
@@ -175,10 +158,9 @@ test "layout differential against pinned GPUI" {
             }
             nodes += count;
         }
-        if (probe != null) try std.testing.expectEqual(12, collisions);
         trees += 1;
         if (errors != previous) failed += 1;
     }
-    std.debug.print("seed {d}, {d} trees, {d} frame-nodes, {d} failed trees, {d} mismatched values\n", .{ seed, trees, nodes, failed, errors });
+    std.debug.print("{s} seed {d}, {d} trees, {d} frame-nodes, {d} failed trees, {d} mismatched values\n", .{ @tagName(policy), seed, trees, nodes, failed, errors });
     if (trees == 0 or errors != 0) return error.LayoutMismatch;
 }

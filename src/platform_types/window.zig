@@ -209,6 +209,9 @@ pub const WindowIcon = struct {
 /// All platform-specific fields remain available for cross-platform
 /// configuration. Backends consume the subset applicable to their target.
 pub const WindowOptions = struct {
+    /// Use include_parent_height to remeasure percentage-sized descendants
+    /// when a parent changes height without changing its width.
+    measurement_cache: @import("../layout.zig").MeasurementCache = .gpui,
     /// Null inherits state and position from the active window where possible.
     window_bounds: ?WindowBounds = null,
     titlebar: ?TitlebarOptions = .{},

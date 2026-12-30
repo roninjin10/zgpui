@@ -153,6 +153,7 @@ pub const Host = struct {
             .text_rendering_mode = cx.textRenderingMode(),
             .accessibility = .{ .force_disabled = rt.accessibility_force_disabled },
             .scale_factor = native.scaleFactor(),
+            .measurement_cache = options.measurement_cache,
             .sprite_atlas = native.spriteAtlas(),
             .subpixel_supported = native.isSubpixelRenderingSupported(),
             .background_appearance = options.window_background,

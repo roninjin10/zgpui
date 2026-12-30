@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Match GPUI’s cached measurements when a parent changes height. Use `.measurement_cache = .include_parent_height` for height-sensitive measurement reuse.
+- Restore keyboard focus after closing prompts and popovers, and use the current text for editor hit testing between frames.
+
 - Stage outer layers in their final scene buffers. Reduce repeated shaping, style and keyboard routing work when a window redraws.
 
 - Decode multipart and compressed OpenEXR files, Group 4 TIFFs and floating-point TIFF predictors. Preserve CMYK, alpha and planar samples in JPEG-compressed TIFFs.

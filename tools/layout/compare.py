@@ -23,7 +23,10 @@ DIGESTS = {
 }
 SEED = 0x47505549
 COUNT = 1000
-VECTORS = "259d5430c65712e01004a8f7f3f703221fa2a86e267c4386134634d27741a33e"
+VECTORS = {
+    "cases.bin": "368cf9a0cc5cb2fbe107d568c95be45229c47909f8ff912114d6af72f7372c3f",
+    "height-aware.bin": "21d10524d7ecee72142a214d90939246656001c314f256879d6ed4c62ea42cf1",
+}
 MANIFEST = """
 [package]
 name = "zgpui-layout"
@@ -32,6 +35,7 @@ version = "0.0.0"
 
 [features]
 stacker = []
+height-aware = []
 
 [dependencies]
 slotmap = "=1.1.1"
@@ -89,18 +93,11 @@ def reference(checkout):
     ])
 
 
-# These pin the complete isolated case including all inputs and 360 outputs.
-ORIGINAL = "4131f5b4bd8c76422d4bc2aa87b4b82fb7cc1f96aff42419708473d663d6883b"
-PROBE = "e106af6d369050fbe6d965ee76c14e5f1fc136cd0e5f9ae50f638ec6041a208a"
 CACHE = "251b7d78727cab599c655eda7e2b944f04d91088bd679b0541a585cf72d22bdc"
 
 
-def check_cache_probe(directory, cargo, args):
-    """Keep the unmodified oracle stream intact. Generate a second result only
-    for the exact fixture in which the Rust cache alias survives a rebuild.
-    """
-    if args.seed != 42 or args.count < 2014 or args.case not in (None, 2063):
-        return
+def build_height_aware_reference(directory, args):
+    """Build a second Rust reference for the opt-in measurement policy."""
     oracle = directory / "oracle"
     metadata = ["cargo", "metadata", "--format-version=1", "--locked"]
     if args.offline:
@@ -108,16 +105,6 @@ def check_cache_probe(directory, cargo, args):
     packages = json.loads(subprocess.check_output(metadata, cwd=oracle))["packages"]
     taffy = next(p for p in packages if p["name"] == "taffy" and p["version"] == "0.16.1")
 
-    def generate(cwd, digest):
-        command = cargo + ["--", "42", "2014", "2063"]
-        result = subprocess.run(command, cwd=cwd, capture_output=True)
-        if result.returncode:
-            raise SystemExit(result.stderr.decode("utf-8", errors="replace"))
-        if sha256(result.stdout).hexdigest() != digest:
-            raise SystemExit(f"Review the changed height cache probe from {cwd}")
-        return result.stdout
-
-    original = generate(oracle, ORIGINAL)
     probe = directory / "probe"
     shutil.copytree(oracle / "src", probe / "src")
     shutil.copytree(Path(taffy["manifest_path"]).parent, probe / "taffy")
@@ -136,9 +123,7 @@ def check_cache_probe(directory, cargo, args):
     start = lock.index('name = "taffy"')
     lock = lock[:lock.index("source =", start)] + lock[lock.index("dependencies", start):]
     (probe / "Cargo.lock").write_text(lock)
-    corrected = generate(probe, PROBE)
-    (directory / "probe.bin").write_bytes(original + corrected)
-    print("Verified both pinned GPUI cache results for seed 42 case 2063", flush=True)
+    return probe
 
 
 def run(directory, reference_source, args):
@@ -152,17 +137,21 @@ def run(directory, reference_source, args):
     cargo = ["cargo", "run", "--quiet", "--locked", "-j2"]
     if args.offline:
         cargo.append("--offline")
-    command = cargo + ["--", str(args.seed), str(args.count)]
+    inputs = ["--", str(args.seed), str(args.count)]
     if args.case is not None:
-        command.append(str(args.case))
+        inputs.append(str(args.case))
     with (directory / "cases.bin").open("wb") as output:
-        subprocess.run(command, cwd=oracle, stdout=output, check=True)
+        subprocess.run(cargo + inputs, cwd=oracle, stdout=output, check=True)
+    probe = build_height_aware_reference(directory, args)
+    with (directory / "height-aware.bin").open("wb") as output:
+        subprocess.run(cargo + ["--features", "height-aware"] + inputs,
+                       cwd=probe, stdout=output, check=True)
     if args.seed == SEED and args.count == COUNT and args.case is None:
-        digest = sha256((directory / "cases.bin").read_bytes()).hexdigest()
-        if digest != VECTORS:
-            raise SystemExit(f"Default reference vectors changed, got SHA-256 {digest}")
+        for filename, expected in VECTORS.items():
+            digest = sha256((directory / filename).read_bytes()).hexdigest()
+            if digest != expected:
+                raise SystemExit(f"{filename} changed, got SHA-256 {digest}")
         print("Verified pinned GPUI layout vectors", flush=True)
-    check_cache_probe(directory, cargo, args)
     shutil.copytree(ROOT / "src", directory / "src")
     shutil.copyfile(HERE / "compare.zig", directory / "compare.zig")
     (directory / "options.zig").write_text("pub const serde = false;\n")

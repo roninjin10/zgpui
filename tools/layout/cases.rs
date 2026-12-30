@@ -529,7 +529,6 @@ impl Tree {
                 .map(|x| x.0);
                 if frame == 2 {
                     retained.push(values);
-                    continue;
                 }
                 if frame == 3 {
                     for (field, (&cached, fresh)) in retained[node].iter().zip(values).enumerate() {
@@ -538,8 +537,7 @@ impl Tree {
                         }
                     }
                 }
-                // Zig's changed-input frame must agree with a fresh Rust
-                // layout even if the pinned engine reused stale dimensions.
+                // Preserve both retained and fresh outputs in the stream.
                 for value in values {
                     value.put(out);
                 }
@@ -549,6 +547,7 @@ impl Tree {
         // Pin the precise height differences for the 75% max-height child
         // and its descendant. Fail on additional or absent differences.
         let expected: &[(usize, usize, f32, f32)] = match (self.family, seed, case) {
+            _ if cfg!(feature = "height-aware") => &[],
             ("retained-height", _, _) => &[(2, 3, 15., 16.)],
             ("random-block", 42, 618) => &[(5, 3, 39.0 / 2.625, 44.0 / 2.625)],
             ("random-flex", 0xabcdef12, 6731) => &[(5, 3, 10., 11.), (10, 3, 8., 9.)],
@@ -560,7 +559,7 @@ impl Tree {
         );
         for (node, _, cached, fresh) in changed {
             eprintln!(
-                "Known GPUI height cache difference in case {case}, node {node}: retained {cached}, fresh {fresh}. Checking Zig against {fresh}."
+                "Known GPUI height cache difference in case {case}, node {node}: retained {cached}, fresh {fresh}. Checking both frames."
             );
         }
     }

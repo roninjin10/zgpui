@@ -918,26 +918,28 @@ test "column automatic minimums use min-content height and accept negative auto 
     try t.expectEqual(px(-3), (try engine.layoutBounds(child, 1)).origin.x);
 }
 
-test "a height change invalidates absolute percentage constraints even with unchanged parent width" {
-    var engine = Engine.init(t.allocator);
-    defer engine.deinit();
-    // The retained Taffy 0.16.1 tree stays at 15 on frame two. Fresh Rust
-    // layout and both retained and fresh Zig layouts produce 16.
-    for ([_]f32{ 20, 21.25 }, [_]f32{ 15, 16 }) |em, expected| {
-        const unit = px(em);
-        const inner = try engine.requestLayout(4, .{ .size = .init(.auto, .from(px(47.25))) }, unit, 1, &.{});
-        const sibling = try engine.requestLayout(3, .{ .size = .init(.auto, .from(g.rems(1))) }, unit, 1, &.{});
-        const absolute = try engine.requestLayout(2, .{
-            .display = .flex,
-            .position = .absolute,
-            .inset = .{ .top = .from(g.relative(1)), .left = .auto, .bottom = .auto, .right = .auto },
-            .max_size = .init(.auto, .from(g.relative(0.75))),
-        }, unit, 1, &.{inner});
-        const parent = try engine.requestLayout(1, .{}, unit, 1, &.{ absolute, sibling });
-        const root = try engine.requestLayout(0, .{}, unit, 1, &.{parent});
-        try engine.computeLayout(root, available(173.5, 131.25), 1, {});
-        try t.expectEqual(px(expected), (try engine.layoutBounds(absolute, 1)).size.height);
-        engine.clear();
+test "parent height changes preserve GPUI measurement reuse unless explicitly included in the key" {
+    for ([_]l.MeasurementCache{ .gpui, .include_parent_height }) |policy| {
+        var engine = if (policy == .gpui) Engine.init(t.allocator) else Engine.initWithMeasurementCache(t.allocator, policy);
+        defer engine.deinit();
+        // Retained Taffy stays at 15 on frame two. Fresh layout gives 16.
+        for ([_]f32{ 20, 21.25, 21.25 }, [_]f32{ 15, if (policy == .gpui) 15 else 16, 16 }, 0..) |em, expected, frame| {
+            if (frame == 2) engine.clearLayoutCache();
+            const unit = px(em);
+            const inner = try engine.requestLayout(4, .{ .size = .init(.auto, .from(px(47.25))) }, unit, 1, &.{});
+            const sibling = try engine.requestLayout(3, .{ .size = .init(.auto, .from(g.rems(1))) }, unit, 1, &.{});
+            const absolute = try engine.requestLayout(2, .{
+                .display = .flex,
+                .position = .absolute,
+                .inset = .{ .top = .from(g.relative(1)), .left = .auto, .bottom = .auto, .right = .auto },
+                .max_size = .init(.auto, .from(g.relative(0.75))),
+            }, unit, 1, &.{inner});
+            const parent = try engine.requestLayout(1, .{}, unit, 1, &.{ absolute, sibling });
+            const root = try engine.requestLayout(0, .{}, unit, 1, &.{parent});
+            try engine.computeLayout(root, available(173.5, 131.25), 1, {});
+            try t.expectEqual(px(expected), (try engine.layoutBounds(absolute, 1)).size.height);
+            engine.clear();
+        }
     }
 }
 

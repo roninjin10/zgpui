@@ -79,6 +79,7 @@ pub const TreeConfig = struct {
     /// zgpui: Select sizing and placement from GPUI's pinned Taffy release.
     /// Configure at initialization so a cache never spans different policies.
     taffy_0_16_1: bool = false,
+    measure_by_parent_width_only: bool = false,
     use_rounding: bool = true,
     /// Number of node slots to pre-allocate in `with_capacity`.
     initial_capacity: usize = 0,
@@ -402,6 +403,7 @@ pub const Tree = struct {
     allocator: std.mem.Allocator,
     nodes: NodeStore,
     taffy_0_16_1: bool = false,
+    measure_by_parent_width_only: bool = false,
     use_rounding: bool = true,
     /// Measure callback active for the current compute run. `compute_layout`
     /// uses Taffy's default (zero-size) measure; `compute_layout_with_measure`
@@ -454,6 +456,7 @@ pub const Tree = struct {
         var result = init(allocator);
         result.use_rounding = config.use_rounding;
         result.taffy_0_16_1 = config.taffy_0_16_1;
+        result.measure_by_parent_width_only = config.measure_by_parent_width_only;
         if (config.initial_capacity > 0) result.nodes.reserve(@intCast(config.initial_capacity)) catch @panic("Taffy tree allocation failed");
         return result;
     }
@@ -896,7 +899,7 @@ pub const Tree = struct {
 
     pub inline fn cache_get(self: *Tree, id: NodeId, input: *const layout.LayoutInput) ?layout.LayoutOutput {
         const node_data = self.get_node_mut(id) orelse return null;
-        var output = node_data.cache.get(input.*) orelse return null;
+        var output = node_data.cache.getWithParentWidthOnly(input.*, self.measure_by_parent_width_only) orelse return null;
         if (input.run_mode == .perform_layout and node_data.oofCandidates().len != 0) {
             // Hand out a pass-scoped copy: callers translate the list in place.
             var candidates: layout.OofCandidates = .empty;

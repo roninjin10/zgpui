@@ -65,6 +65,7 @@ pub const WindowConfig = struct {
     viewport: Size,
     scale_factor: f32 = 1,
     rem_size: P = g.px(16),
+    measurement_cache: layout.MeasurementCache = .gpui,
     text_style: s.TextStyle = .{},
     /// Borrowed for the window lifetime. Omit for CPU-only layout and tests.
     sprite_atlas: ?atlas.PlatformAtlas = null,
@@ -389,7 +390,7 @@ pub const Window = struct {
             .element_id_stack = .init(a),
             .element_states = .init(a),
             .arena = arena,
-            .engine = .init(a),
+            .engine = .initWithMeasurementCache(a, config.measurement_cache),
             .layouts = .init(a, system),
             .a11y = a11y,
             .rendered_frame = frame,
