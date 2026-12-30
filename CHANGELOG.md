@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep missing-glyph callbacks active when an older text system using the same backend closes. Custom backends that share reporting clients should implement `removeMissingGlyphSink`.
+- Reduce work when draining entity and focus handles, reusing layout nodes and shaping highlighted labels.
+
 - Build static Linux musl applications with virtual windows and no desktop libraries.
 - Reduce style copies during layout and painting and batch large Core Text runs.
 

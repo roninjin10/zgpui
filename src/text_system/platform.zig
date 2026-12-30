@@ -57,6 +57,7 @@ pub const PlatformTextSystem = struct {
     pub const VTable = struct {
         addFonts: *const fn (*anyopaque, []const []const u8) anyerror!void,
         setMissingGlyphSink: *const fn (*anyopaque, ?f.MissingGlyphSink) void,
+        removeMissingGlyphSink: ?*const fn (*anyopaque, f.MissingGlyphSink) void = null,
         allFontNames: *const fn (*anyopaque, Allocator) anyerror![][]const u8,
         fontId: *const fn (*anyopaque, f.Font) anyerror!f.FontId,
         genericFontFamily: *const fn (*anyopaque, GenericFontFamily) ?[]const u8,
@@ -90,6 +91,9 @@ pub const PlatformTextSystem = struct {
             fn setMissingGlyphSinkImpl(context: *anyopaque, sink: ?f.MissingGlyphSink) void {
                 if (!@hasDecl(Backend, "setMissingGlyphSink")) return;
                 return cast(context).setMissingGlyphSink(sink);
+            }
+            fn removeMissingGlyphSinkImpl(context: *anyopaque, sink: f.MissingGlyphSink) void {
+                cast(context).removeMissingGlyphSink(sink);
             }
             fn allFontNamesImpl(context: *anyopaque, allocator: Allocator) anyerror![][]const u8 {
                 return cast(context).allFontNames(allocator);
@@ -144,6 +148,7 @@ pub const PlatformTextSystem = struct {
             const table: VTable = .{
                 .addFonts = addFontsImpl,
                 .setMissingGlyphSink = setMissingGlyphSinkImpl,
+                .removeMissingGlyphSink = if (@hasDecl(Backend, "removeMissingGlyphSink")) removeMissingGlyphSinkImpl else null,
                 .allFontNames = allFontNamesImpl,
                 .fontId = fontIdImpl,
                 .genericFontFamily = genericFontFamilyImpl,
@@ -170,6 +175,14 @@ pub const PlatformTextSystem = struct {
 
     pub fn setMissingGlyphSink(self: PlatformTextSystem, sink: ?f.MissingGlyphSink) void {
         return self.vtable.setMissingGlyphSink(self.context, sink);
+    }
+
+    /// Backends shared across clients should compare and remove under
+    /// the same lock used to replace a sink. A backend that only implements
+    /// setMissingGlyphSink must have at most one reporting client.
+    pub fn removeMissingGlyphSink(self: PlatformTextSystem, sink: f.MissingGlyphSink) void {
+        if (self.vtable.removeMissingGlyphSink) |remove| return remove(self.context, sink);
+        self.setMissingGlyphSink(null);
     }
 
     pub fn allFontNames(self: PlatformTextSystem, allocator: Allocator) anyerror![][]const u8 {

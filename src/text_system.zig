@@ -125,6 +125,8 @@ pub const TextSystem = struct {
     backend: PlatformTextSystem,
     generation: std.atomic.Value(usize) = .init(0),
     channel: *missing.Channel,
+    reporting_lock: Io.Mutex = .init,
+    reporting: bool = false,
     font_lock: Io.Mutex = .init,
     resolutions: std.HashMapUnmanaged(Font, CachedFont, Font.Context, 80) = .empty,
     // Values borrow the owned keys in resolutions.
@@ -152,7 +154,7 @@ pub const TextSystem = struct {
     }
 
     pub fn deinit(self: *TextSystem) void {
-        self.backend.setMissingGlyphSink(null);
+        if (self.reporting) self.backend.removeMissingGlyphSink(self.channel.sink());
         self.channel.closeSender();
         const a = self.allocator;
         self.direct_fonts.deinit(a);
@@ -202,10 +204,16 @@ pub const TextSystem = struct {
         return self.channel.takeReceiver();
     }
     pub fn enableMissingGlyphReporting(self: *TextSystem) void {
+        self.reporting_lock.lockUncancelable(self.io);
+        defer self.reporting_lock.unlock(self.io);
         self.backend.setMissingGlyphSink(self.channel.sink());
+        self.reporting = true;
     }
     pub fn disableMissingGlyphReporting(self: *TextSystem) void {
-        self.backend.setMissingGlyphSink(null);
+        self.reporting_lock.lockUncancelable(self.io);
+        defer self.reporting_lock.unlock(self.io);
+        if (self.reporting) self.backend.removeMissingGlyphSink(self.channel.sink());
+        self.reporting = false;
         self.channel.reset();
     }
 

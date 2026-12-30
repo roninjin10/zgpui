@@ -114,6 +114,13 @@ pub const MissingGlyphSink = struct {
     context: *anyopaque,
     report_fn: *const fn (*anyopaque, Allocator, []MissingGlyph) void,
 
+    /// Compare the registration, including the callback when a context
+    /// provides more than one receiver.
+    pub fn matches(self: MissingGlyphSink, current: ?MissingGlyphSink) bool {
+        const other = current orelse return false;
+        return self.context == other.context and self.report_fn == other.report_fn;
+    }
+
     pub fn report(self: MissingGlyphSink, allocator: Allocator, reports: []MissingGlyph) void {
         self.report_fn(self.context, allocator, reports);
     }

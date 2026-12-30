@@ -73,6 +73,12 @@ pub const DirectWriteTextSystem = struct {
         self.sink = sink;
     }
 
+    pub fn removeMissingGlyphSink(self: *Backend, sink: f.MissingGlyphSink) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (sink.matches(self.sink)) self.sink = null;
+    }
+
     /// Caller frees the result with text_system/platform.freeFontNames.
     pub fn allFontNames(self: *Backend, a: Allocator) ![][]const u8 {
         self.lock.lockSharedUncancelable(self.io);

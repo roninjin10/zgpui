@@ -123,6 +123,12 @@ pub const LinuxTextSystem = struct {
         self.sink = sink;
     }
 
+    pub fn removeMissingGlyphSink(self: *LinuxTextSystem, sink: f.MissingGlyphSink) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (sink.matches(self.sink)) self.sink = null;
+    }
+
     /// For outer shapers applying additional fallback. Release with
     /// MissingGlyph.deinitMany(a, reports).
     pub fn missingGlyphs(self: *LinuxTextSystem, a: Allocator, text: []const u8, runs: []const l.FontRun, indices: []const usize) ![]f.MissingGlyph {

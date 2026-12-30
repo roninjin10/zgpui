@@ -53,6 +53,10 @@ const Backend = struct {
     pub fn setMissingGlyphSink(self: *Backend, sink: ?f.MissingGlyphSink) void {
         self.sink = sink;
     }
+
+    pub fn removeMissingGlyphSink(self: *Backend, sink: f.MissingGlyphSink) void {
+        if (sink.matches(self.sink)) self.sink = null;
+    }
     pub fn addFonts(self: *Backend, fonts: []const []const u8) !void {
         if (fonts.len > 0 and std.mem.eql(u8, fonts[0], "invalid")) return error.BadFont;
         self.next_id += 1;
@@ -406,6 +410,36 @@ fn send(sink: f.MissingGlyphSink, reports: []const f.MissingGlyph) !void {
         n += 1;
     }
     sink.report(a, owned);
+}
+
+test "missing glyph reporting on a shared backend survives an older client closing" {
+    var backend: Backend = .{};
+    var current = try api.TextSystem.init(a, testing.io, .init(&backend));
+    defer current.deinit();
+    var receiver = current.takeMissingGlyphReceiver().?;
+    defer receiver.deinit();
+    {
+        var old = try api.TextSystem.init(a, testing.io, .init(&backend));
+        defer old.deinit();
+        old.enableMissingGlyphReporting();
+        current.enableMissingGlyphReporting();
+        old.disableMissingGlyphReporting();
+        try expect(current.channel.sink().matches(backend.sink));
+        old.enableMissingGlyphReporting();
+        current.enableMissingGlyphReporting();
+    }
+    try expect(current.channel.sink().matches(backend.sink));
+    var idle = try api.TextSystem.init(a, testing.io, .init(&backend));
+    idle.deinit();
+    try expect(current.channel.sink().matches(backend.sink));
+    const glyph = f.MissingGlyph.init("β", .proportional);
+    try send(backend.sink.?, &.{glyph});
+    const batch = (try receiver.tryRecv()).?;
+    defer receiver.freeBatch(batch);
+    try eq(1, batch.len);
+    try expect(glyph.eql(batch[0]));
+    current.disableMissingGlyphReporting();
+    try expect(backend.sink == null);
 }
 
 test "missing glyph channel deduplicates by class and cluster and discards stale generations" {

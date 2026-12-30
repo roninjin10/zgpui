@@ -81,6 +81,12 @@ pub const AppleTextSystem = struct {
         self.sink = sink;
     }
 
+    pub fn removeMissingGlyphSink(self: *AppleTextSystem, sink: f.MissingGlyphSink) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (sink.matches(self.sink)) self.sink = null;
+    }
+
     /// The caller releases names with text_system/platform.freeFontNames.
     pub fn allFontNames(self: *AppleTextSystem, a: Allocator) ![][]const u8 {
         const pool = cf.objc_autoreleasePoolPush();

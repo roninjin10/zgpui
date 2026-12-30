@@ -107,6 +107,10 @@ pub const WebTextSystem = struct {
     pub fn setMissingGlyphSink(self: *T, sink: ?f.MissingGlyphSink) void {
         self.sink = sink;
     }
+
+    pub fn removeMissingGlyphSink(self: *T, sink: f.MissingGlyphSink) void {
+        if (sink.matches(self.sink)) self.sink = null;
+    }
     pub fn fontsChanged(self: *T) void {
         self.cache.clearRetainingCapacity();
         if (self.native == null) self.current_fonts = self.fonts.items.len;
