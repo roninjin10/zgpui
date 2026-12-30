@@ -39,6 +39,8 @@ The default covers seven cases with 20 samples per implementation. These exercis
 
 Use `--panel` for 21 more workloads or `--extended --panel` for all 37. The new workloads use the same upstream inputs and sample counts as their Rust counterparts. The seven CPU workloads are available with `--cpu-only --panel`. The performance workflow runs all 37 when the manual `panel` input is enabled or the branch starts with `ci/bench-panel-`.
 
+Use `--balanced` to repeat each group in reverse program order with fresh calibration. The workflow supports the `balanced` input and `ci/bench-balanced-` branches. Each sample array contains the Rust-first pass followed by the Zig-first pass, with equal sample counts. The report shows pooled medians and each order's Zig/Rust ratio. A tie or win requires an unrounded ratio at most 1 in both passes and overall. The 2× goal uses the same rule at 0.5. Counts are separate for the original and additional workloads. This check detects order sensitivity. It cannot rule out host contention or GPU scheduling noise.
+
 | Workloads | Cases | Samples per implementation |
 |---|---:|---:|
 | Metal atlas hits and misses with A8 and BGRA8 textures | 4 | 30 |

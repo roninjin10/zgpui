@@ -154,14 +154,18 @@ def revision(path):
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
 
 
-def measure(args, bench, labels, env, folder):
+def measure_rust(args, bench, labels, env, folder):
     command = ["cargo", "+1.100.0", "bench", "--locked", "-p", "gpui_platform",
                "--features", "bench-support", "--bench", bench, "--", "--noplot",
                "^(" + "|".join(map(regex_escape, labels)) + ")$"]
     with tempfile.TemporaryDirectory(dir=folder) as temporary:
         print("Running Rust", bench, flush=True)
         subprocess.run(command, cwd=args.checkout, check=True, env=dict(env, CRITERION_HOME=temporary))
-        rust = {name: rust_samples(Path(temporary), name, SAMPLES[bench]) for name in labels}
+        return {name: rust_samples(Path(temporary), name, SAMPLES[bench]) for name in labels}
+
+
+def measure_zig(args, bench, labels, env, folder):
+    samples = {}
     suite = zig_suite(bench)
     for name in labels:
         print("Running Zig", name, flush=True)
@@ -169,10 +173,55 @@ def measure(args, bench, labels, env, folder):
         run = subprocess.run([args.exe, "--suite", suite, renderer, "--exact", name],
                              check=True, text=True, stderr=subprocess.PIPE, env=env)
         (folder / log_name(name)).write_text(run.stderr)
-        zig_times, zig_counts = zig_samples(run.stderr, name, SAMPLES[bench])
-        rust_times, rust_counts = rust[name]
-        yield name, {"rust_ns": rust_times, "zig_ns": zig_times,
-                     "rust_iterations": rust_counts, "zig_iterations": zig_counts}
+        samples[name] = zig_samples(run.stderr, name, SAMPLES[bench])
+    return samples
+
+
+def measure(args, bench, labels, env, folder):
+    # Keep the original Rust-first pass intact. A second independent
+    # calibration reverses the two programs, preserving each group's inputs.
+    passes = []
+    for order in (("rust", "zig"), ("zig", "rust"))[:2 if args.balanced else 1]:
+        destination = folder / (order[0] + "-first") if args.balanced else folder
+        destination.mkdir(exist_ok=True)
+        batch = {}
+        for language in order:
+            runner = measure_rust if language == "rust" else measure_zig
+            batch[language] = runner(args, bench, labels, env, destination)
+        passes.append(batch)
+    for name in labels:
+        row = {}
+        ratios = []
+        for batch in passes:
+            for language in ("rust", "zig"):
+                times, counts = batch[language][name]
+                row.setdefault(language + "_ns", []).extend(times)
+                row.setdefault(language + "_iterations", []).extend(counts)
+            ratios.append(statistics.median(batch["zig"][name][0]) / statistics.median(batch["rust"][name][0]))
+        if args.balanced:
+            row.update(rust_first_ratio=ratios[0], zig_first_ratio=ratios[1])
+        yield name, row
+
+
+def score(row, threshold):
+    # Check unrounded values. Never let a pooled median erase a slower leg.
+    return max(row["ratio"], row.get("rust_first_ratio", 0), row.get("zig_first_ratio", 0)) <= threshold
+
+
+def summary(results):
+    groups = {"Original": set(), "Additional": set()}
+    for _, labels in cases(True, False):
+        groups["Original"].update(labels)
+    for _, labels in cases(False, False, panel=True):
+        groups["Additional"].update(labels)
+    lines = []
+    for panel, labels in groups.items():
+        rows = [row for name, row in results.items() if name in labels]
+        if rows:
+            lines.append(f"{panel} workloads measured — {len(rows)}. "
+                         f"Zig matched or beat Rust on {sum(score(r, 1) for r in rows)} "
+                         f"and took at most half the time on {sum(score(r, 0.5) for r in rows)}.")
+    return lines
 
 
 def main():
@@ -181,6 +230,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("target/performance"))
     parser.add_argument("--exe", type=Path, default=Path("zig-out/bin/zgpui-bench"))
     parser.add_argument("--cpu-only", action="store_true")
+    parser.add_argument("--balanced", action="store_true", help="run every group in both orders with fresh calibrations")
     parser.add_argument("--extended", action="store_true", help="also measure layout, focus, scroll and dashboard cases")
     parser.add_argument("--panel", action="store_true", help="measure the opt-in 21-case panel of additional upstream workloads (combine with --extended for all 37)")
     args = parser.parse_args()
@@ -200,18 +250,27 @@ def main():
              f"Rust `{PIN[:12]}` and Zig `{revision('.')[:12]}` on {platform.system()} {platform.machine()}.",
              "Each implementation calibrates independently. Samples are per implementation.", "",
              "| Workload | Samples | Rust | Zig | Zig / Rust |", "|---|---:|---:|---:|---:|"]
+    if args.balanced:
+        table.insert(-3, "Pooled medians include both run orders. Each threshold must hold in both orders and overall.")
+        table[-2] += " Rust first | Zig first |"
+        table[-1] += "---:|---:|"
     for bench, labels in cases(args.extended, args.cpu_only, panel=args.panel):
         for name, row in measure(args, bench, labels, env, folder):
             rust = statistics.median(row["rust_ns"])
             zig = statistics.median(row["zig_ns"])
             results[name] = dict(row, ratio=zig / rust)
-            table.append(f"| {name} | {SAMPLES[bench]} | {rust:,.2f} | {zig:,.2f} | {zig / rust:.3f} |")
+            line = f"| {name} | {len(row['zig_ns'])} | {rust:,.2f} | {zig:,.2f} | {zig / rust:.3f} |"
+            if args.balanced:
+                line += f" {row['rust_first_ratio']:.3f} | {row['zig_first_ratio']:.3f} |"
+            table.append(line)
+        report = "\n".join(table + [""] + summary(results))
         (folder / "measurements.json").write_text(json.dumps({
             "rust": PIN, "zig": revision("."), "platform": platform.platform(),
+            "orders": ["rust-first", "zig-first"] if args.balanced else ["rust-first"],
             "measurement": "wall-time", "zig_build": info, "results": results,
         }, indent=2) + "\n")
-        (folder / "report.md").write_text("\n".join(table) + "\n")
-    print("\n".join(table))
+        (folder / "report.md").write_text(report + "\n")
+    print(report)
 
 
 if __name__ == "__main__":

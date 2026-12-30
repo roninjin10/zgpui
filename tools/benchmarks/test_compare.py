@@ -2,12 +2,52 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import compare
 
 
 class Samples(unittest.TestCase):
     label = "Primitives/scene/grid-256"
+
+    def test_balanced_runs_keep_both_orders_and_all_iteration_counts(self):
+        events = []
+
+        def driver(language, observations):
+            def collect(args, bench, labels, env, folder):
+                self.assertTrue(folder.is_dir())
+                events.append((language, folder.name))
+                value = observations.pop(0)
+                return {name: ([value] * 20, [value + 2] * 20) for name in labels}
+            return collect
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(compare, "measure_rust", driver("rust", [100, 100])), \
+                patch.object(compare, "measure_zig", driver("zig", [30, 70])):
+            result = dict(compare.measure(SimpleNamespace(balanced=True), "primitives", (self.label,), {}, Path(tmp)))
+        self.assertEqual(events, [("rust", "rust-first"), ("zig", "rust-first"),
+                                  ("zig", "zig-first"), ("rust", "zig-first")])
+        row = result[self.label]
+        self.assertEqual(row["rust_ns"], [100] * 40)
+        self.assertEqual(row["zig_ns"], [30] * 20 + [70] * 20)
+        self.assertEqual(row["zig_iterations"], [32] * 20 + [72] * 20)
+        self.assertEqual(row["rust_iterations"], [102] * 40)
+        self.assertEqual(row["rust_first_ratio"], 0.3)
+        self.assertEqual(row["zig_first_ratio"], 0.7)
+        row["ratio"] = 0.5
+        self.assertFalse(compare.score(row, 0.5))
+        self.assertTrue(compare.score(row, 1))
+
+    def test_score_does_not_round_or_mix_panels(self):
+        self.assertTrue(compare.score({"ratio": 0.5}, 0.5))
+        self.assertFalse(compare.score({"ratio": 0.50001}, 0.5))
+        self.assertFalse(compare.score({"ratio": 1.00001}, 1))
+        rows = {self.label: {"ratio": 0.4, "rust_first_ratio": 0.3, "zig_first_ratio": 1.1},
+                "Primitives/scene/stripes-1024": {"ratio": 0.5}}
+        lines = compare.summary(rows)
+        self.assertIn("matched or beat Rust on 0", lines[0])
+        self.assertIn("half the time on 1", lines[1])
 
     def test_match_seed_and_missing_sample(self):
         for suffix in ("", "/seed-0"):

@@ -6,6 +6,10 @@ on:
         description: Include 21 additional workloads alongside the original 16
         type: boolean
         default: false
+      balanced:
+        description: Measure each group in both run orders
+        type: boolean
+        default: false
   push:
     branches: ['ci/full-*', 'ci/bench-*']
 permissions:
@@ -33,9 +37,11 @@ jobs:
       - name: Compare the pinned workloads
         env:
           PANEL: ${{ inputs.panel || startsWith(github.ref_name, 'ci/bench-panel-') }}
+          BALANCED: ${{ inputs.balanced || startsWith(github.ref_name, 'ci/bench-balanced-') }}
         run: |
           args=(--checkout upstream --extended)
           if [[ "$PANEL" == true ]]; then args+=(--panel); fi
+          if [[ "$BALANCED" == true ]]; then args+=(--balanced); fi
           python3 tools/benchmarks/compare.py "${args[@]}"
       - if: always()
         run: |
