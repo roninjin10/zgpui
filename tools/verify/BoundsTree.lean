@@ -417,6 +417,61 @@ theorem reuse_prefix (prefixCmds suffix : List Command) (initial cached : List E
       simp [assign, step] at recorded ⊢
       exact ih _ recorded
 
+/-- A packed scene group can skip an entire block when its ceiling is
+below the incumbent or its corner envelope misses. The block may contain
+arbitrarily ordered lanes, unlike the sorted leaves of the spatial tree. -/
+theorem block_prune (q box : Rect) (es : List Entry) (best ceiling : Nat)
+    (cover : ∀ e ∈ es, box.contains e.rect ∧ e.key ≤ ceiling) :
+    (if ceiling ≤ best ∨ ¬box.hits q then best else max best (maxHit q es)) =
+    max best (maxHit q es) := by
+  split
+  · rename_i skip
+    apply (Nat.max_eq_left _).symm
+    apply maxHit_le.mpr
+    intro e mem hit
+    obtain ⟨geom, bound⟩ := cover e mem
+    have yes := Rect.contains_hit geom hit
+    exact Nat.le_trans bound (skip.resolve_right (fun no => no yes))
+  · rfl
+
+/-- Query the upper band first. A winning key at least 257 covers
+the entire band of order-one shadows and quads. A synthetic order-one
+key at the sharing limit cannot change the order, even on an empty query. -/
+theorem bands_order (q : Rect) (upper lower : List Entry) (limit : Nat)
+    (byte : limit < 256) (small : ∀ e ∈ lower, e.key ≤ 257)
+    (keys : ∀ e ∈ upper ++ lower, 256 ≤ e.key) :
+    let best := max (256 + limit) (maxHit q upper)
+    nextOrder limit (if best < 257 then max best (maxHit q lower) else best) =
+      nextOrder limit (maxHit q (upper ++ lower)) := by
+  have low : maxHit q lower ≤ 257 := maxHit_le.mpr fun e mem _ => small e mem
+  have bound := winner_range q (upper ++ lower) keys
+  rw [maxHit_append] at bound ⊢
+  have seed : ∀ k : Nat, k = 0 ∨ 256 ≤ k →
+      nextOrder limit (max (256 + limit) k) = nextOrder limit k := by
+    intro k range
+    by_cases le : k ≤ 256 + limit
+    · rw [Nat.max_eq_left le]
+      have top : (256 + limit) / 256 = 1 := by omega
+      have remainder : (256 + limit) % 256 = limit := by omega
+      rcases range with zero | pos
+      · subst k
+        simp [nextOrder, top, remainder]
+      · have one : k / 256 = 1 := by omega
+        have below : ¬limit < k % 256 := by omega
+        have nz : k ≠ 0 := by omega
+        simp [nextOrder, top, remainder, one, below, nz]
+    · rw [Nat.max_eq_right (by omega)]
+  rw [← seed _ bound]
+  dsimp only
+  congr 1
+  split <;> omega
+
+/-- The tree may merge a leaf into a covering entry with a higher key
+when copying final keys. Original entries and coverage suffice. -/
+theorem copy_bands (q : Rect) (source target : List Entry)
+    (rep : Represents target source) : maxHit q source = maxHit q target :=
+  (rep.exact q).symm
+
 end BoundsTree
 
 open BoundsTree

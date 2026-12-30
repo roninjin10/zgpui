@@ -34,7 +34,7 @@ fn Index(comptime capacity: usize) type {
         const Self = @This();
         pub const InsertError = Tree.InsertError;
 
-        tree: Tree,
+        tree: spatial.SceneIndex,
         // Small layers should not need another allocation. Move the whole
         // run to contiguous storage when it grows past the inline slots.
         small: [2]Entry = undefined,
@@ -48,7 +48,7 @@ fn Index(comptime capacity: usize) type {
         first_raw: usize = capacity,
 
         pub fn init(a: Allocator) Self {
-            return .{ .tree = Tree.init(a) };
+            return .{ .tree = .init(a) };
         }
         pub fn deinit(self: *Self) void {
             self.tree.allocator.free(self.entries);

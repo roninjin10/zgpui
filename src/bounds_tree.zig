@@ -940,10 +940,215 @@ pub const BoundsTree = struct {
     }
 };
 
+/// A small, append-only draw index. Most UI layers have only a few
+/// hundred records and add adjacent primitives in paint order. Grouping
+/// them consecutively avoids incremental spatial sorting and page splits.
+/// Beyond the fixed limit we move the exact corner keys to the full tree.
+pub const SceneIndex = struct {
+    const limit = 1024;
+    const per_group = page_capacity * page_capacity;
+    const first_quad = makeKey(1, .quad);
+    const Lanes = @Vector(page_capacity, u32);
+    const Block = struct {
+        bounds: NodeBounds,
+        ceiling: u32,
+        leaves: BoundsLanes = .{},
+        keys: [page_capacity]u32 align(16) = @splat(0),
+
+        inline fn maximum(self: *const Block, b: NodeBounds) u32 {
+            const l = &self.leaves;
+            const none: Matches = @splat(false);
+            const x = @select(bool, @as(IntLanes, l.min_x) < broadcast(b.max_x), @as(IntLanes, l.max_x) > broadcast(b.min_x), none);
+            const y = @select(bool, @as(IntLanes, l.min_y) < broadcast(b.max_y), @as(IntLanes, l.max_y) > broadcast(b.min_y), none);
+            // The unused lanes have key zero and cannot win.
+            return @reduce(.Max, @select(u32, @select(bool, x, y, none), @as(Lanes, self.keys), @as(Lanes, @splat(0))));
+        }
+    };
+
+    const Group = struct {
+        bounds: NodeBounds,
+        ceiling: u32,
+        blocks: [page_capacity]Block = undefined,
+    };
+
+    const Band = struct {
+        groups: std.ArrayList(Group) = .empty,
+        count: usize = 0,
+        ceiling: u32 = 0,
+
+        fn clear(self: *Band) void {
+            self.groups.clearRetainingCapacity();
+            self.count = 0;
+            self.ceiling = 0;
+        }
+
+        fn query(self: *const Band, b: NodeBounds, floor: u32) u32 {
+            if (self.ceiling <= floor) return floor;
+            var best = floor;
+            // Newer sprites in a stack carry the highest blocking key.
+            // Visit them first so a coincident stack needs just one block.
+            var i = self.groups.items.len;
+            while (i != 0) {
+                i -= 1;
+                const group = &self.groups.items[i];
+                if (group.ceiling <= best or !group.bounds.intersects(b)) continue;
+                const n = @min(per_group, self.count - i * per_group);
+                var j = (n + page_capacity - 1) / page_capacity;
+                while (j != 0) {
+                    j -= 1;
+                    const block = &group.blocks[j];
+                    if (block.ceiling <= best or !block.bounds.intersects(b)) continue;
+                    best = @max(best, block.maximum(b));
+                    if (best == self.ceiling) return best;
+                }
+            }
+            return best;
+        }
+
+        fn append(self: *Band, allocator: Allocator, b: NodeBounds, key: u32) !void {
+            const i = self.count % per_group;
+            if (i == 0) {
+                const next = try self.groups.addOne(allocator);
+                next.* = .{ .bounds = b, .ceiling = key };
+            }
+            const group = &self.groups.items[self.count / per_group];
+            group.bounds = group.bounds.unite(b);
+            group.ceiling = @max(group.ceiling, key);
+            const block = &group.blocks[i / page_capacity];
+            const slot = i % page_capacity;
+            if (slot == 0) block.* = .{ .bounds = b, .ceiling = key };
+            block.bounds = block.bounds.unite(b);
+            block.ceiling = @max(block.ceiling, key);
+            block.leaves.set(slot, b);
+            block.keys[slot] = key;
+            self.ceiling = @max(self.ceiling, key);
+            self.count += 1;
+        }
+
+        fn copyInto(self: *const Band, tree: *BoundsTree) BoundsTree.InsertError!void {
+            for (0..self.count) |i| {
+                const block = &self.groups.items[i / per_group].blocks[i % per_group / page_capacity];
+                const slot = i % page_capacity;
+                try tree.store(block.leaves.get(slot), block.keys[slot]);
+            }
+        }
+    };
+
+    allocator: Allocator,
+    tree: BoundsTree,
+    lower: Band = .{},
+    upper: Band = .{},
+    large: bool = false,
+
+    pub fn init(a: Allocator) SceneIndex {
+        return .{ .allocator = a, .tree = .init(a) };
+    }
+    pub fn deinit(self: *SceneIndex) void {
+        self.lower.groups.deinit(self.allocator);
+        self.upper.groups.deinit(self.allocator);
+        self.tree.deinit();
+        self.* = undefined;
+    }
+    pub fn clear(self: *SceneIndex) void {
+        if (self.large) self.tree.clear();
+        self.large = false;
+        self.lower.clear();
+        self.upper.clear();
+    }
+
+    // Precomputed keys are final. Moving them between spatial indexes
+    // requires no ordering decisions, even when their storage order changes.
+    noinline fn promote(self: *SceneIndex) BoundsTree.InsertError!void {
+        errdefer self.tree.clear();
+        try self.lower.copyInto(&self.tree);
+        try self.upper.copyInto(&self.tree);
+        self.large = true;
+    }
+
+    pub fn insert(self: *SceneIndex, bounds: ScaledBounds, kind: PrimitiveKind, max_shared_kind: PrimitiveKind) BoundsTree.InsertError!u32 {
+        if (!self.large and self.lower.count + self.upper.count == limit) try self.promote();
+        if (self.large) return self.tree.insert(bounds, kind, max_shared_kind);
+        // At most one order is gained per insertion, so the eight kind
+        // bits and the entire order fit in a u32 while the index is small.
+        const b = NodeBounds.fromBounds(bounds);
+        const floor: u32 = @intCast(makeKey(1, max_shared_kind));
+        var best = self.upper.query(b, floor);
+        // Only a shadow sharing limit can be blocked by an order-one
+        // quad. This skips background and border groups on most queries.
+        if (best < first_quad) best = self.lower.query(b, best);
+        const order = (best >> 8) + @as(u32, @intFromBool(@as(u8, @truncate(best)) > @backingInt(max_shared_kind)));
+        const key: u32 = @intCast(makeKey(order, kind));
+        const band = if (key <= first_quad) &self.lower else &self.upper;
+        try band.append(self.allocator, b, key);
+        return order;
+    }
+};
+
 const testing = std.testing;
 
 fn rect(x: f32, y: f32, width: f32, height: f32) ScaledBounds {
     return .init(.init(.init(x), .init(y)), .init(.init(width), .init(height)));
+}
+
+test "coincident sprite stack keeps its last blocking order through promotion" {
+    var index = SceneIndex.init(testing.allocator);
+    defer index.deinit();
+    const b = rect(0, 0, 32, 32);
+    for (1..SceneIndex.limit + 4) |i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), try index.insert(b, .monochrome_sprite, .underline));
+    }
+    try testing.expect(index.large);
+    try testing.expectEqual(1, try index.insert(rect(32, 0, 32, 32), .monochrome_sprite, .underline));
+}
+
+test "grouped scene index agrees with the full tree across bands, spill and clear" {
+    var reference = BoundsTree.init(testing.allocator);
+    defer reference.deinit();
+    var subject = SceneIndex.init(testing.allocator);
+    defer subject.deinit();
+    var gen = std.Random.DefaultPrng.init(0xee529f ^ @as(u64, testing.random_seed));
+    const random = gen.random();
+    for (0..12) |frame| {
+        reference.clear();
+        subject.clear();
+        for (0..SceneIndex.limit + 127) |i| {
+            const kind: PrimitiveKind = @fromBackingInt(random.uintLessThan(u8, 9));
+            const share: PrimitiveKind = @fromBackingInt(random.uintLessThan(u8, 9));
+            const b = switch (frame) {
+                0 => rect(0, 0, 1, 1),
+                1 => rect(@as(f32, @floatFromInt(i)) * 4, -0.0, 4, 2),
+                2 => rect(@bitCast(random.int(u32)), @bitCast(random.int(u32)), @bitCast(random.int(u32)), @bitCast(random.int(u32))),
+                else => rect(@floatFromInt(random.int(i10)), @floatFromInt(random.int(i10)), @floatFromInt(random.int(i8)), @floatFromInt(random.int(i8))),
+            };
+            try testing.expectEqual(try reference.insert(b, kind, share), try subject.insert(b, kind, share));
+            try testing.expectEqual(i >= SceneIndex.limit, subject.large);
+        }
+    }
+}
+
+test "scene promotion can retry a partially copied index without losing either band" {
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var subject = SceneIndex.init(fail.allocator());
+    defer subject.deinit();
+    const left = rect(0, 0, 12, 12);
+    const right = rect(50, 0, 12, 12);
+    for (0..SceneIndex.limit / 2) |i| {
+        try testing.expectEqual(1, try subject.insert(left, .quad, .quad));
+        // Populate distinct leaves so promotion cannot collapse every
+        // record into the first allocation by containment.
+        try testing.expectEqual(1, try subject.insert(rect(50, @floatFromInt(16 * i), 12, 12), .path, .path));
+    }
+    try testing.expectEqual(SceneIndex.limit / 2, subject.lower.count);
+    try testing.expectEqual(SceneIndex.limit / 2, subject.upper.count);
+    fail.fail_index = fail.alloc_index + 1;
+    try testing.expectError(error.OutOfMemory, subject.insert(left, .shadow, .shadow));
+    try testing.expect(!subject.large);
+    fail.fail_index = std.math.maxInt(usize);
+    try testing.expectEqual(2, try subject.insert(left, .shadow, .shadow));
+    try testing.expectEqual(2, try subject.insert(right, .quad, .quad));
+    try testing.expectEqual(3, try subject.insert(rect(0, 0, 60, 12), .shadow, .shadow));
+    subject.clear();
+    try testing.expectEqual(1, try subject.insert(left, .shadow, .shadow));
 }
 
 test "overlap chains advance order and disjoint primitives reuse it" {

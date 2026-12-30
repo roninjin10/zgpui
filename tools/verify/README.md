@@ -30,6 +30,10 @@ The Lean program also computes expected orders using a linear scan of all earlie
 
 The verifier also checks each frame on the [scene order cache](../../src/scene/orders.zig), first after a different frame and then after an exact repeat. Only an unbroken prefix of identical ordering inputs can reuse results. Separate unit tests change positions, sharing limits, and kinds, shorten frames, exceed the cache capacity, and force allocation failure after replay.
 
+The cache builds a `SceneIndex` for the first 1,024 draws. It groups every eight consecutive entries in each band into a block and every eight blocks into a group. Its lanes are unsorted. `block_prune` proves that a covering envelope and a key ceiling allow a miss or a dominated group to be skipped. `bands_order` proves the order-one sharing floor and the cutoff for the lower band of order-one shadows and quads. `copy_bands` proves that moving the final keys into the spatial tree preserves the maximum for every query when retained entries come from the source and every omitted entry is covered by one with at least its key.
+
+Zig tests compare both indexes before and after the transition, including arbitrary floating-point bit patterns. Another test forces an allocation failure during migration and retries with the original bands intact. The proofs assume the envelopes, keys and coverage conditions. These compiled checks cover a finite set of executions.
+
 The `repeat_shareable` theorem applies to a successful draw with a sharing limit equal to its kind. An immediate duplicate gets the same order and cannot affect a later query. The verifier inserts 153 such duplicates in the spatial tree alone and checks the remaining orders against the original Lean stream. For those same inputs it checks reuse of the unclipped bounds with the original mask. A different mask must miss, including when only the sign of zero changes. The conversion of floating-point bounds to clipped corners is tested separately.
 
 ## Fixed-pitch text
