@@ -145,6 +145,14 @@ To host GPUI from another event loop, call `try application.runEmbedded(launch)`
 
 Quit handlers run once and can return a future with `Output = void`. Native teardown closes the windows and polls the futures under one 200 ms deadline. A timeout is reported through `application.check()` or `application.shutdown()`. The web host schedules the futures without blocking its event loop.
 
+Use the [typed context hooks](src/app/context_hooks.zig) to observe focus, window changes, keystrokes, pending input, actions and lifecycle events from an entity. The subscription keeps a weak reference to its target. For work that outlives the current update, `Context(T).spawn` lends a weak entity handle and an async app handle to your closure. App windows share the active drag. Clone a drag value before holding it across an update.
+
+### Replacing views in a development build
+
+Declare `pub const gpui_hot_reload = true;` at the root of the executable. Call `gpui.hot_reload.install` on the UI thread with the build and process IDs. Register typed renderers with `Patch.view` or `Patch.component`. Between frames, pass the table to `publish` with both IDs and a newer revision. A successful publication consumes the table and invalidates cached views. An empty table restores the original renderers. Entity state stays in place.
+
+The [development host](src/hot_reload.zig) supplies already loaded Zig functions with the original state layout and keeps them loaded through shutdown. This API does not implement the Dioxus wire protocol or load code received over a network. See [the replacement tests](src/hot_reload/tests.zig) for working examples.
+
 ## Upgrading
 
 Run `zig version` if a compiler or build API error occurs. Use the pinned version and a clean project cache. Build products in `.zig-cache` and `zig-out` are disposable. No release precedes this version. Pin a Git commit in clients, run both test modes when updating, and restore the previous pin if a change breaks a consumer.

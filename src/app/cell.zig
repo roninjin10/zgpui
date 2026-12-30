@@ -220,6 +220,10 @@ fn Handle(comptime weak: bool) type {
             return cell.app.updateGlobal(T, callback);
         }
 
+        pub const spawn = @import("tasks.zig").spawn;
+        pub const spawnWithPriority = @import("tasks.zig").spawnWithPriority;
+        pub const onDrop = @import("tasks.zig").onDrop;
+
         pub fn refresh(self: *const Self) !void {
             return self.tryUpdate(App.refreshWindows);
         }

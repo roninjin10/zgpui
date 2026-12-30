@@ -15,7 +15,6 @@ const Window = @import("../window.zig").Window;
 const input = @import("input.zig");
 const lifecycle = @import("lifecycle.zig");
 const App = app.App;
-const DragState = @import("../window_pointer.zig").DragState;
 const Handle = gp.AnyWindowHandle;
 
 /// Clones share a session. Peers share this runtime but have their own
@@ -113,7 +112,6 @@ pub fn Session(comptime Backend: type) type {
         backend: Backend,
         application: gp.Application,
         background: ex.BackgroundExecutor,
-        drag: DragState = .{},
         slots: lifecycle.Slots = .{},
 
         /// Moves the backend on success, retaining the scheduler and owner.
@@ -132,7 +130,6 @@ pub fn Session(comptime Backend: type) type {
             self.name = name;
             self.background = self.application.runtime.foreground.backgroundExecutor();
             self.slots = .{};
-            self.drag = .{};
             return self;
         }
 
@@ -147,7 +144,6 @@ pub fn Session(comptime Backend: type) type {
             if (self.owner) |o| o.releaseSession(cx);
             self.application.deinit();
             self.slots.deinit();
-            self.drag.deinit();
             self.background.deinit();
             self.backend.deinit();
             self.ts.deinit();
@@ -168,10 +164,8 @@ fn now(raw: ?*anyopaque) u64 {
 
 /// Install the controlled clock and the actual platform position before
 /// the builder runs. A mouse-enter need not be followed by a move.
-fn configure(w: *Window, cx: *App, drag: *DragState) void {
+fn configure(w: *Window, cx: *App) void {
     const host = w.host.?;
-    w.pointer.hooks.window_id = host.id;
-    w.pointer.hooks.drag_state = drag;
     if (!host.native.isHovered()) _ = w.pointer.pointer.leave();
     // The initial draw constructs the scene, it is not a display tick.
     w.host_delivered_callbacks = true;
@@ -294,21 +288,20 @@ pub fn Methods(comptime Self: type, comptime Backend: type) type {
             const V = gp.RootType(@TypeOf(builder));
             const Open = struct {
                 const Request = @This();
-                state: *Session(Backend),
                 options: p.types.WindowOptions,
                 build: Bound(@TypeOf(builder)),
                 pub fn call(job: *const @This(), cx: *App) !gp.WindowHandle(V) {
                     const Root = struct {
                         request: *const Request,
                         pub fn call(root: *const @This(), w: *Window, app_cx: *App) !e.Entity(V) {
-                            configure(w, app_cx, &root.request.state.drag);
+                            configure(w, app_cx);
                             return e.invoke(root.request.build, .{ w, app_cx });
                         }
                     };
                     return cx.openWindow(job.options, &Root{ .request = job });
                 }
             };
-            return self.update(&Open{ .options = options, .build = builder, .state = self.state });
+            return self.update(&Open{ .options = options, .build = builder });
         }
         /// A typed handle passes (*V, *Window, *Context(V)). An erased one
         /// passes (*const AnyView, *Window, *App).

@@ -118,9 +118,11 @@ pub const Host = struct {
     input_backend: ime.Backend,
     editor: ime.Bridge,
     observers: @import("../window/observers.zig").Observers = .{},
+    entity_observers: @import("../app/context_hooks.zig").WindowObservers = .{},
     last_display: ?t.DisplayId = null,
     last_visibility: t.WindowVisibility = .visible,
     key_timer: ?commands.TimeoutTask = null,
+    press_timer: ?commands.TimeoutTask = null,
     keyboard_scheduled: bool = false,
     link: *Link,
     waker: ?p.FrameWaker,
@@ -215,6 +217,8 @@ pub const Host = struct {
         Link.release(self.link);
         if (self.waker) |*waker| waker.deinit();
         if (self.key_timer) |*task| task.deinit();
+        if (self.press_timer) |*task| task.deinit();
+        self.entity_observers.deinit();
         self.observers.deinit();
         self.window.host = null;
         self.window.destroy();
@@ -275,6 +279,10 @@ pub const Host = struct {
         if (self.root != null) tabs.activated(self.window.app, self.native, value);
         defer if (self.root != null) tabs.activityChanged(self.window.app, self.id);
         self.window.keyboard.setActive(value, self.native.modifiers(), self.native.capslock());
+        if (self.root != null) {
+            self.entity_observers.send(.activation);
+            if (!self.closing) self.resized(self.native.contentSize(), self.native.scaleFactor());
+        }
     }
     fn refresh(self: *Host) void {
         self.window.refresh();
@@ -284,7 +292,7 @@ pub const Host = struct {
         self.syncCursor();
     }
     fn syncCursor(self: *Host) void {
-        if (self.window.pointer.hovered) self.rt.platform.setCursorStyle(self.window.pointer.cursorStyle() orelse .arrow);
+        self.window.pointer.resetCursorStyle();
     }
     pub fn installCloseVeto(self: *Host) void {
         self.native.onShouldClose(self.link.bind(p.PredicateCallback, shouldClose, true));
@@ -299,10 +307,12 @@ pub const Host = struct {
     fn buttonLayout(self: *Host) void {
         self.refresh();
         self.observers.send(self.window, .button_layout);
+        if (!self.closing) self.entity_observers.send(.button);
     }
     fn appearance(self: *Host) void {
         self.refresh();
         self.observers.send(self.window, .appearance);
+        if (!self.closing) self.entity_observers.send(.appearance);
     }
     pub fn displayChanged(self: *Host) void {
         const already_busy = self.busy;
@@ -310,6 +320,7 @@ pub const Host = struct {
         defer if (!already_busy) self.leave();
         self.refresh();
         self.observers.send(self.window, .display);
+        if (!self.closing) self.entity_observers.send(.display);
     }
     fn moved(self: *Host) void {
         self.native.a11yUpdateWindowBounds();
@@ -325,6 +336,7 @@ pub const Host = struct {
         self.last_visibility = value;
         if (profiler.enabled) self.window.recordVisibility(value) catch |err| self.window.app.recordEffectError(err);
         self.observers.send(self.window, .{ .visibility = value });
+        if (!self.closing) self.entity_observers.send(.{ .visibility = value });
         if (value.isVisible()) {
             self.refresh();
             self.scheduleFrame();
@@ -342,6 +354,7 @@ pub const Host = struct {
         };
         self.window.pointer.boundsChanged(size, self.native.mousePosition());
         self.native.a11yUpdateWindowBounds();
+        self.entity_observers.send(.bounds);
     }
     fn control(self: *Host, position: p.Point) ?p.WindowControlArea {
         return self.window.pointer.hitTestWindowControl(position) catch |err| {
@@ -430,7 +443,7 @@ pub const Host = struct {
         return self.window.dirty;
     }
     pub fn hasNextFrameCallbacks(self: *const Host) bool {
-        return self.window.next_frame.items.len > 0;
+        return self.window.next_frame.items.len > 0 or self.window.pointer.momentum_requested;
     }
     pub fn frameDemand(self: *const Host, _: std.Io.Timestamp) sprites.FrameDemand {
         return .{
@@ -442,7 +455,11 @@ pub const Host = struct {
         };
     }
     pub fn runNextFrameCallbacks(self: *Host) !void {
-        try self.window.runHostedCallbacks();
+        if (self.window.pointer.momentum_requested) {
+            _ = try self.window.pointer.tickMomentum();
+            try self.window.interactions.checkCallbacks();
+        }
+        if (!self.closing) try self.window.runHostedCallbacks();
     }
     pub fn draw(self: *Host, force: bool) !void {
         if (self.closing) return;

@@ -10,6 +10,7 @@ pub const UnitAction = action.UnitAction;
 pub const isNoAction = action.isNoAction;
 pub const isUnbind = action.isUnbind;
 
+pub const hot_reload = @import("hot_reload.zig");
 pub const prelude = @import("prelude.zig");
 
 pub const geometry = @import("geometry.zig");
@@ -1346,6 +1347,7 @@ pub const propertyTest = property_test.propertyTest;
 pub const ProptestConfig = property_test.ProptestConfig;
 
 test {
+    _ = hot_reload;
     _ = prelude;
     _ = action_registry.AppTests(App);
     _ = linux_text;

@@ -249,6 +249,7 @@ pub const Window = struct {
     debug_frame_overlay: if (profiler.enabled) overlay.DebugFrameOverlay else void = if (profiler.enabled) .{} else {},
     frame_dirty: if (profiler.enabled) profile.Dirty else void = if (profiler.enabled) .{} else {},
     invalidator: @import("app.zig").WindowInvalidator,
+    reload_revision: if (@import("hot_reload.zig").enabled) u64 else void = if (@import("hot_reload.zig").enabled) 0 else {},
     refreshing: bool = true,
     refresh_pending: bool = false,
     dirty: bool = true,
@@ -444,6 +445,10 @@ pub const Window = struct {
     pub fn isWindowActive(self: *const Window) bool {
         return self.pointer.active;
     }
+    pub fn resolveViewRender(self: *const Window, function: anytype) @TypeOf(function) {
+        return @import("hot_reload.zig").resolve(self.app, function);
+    }
+
     pub fn refresh(self: *Window) void {
         self.refreshing = true;
         if (self.phase != .idle) self.refresh_pending = true;
@@ -1011,6 +1016,18 @@ pub const Window = struct {
         if (self.phase != .idle) return error.FrameInProgress;
         const cx = self.app;
         if (self.invalid_frame) try self.recoverFrame();
+        const live = @import("hot_reload.zig").enabled;
+        if (live) {
+            // Offscreen windows also need to discard cached view bodies.
+            if (self.reload_revision != cx.hot_reload.revision) {
+                self.refreshing = true;
+                self.reload_revision = cx.hot_reload.revision;
+            }
+            cx.hot_reload.rendering += 1;
+        }
+        defer if (live) {
+            cx.hot_reload.rendering -= 1;
+        };
         cx.startUpdate();
         defer cx.finishUpdate();
         var timing = if (profiler.enabled) try profile.Draw.begin(self) else {};

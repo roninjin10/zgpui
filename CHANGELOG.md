@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add typed focus and window subscriptions, entity tasks, shared drags and opt-in live replacement of cached views and components. Use integer Radiance image conversion for Windows builds.
 - Match the Rust scene catalog, track repeated child paints in cached views and preserve whole-em advances on Linux. Align style parsing and borrowed font lifetimes with style refinement. Add application action metadata, glyph delivery and ordered window refresh.
 - Add deterministic property tests with typed app contexts, shrinking and replay. Preserve SVG and checksum inputs on Windows and support axis queries on borrowed coordinates.
 - Expose the prelude, typed contexts, action inventories, consuming element conversions, timeout futures and geometry protocols. Compare geometry and derived refinements against the original Rust modules.

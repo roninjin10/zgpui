@@ -179,6 +179,7 @@ const Timeout = struct {
     pub const Output = void;
     host: *Host,
     ticket: keyboard.TimerTicket,
+    long_press: bool = false,
     timer: ?scheduler.Timer = null,
 
     pub fn deinit(self: *Timeout) void {
@@ -201,18 +202,21 @@ const Timeout = struct {
             .ready => {},
             else => |result| return result,
         }
-        if (h.key_timer) |*task| task.detach();
-        h.key_timer = null;
+        const slot = if (self.long_press) &h.press_timer else &h.key_timer;
+        if (slot.*) |*task| task.detach();
+        slot.* = null;
         const cx = w.app;
         cx.startUpdate();
         defer cx.finishUpdate();
         const previous = h.busy;
         h.busy = true;
         defer if (!previous) h.leave();
-        _ = w.keyboard.timerFired(self.ticket.token) catch |err| {
+        const fired = if (self.long_press) w.pointer.longPressTimerFired(self.ticket.token) else w.keyboard.timerFired(self.ticket.token);
+        _ = fired catch |err| {
             cx.recordEffectError(err);
             return .{ .failed = err };
         };
+        if (self.long_press) w.interactions.checkCallbacks() catch |err| cx.recordEffectError(err);
         return .{ .ready = {} };
     }
 };
@@ -243,7 +247,55 @@ fn intercept(ptr: ?*anyopaque, event: keyboard.KeystrokeEvent, propagation: *Pro
 fn observe(ptr: ?*anyopaque, event: keyboard.KeystrokeEvent, propagation: *Propagation) void {
     keyEvent(false, ptr, event, propagation);
 }
+fn longPressChanged(ptr: ?*anyopaque, ticket: ?@import("../window_pointer.zig").LongPressTicket) void {
+    const h = window(ptr).host orelse return;
+    if (h.press_timer) |*task| task.deinit();
+    h.press_timer = null;
+    const value = ticket orelse return;
+    h.press_timer = h.rt.foreground.spawn(Timeout{
+        .host = h,
+        .long_press = true,
+        .ticket = .{ .token = value.token, .deadline_ns = value.deadline_ns },
+    }) catch |err| return h.window.app.recordEffectError(err);
+}
+fn mousePosition(ptr: ?*anyopaque) p.Point {
+    const w = window(ptr);
+    return if (w.host) |host| host.native.mousePosition() else w.pointer.mousePosition();
+}
+fn cursor(ptr: ?*anyopaque, style: @import("../style.zig").CursorStyle) void {
+    const h = window(ptr).host orelse return;
+    if (!h.closing) h.rt.platform.setCursorStyle(style);
+}
+fn activate(ptr: ?*anyopaque) void {
+    window(ptr).activateWindow();
+}
+fn canDrag(ptr: ?*anyopaque) bool {
+    const h = window(ptr).host orelse return false;
+    return !h.closing and h.native.canStartExternalDrag();
+}
+fn startDrag(ptr: ?*anyopaque, payload: *const @import("../interactive.zig").ExternalDragPayload) bool {
+    const h = window(ptr).host orelse return false;
+    return !h.closing and h.native.startExternalDrag(payload);
+}
+fn drawIfDirty(ptr: ?*anyopaque) void {
+    const h = window(ptr).host orelse return;
+    if (h.closing or h.drawInProgress() or !h.isDirty()) return;
+    h.draw(false) catch |err| h.window.app.recordEffectError(err);
+}
 pub fn connect(w: *Window) void {
+    const host = w.host.?;
+    const input = &w.pointer.hooks;
+    input.window_id = host.id;
+    input.drag_state = &w.app.drag;
+    input.mouse_position = mousePosition;
+    input.now_ns = now;
+    input.activate = activate;
+    input.set_cursor_style = cursor;
+    input.can_start_external_drag = canDrag;
+    input.start_external_drag = startDrag;
+    input.long_press_timer_changed = longPressChanged;
+    input.draw_if_dirty = drawIfDirty;
+    w.keyboard.hooks.os = host.rt.platform.platformInfo().os;
     const hooks = &w.keyboard.hooks;
     hooks.observe = observe;
     hooks.intercept = intercept;

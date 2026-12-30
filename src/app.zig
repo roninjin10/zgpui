@@ -16,10 +16,13 @@ const p = @import("platform.zig");
 const t = p.types;
 const clip = @import("clipboard.zig");
 const keys = @import("keystroke.zig");
+const pointer = @import("window_pointer.zig");
+const CursorStyle = @import("style.zig").CursorStyle;
 const executor = @import("executor.zig");
 const lifecycle = @import("application/events.zig");
 const routes = @import("window_context/routes.zig");
 const wc = @import("window_context.zig");
+const hooks = @import("app/context_hooks.zig");
 const application = @import("application.zig");
 const profiler = @import("profiler.zig");
 const invalidations = @import("app/invalidations.zig");
@@ -239,6 +242,7 @@ const EntityListeners = sub.SubscriberSet(EntityId, Listener);
 const TypeListeners = sub.SubscriberSet(Token, Listener);
 
 pub const App = struct {
+    const reload = @import("hot_reload.zig");
     const prompts = @import("window/prompt.zig");
     pub const setPromptBuilder = prompts.setPromptBuilder;
     pub const resetPromptBuilder = prompts.resetPromptBuilder;
@@ -247,6 +251,7 @@ pub const App = struct {
 
     allocator: Allocator,
     io: std.Io,
+    hot_reload: reload.State = if (reload.enabled) .{} else {},
     /// Points at the innermost synchronous input or command dispatch.
     active_propagation: ?*bool = null,
     profile_action: ?struct { window: *@import("window.zig").Window, command: Action } = null,
@@ -255,6 +260,7 @@ pub const App = struct {
     cell: ?*cell_types.Cell = null,
     entities: e.EntityMap,
     focus_registry: focus.FocusRegistry,
+    drag: pointer.DragState = .{},
     prompt_builder: ?prompts.PromptBuilder = .default,
     runtime: ?*application.Runtime = null,
     text_rendering: @import("font.zig").TextRenderingMode = .platform_default,
@@ -381,6 +387,7 @@ pub const App = struct {
         self.release_listeners.deinit();
         self.new_observers.deinit();
         self.global_observers.deinit();
+        self.drag.deinit();
         self.resetPromptBuilder();
         self.clearGlobals();
         self.globals.deinit(a);
@@ -392,6 +399,7 @@ pub const App = struct {
         self.window_dependencies.deinit(a);
         self.window_routes.deinit(a);
         self.image_windows.deinit(a);
+        if (reload.enabled) self.hot_reload.deinit();
         if (profiler.enabled) self.foreground_journal.deinit();
         self.* = undefined;
     }
@@ -414,6 +422,19 @@ pub const App = struct {
     }
 
     /// Borrow the currently installed providers. Clone before retaining.
+    pub fn fetchAsset(self: *App, comptime A: type, source: *const A.Source) anyerror!?A.Output {
+        return @import("asset_cache.zig").fetchAsset(A, source, self);
+    }
+    pub fn hasAsset(self: *const App, comptime A: type, source: *const A.Source) bool {
+        return @import("asset_cache.zig").hasAsset(A, source, self);
+    }
+    pub fn removeAsset(self: *App, comptime A: type, source: *const A.Source) !void {
+        try @import("asset_cache.zig").removeAsset(A, source, self);
+    }
+    pub fn dropImage(self: *App, image: *const @import("assets.zig").RenderImage, current_window: ?*@import("window.zig").Window) void {
+        @import("image_cache.zig").dropImage(image, current_window, self);
+    }
+
     pub fn assetSource(self: *const App) @import("assets.zig").AssetSource {
         return self.global(@import("image_loader.zig").Services).asset_source;
     }
@@ -646,13 +667,10 @@ pub const App = struct {
         return &self.runtime.?.text_system;
     }
 
-    /// Move the future on success. It runs on the foreground session.
-    pub fn spawn(self: *const App, future: anytype) !executor.Task(@TypeOf(future).Output) {
-        return self.foregroundExecutor().spawn(future);
-    }
-    pub fn spawnWithPriority(self: *const App, priority: executor.Priority, future: anytype) !executor.Task(@TypeOf(future).Output) {
-        return self.foregroundExecutor().spawnWithPriority(priority, future);
-    }
+    /// Move an existing future or a closure receiving *AsyncApp. The
+    /// foreground task owns the supplied value on successful submission.
+    pub const spawn = @import("app/tasks.zig").spawn;
+    pub const spawnWithPriority = @import("app/tasks.zig").spawnWithPriority;
 
     pub fn isTest(self: *const App) bool {
         const rt = self.runtime orelse return false;
@@ -699,6 +717,28 @@ pub const App = struct {
         return try handles.toOwnedSlice(a);
     }
 
+    pub fn hasActiveDrag(self: *const App) bool {
+        return self.drag.hasActiveDrag();
+    }
+    pub fn activeDragCursorStyle(self: *const App) ?CursorStyle {
+        return self.drag.activeDragCursorStyle();
+    }
+    /// Borrowed until the active drag changes. Clone for longer use.
+    pub fn activeDragValue(self: *const App) ?pointer.DragValue {
+        return self.drag.activeDragValue();
+    }
+    pub fn startLocalDrag(self: *App, drag: pointer.AnyDrag) void {
+        self.drag.startLocalDrag(drag);
+    }
+    pub fn stopActiveDrag(self: *App, window: *@import("window.zig").Window) bool {
+        if (window.app != self) return false;
+        return self.drag.stopActiveDrag(&window.pointer);
+    }
+    pub fn setActiveDragCursorStyle(self: *App, style: CursorStyle, window: *@import("window.zig").Window) bool {
+        if (window.app != self) return false;
+        return self.drag.setActiveDragCursorStyle(style, &window.pointer);
+    }
+
     pub fn cursorHideMode(self: *const App) @import("window_keyboard.zig").CursorHideMode {
         return self.cursor_hide_mode;
     }
@@ -720,6 +760,7 @@ pub const App = struct {
         }
     }
 
+    pub const observeReleaseIn = hooks.observeReleaseIn;
     pub const withWindow = wc.withWindow;
     pub const ensureWindow = wc.ensureWindow;
 
@@ -1369,6 +1410,25 @@ pub fn Context(comptime T: type) type {
         app: *App,
         handle: *const Entity(T),
 
+        pub const observeWindowBounds = hooks.observeWindowBounds;
+        pub const observeWindowActivation = hooks.observeWindowActivation;
+        pub const observeWindowVisibility = hooks.observeWindowVisibility;
+        pub const observeWindowAppearance = hooks.observeWindowAppearance;
+        pub const observeWindowDisplay = hooks.observeWindowDisplay;
+        pub const observeButtonLayoutChanged = hooks.observeButtonLayoutChanged;
+        pub const observeKeystrokes = hooks.observeKeystrokes;
+        pub const observePendingInput = hooks.observePendingInput;
+        pub const onFocus = hooks.onFocus;
+        pub const onFocusIn = hooks.onFocusIn;
+        pub const onBlur = hooks.onBlur;
+        pub const onFocusLost = hooks.onFocusLost;
+        pub const onFocusOut = hooks.onFocusOut;
+        pub const onAction = hooks.onAction;
+        pub const onAppQuit = hooks.onAppQuit;
+        pub const onAppRestart = hooks.onAppRestart;
+        pub const spawn = @import("app/tasks.zig").spawnEntity;
+        pub const onDrop = @import("app/tasks.zig").onEntityDrop;
+        pub const onNextFrame = wc.onNextFrameIn;
         pub const onNextFrameIn = wc.onNextFrameIn;
         pub const deferIn = wc.deferIn;
         pub const observeIn = wc.observeIn;
@@ -1458,6 +1518,7 @@ test {
     _ = @import("app/tests.zig");
     _ = @import("app/focus_tests.zig");
     _ = @import("app/parity_tests.zig");
+    _ = @import("app/hooks_tests.zig");
 }
 
 test "application focus handles share identity and survive registry teardown" {

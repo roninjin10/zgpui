@@ -55,6 +55,7 @@ const Listener = struct {
     ptr: *anyopaque,
     allocator: Allocator,
     call: *const fn (*anyopaque, *App, Signal) anyerror!void,
+    alive: ?*const fn (*anyopaque) bool = null,
     destroy: *const fn (Allocator, *anyopaque, bool) void,
 
     pub fn deinit(self: *Listener) void {
@@ -70,6 +71,10 @@ const Listener = struct {
                 const self: *@This() = @ptrCast(@alignCast(raw));
                 if (owned) common.drop(allocator, &self.value);
                 allocator.destroy(self);
+            }
+            fn isAlive(raw: *anyopaque) bool {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return self.value.subscriberAlive();
             }
             fn run(raw: *anyopaque, cx: *App, event: Signal) !void {
                 const self: *@This() = @ptrCast(@alignCast(raw));
@@ -94,7 +99,13 @@ const Listener = struct {
         };
         const capture = try a.create(Capture);
         capture.* = .{ .value = callback };
-        return .{ .ptr = capture, .allocator = a, .call = Capture.run, .destroy = Capture.destroy };
+        return .{
+            .ptr = capture,
+            .allocator = a,
+            .call = Capture.run,
+            .destroy = Capture.destroy,
+            .alive = if (comptime kind == .observe_key and std.meta.hasFn(C, "subscriberAlive")) Capture.isAlive else null,
+        };
     }
 };
 
@@ -102,6 +113,7 @@ const Delivery = struct {
     cx: *App,
     event: Signal,
     fn visit(self: Delivery, listener: *Listener) bool {
+        if (listener.alive) |alive| if (!alive(listener.ptr)) return false;
         listener.call(listener.ptr, self.cx, self.event) catch |err| self.cx.recordEffectError(err);
         if (self.cx.runtime.?.events.replacement(std.meta.activeTag(self.event))) |slot|
             return slot.current(listener);
@@ -398,6 +410,7 @@ pub const Events = struct {
             std.debug.assert(!host.busy);
             host.close();
         }
+        cx.drag.deinit();
     }
 
     pub fn shutdown(self: *Events, rt: *gp.Runtime) bool {
@@ -437,6 +450,12 @@ pub fn listen(cx: *App, comptime kind: Kind, callback: anytype) !sub.Subscriptio
     }
     inline for (Routes.lazy) |lazy| if (kind == lazy) rt.events.routes.route(rt.platform, lazy, true);
     return result;
+}
+
+/// Entity-scoped shutdown observers join the very same bounded wait as
+/// app-scoped ones. The future transfers here even on registration failure.
+pub fn addShutdownFuture(cx: *App, future: anytype) !void {
+    try cx.runtime.?.events.pending.add(cx, future);
 }
 
 pub fn setRestartPath(cx: *App, path: ?[]const u8) !void {

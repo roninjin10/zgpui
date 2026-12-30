@@ -50,7 +50,11 @@ pub fn Views(comptime W: type) type {
             const Update = struct {
                 win: *W,
                 pub fn call(update: *@This(), value: *T, context: *app.Context(T)) anyerror!AnyElement {
-                    return Render(T).renderAny(value, update.win, context);
+                    // Resolve after taking the entity lease, shared by typed
+                    // and erased handles. Custom windows keep their existing
+                    // dispatch hook at the outer view boundary only.
+                    const render = @import("../hot_reload.zig").resolve(context.app, &Render(T).renderAny);
+                    return render(value, update.win, context);
                 }
             };
             var update = Update{ .win = window };
@@ -216,7 +220,7 @@ pub fn Views(comptime W: type) type {
                     return RenderOnce(V).render(value, window, cx);
                 }
 
-                fn renderAny(value: V, window: *W, cx: *App) anyerror!AnyElement {
+                pub fn renderAny(value: V, window: *W, cx: *App) anyerror!AnyElement {
                     return E.intoAnyElement(try render(value, window, cx));
                 }
             };
