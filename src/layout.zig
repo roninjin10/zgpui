@@ -89,9 +89,17 @@ const SmallRequest = union(enum) {
     measured: *anyopaque,
     one: LayoutId,
     two: [2]LayoutId,
+    // An independent root can reuse the space occupied by a pair of
+    // children. Its edges and context are checked against Zafi directly.
+    root: Constraints,
+
+    comptime {
+        std.debug.assert(@sizeOf(Constraints) <= @sizeOf([2]LayoutId));
+    }
 
     inline fn matches(self: *const SmallRequest, children: []const LayoutId) bool {
         return switch (self.*) {
+            .root => false,
             .empty, .measured => children.len == 0,
             .one => |child| children.len == 1 and children[0] == child,
             .two => |pair| children.len == 2 and children[0] == pair[0] and children[1] == pair[1],
@@ -109,7 +117,7 @@ const CachedNode = struct {
     stretched: bool = false,
     default_style: bool = false,
     request_epoch: u64 = 0,
-    request: SmallRequest = undefined,
+    request: SmallRequest = .empty,
     absolute_epoch: u64 = 0,
     absolute: AbsoluteLayout = undefined,
 
@@ -119,11 +127,27 @@ const CachedNode = struct {
         return self.style.matches(style);
     }
 
+    inline fn forgetRoot(self: *CachedNode) void {
+        if (self.request == .root) self.request = .empty;
+    }
+
     fn releaseTemplates(self: *CachedNode, allocator: Allocator) void {
         if (self.templates) |templates| allocator.destroy(templates);
         self.templates = null;
     }
 };
+
+// Match the complete converted style without rebuilding a second Style
+// from the tree. StoredStyle.get reads defaults for omitted grid storage.
+// Keep slice identity, float equality and every field of the old comparison.
+fn matchesStoredStyle(stored: *const z.style.StoredStyle, next: *const z.Style) bool {
+    @setEvalBranchQuota(10000);
+    inline for (@typeInfo(z.Style).@"struct".field_names) |name| {
+        const field = @field(z.style.view.Field, name);
+        if (!std.meta.eql(stored.get(field), @field(next.*, name))) return false;
+    }
+    return true;
+}
 
 /// The first four requests under an element path fit inline. No pointers to
 /// the inline part survive growth or swap-removal in the scope map.
@@ -307,6 +331,10 @@ pub fn LayoutEngine(comptime Context: type) type {
 
         fn setChildren(self: *Self, id: LayoutId, children: []const LayoutId) !void {
             try self.tree.set_children(id, children);
+            // An independent root can now be positioned by its parent.
+            // Invalidate even if it is detached again before its next pass.
+            // Read the committed edges: children can alias the old array.
+            for (self.tree.children(id) catch unreachable) |child| self.nodeFor(child).forgetRoot();
             self.edgesChanged();
         }
 
@@ -490,7 +518,7 @@ pub fn LayoutEngine(comptime Context: type) type {
                         1 => old[0] == children[0],
                         else => std.mem.eql(LayoutId, old, children),
                     }) {
-                        if (children.len <= 2) {
+                        if (children.len <= 2 and node.request != .root) {
                             node.request = switch (children.len) {
                                 0 => if (pending.previous) |header| .{ .measured = header } else .empty,
                                 1 => .{ .one = children[0] },
@@ -596,6 +624,8 @@ pub fn LayoutEngine(comptime Context: type) type {
 
         // A full LayoutStyle temporary is needed only on a miss.
         noinline fn updateStyle(self: *Self, node: *CachedNode, id: LayoutId, style: anytype, rem_size: Pixels, scale_factor: f32, children: []const LayoutId, replace_children: bool) !void {
+            if (@TypeOf(style) == *const LayoutStyle or @TypeOf(style) == *LayoutStyle)
+                return self.replaceStyle(node, id, style, rem_size, scale_factor, children, false, replace_children);
             return self.replaceStyle(node, id, &LayoutStyle.fromStyle(style), rem_size, scale_factor, children, false, replace_children);
         }
 
@@ -608,8 +638,8 @@ pub fn LayoutEngine(comptime Context: type) type {
             const resolved = style.toZafi(rem_size, scale_factor, templates);
             // Identical templates always share storage, making slice identity
             // sufficient for the converted-style comparison.
-            const previous = try self.tree.style_of(id);
-            const replace_style = recycled or node.scale_factor != scale_factor or !std.meta.eql(previous, resolved);
+            const previous = self.tree.raw_node_const(id) orelse return error.InvalidInputNode;
+            const replace_style = recycled or node.scale_factor != scale_factor or !matchesStoredStyle(&previous.style, &resolved);
             if (replace_style and replace_children and (style.hasTemplates() or style.grid_location != null)) {
                 // Both edits can allocate. Stage the grid style before changing
                 // any edges, then transfer ownership in one infallible step.
@@ -622,7 +652,14 @@ pub fn LayoutEngine(comptime Context: type) type {
                 // set_children already dirtied the node and its ancestors.
             } else {
                 if (replace_children) try self.setChildren(id, children);
-                if (replace_style) try self.tree.set_style(id, resolved);
+                if (replace_style) {
+                    // As in Tree.set_style, copy into the stored representation
+                    // and invalidate through the root. set_children has already
+                    // walked that path when both edits were needed.
+                    const raw = self.tree.raw_node(id).?;
+                    try raw.style.set(self.allocator, &resolved);
+                    if (!replace_children) self.tree.mark_dirty(id);
+                }
             }
             if (!same_grid) node.releaseTemplates(self.allocator);
             node.* = .{ .id = id, .style = .init(style), .rem_size = rem_size, .scale_factor = scale_factor, .templates = templates };
@@ -724,16 +761,37 @@ pub fn LayoutEngine(comptime Context: type) type {
             try self.checkLive(id);
             self.computing = true;
             defer self.computing = false;
+            const node = self.nodeFor(id);
             var independent = true;
             if (try self.tree.parent(id)) |parent| {
                 if (self.nodeFor(parent).frame != self.frame) {
                     try self.detach(parent, id);
-                } else independent = false;
+                } else {
+                    // Computing an attached subtree writes positions inside
+                    // its owner's previously completed pass, even if Zafi
+                    // never marks that owner dirty.
+                    var root = parent;
+                    while (try self.tree.parent(root)) |next| root = next;
+                    self.nodeFor(root).forgetRoot();
+                    independent = false;
+                }
             }
             if (independent) {
-                if (self.last_pass) |prior| {
-                    if (prior.matches(id, available_space, scale_factor) and !(try self.tree.is_dirty(id))) return;
+                // Virtual lists and overlays interleave independent roots.
+                // Only the most recent pass can have a scale different from
+                // the node's authored scale. Every hit still requires a
+                // clean Zafi subtree and an exact match on both axes.
+                const prior = if (node.request == .root)
+                    RootPass{ .root = id, .constraints = node.request.root, .scale = node.scale_factor }
+                else
+                    self.last_pass;
+                if (prior) |pass| {
+                    if (pass.matches(id, available_space, scale_factor) and !(try self.tree.is_dirty(id))) {
+                        self.last_pass = pass;
+                        return;
+                    }
                 }
+                node.forgetRoot();
             }
             // Clear before the fallible pass. An error, a different root,
             // or a subtree measured separately invalidates all absolute boxes.
@@ -752,7 +810,13 @@ pub fn LayoutEngine(comptime Context: type) type {
             if (self.pass) |pass| {
                 if (pass.failure) |err| return err;
             }
-            if (independent) self.last_pass = .{ .root = id, .constraints = available_space, .scale = scale_factor };
+            if (independent) {
+                self.last_pass = .{ .root = id, .constraints = available_space, .scale = scale_factor };
+                if (scale_factor == node.scale_factor) {
+                    node.request_epoch = 0;
+                    node.request = .{ .root = available_space };
+                }
+            }
         }
 
         /// Logical bounds relative to the window. Snapping at shared absolute
@@ -916,4 +980,34 @@ test "a measured leaf in a flex parent" {
     try engine.computeLayout(parent, AvailableSpace.maxSize(), 1, &count);
     try std.testing.expect(count > 0);
     try std.testing.expectEqual(Size(Pixels).init(px(30), px(15)), (try engine.layoutBounds(id, 1)).size);
+}
+
+test "stored style comparison matches full conversion for mixed layouts and grid storage" {
+    const t = std.testing;
+    const cases = [_]LayoutStyle{
+        .{},
+        .{ .display = .none },
+        .{ .display = .flex, .flex_basis = .from(g.relative(0.25)), .flex_shrink = 0 },
+        .{ .position = .absolute, .inset = .all(.from(g.rems(0.5))) },
+        .{ .padding = .all(.from(px(0.25))), .margin = .all(.auto) },
+        .{ .border_widths = .all(.from(px(0.25))), .overflow = .{ .y = .scroll } },
+        .{ .display = .grid, .grid_rows = .{ .repeat = 3 } },
+        .{ .display = .grid, .grid_cols = .{ .repeat = 2, .min_size = .max_content } },
+    };
+    for (&cases) |*before| {
+        const templates = GridTemplates.init(before);
+        const original = before.toZafi(px(14), 1.5, &templates);
+        var stored = try z.style.StoredStyle.init(t.allocator, original);
+        defer stored.deinit(t.allocator);
+        const expanded = stored.toStyle();
+        try t.expect(matchesStoredStyle(&stored, &expanded));
+        try t.expectEqual(std.meta.eql(expanded, original), matchesStoredStyle(&stored, &original));
+        for (&cases) |*after| {
+            const next_templates = GridTemplates.init(after);
+            for ([_]f32{ 1, 1.5, 2 }) |scale| {
+                const next = after.toZafi(px(14), scale, &next_templates);
+                try t.expectEqual(std.meta.eql(expanded, next), matchesStoredStyle(&stored, &next));
+            }
+        }
+    }
 }

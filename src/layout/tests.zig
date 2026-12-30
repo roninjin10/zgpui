@@ -1317,3 +1317,95 @@ test "allocation and callback failures on a warm measured leaf leave a retryable
     try engine.computeLayout(id, max_space, 1, &counter);
     try t.expectEqual(bounds(0, 0, 23, 12), try engine.layoutBounds(id, 1));
 }
+
+test "independent layout roots preserve overlapping rows across scrolling, edits and resize" {
+    const Row = struct {
+        fn layout(engine: *Measured, frame: usize, index: usize, expect_hit: bool) ![4]Bounds {
+            const edited = frame % 4 == 2 and index == frame + 5;
+            const width: f32 = if ((frame / 6) % 2 == 0) 175.5 else 147;
+            const scale: f32 = 1.25;
+            var counts = Counter{};
+            const first = try engine.requestLayout(index, fixed(11, 10), rem, scale, &.{});
+            const label = try engine.requestDefaultKeyedMeasure(index, rem, scale, Content{
+                .width = if (edited) 48 else 27,
+                .height = 13,
+            }, Content.same, Content.measure);
+            const last = try engine.requestLayout(index, fixed(17, 9), rem, scale, &.{});
+            const row = try engine.requestLayout(index, .{
+                .display = .flex,
+                .size = .init(.from(g.relative(1)), .from(px(30))),
+                .padding = .all(.from(px(1.25))),
+                .justify_content = .space_between,
+            }, rem, scale, &.{ first, label, last });
+            const epoch = engine.absolute_epoch;
+            try engine.computeLayout(row, available(width, 30), scale, &counts);
+            if (expect_hit) {
+                try t.expectEqual(epoch, engine.absolute_epoch);
+                try t.expectEqual(0, counts.probes + counts.finals);
+            }
+            return .{
+                try engine.layoutBounds(label, scale),
+                try engine.layoutBounds(row, scale),
+                try engine.layoutBounds(first, scale),
+                try engine.layoutBounds(last, scale),
+            };
+        }
+    };
+    var retained = Measured.init(t.allocator);
+    defer retained.deinit();
+    for (0..24) |frame| {
+        var fresh = Measured.init(t.allocator);
+        defer fresh.deinit();
+        for (frame..frame + 9) |index| {
+            // This interior row overlaps the previous range and was not
+            // edited in either frame. New and discarded neighbors still
+            // change the tree's structural epoch.
+            const stable = index == frame + 2 and frame % 6 != 0;
+            const expected = try Row.layout(&fresh, frame, index, false);
+            const actual = try Row.layout(&retained, frame, index, stable);
+            try t.expectEqual(expected, actual);
+        }
+        retained.clear();
+    }
+}
+
+test "independent root provenance ends on attachment, subtree computation and a failed pass" {
+    const Failing = struct {
+        pub fn measure(_: *@This(), _: l.KnownDimensions, _: l.Constraints, _: *Counter) !Size {
+            return error.Interrupted;
+        }
+    };
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    var counts = Counter{};
+    const leaf = try engine.requestLayout(1, fixed(20, 15), rem, 1, &.{});
+    try engine.computeLayout(leaf, max_space, 1, &counts);
+    const parent = try engine.requestLayout(2, .{ .padding = .all(.from(px(3))) }, rem, 1, &.{leaf});
+    const root = try engine.requestLayout(3, .{ .padding = .all(.from(px(5))) }, rem, 1, &.{parent});
+    const separate = try engine.requestLayout(4, fixed(8, 6), rem, 1, &.{});
+    try engine.computeLayout(root, max_space, 1, &counts);
+    try t.expectEqual(bounds(8, 8, 20, 15), try engine.layoutBounds(leaf, 1));
+    try engine.computeLayout(separate, max_space, 1, &counts);
+    try engine.computeLayout(leaf, max_space, 1, &counts);
+    try engine.computeLayout(separate, max_space, 1, &counts);
+    const before = engine.absolute_epoch;
+    try engine.computeLayout(root, max_space, 1, &counts);
+    try t.expect(before != engine.absolute_epoch);
+    const failure = try engine.requestMeasuredLayout(5, .{}, rem, 1, Failing{});
+    try t.expectError(error.Interrupted, engine.computeLayout(failure, max_space, 1, &counts));
+    const failed = engine.absolute_epoch;
+    try engine.computeLayout(root, max_space, 1, &counts);
+    try t.expect(failed != engine.absolute_epoch);
+    try t.expectEqual(bounds(8, 8, 20, 15), try engine.layoutBounds(leaf, 1));
+    engine.clear();
+
+    // Release the old parent while retaining the leaf. A previous pass
+    // from before the leaf was ever attached cannot describe it now.
+    try t.expectEqual(leaf, try engine.requestLayout(1, fixed(20, 15), rem, 1, &.{}));
+    engine.clear();
+    try t.expectEqual(leaf, try engine.requestLayout(1, fixed(20, 15), rem, 1, &.{}));
+    const detached = engine.absolute_epoch;
+    try engine.computeLayout(leaf, max_space, 1, &counts);
+    try t.expect(detached != engine.absolute_epoch);
+    try t.expectEqual(bounds(0, 0, 20, 15), try engine.layoutBounds(leaf, 1));
+}
