@@ -5,7 +5,7 @@ Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.
 | Command | What it checks |
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
-| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing, draw order, glyph substitution and reflow checks |
+| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and compiled checks for hit testing, draw order, text, atlas state and sprite runs |
 | `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 traces each for production lists, the atlas and the scene order cache with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
 | `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 operations each on the list with its shipping tree fan-out, the atlas and the scene order cache |
@@ -36,6 +36,14 @@ The cache builds a `SceneIndex` for the first 1,024 draws. It groups every eight
 Zig tests compare both indexes before and after the transition, including arbitrary floating-point bit patterns. Another test forces an allocation failure during migration and retries with the original bands intact. The proofs assume the envelopes, keys and coverage conditions. These compiled checks cover a finite set of executions.
 
 The `repeat_shareable` theorem applies to a successful draw with a sharing limit equal to its kind. An immediate duplicate gets the same order and cannot affect a later query. The verifier inserts 153 such duplicates in the spatial tree alone and checks the remaining orders against the original Lean stream. For those same inputs it checks reuse of the unclipped bounds with the original mask. A different mask must miss, including when only the sign of zero changes. The conversion of floating-point bounds to clipped corners is tested separately.
+
+## Metal sprite runs
+
+[SpriteRuns.lean](SpriteRuns.lean) proves that the OR of four rectangle XORs is zero exactly when all four 128-bit pairs match. It also proves by induction that skipping groups of four exact matches before resuming scalar validation gives the same end as inspecting every tile in order. The proof assumes live, correctly indexed dense entries and a single texture page. It does not prove page selection, memory safety or GPU execution.
+
+The Lean program emits the start and exclusive end of each maximal visible run in all 29,524 sequences of zero to nine exact, cropped or invalid tiles. The `sprites` command uses the [production iterator](../../src/metal/pass.zig) with a real [atlas layout](../../src/metal/atlas.zig) and valid sprites outside the selected range. It exercises retired IDs, missing IDs and rectangles extending beyond the allocation. The verifier rejects repeated, omitted or reordered inputs. A negative control changes the end of a nine-tile run. These CPU checks run without a Metal device.
+
+Review the lifetime and indexing rules in [the rectangle allocator](../../src/atlas/allocator.zig) and the comparisons in `Layout.acceptsFour`, `Layout.accepts` and `SpriteRuns.next` before changing the reviewed hashes.
 
 ## Fixed-pitch text
 

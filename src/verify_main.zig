@@ -343,6 +343,71 @@ fn campaign(seed: u64, traces: usize) !void {
 
 /// Compare a single collision bucket with the Lean counter after every
 /// operation, including hits, duplicate removal and device reset.
+// No GPU is required. Use the production rectangle store and scan an
+// interior range so that compacting holes or rebasing a draw both fail.
+fn verifySprites(init: std.process.Init) !void {
+    const a = @import("atlas.zig");
+    const Layout = @import("metal/atlas.zig").Layout;
+    const SpriteRuns = @import("metal/pass.zig").SpriteRuns;
+    var page = Layout{ .rectangles = try .initGpu(init.gpa, a.deviceSize(64, 64)) };
+    defer page.rectangles.deinit();
+    var sprites: [11]struct { tile: a.AtlasTile } = undefined;
+    for (&sprites) |*sprite| {
+        const slot = try page.rectangles.allocate(a.deviceSize(8, 8)) orelse return error.MissingAtlasTile;
+        sprite.tile = .{
+            .texture_id = .{ .kind = .monochrome, .index = 0 },
+            .tile_id = slot.id,
+            .bounds = .fromGeometry(slot.rectangle),
+        };
+    }
+    const expired = try page.rectangles.allocate(a.deviceSize(8, 8)) orelse return error.MissingAtlasTile;
+    if (!page.rectangles.retire(expired.id) or !page.acceptsFour(sprites[1..5])) return error.InvalidSpriteFixture;
+    const original = sprites;
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var patterns: usize = 1;
+    for (0..10) |length| {
+        for (0..patterns) |pattern| {
+            const line = try input.interface.takeDelimiter('\n') orelse return error.MissingSpritePattern;
+            var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+            var row: [4]usize = undefined;
+            for (&row) |*value| value.* = try std.fmt.parseInt(usize, fields.next() orelse return error.ShortRow, 10);
+            if (fields.next() != null or row[0] != length or row[1] != pattern) return error.InvalidSpritePattern;
+
+            sprites = original;
+            var digits = pattern;
+            for (sprites[1..][0..length], 0..) |*sprite, i| {
+                const tile = &sprite.tile;
+                switch (digits % 3) {
+                    0 => switch (i % 3) {
+                        0 => tile.tile_id = expired.id,
+                        1 => tile.bounds.origin.x.value += 1,
+                        2 => tile.tile_id = .deserialize(std.math.maxInt(u32)),
+                        else => unreachable,
+                    },
+                    1 => {},
+                    2 => tile.bounds.size.width.value -= 1,
+                    else => unreachable,
+                }
+                digits /= 3;
+            }
+            var runs = SpriteRuns{ .next_index = 1, .end = 1 + length };
+            var starts: usize = 0;
+            var ends: usize = 0;
+            var previous: usize = 0;
+            while (runs.next(&page, &sprites)) |run| {
+                if (run.start <= previous or run.start >= run.end or run.end > 1 + length) return error.InvalidSpriteRange;
+                starts |= @as(usize, 1) << @intCast(run.start);
+                ends |= @as(usize, 1) << @intCast(run.end);
+                previous = run.end;
+            }
+            if (starts != row[2] or ends != row[3]) return error.SpriteRangeMismatch;
+        }
+        patterns *= 3;
+    }
+    if (try input.interface.takeDelimiter('\n') != null) return error.ExtraSpritePattern;
+}
+
 fn verifyAtlas(init: std.process.Init) !void {
     const a = @import("atlas.zig");
     var state = try a.HeadlessAtlas.init(init.gpa);
@@ -423,6 +488,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 2 and std.mem.eql(u8, args[1], "reflow")) return verifyReflow(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "grid")) return verifyGrid(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "atlas")) return verifyAtlas(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "sprites")) return verifySprites(init);
     if (args.len == 4 and std.mem.eql(u8, args[1], "campaign"))
         return campaign(try std.fmt.parseInt(u64, args[2], 0), try std.fmt.parseInt(usize, args[3], 0));
     if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
@@ -440,5 +506,5 @@ pub fn main(init: std.process.Init) !void {
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scene_trace.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
-    return error.ExpectedHitsOrdersFixedLatinReflowGridAtlasCampaignOrReplay;
+    return error.ExpectedHitsOrdersFixedLatinReflowGridAtlasSpritesCampaignOrReplay;
 }

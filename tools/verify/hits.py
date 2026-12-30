@@ -124,6 +124,18 @@ def check(binary):
     atlas = vectors(HERE / "Atlas.lean")
     subprocess.run([binary, "atlas"], input=atlas, text=True, timeout=60, check=True)
     print("Lean 4.35.0 and Zig agree on 2564 atlas transitions across bucket saturation")
+    sprites = vectors(HERE / "SpriteRuns.lean")
+    subprocess.run([binary, "sprites"], input=sprites, text=True, timeout=60, check=True)
+    # A run of nine full tiles consumes two consecutive groups. Flip the
+    # exclusive end on just that vector to check the comparison itself.
+    rows = sprites.splitlines()
+    index = rows.index("9,9841,2,1024")
+    rows[index] = "9,9841,2,512"
+    mutant = subprocess.run([binary, "sprites"], input="\n".join(rows) + "\n", text=True,
+                            timeout=60, stderr=subprocess.PIPE)
+    if mutant.returncode <= 0 or "error: SpriteRangeMismatch" not in mutant.stderr:
+        raise ValueError("The compiled verifier failed to reject a shortened sprite run")
+    print("Lean 4.35.0 and Zig agree on 29524 sprite patterns through length nine")
 
 
 if __name__ == "__main__":
