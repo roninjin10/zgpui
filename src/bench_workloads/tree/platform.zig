@@ -8,36 +8,17 @@ const platform = @import("../../platform.zig");
 const Factory = @import("../../test_platform.zig").RendererFactory;
 const Allocator = std.mem.Allocator;
 
-pub const Fonts = switch (os) {
-    .macos => @import("../../apple_text.zig").AppleTextSystem,
-    .linux, .freebsd => @import("../../linux_text.zig").LinuxTextSystem,
-    .windows => @import("../../windows_text.zig").DirectWriteTextSystem,
-    else => void,
-};
+const native = @import("../../gpui_platform.zig");
+pub const Fonts = native.NativeText;
 pub const text_available = Fonts != void;
 
 pub fn fonts(a: Allocator, io: std.Io) !Fonts {
-    return switch (os) {
-        .macos => Fonts.init(a, io),
-        .linux, .freebsd => Fonts.init(a, io, "IBM Plex Sans"),
-        .windows => Fonts.init(a, io),
-        else => {},
-    };
+    if (text_available) return native.currentTextSystem(a, io);
 }
 
 fn renderer(raw: *anyopaque) !?platform.PlatformHeadlessRenderer {
     const a = @as(*Allocator, @ptrCast(@alignCast(raw))).*;
-    if (os == .linux or os == .freebsd) {
-        const gpu = try @import("../../wgpu.zig").WgpuHeadlessRenderer.open(a, .{});
-        errdefer gpu.deinit();
-        return try gpu.intoPlatform();
-    }
-    if (os == .windows) {
-        var gpu = try @import("../../d3d11.zig").D3D11HeadlessRenderer.init(a);
-        errdefer gpu.deinit();
-        return try platform.PlatformHeadlessRenderer.initOwned(a, gpu);
-    }
-    return null;
+    return native.currentHeadlessRenderer(a);
 }
 
 /// The allocator address is borrowed from the running benchmark. No desktop

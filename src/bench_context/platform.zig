@@ -167,36 +167,9 @@ pub fn metalRendererFactory(a: Allocator) !sim.RendererFactory {
     const os = @import("builtin").os.tag;
     if (os != .macos and os != .ios) return error.MetalUnavailable;
     const Renderer = struct {
-        renderer: @import("../metal.zig").MetalHeadlessRenderer,
-
-        pub fn spriteAtlas(self: *@This()) platform.PlatformAtlas {
-            return self.renderer.spriteAtlas();
-        }
-        pub fn renderScene(self: *@This(), scene: *const platform.Scene, size: platform.DeviceSize) !void {
-            return self.renderer.renderScene(scene, size);
-        }
-        pub fn renderSceneToImage(self: *@This(), scene: *const platform.Scene, size: platform.DeviceSize) !platform.BgraImage {
-            var image = try self.renderer.renderSceneToImage(scene, size);
-            const alloc = image.allocator;
-            const dimensions = image.size();
-            return .{ .allocator = alloc, .dimensions = dimensions, .data = image.intoBytes() };
-        }
-        pub fn takeGpuStats(self: *@This()) !platform.types.GpuStats {
-            return self.renderer.takeGpuStats();
-        }
-        pub fn deinit(self: *@This()) void {
-            // An early window close or failed workload may have pending frames.
-            if (self.renderer.pending.items.len != 0) self.renderer.renderer.flush() catch |err| {
-                std.log.warn("benchmark GPU flush failed ({t})", .{err});
-            };
-            self.renderer.deinit();
-        }
         fn create(raw: *anyopaque) !?platform.PlatformHeadlessRenderer {
             const alloc: *Allocator = @ptrCast(@alignCast(raw));
-            var value = @This(){ .renderer = try .init(alloc.*) };
-            errdefer value.deinit();
-            value.renderer.measure = true;
-            return try platform.PlatformHeadlessRenderer.initOwned(alloc.*, value);
+            return try @import("../metal/headless.zig").create(alloc.*, true);
         }
         fn destroy(raw: *anyopaque) void {
             const alloc: *Allocator = @ptrCast(@alignCast(raw));

@@ -815,7 +815,7 @@ pub const fill = window.fill;
 pub const outline = window.outline;
 
 const host_os = @import("builtin").os.tag;
-pub const linux_text = if (host_os == .linux or host_os == .freebsd) @import("linux_text.zig") else void;
+pub const linux_text = if (host_os == .linux or host_os == .freebsd or host_os == .illumos) @import("linux_text.zig") else void;
 pub const windows_services = if (host_os == .windows) @import("windows_services.zig") else void;
 pub const windows_text = if (host_os == .windows) @import("windows_text.zig") else void;
 pub const d3d11 = if (host_os == .windows) @import("d3d11.zig") else void;

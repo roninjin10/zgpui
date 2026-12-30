@@ -13,20 +13,8 @@ const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
 const String = []const u8;
 const os = builtin.os.tag;
-pub const NativeText = switch (os) {
-    .macos, .ios => @import("../../apple_text.zig").Backend,
-    .windows => @import("../../windows_text.zig").Backend,
-    else => @import("../../linux_text.zig").Backend,
-};
-
-pub fn initText(a: Allocator, io: std.Io) !NativeText {
-    return switch (os) {
-        .macos, .ios => .init(a, io),
-        .windows => .init(a, io),
-        .linux, .freebsd => .init(a, io, "IBM Plex Sans"),
-        else => error.UnsupportedPlatform,
-    };
-}
+pub const NativeText = @import("../../gpui_platform.zig").NativeText;
+pub const initText = @import("../../gpui_platform.zig").currentTextSystem;
 
 /// A substring of the full Criterion label. Listing runs no fixture setup.
 /// Smoke runs one real iteration, without calibration. A null filter selects all.

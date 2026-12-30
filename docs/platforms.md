@@ -31,6 +31,19 @@ Create, run and release the application on the main thread. The launch callback 
 
 The headless flag controls display use on desktop. The browser host still uses a canvas and the [iOS host](../src/ios.zig#L33-L39) still uses UIKit. As in the [pinned Rust factory](https://github.com/zed-industries/gpui/blob/8033604e6b36262fd4548998ff5d0091d824ff37/crates/gpui_platform/src/gpui_platform.rs), illumos is headless-only.
 
+### Use one service independently
+
+The following functions live in `gpui.gpui_platform`. Each returned owner needs `deinit()`.
+
+| Function | What it owns |
+|---|---|
+| `backgroundExecutor(a, io)` | A headless platform and its `.executor`. Submit jobs through that field. Finish or cancel them before releasing the runtime on the creating thread. |
+| `linux(a, io, allowed)` | A Unix application restricted to the specified `WindowingModes`. Use `.{ .headless = true }` for virtual windows only. |
+| `visualTestPlatform(a, io)` | A platform for tests that drive their own event loop. A missing display on Linux or FreeBSD is an error. |
+| `currentTextSystem(a, io)` | An independent text backend. Keep it at a stable address after calling `.platform()`. It can be created off the main thread on macOS. |
+| `benchTextSystem(a, io)` | A lease on this thread’s text backend. Keep one for the benchmark suite so nested leases share its fonts. The first allocator must outlive the last lease. |
+| `currentHeadlessRenderer(a)` | An optional offscreen renderer. A supported backend can still return a device or driver error. |
+
 ## macOS
 
 Use the macOS SDK, AppKit, Core Text and a Metal-capable device for visible windows. To check the active SDK and render an offscreen image on a Mac with Metal, run the following.

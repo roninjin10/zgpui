@@ -87,6 +87,10 @@ pub const WebTextSystem = struct {
     cache: std.AutoHashMapUnmanaged(Key, canvas.Metrics) = .empty,
     sink: ?f.MissingGlyphSink = null,
 
+    pub fn platform(self: *T) ts.PlatformTextSystem {
+        return .init(self);
+    }
+
     pub fn deinit(self: *T) void {
         const a = self.allocator;
         for (self.fonts.items) |*font| font.desc.deinit(a);

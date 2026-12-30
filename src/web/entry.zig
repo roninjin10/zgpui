@@ -6,6 +6,11 @@ const T = @import("platform.zig").WebPlatform;
 pub const allocator = @import("heap.zig").allocator;
 const a = allocator;
 var active: ?*T = null;
+/// Borrow the active browser host for the lifetime of its application.
+/// Use this for callbacks or direct access to the native browser services.
+pub fn current() ?*T {
+    return active;
+}
 pub fn bind(platform: ?*T) void {
     active = platform;
 }

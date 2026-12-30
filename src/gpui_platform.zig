@@ -7,12 +7,181 @@ const p = @import("platform.zig");
 const gp = @import("application.zig");
 const Allocator = std.mem.Allocator;
 
-pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platform {
-    if (comptime @import("builtin").cpu.arch.isWasm()) {
-        const backend = try @import("web.zig").WebPlatform.create(a, io, .{});
-        errdefer backend.deinit();
-        return try p.Platform.initPinned(a, backend);
+const builtin = @import("builtin");
+const web = @import("web.zig");
+const unix = @import("linux_platform.zig");
+const os = builtin.os.tag;
+const wasm = builtin.cpu.arch.isWasm();
+pub const Platform = p.Platform;
+pub const WebBackendPreference = web.WebBackendPreference;
+
+/// Owns the native event sources used by the executor. Keep this owner on
+/// the creating thread until tasks finish. Executor clones can cross threads.
+pub const BackgroundRuntime = struct {
+    platform: p.Platform,
+    executor: @import("executor.zig").BackgroundExecutor,
+
+    pub fn deinit(self: *BackgroundRuntime) void {
+        self.executor.deinit();
+        self.platform.deinit();
+        self.* = undefined;
     }
+};
+
+/// A stand-alone scheduler with no visible window or application loop.
+pub fn backgroundExecutor(a: Allocator, io: std.Io) !BackgroundRuntime {
+    const platform = try currentPlatform(a, io, true);
+    return .{ .platform = platform, .executor = platform.backgroundExecutor() };
+}
+
+fn windowsPlatform(a: Allocator, io: std.Io, without_display: bool, visual: bool) !p.Platform {
+    const W = @import("windows_window.zig");
+    const win = @import("windows_platform.zig");
+    const Backend = win.Native(W, @import("windows_services.zig"), @import("windows_text.zig"), @import("d3d11.zig"));
+    const input = W.InputMethods.forHandler(@import("window.zig").Window.PlatformInputHandler);
+    const backend = if (visual)
+        try win.WindowsPlatform.connectedForVisualTest(a, io, Backend.factory(&input))
+    else
+        try Backend.init(a, io, without_display, input);
+    errdefer backend.deinit();
+    return try p.Platform.initPinned(a, backend);
+}
+
+/// Connect synchronously for a test that drives its own event loop.
+pub fn visualTestPlatform(a: Allocator, io: std.Io) !p.Platform {
+    if (wasm) return error.UnsupportedPlatform;
+    return switch (os) {
+        .linux, .freebsd => @import("linux_native.zig").visualTestPlatform(a, io, .{}),
+        .illumos => error.NoAllowedDisplay,
+        .windows => windowsPlatform(a, io, false, true),
+        else => currentPlatform(a, io, false),
+    };
+}
+
+const illumos_options: unix.Options = .{ .desktop_services = false, .keyring = false };
+
+/// Set the allowed display modes before starting the Unix application.
+pub fn linux(a: Allocator, io: std.Io, allowed: p.types.WindowingModes) !gp.Application {
+    var platform = switch (os) {
+        .linux, .freebsd => try @import("linux_native.zig").linuxPlatform(a, io, allowed),
+        .illumos => if (allowed.headless) try unix.linuxPlatform(a, io, allowed, illumos_options) else return error.NoAllowedDisplay,
+        else => return error.UnsupportedPlatform,
+    };
+    defer platform.deinit();
+    return gp.Application.init(a, io, platform);
+}
+
+fn webPlatform(a: Allocator, io: std.Io, options: web.Options) !p.Platform {
+    if (!wasm) return error.UnsupportedPlatform;
+    const backend = try web.WebPlatform.create(a, io, options);
+    errdefer backend.deinit();
+    return try p.Platform.initPinned(a, backend);
+}
+
+fn webApplication(a: Allocator, io: std.Io, options: web.Options) !gp.Application {
+    var platform = try webPlatform(a, io, options);
+    defer platform.deinit();
+    return gp.Application.init(a, io, platform);
+}
+
+pub fn applicationWithWebBackend(a: Allocator, io: std.Io, preference: WebBackendPreference) !gp.Application {
+    return webApplication(a, io, .{ .backend = preference });
+}
+
+pub fn singleThreadedWeb(a: Allocator, io: std.Io) !gp.Application {
+    return webApplication(a, io, .{ .allow_threads = false });
+}
+
+/// Set std_options and panic to web.logging.options and web.logging.panic
+/// at the executable root. Invoke this after the host imports are ready.
+pub fn webInit() void {
+    if (wasm) web.initLogging();
+}
+
+/// Own this backend in stable storage for as long as its platform() is in use.
+pub const NativeText = if (wasm) web.WebTextSystem else switch (os) {
+    .macos, .ios => @import("apple_text.zig").Backend,
+    .windows => @import("windows_text.zig").Backend,
+    .linux, .freebsd, .illumos => @import("linux_text.zig").Backend,
+    else => void,
+};
+
+/// Independent of the desktop event loop, including on macOS.
+pub fn currentTextSystem(a: Allocator, io: std.Io) !NativeText {
+    if (wasm) return .{ .allocator = a, .host = .{} };
+    return switch (os) {
+        .macos, .ios, .windows => .init(a, io),
+        .linux, .freebsd, .illumos => .init(a, io, "IBM Plex Sans"),
+        else => error.UnsupportedPlatform,
+    };
+}
+
+/// A benchmark thread can reuse a shaper without leaving an allocation
+/// behind at thread exit. Keep one lease for the whole group of benchmarks.
+pub const BenchTextSystem = struct {
+    const Shared = struct {
+        allocator: Allocator,
+        io: std.Io,
+        refs: usize = 1,
+        backend: NativeText,
+    };
+    threadlocal var active: ?*Shared = null;
+    shared: *Shared,
+
+    pub fn platform(self: BenchTextSystem) p.PlatformTextSystem {
+        std.debug.assert(active == self.shared);
+        return self.shared.backend.platform();
+    }
+    pub fn deinit(self: *BenchTextSystem) void {
+        const shared = self.shared;
+        std.debug.assert(active == shared);
+        shared.refs -= 1;
+        if (shared.refs == 0) {
+            active = null;
+            shared.backend.deinit();
+            shared.allocator.destroy(shared);
+        }
+        self.* = undefined;
+    }
+};
+
+/// Release on the calling thread. The first lease supplies the allocator,
+/// which must outlive every overlapping lease. All leases use the same Io.
+pub fn benchTextSystem(a: Allocator, io: std.Io) !BenchTextSystem {
+    if (BenchTextSystem.active) |shared| {
+        // Stateless allocators are allowed to leave their pointer undefined.
+        if (shared.io.vtable != io.vtable or shared.io.userdata != io.userdata) return error.IncompatibleBenchmarkRuntime;
+        shared.refs += 1;
+        return .{ .shared = shared };
+    }
+    const shared = try a.create(BenchTextSystem.Shared);
+    errdefer a.destroy(shared);
+    shared.* = .{ .allocator = a, .io = io, .backend = try currentTextSystem(a, io) };
+    BenchTextSystem.active = shared;
+    return .{ .shared = shared };
+}
+
+/// An owned offscreen renderer. Absence is different from a device error.
+pub fn currentHeadlessRenderer(a: Allocator) !?p.PlatformHeadlessRenderer {
+    switch (os) {
+        .macos => return try @import("metal/headless.zig").create(a, false),
+        .windows => {
+            const Backend = @import("d3d11.zig").D3D11HeadlessRenderer;
+            var renderer = try Backend.init(a);
+            errdefer renderer.deinit();
+            return try p.PlatformHeadlessRenderer.initOwned(a, renderer);
+        },
+        .linux, .freebsd => {
+            const renderer = try @import("wgpu.zig").WgpuHeadlessRenderer.open(a, .{});
+            errdefer renderer.deinit();
+            return try renderer.intoPlatform();
+        },
+        else => return null,
+    }
+}
+
+pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platform {
+    if (wasm) return webPlatform(a, io, .{});
     switch (@import("builtin").os.tag) {
         .macos => {
             const Backend = @import("macos_platform.zig").MacPlatform(p, @import("macos_window.zig"), @import("apple_dispatcher.zig"));
@@ -21,14 +190,8 @@ pub fn currentPlatform(a: Allocator, io: std.Io, without_display: bool) !p.Platf
             return try p.Platform.initPinned(a, backend);
         },
         .linux, .freebsd => return @import("linux_native.zig").currentPlatform(a, io, without_display),
-        .illumos => return @import("linux_platform.zig").currentPlatform(a, io, true, .{ .desktop_services = false, .keyring = false }),
-        .windows => {
-            const W = @import("windows_window.zig");
-            const Backend = @import("windows_platform.zig").Native(W, @import("windows_services.zig"), @import("windows_text.zig"), @import("d3d11.zig"));
-            const backend = try Backend.init(a, io, without_display, W.InputMethods.forHandler(@import("window.zig").Window.PlatformInputHandler));
-            errdefer backend.deinit();
-            return try p.Platform.initPinned(a, backend);
-        },
+        .illumos => return unix.currentPlatform(a, io, true, illumos_options),
+        .windows => return windowsPlatform(a, io, without_display, false),
         .ios => return @import("ios.zig").currentPlatform(a, io, without_display, @import("apple_keychain.zig").internet_store),
         else => return error.UnsupportedPlatform,
     }
@@ -159,4 +322,83 @@ test "ApplicationSession native immediate teardown cancels image loads, retries 
         // Intentionally exit without a second native frame or loop turn.
         try app.check();
     }
+}
+
+test "platform factory keeps a stand-alone executor alive while jobs are running" {
+    if (os != .macos and os != .linux and os != .freebsd and os != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Work = struct {
+        pub const Output = std.Thread.Id;
+        pub fn run(_: *@This()) Output {
+            return std.Thread.getCurrentId();
+        }
+    };
+    var runtime = try backgroundExecutor(t.allocator, t.io);
+    defer runtime.deinit();
+    var task = try runtime.executor.spawnBlocking(Work{});
+    defer task.deinit();
+    const foreground = runtime.platform.foregroundExecutor();
+    defer foreground.deinit();
+    const id = try foreground.blockWithTimeout(.fromSeconds(10), &task) orelse return error.JobTimedOut;
+    try t.expect(id != std.Thread.getCurrentId());
+}
+
+test "platform text leases share the calling thread backend until the last release" {
+    if (os != .macos and os != .linux and os != .freebsd and os != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var first = try benchTextSystem(t.allocator, t.io);
+    defer first.deinit();
+    {
+        var second = try benchTextSystem(t.allocator, t.io);
+        defer second.deinit();
+        try t.expect(second.platform().context == first.platform().context);
+        var third = try benchTextSystem(std.heap.page_allocator, t.io);
+        defer third.deinit();
+        try t.expect(first.platform().context == third.platform().context);
+        var other = std.Io.Threaded.init(t.allocator, .{});
+        defer other.deinit();
+        try t.expectError(error.IncompatibleBenchmarkRuntime, benchTextSystem(t.allocator, other.io()));
+        var standalone = try currentTextSystem(t.allocator, t.io);
+        defer standalone.deinit();
+        try t.expect(standalone.platform().context != first.platform().context);
+    }
+    const names = try first.platform().allFontNames(t.allocator);
+    defer @import("text_system.zig").freeFontNames(t.allocator, names);
+    try t.expect(names.len != 0);
+}
+
+test "platform factory restricts Unix startup to the supplied modes" {
+    if (os != .linux and os != .freebsd and os != .illumos) return error.SkipZigTest;
+    var app = try linux(std.testing.allocator, std.testing.io, .{ .headless = true });
+    defer app.deinit();
+    try std.testing.expectEqualStrings("headless", app.runtime.platform.compositorName());
+}
+
+test "platform factories expose the active backend contracts" {
+    if (os == .macos or os == .windows or os == .linux or os == .freebsd) {
+        _ = &visualTestPlatform;
+        _ = &currentHeadlessRenderer;
+    }
+    if (!wasm) {
+        try std.testing.expectError(error.UnsupportedPlatform, singleThreadedWeb(std.testing.allocator, std.testing.io));
+        try std.testing.expectError(error.UnsupportedPlatform, applicationWithWebBackend(std.testing.allocator, std.testing.io, .auto));
+    }
+}
+
+test "platform headless renderer retains Metal after the factory and first owner exit" {
+    if (os != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var first = (currentHeadlessRenderer(a) catch |err| switch (err) {
+        error.NoMetalDevice => return error.SkipZigTest,
+        else => return err,
+    }) orelse return error.ExpectedMetal;
+    var copy = first.clone();
+    defer copy.deinit();
+    first.deinit();
+    var scene = p.Scene.init(a);
+    defer scene.deinit();
+    try scene.finish();
+    var image = try copy.renderSceneToImage(&scene, @import("atlas.zig").deviceSize(6, 7));
+    defer image.deinit();
+    try std.testing.expectEqual(6 * 7 * 4, image.asBytes().len);
 }

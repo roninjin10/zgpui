@@ -57,15 +57,14 @@ fn launch(cx: *ui.App) !void {
 fn start(preference: u32) !void {
     if (backend != null) return error.AlreadyStarted;
     const io = web.entry.io();
-    const platform = try web.WebPlatform.create(A, io, .{ .backend = switch (preference) {
+    ui.gpui_platform.webInit();
+    application = try ui.gpui_platform.applicationWithWebBackend(A, io, switch (preference) {
         1 => .webgpu,
         2 => .webgl2,
         else => .auto,
-    } });
-    backend = platform;
-    platform.on_fonts_changed = fontsChanged;
-    web.entry.bind(platform);
-    application = try ui.Application.init(A, io, platform.platform());
+    });
+    backend = web.entry.current() orelse return error.MissingBrowserHost;
+    backend.?.on_fonts_changed = fontsChanged;
     try application.?.run(launch);
     try application.?.check();
 }
@@ -142,10 +141,7 @@ export fn gpui_stop() void {
         app.deinit();
         application = null;
     }
-    if (backend) |platform| {
-        platform.destroy();
-        backend = null;
-    }
+    backend = null;
 }
 
 // The integration runner supplies same-origin endpoints. No request is

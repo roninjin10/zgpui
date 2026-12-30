@@ -10,12 +10,7 @@ const bench = @import("../../bench.zig");
 const metrics = @import("../../bench_metrics.zig");
 const context = @import("../../bench_context.zig");
 const Duration = std.Io.Duration;
-const Text = switch (builtin.os.tag) {
-    .macos, .ios => @import("../../apple_text.zig").AppleTextSystem,
-    .linux, .freebsd => @import("../../linux_text.zig").LinuxTextSystem,
-    .windows => @import("../../windows_text.zig").DirectWriteTextSystem,
-    else => void,
-};
+const Text = @import("../../gpui_platform.zig").NativeText;
 
 pub const Config = struct {
     samples: usize,
@@ -152,12 +147,7 @@ pub const Runtime = struct {
 
     pub fn init(self: *Runtime, b: *bench.Benchmark) !void {
         const a = b.allocator;
-        self.text = switch (builtin.os.tag) {
-            .macos, .ios => .init(a, b.io),
-            .linux, .freebsd => try .init(a, b.io, "IBM Plex Sans"),
-            .windows => try .init(a, b.io),
-            else => return error.UnsupportedPlatform,
-        };
+        self.text = try @import("../../gpui_platform.zig").currentTextSystem(a, b.io);
         errdefer self.text.deinit();
         self.installed_fonts = false;
         var factory: Factory = switch (builtin.os.tag) {
