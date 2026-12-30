@@ -1028,8 +1028,8 @@ pub const App = struct {
 
     fn releaseDropped(self: *App) !void {
         while (true) {
-            var storage: [32]e.DroppedEntity = undefined;
-            const batch = try self.entities.takeDroppedInto(&storage);
+            var storage: [32]e.ReleasedSlot = undefined;
+            const batch = try self.entities.takeReleasedInto(&storage);
             if (batch.len == 0) break;
             for (batch) |*item| {
                 self.window_dependencies.release(self.allocator, item.id);
@@ -1048,13 +1048,17 @@ pub const App = struct {
                 listeners.deinit();
                 var releases = self.release_listeners.remove(item.id);
                 defer releases.deinit();
-                const delivery = Delivery{ .app = self, .signal = .{ .release = &item.entity } };
+                // A fallible constructor may have registered detached
+                // callbacks before a reservation was abandoned. Drop their
+                // captures without invoking a callback on an absent value.
+                const value = if (item.entity) |*stored| stored else continue;
+                const delivery = Delivery{ .app = self, .signal = .{ .release = value } };
                 while (releases.next()) |callback| {
                     var cb = callback;
                     defer cb.deinit();
                     _ = delivery.visit(&cb);
                 }
-                item.entity.deinit(self.allocator);
+                value.deinit(self.allocator);
             }
         }
     }

@@ -434,6 +434,13 @@ pub const DroppedEntity = struct {
     entity: EntityValue,
 };
 
+/// App also needs the identity of an abandoned reservation to retire
+/// registrations. A null entity has no value to pass to a release callback.
+pub const ReleasedSlot = struct {
+    id: EntityId,
+    entity: ?EntityValue,
+};
+
 /// Owns all remaining values. An individual value may be deinitialized early
 /// after its release callbacks, before proceeding to the next item.
 pub const DroppedEntities = struct {
@@ -850,6 +857,16 @@ pub const EntityMap = struct {
     /// All returned values transfer to the caller. Release the lock before
     /// invoking destructors, which can queue more entities for the next batch.
     pub fn takeDroppedInto(self: *EntityMap, storage: []DroppedEntity) ![]DroppedEntity {
+        return self.drainPrefix(storage);
+    }
+
+    /// Unlike takeDroppedInto, include a record for every expired reservation.
+    /// Callers must release captured user state only after this returns.
+    pub fn takeReleasedInto(self: *EntityMap, storage: []ReleasedSlot) ![]ReleasedSlot {
+        return self.drainPrefix(storage);
+    }
+
+    fn drainPrefix(self: *EntityMap, storage: anytype) !@TypeOf(storage) {
         std.debug.assert(storage.len != 0);
         const refs = self.ref_counts;
         if (refs.dropped_head.load(.acquire) == 0) return storage[0..0];
@@ -861,20 +878,23 @@ pub const EntityMap = struct {
             switch (self.entities.items[index - 1].state) {
                 .stored => count += 1,
                 .leased => return error.ActiveLease,
-                .reserved => {},
+                .reserved => if (@TypeOf(storage) == []ReleasedSlot) {
+                    count += 1;
+                },
                 .free => unreachable,
             }
         }
         return self.drainLocked(storage);
     }
 
-    fn drainLocked(self: *EntityMap, items: []DroppedEntity) []DroppedEntity {
+    fn drainLocked(self: *EntityMap, items: anytype) @TypeOf(items) {
+        const reservations = @TypeOf(items) == []ReleasedSlot;
         const refs = self.ref_counts;
         var written: usize = 0;
         var head = refs.dropped_head.load(.monotonic);
         while (head != 0) {
             const index = head;
-            if (written == items.len and self.entities.items[index - 1].state != .reserved) break;
+            if (written == items.len and (reservations or self.entities.items[index - 1].state != .reserved)) break;
             const slot = &refs.slots.items[index - 1];
             const entry = &self.entities.items[index - 1];
             std.debug.assert(slot.count == 0 and slot.generation == entry.id.generationOf());
@@ -886,6 +906,9 @@ pub const EntityMap = struct {
             for (self.accessed_entities.scopes.items) |*scope| _ = scope.remove(entry.id);
             if (entry.state == .stored) {
                 items[written] = .{ .id = entry.id, .entity = entry.state.stored };
+                written += 1;
+            } else if (reservations) {
+                items[written] = .{ .id = entry.id, .entity = null };
                 written += 1;
             }
             entry.state = .free;

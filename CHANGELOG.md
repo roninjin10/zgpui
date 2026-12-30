@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep one application owner through observer delivery and default-global reads. Release detached callback captures when an entity constructor fails.
 - Reuse storage for a single released label per window. Outstanding layouts and measurement keys keep their original ownership through window shutdown.
 - Avoid per-row iteration for single-style labels while preserving mixed direction glyphs, partial decoration runs and clipping.
 - Reduce retained layout node storage from 488 to 304 bytes on 64-bit Apple builds. Preserve unit tags, pixel equality and grid cache invalidation.

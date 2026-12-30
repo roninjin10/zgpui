@@ -386,3 +386,94 @@ test "global action dispatch uses newest first and explicit propagation only wit
     try app.checkEffects();
     try trace.expect("babcbn");
 }
+
+test "lifetime parity: an abandoned reservation drops its listeners without delivering a value" {
+    const Hook = struct {
+        drops: *usize,
+        pub fn call(_: *@This(), _: *u32, _: anytype) void {
+            @panic("a reservation has no value to deliver");
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    const EventHook = struct {
+        drops: *usize,
+        pub fn call(_: *@This(), _: *u32, _: *const u8, _: *Context(u32)) void {
+            @panic("a reservation has no value to deliver");
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    const Build = struct {
+        drops: *usize,
+        pub fn call(self: *@This(), cx: *Context(u32)) !u32 {
+            var release = try cx.onRelease(Hook{ .drops = self.drops });
+            release.detach();
+            var observer = try cx.observeSelf(Hook{ .drops = self.drops });
+            observer.detach();
+            var events = try cx.subscribeSelf(u8, EventHook{ .drops = self.drops });
+            events.detach();
+            return error.ConstructionFailed;
+        }
+    };
+    var drops: usize = 0;
+    var app = try App.init(testing.allocator, testing.io);
+    defer app.deinit();
+    var build = Build{ .drops = &drops };
+    app.startUpdate();
+    for (0..40) |_| try testing.expectError(error.ConstructionFailed, app.new(u32, &build));
+    app.finishUpdate();
+    try app.checkEffects();
+    try testing.expectEqual(120, drops);
+}
+
+test "lifetime parity: a reserved listener survives a retry and retires at final release" {
+    const Hook = struct {
+        trace: *Trace,
+        pub fn call(self: *@This(), n: *u32, _: *App) !void {
+            try testing.expectEqual(17, n.*);
+            self.trace.add('R');
+        }
+        pub fn deinit(self: *@This()) void {
+            self.trace.add('D');
+        }
+    };
+    const Build = struct {
+        trace: *Trace,
+        pub fn call(self: *@This(), cx: *Context(u32)) !u32 {
+            var release = try cx.onRelease(Hook{ .trace = self.trace });
+            release.detach();
+            return error.TryAgain;
+        }
+        fn retry(_: *Context(u32)) u32 {
+            return 17;
+        }
+    };
+    var trace = Trace{};
+    var app = try App.init(testing.allocator, testing.io);
+    defer app.deinit();
+    var build = Build{ .trace = &trace };
+    var slot = try app.reserveEntity(u32);
+    defer slot.deinit();
+    try testing.expectError(error.TryAgain, app.insertEntity(&slot, &build));
+    var item = try app.insertEntity(&slot, Build.retry);
+    defer item.deinit();
+    try trace.expect("");
+    item.deinit();
+    try app.flush();
+    try trace.expect("RD");
+
+    var abandoned = try app.reserveEntity(u32);
+    defer abandoned.deinit();
+    try testing.expectError(error.TryAgain, app.insertEntity(&abandoned, &build));
+    var owner = try abandoned.clone();
+    defer owner.deinit();
+    abandoned.deinit();
+    try app.flush();
+    try trace.expect("RD");
+    owner.deinit();
+    try app.flush();
+    try trace.expect("RDD");
+}

@@ -270,14 +270,22 @@ fn Handle(comptime weak: bool) type {
         }
 
         pub fn readDefaultGlobal(self: *const Self, comptime T: type, callback: anytype) anyerror!@import("../element/common.zig").Payload(@TypeOf(invoke(callback, .{ @as(*const T, undefined), @as(*const App, undefined) }))) {
-            // Upstream takes a mutable default_global access even when
-            // initialized, then reads after its observers have flushed.
-            try self.tryUpdate(struct {
-                fn access(cx: *App) !void {
-                    _ = try cx.defaultGlobal(T);
-                }
-            }.access);
-            return self.readGlobal(T, callback);
+            // AsyncApp::read_default_global upgrades once. Keep that owner
+            // across both borrows: a notification can drop the last external
+            // handle, including the one through which this method was called.
+            const cell = try self.borrow(.{ .kind = .mutable, .location = @src() });
+            cell.strong += 1;
+            defer cell.release();
+            {
+                defer cell.end();
+                cell.app.startUpdate();
+                defer cell.app.finishUpdate();
+                _ = try cell.app.defaultGlobal(T);
+            }
+            try cell.begin(.{ .kind = .shared, .location = @src() });
+            defer cell.end();
+            const app: *const App = &cell.app;
+            return invoke(callback, .{ app.tryGlobal(T) orelse return error.MissingGlobal, app });
         }
 
         /// Activate the listener before releasing this outer borrow.
@@ -367,4 +375,74 @@ test "weak update pins app until callback completion even when the last owner dr
     var release = Drop{ .owner = &owner };
     try weak.tryUpdate(&release);
     try testing.expectError(error.Released, weak.tryRead(Drop.read));
+}
+
+test "lifetime parity: readDefaultGlobal holds the app across observer delivery and the read" {
+    const Config = struct {
+        answer: u32 = 42,
+        fn read(config: *const @This(), _: *const App) u32 {
+            return config.answer;
+        }
+    };
+    const Release = struct {
+        owner: *ApplicationHandle,
+        pub fn call(self: *@This(), _: *App) void {
+            self.owner.deinit();
+        }
+        fn register(self: *@This(), app: *App) !void {
+            var listener = try app.observeGlobal(Config, self);
+            listener.detach();
+        }
+    };
+    var owner = try ApplicationHandle.init(testing.allocator, testing.io);
+    defer owner.deinit();
+    var weak = owner.toAsync();
+    defer weak.deinit();
+    var release = Release{ .owner = &owner };
+    const Register = struct {
+        release: *Release,
+        pub fn call(self: *@This(), app: *App) !void {
+            try self.release.register(app);
+        }
+    };
+    var register = Register{ .release = &release };
+    try owner.update(&register);
+    try testing.expectEqual(42, try weak.readDefaultGlobal(Config, Config.read));
+    try testing.expect(owner.cell == null);
+    try testing.expectError(error.Released, weak.readDefaultGlobal(Config, Config.read));
+}
+
+test "lifetime parity: async window reads notify existing globals and respect removal by observers" {
+    const Config = struct {
+        count: u32 = 0,
+        fn read(config: *const @This(), _: *const App) u32 {
+            return config.count;
+        }
+        pub fn call(self: *@This(), app: *App) !void {
+            self.count += 1;
+            if (self.count == 2) _ = try app.removeGlobal(@This());
+        }
+    };
+    var owner = try ApplicationHandle.init(testing.allocator, testing.io);
+    defer owner.deinit();
+    var weak = owner.toAsync();
+    defer weak.deinit();
+    var context = @import("../window_context.zig").WindowContext.newContext(&weak, .{
+        .id = @fromBackingInt(1),
+        .root_type = .of(void),
+    });
+    defer context.deinit();
+    var probe: Config = .{};
+    const app = &owner.cell.?.app;
+    try app.setGlobal(Config{ .count = 9 });
+    var listener = try app.observeGlobal(Config, &probe);
+    defer listener.deinit();
+    try app.flush();
+    try testing.expectEqual(9, try context.readDefaultGlobal(Config, Config.read));
+    try testing.expectEqual(1, probe.count);
+    try testing.expectError(error.MissingGlobal, context.readDefaultGlobal(Config, Config.read));
+    try app.checkEffects();
+    try testing.expectEqual(3, probe.count);
+    try testing.expectEqual(0, try context.readDefaultGlobal(Config, Config.read));
+    try testing.expectEqual(4, probe.count);
 }

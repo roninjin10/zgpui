@@ -122,9 +122,13 @@ pub fn Methods(comptime C: type) type {
         /// Create the default in a mutable update and reacquire a shared
         /// borrow before invoking the reader.
         pub fn readDefaultGlobal(self: *const C, comptime G: type, callback: anytype) @TypeOf(self.readAppGlobal(G, callback)) {
+            // Retained contexts inherit AsyncApp's single upgrade. An
+            // existing global still receives a mutable access notification.
+            if (@TypeOf(self.app_handle) != *App)
+                return self.app_handle.readDefaultGlobal(G, callback);
             try self.updateApp(struct {
                 fn create(cx: *App) !void {
-                    if (!cx.hasGlobal(G)) try cx.setGlobal(G{});
+                    _ = try cx.defaultGlobal(G);
                 }
             }.create);
             return self.readAppGlobal(G, callback);
