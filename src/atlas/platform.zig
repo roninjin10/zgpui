@@ -265,11 +265,69 @@ pub const AtlasInvalidationFlag = struct {
 };
 
 const KeyContext = struct {
-    pub fn hash(_: KeyContext, key: Key) u32 {
-        return @truncate(key.hash());
+    pub inline fn hash(_: KeyContext, key: Key) u32 {
+        // The size is fixed-width. Use it as the seed so a path lookup
+        // needs one contiguous hash, even for a short icon name.
+        return switch (key) {
+            .svg => |p| blk: {
+                const width: u32 = @bitCast(p.size.width.value);
+                const height: u32 = @bitCast(p.size.height.value);
+                const seed = (@as(u64, width) << 32) | height;
+                break :blk @truncate(std.hash.Wyhash.hash(seed, p.path));
+            },
+            else => @truncate(key.hash()),
+        };
     }
     pub fn eql(_: KeyContext, lhs: Key, rhs: Key, _: usize) bool {
         return lhs.eql(rhs);
+    }
+};
+
+const Digest = struct {
+    value: u32,
+    pub inline fn hash(self: Digest, _: Key) u32 {
+        return self.value;
+    }
+    pub inline fn eql(_: Digest, lhs: Key, rhs: Key, _: usize) bool {
+        return lhs.eql(rhs);
+    }
+};
+
+// Store short path bytes in reusable blocks. A live path is immutable
+// and never points into the relocatable hash table. Only the free blocks
+// are linked. The free list retains at most 6 KiB per atlas.
+const Paths = struct {
+    const Block = extern union { path: [48]u8, next: ?*Block };
+    const limit = 128;
+    head: ?*Block = null,
+    count: usize = 0,
+
+    fn copy(self: *Paths, allocator: Allocator, input: []const u8) ![]const u8 {
+        if (input.len == 0 or input.len > @sizeOf(Block)) return allocator.dupe(u8, input);
+        const block = if (self.head) |first| blk: {
+            self.head = first.next;
+            self.count -= 1;
+            break :blk first;
+        } else try allocator.create(Block);
+        @memcpy(block.path[0..input.len], input);
+        return block.path[0..input.len];
+    }
+
+    fn release(self: *Paths, allocator: Allocator, path: []const u8) void {
+        if (path.len == 0 or path.len > @sizeOf(Block)) return allocator.free(path);
+        const block: *Block = @ptrCast(@alignCast(@constCast(path.ptr)));
+        if (self.count == limit) return allocator.destroy(block);
+        block.next = self.head;
+        self.head = block;
+        self.count += 1;
+    }
+
+    fn clear(self: *Paths, allocator: Allocator) void {
+        while (self.head) |block| {
+            self.head = block.next;
+            allocator.destroy(block);
+        }
+        self.count = 0;
     }
 };
 
@@ -291,6 +349,10 @@ pub fn AtlasState(comptime Backend: type) type {
         const Self = @This();
         allocator: Allocator,
         tiles_by_key: std.array_hash_map.Custom(Key, Entry, KeyContext, true) = .empty,
+        paths: Paths = .{},
+        // Hints are indices, never borrowed keys or pointers. A swap-remove
+        // can stale any slot. Recheck bounds, the full key and tile liveness.
+        recent: [1024]u16 = @splat(0),
         glyphs_invalidated: AtlasInvalidationFlag,
         backend: AtlasBackend(Backend),
         busy: bool = false,
@@ -308,6 +370,7 @@ pub fn AtlasState(comptime Backend: type) type {
         pub fn deinit(self: *Self) void {
             self.enter();
             for (self.tiles_by_key.keys()) |key| self.releaseKey(key);
+            self.paths.clear(self.allocator);
             if (@hasDecl(Backend, "deinit")) {
                 self.backend.deinit();
             } else {
@@ -336,7 +399,7 @@ pub fn AtlasState(comptime Backend: type) type {
         }
 
         fn releaseKey(self: *Self, key: Key) void {
-            if (key == .svg) self.allocator.free(key.svg.path);
+            if (key == .svg) self.paths.release(self.allocator, key.svg.path);
         }
 
         pub fn contains(self: *const Self, key: Key) bool {
@@ -363,6 +426,7 @@ pub fn AtlasState(comptime Backend: type) type {
             self.enter();
             defer self.busy = false;
             for (self.tiles_by_key.keys()) |key| self.releaseKey(key);
+            self.paths.clear(self.allocator);
             self.tiles_by_key.clearRetainingCapacity();
             reset_backend(&self.backend);
             self.glyphs_invalidated.mark();
@@ -382,30 +446,52 @@ pub fn AtlasState(comptime Backend: type) type {
             return self.getOrInsertEntry(.{ .svg = key }, builder);
         }
 
-        fn getOrInsertEntry(self: *Self, key: Key, builder: anytype) !?Entry {
+        inline fn getOrInsertEntry(self: *Self, key: Key, builder: anytype) !?Entry {
             self.enter();
             defer self.busy = false;
-            if (self.tiles_by_key.getIndex(key)) |index| {
+            const digest = Digest{ .value = KeyContext.hash(.{}, key) };
+            const slot = &self.recent[digest.value & (self.recent.len - 1)];
+            const i = slot.*;
+            const map = &self.tiles_by_key;
+            const hit = i < map.count() and key.eql(map.keys()[i]);
+            const found = if (hit) @as(?usize, i) else map.getIndexAdapted(key, digest);
+            if (found) |index| {
                 const cached = self.tiles_by_key.values()[index];
-                if (self.live(cached.tile)) return cached;
+                if (self.live(cached.tile)) {
+                    if (!hit) slot.* = @truncate(index);
+                    return cached;
+                }
                 // A backend may have reclaimed the underlying page without
                 // notifying us. Discard only its obsolete CPU entry.
                 self.forget(index);
             }
-            const result = try builder.build() orelse return null;
+            return self.buildEntry(key, builder, digest, slot);
+        }
+
+        noinline fn buildEntry(self: *Self, key: Key, builder: anytype, digest: Digest, slot: *u16) !?Entry {
+            // A builder may reuse its input storage. Snapshot the path
+            // before invoking it so the saved hash and key always agree.
+            var owned_key = key;
+            if (key == .svg) owned_key.svg.path = try self.paths.copy(self.allocator, key.svg.path);
+            errdefer self.releaseKey(owned_key);
+            const result = try builder.build() orelse {
+                self.releaseKey(owned_key);
+                return null;
+            };
             const is_mask = @TypeOf(builder) == SvgBuilder;
             const data = if (is_mask) result.data() else result;
             defer data.deinit();
             try self.tiles_by_key.ensureUnusedCapacity(self.allocator, 1);
-            var owned_key = key;
-            if (key == .svg) owned_key.svg.path = try self.allocator.dupe(u8, key.svg.path);
-            errdefer self.releaseKey(owned_key);
 
             const entry: Entry = .{
                 .tile = try self.backend.insert(key.textureKind(), key == .image, data.size, data.bytes),
                 .svg_size = if (is_mask) result.intrinsic_size else null,
             };
-            self.tiles_by_key.putAssumeCapacityNoClobber(owned_key, entry);
+            const fresh = self.tiles_by_key.getOrPutAssumeCapacityAdapted(owned_key, digest);
+            std.debug.assert(!fresh.found_existing);
+            fresh.key_ptr.* = owned_key;
+            fresh.value_ptr.* = entry;
+            slot.* = @truncate(fresh.index);
             return entry;
         }
 
@@ -561,6 +647,70 @@ const RecordingBackend = struct {
         return 0;
     }
 };
+
+test "atlas hints survive slot collisions, moved keys, backend eviction and device loss" {
+    var state = try HeadlessAtlas.init(testing.allocator);
+    defer state.deinit();
+    const atlas = state.platform();
+    var model: [1700]?Tile = @splat(null);
+    var rng = std.Random.DefaultPrng.init(0xcad8092);
+    const random = rng.random();
+    for (0..18000) |i| {
+        const idx = if (i < model.len) i else random.uintLessThan(usize, model.len);
+        const key = imageKey(idx);
+        const expected = model[idx];
+        if (i == 12000) {
+            state.handleDeviceLost();
+            @memset(&model, null);
+        } else if (i >= model.len and random.int(u2) == 0) {
+            if (expected != null and random.boolean()) {
+                state.backend.remove(expected.?);
+            } else {
+                atlas.remove(key);
+            }
+            model[idx] = null;
+            try testing.expect(!atlas.contains(key));
+            try testing.expect(try atlas.getOrInsertWith(key, .none) == null);
+        } else {
+            const tile = (try atlas.getOrInsertWith(key, .borrowed(&pixel))).?;
+            if (expected) |before| try testing.expectEqual(before, tile);
+            try testing.expectEqual(tile, (try atlas.getOrInsertWith(key, .none)).?);
+            model[idx] = tile;
+        }
+    }
+}
+
+test "atlas owns SVG input before builder invocation and bounds recycled path storage" {
+    var state = try HeadlessAtlas.init(testing.allocator);
+    defer state.deinit();
+    const Overwrite = struct {
+        path: []u8,
+        fn run(self: *const @This()) !?AtlasData {
+            @memset(self.path, 'z');
+            return pixel;
+        }
+    };
+    for ([_]usize{ 0, 1, 47, 48, 49, 128 }) |length| {
+        var bytes: [128]u8 = @splat('x');
+        const original = bytes;
+        const key: Key = .{ .svg = .{ .path = original[0..length], .size = pixel.size } };
+        var borrowed = key;
+        borrowed.svg.path = bytes[0..length];
+        const builder = Overwrite{ .path = bytes[0..length] };
+        const tile = (try state.getOrInsertWith(borrowed, .init(&builder, Overwrite.run))).?;
+        try testing.expectEqual(tile, (try state.getOrInsertWith(key, .none)).?);
+        state.remove(key);
+        try testing.expect(!state.contains(key));
+    }
+    for (0..Paths.limit * 3) |i| {
+        const key: Key = .{ .svg = .{ .path = "same.svg", .size = a.deviceSize(@intCast(i + 1), 1) } };
+        _ = try state.getOrInsertWith(key, .borrowed(&pixel));
+    }
+    while (state.tiles_by_key.count() != 0) state.remove(state.tiles_by_key.keys()[0]);
+    try testing.expectEqual(Paths.limit, state.paths.count);
+    state.handleDeviceLost();
+    try testing.expectEqual(0, state.paths.count);
+}
 
 test "only successful inserts are cached" {
     var state = try AtlasState(RecordingBackend).initWithBackend(testing.allocator, .{});
