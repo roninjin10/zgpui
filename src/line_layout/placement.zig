@@ -131,17 +131,39 @@ pub const PlacedRow = struct {
         return px(self.origin.x.value + self.row.width().value);
     }
 
+    // Guess a caret stop from the first advance. Check the proposed
+    // partition in paint coordinates, including the strict edge used by
+    // closestIndexForX. Rounding, zero advances and proportional fonts
+    // can spoil the estimate but cannot change the answer.
+    inline fn partitionX(self: PlacedRow, glyphs: []const ShapedGlyph, x: f32, comptime op: std.math.CompareOperator) usize {
+        if (glyphs.len >= 16) {
+            const first = self.glyphX(&glyphs[0]).value;
+            const step = self.glyphX(&glyphs[1]).value - first;
+            if (step > 0) {
+                const estimate = (x - first) / step;
+                if (estimate >= 0 and estimate < @as(f32, @floatFromInt(glyphs.len))) {
+                    const at: usize = @intFromFloat(estimate);
+                    if (std.math.compare(self.glyphX(&glyphs[at]).value, op, x)) {
+                        if (at + 1 == glyphs.len or !std.math.compare(self.glyphX(&glyphs[at + 1]).value, op, x)) return at + 1;
+                    } else if (at == 0 or std.math.compare(self.glyphX(&glyphs[at - 1]).value, op, x)) return at;
+                }
+            }
+        }
+        var lo: usize = 0;
+        var hi = glyphs.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (std.math.compare(self.glyphX(&glyphs[mid]).value, op, x)) lo = mid + 1 else hi = mid;
+        }
+        return lo;
+    }
+
     pub fn indexForX(self: PlacedRow, x: Pixels) usize {
         const can_bsearch = !std.math.isNan(x.value) and std.math.isFinite(self.origin.x.value) and std.math.isFinite(self.start_x.value);
         var fragments = self.row.runs();
         while (fragments.nextBack()) |run| {
             if (can_bsearch and run.x_ordered and run.glyphs.len >= 8) {
-                var lo: usize = 0;
-                var hi = run.glyphs.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (self.glyphX(&run.glyphs[mid]).value <= x.value) lo = mid + 1 else hi = mid;
-                }
+                const lo = self.partitionX(run.glyphs, x.value, .lte);
                 if (lo > 0) return run.glyphs[lo - 1].index;
                 continue;
             }
@@ -176,12 +198,7 @@ pub const PlacedRow = struct {
                     }
                     continue;
                 }
-                var lo: usize = 0;
-                var hi = tail.len;
-                while (lo < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (self.glyphX(&tail[mid]).value < x.value) lo = mid + 1 else hi = mid;
-                }
+                const lo = self.partitionX(tail, x.value, .lt);
                 if (lo > 0) {
                     const prev_ix = tail[lo - 1].index;
                     var k = lo - 1;
@@ -420,22 +437,36 @@ pub const PlacedLine = struct {
         return .{ .inside = lookup(placed, pos.x) };
     }
 
+    inline fn beforeTarget(boundary: WrapBoundary, target: WrapBoundary, affinity: WrapAffinity) bool {
+        return if (affinity == .upstream) boundary.lessThan(target) else !target.lessThan(boundary);
+    }
+
+    fn rowForGlyph(self: PlacedLine, target: WrapBoundary, affinity: WrapAffinity) usize {
+        const edges = self.boundaries;
+        if (edges.len >= 8 and target.run_ix == 0 and edges[0].run_ix == 0 and edges[0].glyph_ix != 0) {
+            // Equal-length visual rows are common in source code. A
+            // preference for a word boundary can shift any later row.
+            const adjusted = target.glyph_ix -| @intFromBool(affinity == .upstream);
+            const guess = adjusted / edges[0].glyph_ix;
+            if (guess <= edges.len and (guess == 0 or beforeTarget(edges[guess - 1], target, affinity)) and
+                (guess == edges.len or !beforeTarget(edges[guess], target, affinity))) return guess;
+        }
+        var low: usize = 0;
+        var high = edges.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (beforeTarget(edges[mid], target, affinity)) low = mid + 1 else high = mid;
+        }
+        return low;
+    }
+
     pub fn positionForIndex(self: PlacedLine, index: usize, affinity: WrapAffinity) ?Point {
         if (index > self.line.len) return null;
         if (self.boundaries.len == 0 and self.alignment == .left) {
             return point(px(self.origin.x.value + self.line.xForIndex(index).value), self.origin.y);
         }
         const found = self.line.glyphForIndex(index);
-        var low: usize = 0;
-        var high = self.boundaries.len;
-        if (found) |target| {
-            while (low < high) {
-                const mid = low + (high - low) / 2;
-                const boundary = self.boundaries[mid];
-                const before = if (affinity == .upstream) boundary.lessThan(target) else !target.lessThan(boundary);
-                if (before) low = mid + 1 else high = mid;
-            }
-        } else low = high;
+        const low = if (found) |target| self.rowForGlyph(target, affinity) else self.boundaries.len;
         const placed = self.row(low);
         const x = if (found) |target|
             if (placed.row.end != null and placed.row.end.?.eql(target)) placed.endX() else placed.glyphX(self.line.glyph(target))

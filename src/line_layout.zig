@@ -205,6 +205,15 @@ pub const ShapedGlyphs = struct {
     fn atOrAfter(self: *const ShapedGlyphs, index: usize) ?usize {
         switch (self.order) {
             .constant, .ascending => {
+                // Byte offsets often advance by one per glyph. Treat that
+                // as a hint only. Both neighbours must certify the same
+                // lower bound even after repeated, skipped or shifted bytes.
+                const items_ = self.items();
+                if (items_.len >= 16) {
+                    const guess = index -% items_[0].index;
+                    if (guess < items_.len and items_[guess].index >= index and
+                        (guess == 0 or items_[guess - 1].index < index)) return guess;
+                }
                 const i = self.partition(index, .lt);
                 return if (i < self.items().len) i else null;
             },

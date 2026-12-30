@@ -513,6 +513,45 @@ test "invalid shaping indices and inconsistent text sizes fail safely" {
     try t.expectError(error.InvalidUtf8, line.wrapPlan(a, "\xffa", &scratch));
 }
 
+test "caret partition hints match a linear walk for variable rows, affinities and byte gaps" {
+    var rng = std.Random.DefaultPrng.init(0x0aba_5e2d);
+    const random = rng.random();
+    var indices: [520]usize = undefined;
+    var boundaries: [15]l.WrapBoundary = undefined;
+    for (0..48) |trial| {
+        var byte: usize = trial % 3;
+        for (&indices, 0..) |*index, i| {
+            index.* = byte;
+            byte += if (trial % 2 == 0 or i % 4 == 3) 1 else random.uintLessThan(usize, 4);
+        }
+        var line = try fixture(a, byte + 1, &indices, 6.75);
+        defer line.deinit(a);
+        var stop: usize = 0;
+        for (&boundaries) |*edge| {
+            stop += if (trial % 3 == 0) 26 else random.intRangeAtMost(usize, 10, 30);
+            // Skip any additional members of this byte's cluster.
+            while (indices[stop] == indices[stop - 1]) stop += 1;
+            edge.* = .{ .glyph_ix = stop };
+        }
+        const placed = l.PlacedLine.init(&line, &boundaries, px(11.25), .left, px(180)).at(point(px(-5.25), px(1)));
+        var ix: usize = 0;
+        for (0..line.len + 1) |want| {
+            while (ix < indices.len and indices[ix] < want) ix += 1;
+            for ([_]l.WrapAffinity{ .upstream, .downstream }) |affinity| {
+                var row: usize = 0;
+                for (boundaries) |edge| {
+                    if (edge.glyph_ix > ix or (edge.glyph_ix == ix and affinity == .upstream)) break;
+                    row += 1;
+                }
+                const start = if (row == 0) 0 else boundaries[row - 1].glyph_ix;
+                const x = -5.25 + 6.75 * @as(f32, @floatFromInt(ix - start));
+                const y = 1 + 11.25 * @as(f32, @floatFromInt(row));
+                try t.expectEqual(point(px(x), px(y)), placed.positionForIndex(want, affinity).?);
+            }
+        }
+    }
+}
+
 test "binary-searched row hit testing matches linear scan across duplicate clusters, ties, multi-run and RTL" {
     const Linear = struct {
         fn indexForX(row: l.PlacedRow, x: g.Pixels) usize {
@@ -549,7 +588,7 @@ test "binary-searched row hit testing matches linear scan across duplicate clust
     };
     var prng = std.Random.DefaultPrng.init(0x7e57_b5ea);
     const rng = prng.random();
-    for (0..32) |trial| {
+    for (0..128) |trial| {
         var line = l.LineLayout{ .len = 256, .font_size = px(14), .ascent = px(10), .descent = px(2) };
         defer line.deinit(a);
         const run_count = rng.intRangeAtMost(usize, 1, 3);
@@ -558,7 +597,7 @@ test "binary-searched row hit testing matches linear scan across duplicate clust
         for (0..run_count) |ri| {
             try line.runs.append(a, .{ .font_id = .init(ri + 1) });
             const dest = &line.runs.items[ri].glyphs;
-            const n = rng.intRangeAtMost(usize, 1, 40);
+            const n = rng.intRangeAtMost(usize, 1, 96);
             for (0..n) |gi| {
                 // Mix duplicate cluster indices (including across run boundaries),
                 // tied x positions, occasional combining-mark negative offsets, and RTL.
@@ -587,7 +626,7 @@ test "binary-searched row hit testing matches linear scan across duplicate clust
             try t.expectEqual(expected_fits, line.fits(px(w)));
         }
         const row = l.PlacedRow.unwrapped(&line, point(px(12.5), px(4)));
-        for ([_]f32{ -10, 0, 12.5, 13, 25.5, 100, x_pos + 12.5, x_pos + 16.5, x_pos + 30, std.math.nan(f32) }) |qx| {
+        for ([_]f32{ -10, 0, 12.5, 13, 25.5, 100, x_pos + 12.5, x_pos + 16.5, x_pos + 30, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |qx| {
             try t.expectEqual(Linear.indexForX(row, px(qx)), row.indexForX(px(qx)));
             try t.expectEqual(Linear.closestIndexForX(row, px(qx)), row.closestIndexForX(px(qx)));
         }
