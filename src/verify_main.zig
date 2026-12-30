@@ -182,6 +182,31 @@ fn verifyFixedLatin(init: std.process.Init) !void {
     if (rows != 272) return error.IncompleteLatinTrace;
 }
 
+// Interpret the same suffix and threshold first as quarter-pixel advances,
+// then as repeated logical byte indices. Keep unique source offsets for
+// the two paint-order queries so an off-by-one hit is observable.
+fn verifyCaret(glyphs: []@import("line_layout.zig").ShapedGlyph, start: usize, stride: usize, gate: usize, first: usize) !void {
+    const layout = @import("line_layout.zig");
+    const suffix = glyphs[start..];
+    for (suffix, start..) |*glyph, i| {
+        glyph.* = .{ .index = i - start, .position = .init(g.px(@as(f32, @floatFromInt(i / stride)) * 0.25), g.px(0)) };
+    }
+    var runs = [_]layout.ShapedRun{.{ .font_id = .init(1), .glyphs = .fromVec(.fromOwnedSlice(suffix)) }};
+    const width = if (suffix.len == 0) 0 else suffix[suffix.len - 1].position.x.value + 0.25;
+    const line = layout.LineLayout{ .len = suffix.len, .width = g.px(width), .runs = .fromOwnedSlice(&runs) };
+    const row = layout.PlacedRow.unwrapped(&line, .{});
+    const edge = @as(f32, @floatFromInt(gate)) * 0.25;
+    const cut = first - start;
+    if (row.indexForX(g.px(edge - 0.25)) != cut -| 1) return error.GlyphHitMismatch;
+    if (row.closestIndexForX(g.px(edge)) != cut) return error.NearestCaretMismatch;
+    for (suffix, start..) |*glyph, i| glyph.index = i / stride;
+    runs[0].glyphs = .fromVec(.fromOwnedSlice(suffix));
+    const found = line.glyphForIndex(gate);
+    if (found) |at| {
+        if (at.run_ix != 0 or at.glyph_ix != cut) return error.GlyphOffsetMismatch;
+    } else if (cut != suffix.len) return error.MissingGlyphOffset;
+}
+
 /// Compare the first overflow and the first overflowing cluster start
 /// independently. An all-start plan makes the second step an identity.
 fn verifyReflow(init: std.process.Init) !void {
@@ -202,6 +227,7 @@ fn verifyReflow(init: std.process.Init) !void {
             return error.InvalidReflowTrace;
         const glyphs = storage[0..n];
         const plan = choices[0..n];
+        try verifyCaret(glyphs, start, stride, gate, first);
         for (0..2) |mode| {
             // In quarter pixels, (x - origin > width) iff i / stride >= gate.
             // The second realization detects reassociation. In f32, 0.3 - 0.1

@@ -45,6 +45,12 @@ Lean emits two expected indices from separate linear scans. For lengths zero thr
 
 The proof assumes monotonicity. It does not establish properties of floating-point arithmetic, the run order flag, grapheme segmentation or subsequent row break choices. The [line layout tests](../../src/line_layout.zig) separately compare complete wraps with sequential wrapping. Review the search, its caller and the comparison order when updating their hashes in [the manifest](hits.sha256).
 
+## Caret and byte positions
+
+The caret theorem in [Reflow.lean](Reflow.lean) proves that checking a candidate partition against its neighbours and falling back to bisection finds the same cut as a linear scan. It covers arbitrary estimates, duplicate positions and the end sentinel under a monotone predicate. It makes no assumption about the accuracy of a row length or a floating-point estimate.
+
+The verifier also interprets all 15,370 suffixes as repeated byte offsets and as quarter-pixel advances. It checks the production byte lookup, rightmost hit and closest caret against the linear cut. The [row tests](../../src/line_layout/tests.zig) exercise both wrap affinities, tied positions, changing advances, mixed directions and non-finite queries. The theorem covers partition selection. The rendering and rounding checks are bounded comparisons.
+
 ## Stateful list testing
 
 [scroll.zig](../../src/verification/scroll.zig) compares the production list and its persistent tree with an independent flat array using integer quarter-pixels. Operations edit, measure, invalidate, resize, navigate, scroll, drag, follow and reset state through shared handles. The checks include retained snapshots, invalid ranges, anchor offsets, scrollbar extent, bounds, visibility and end detection. The fixture supplies measurements. The [dashboard tests](../../src/bench_workloads/real/dashboard_table.zig) exercise public input, layout, hit testing and scene generation separately in a virtual window. Native GPU rendering is covered by the visual workflow.

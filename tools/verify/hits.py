@@ -80,7 +80,7 @@ def check(binary):
     reflow = vectors(HERE / "Reflow.lean")
     check_reflow(reflow.splitlines())
     subprocess.run([binary, "reflow"], input=reflow, text=True, timeout=60, check=True)
-    print(f"Lean 4.35.0 and Zig agree on {REFLOW_CASES} reflow searches in both coordinate modes")
+    print(f"Lean 4.35.0 and Zig agree on {REFLOW_CASES} reflow searches in both coordinate modes and three caret queries per suffix")
 
 
 if __name__ == "__main__":

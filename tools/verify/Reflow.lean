@@ -167,6 +167,36 @@ theorem cluster_eq_walk (past begins : Check) (n cap start hint : Nat)
     · simp [a.reject i lo lt]
     · simp [b.reject i (by omega) hi]
 
+/- A candidate may come from a byte offset, a visual row length or a
+   floating-point interpolation. Neither a bound on the estimation error
+   nor a uniform advance is needed. The end sentinel is a valid cut. -/
+def caretCut (p : Check) (n start guess : Nat) : Nat :=
+  if start ≤ guess ∧ guess ≤ n ∧ (guess = start ∨ p (guess - 1) = false) ∧
+      (guess = n ∨ p guess = true)
+  then guess else bisect p n start n
+
+theorem caretCut_eq_walk (p : Check) (n start guess : Nat)
+    (mono : MonotoneOn p start n) (bound : start ≤ n) :
+    caretCut p n start guess = walk p n n start := by
+  have a := walk_first p n n start bound (by omega)
+  have lower := a.lower
+  have upper := a.upper
+  unfold caretCut
+  split
+  · rename_i h
+    have left : guess ≤ walk p n n start := by
+      rcases h.2.2.1 with eq | no
+      · omega
+      · by_cases lt : walk p n n start < guess
+        · have yes := (a.probe mono (guess - 1) (by omega) (by omega)).mpr (by omega)
+          simp [no] at yes
+        · omega
+    apply Nat.le_antisymm left
+    by_cases last : guess = n
+    · omega
+    · exact (a.probe mono guess h.1 (by omega)).mp (h.2.2.2.resolve_left last)
+  · apply bisect_eq a mono <;> omega
+
 end Reflow
 
 open Reflow
@@ -180,7 +210,7 @@ private def emit (row n start hint stride gate mask : Nat) : IO Unit := do
   let cluster := walk (fun i => past i && begins i) n n start
   -- A small cap exercises saturation even on short examples.
   let fast := firstPast past n (max 1 n) start hint
-  if fast != first || walk begins n n fast != cluster then
+  if fast != first || walk begins n n fast != cluster || caretCut past n start hint != first then
     throw (IO.userError s!"Inconsistent reflow search at row {row}")
   IO.println s!"{row},{n},{start},{hint},{stride},{gate},{mask},{first},{cluster}"
 
