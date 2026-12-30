@@ -1,122 +1,42 @@
 #!/usr/bin/env python3
 """Check the downstream Zig method fixture against committed Rust source."""
 import argparse
-from collections import Counter
-from dataclasses import dataclass
 import difflib
-import io
 from pathlib import Path
 import re
-import subprocess
-import tarfile
 
-PIN = "8033604e6b36262fd4548998ff5d0091d824ff37"
-SRC = "crates/gpui/src"
+from catalog import Catalog, PIN, read_checkout
+
 FIXTURE = Path(__file__).resolve().parents[2] / "examples/consumer_methods_generated.zig"
-
-# These are Rust owner names, never a list inferred from the Zig implementation.
-INHERENT = set("""
-    Window WindowHandle AnyWindowHandle App Context Application AsyncApp AsyncWindowContext
-    Entity WeakEntity AnyEntity AnyWeakEntity AnyElement AnyView ElementId Div
-    TestAppBuilder TestAppContext VisualTestContext VisualTestAppContext
-    FocusHandle FocusId WeakFocusHandle Keymap KeyBinding KeyBindingContextPredicate
-    KeyContext Keystroke Modifiers Font TextStyle TextSystem WindowTextSystem
-    LineLayout WrappedLineLayout ShapedLine WrappedLine LineWrapper
-    Text TextLayout StyledText InteractiveText Image ImageFormat ImageSource Img RenderImage
-    List ListState ScrollHandle UniformList UniformListScrollHandle Animation
-    RetainAllImageCache AnyImageCache ImageCacheItem ImageFrame AnyWeakView
-    MissingGlyph FontFeatures FontFallbacks StyleRefinement HighlightStyle
-    ClickEvent ClipboardItem MouseDownEvent MouseUpEvent WindowBounds PaintQuad MenuItem
-""".split())
-TRAITS = set("""
-    AppContext WindowContext ReadGlobal GlobalContext TestEntityExt Action
-    AsKeystroke Element IntoElement ParentElement InteractiveElement StatefulInteractiveElement
-    Styled StyledImage View Render RenderOnce Focusable AnimationExt UpdateGlobal
-    ImageCache ImageCacheProvider InputEvent MissingGlyphSink UniformListDecoration
-""".split())
-
-# rustfmt at the pin puts each selected top-level header on one line. A
-# closing brace at column zero ends the block. This deliberately excludes
-# nested test modules, doctests, private methods and trait *implementations*.
-HEADER = re.compile(
-    r"^(?:impl(?:<[^\n{}]+>)? (?P<owner>\w+)(?:<[^\n{}]+>)?"
-    r"|pub trait (?P<trait>\w+)\b[^\n{}]*) *\{ *$", re.M
-)
-END = re.compile(r"^}", re.M)
-METHOD = re.compile(
-    r"^    (?P<public>pub )?(?:(?:async|const|unsafe) )*fn (?:r#)?(?P<name>\w+)\b",
-    re.M,
-)
+REPORT = Path(__file__).with_name("coverage.md")
 
 
-@dataclass(frozen=True)
-class Method:
-    owner: str
-    name: str
-    instance: bool
-
-    @property
-    def label(self):
-        return f"{self.owner}.{self.name}"
-
-
-def takes_self(signature):
-    """Skip generic parameters, including fn pointer bounds and -> arrows."""
-    depth = 0
-    for i, char in enumerate(signature):
-        if char == "<":
-            depth += 1
-        elif char == ">" and signature[i - 1] != "-":
-            depth -= 1
-        elif char == "(" and depth == 0:
-            first = signature[i + 1:]
-            return bool(re.match(r"\s*(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b", first))
-    raise ValueError(f"Unrecognized Rust signature {signature[:100]!r}")
-
-
-def methods(source):
-    for header in HEADER.finditer(source):
-        trait = header["trait"]
-        owner = trait or header["owner"]
-        if owner not in (TRAITS if trait else INHERENT):
-            continue
-        end = END.search(source, header.end())
-        if end is None:
-            raise ValueError(f"Unterminated block for {owner}")
-        for method in METHOD.finditer(source, header.end(), end.start()):
-            if trait or method["public"]:
-                yield Method(owner, method["name"], takes_self(source[method.end():end.start()]))
-
-
-def read_checkout(checkout):
-    """Read git objects so uncommitted changes cannot redefine the baseline."""
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(checkout), *args])
-
-    if git("rev-parse", "HEAD").decode().strip() != PIN:
-        raise ValueError(f"Expected upstream HEAD {PIN}")
-    archive = git("archive", "--format=tar", PIN, SRC)
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as files:
-        for member in files:
-            if member.isfile() and member.name.endswith(".rs"):
-                yield files.extractfile(member).read().decode("utf-8")
-
-
-def inventory(files):
-    table = {}
-    for source in files:
-        for method in methods(source):
-            # Mutually exclusive cfg blocks can declare the same public API.
-            if table.setdefault(method.label, method) != method:
-                raise ValueError(f"Conflicting receivers for {method.label}")
-    absent = (INHERENT | TRAITS) - {method.owner for method in table.values()}
-    if absent:
-        raise ValueError(f"Missing public owners: {sorted(absent)}")
-    return table
+def camel_case(name):
+    return re.sub(r"_([a-z0-9])", lambda match: match[1].upper(), name)
 
 
 # Representative applications of public Zig generic types.
 TYPES = {
+    "prelude.FluentBuilder": "g.prelude.FluentBuilder(Div)",
+    **{k: f"g.{k}(g.Pixels)" for k in
+       ("Point", "Size", "Bounds", "Corners", "Edges", "ContentMask", "Half", "IsZero")},
+    **{k: f"g.{k}(g.Window)" for k in
+       ("Anchored", "Deferred", "Surface", "Svg", "Interactivity")},
+    **{k: f"g.{k}(u32)" for k in
+       ("Task", "FallibleTask", "DragMoveEvent", "Reservation")},
+    **{k: f"g.{k}(f32)" for k in ("SpringAnimation", "SpringTarget", "Interpolate")},
+    "Along": "g.Along(g.Point(g.Pixels))",
+    "Asset": "g.Asset(g.ImageAssetLoader)",
+    "Refineable": "g.Refineable(P.Settings)",
+    "IsEmpty": "g.IsEmpty(g.Refineable(P.Settings).Refinement)",
+    "Cascade": "g.Cascade(P.Settings)",
+    "PlatformFrameSignal": "g.PlatformFrameSignal(false)",
+    "AnimationElement": "g.AnimationElement(g.Window, Div, fn (Div, f32) Div)",
+    "SpringAnimationElement": "g.SpringAnimationElement(g.Window, Div, g.SpringAnimation(f32), fn (Div, f32) Div)",
+    "EntityInputHandler": "g.EntityInputHandler(P.Editor)",
+    "ElementInputHandler": "g.ElementInputHandler(P.Editor)",
+    "InputHandler": "P.Handler",
+    "PlatformInputHandler": "g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId)",
     **{key: f"g.{key}(P.View)" for key in
        ("WindowHandle", "Context", "Entity", "WeakEntity", "TestEntityExt")},
     **{key: f"g.{key}(g.Window)" for key in
@@ -143,6 +63,13 @@ TYPES = {
     "RenderOnce": "g.RenderOnce(g.Window, P.Component)",
 }
 RECEIVERS = {
+    "prelude.FluentBuilder": "Div",
+    "Along": "g.Point(g.Pixels)",
+    "Half": "g.Pixels",
+    "IsZero": "g.Pixels",
+    "IsEmpty": "g.Refineable(P.Settings).Refinement",
+    "EntityInputHandler": "P.Editor",
+    "SpringTarget": "f32",
     "ParentElement": "Div", "Element": "Div", "IntoElement": "Div", "AnimationExt": "Div",
     "GlobalContext": "g.App", "Focusable": "P.View", "View": "g.Entity(P.View)",
     "Render": "P.View", "RenderOnce": "P.Component",
@@ -161,6 +88,22 @@ OPTIONS = {
 }
 # Plain data and callbacks, accounted for separately from fn declarations.
 FIELDS = {
+    **{f"randomized_element_tree.RandomizedElementTreeConfig.{name}":
+       ("g.randomized_element_tree.RandomizedElementTreeConfig", name, expected)
+       for name, expected in (
+           ("seed", "u64"), ("element_count", "usize"),
+           ("topology", "g.randomized_element_tree.RandomizedElementTreeTopology"),
+           ("entity_density", "f64"), ("handler_density", "f64"),
+       )},
+    "KeybindingKeystroke.inner": ("g.KeybindingKeystroke", "inner", "g.Keystroke"),
+    "KeybindingKeystroke.key": ("g.KeybindingKeystroke", "display_key", "[]const u8"),
+    "KeybindingKeystroke.modifiers": ("g.KeybindingKeystroke", "display_modifiers", "g.Modifiers"),
+    "PendingInputStatus.keystrokes": ("g.PendingInputStatus", "keystrokes", "[]const g.Keystroke"),
+    "PendingInputStatus.timeout": ("g.PendingInputStatus", "timeout", "?g.PendingInputTimeoutStatus"),
+    "PendingInputTimeoutStatus.duration": ("g.PendingInputTimeoutStatus", "duration_ns", "u64"),
+    "PlatformKeyboardLayout.id": ("g.PlatformKeyboardLayout", "id", "[]const u8"),
+    "PlatformKeyboardLayout.name": ("g.PlatformKeyboardLayout", "name", "[]const u8"),
+    "PlatformKeyboardLayout.mapper": ("g.PlatformKeyboardLayout", "mapper", "g.PlatformKeyboardMapper"),
     **{f"Application.{name}": ("g.ApplicationOptions", *field)
        for name, field in OPTIONS.items()},
     "KeyBinding.keystrokes": ("g.KeyBinding", "keystrokes", "[]g.KeybindingKeystroke"),
@@ -181,6 +124,23 @@ FIELDS = {
     "Action.action_json_schema": ("g.ActionData", "json_schema", "?*const fn (std.mem.Allocator) std.mem.Allocator.Error![]u8"),
 }
 NAMES = {
+    "randomized_element_tree.RandomizedElementTree.new_with_config": "initWithConfig",
+    "Action.as_any": "cast",
+    "Bounds.union": "unite",
+    "BoxShadow.inset": "withInset",
+    "DispatchPhase.bubble": "isBubble",
+    "DispatchPhase.capture": "isCapture",
+    "Fill.color": "asColor",
+    "LineFragment.text": "fromText",
+    "LineFragment.element": "fromElement",
+    "Menu.items": "withItems",
+    "Menu.disabled": "withDisabled",
+    "PromptButton.ok": "initOk",
+    "PromptButton.cancel": "initCancel",
+    "RunnableMeta.new_with_callers_location": "init",
+    **{f"FontMetrics.{k}": camel_case(k) + "Px"
+       for k in ("ascent", "descent", "line_gap", "underline_position", "underline_thickness",
+                 "cap_height", "x_height", "bounding_box")},
     "Application.with_platform": "init",
     "App.defer": "deferCallback",
     "Window.defer": "deferCallback",
@@ -198,6 +158,11 @@ NAMES = {
 }
 # Zig's split modules and extension adapters. Check the actual receiver.
 MOVED = {
+    "colors.DefaultColors.default_colors": ("g", "g.App", "defaultColors"),
+    "BgraImage.from_rgba": ("g.image_codec", None, "fromRgba"),
+    "Bounds.centered": ("g", None, "centered"),
+    "Bounds.maximized": ("g", None, "maximized"),
+    "Scene.report_scene_stats": ("g", "g.Scene", "reportSceneStats"),
     "LineLayout.paint": ("g", "g.LineLayout", "paintLayout"),
     "LineLayout.paint_background": ("g", "g.LineLayout", "paintLayoutBackground"),
     "RenderImage.new": ("g.image_codec", None, "fromLegacyFrames"),
@@ -218,15 +183,18 @@ CLIPBOARD = {
 }
 
 
-def check_line(method):
+def check_line(method, specialization=None):
     owner, name, key = method.owner, method.name, method.label
     if key in FIELDS:
         namespace, field, expected = FIELDS[key]
         return f'P.field({namespace}, "{field}", {expected}, "{key}");'
     namespace = TYPES.get(owner, "g." + owner)
+    if specialization:
+        argument = "void" if specialization == "()" else "g." + specialization
+        namespace = f"g.{owner}({argument})"
     receiver = RECEIVERS.get(owner, namespace)
     namespace, receiver, moved_name = MOVED.get(key, (namespace, receiver, None))
-    camel = re.sub(r"_([a-z0-9])", lambda match: match[1].upper(), name)
+    camel = camel_case(name)
     decl = moved_name or NAMES.get(key, "init" if name == "new" and not method.instance else camel)
     args = f'"{decl}", "{key}"'
     if owner in {"AppContext", "WindowContext"}:
@@ -244,8 +212,18 @@ def check_line(method):
     return f'P.method({namespace}, {args});'
 
 
-def generate(table):
-    stale_owners = (TYPES.keys() | RECEIVERS.keys()) - (INHERENT | TRAITS)
+def checks_for(catalog, method):
+    # Zig generic bodies may reject an otherwise plausible instantiation.
+    # In particular SpringAnimation.init can only operate on the void state.
+    concrete = catalog.specializations[method.label] & {
+        "Pixels", "DevicePixels", "Length", "AbsoluteLength", "DefiniteLength", "()"
+    }
+    return [check_line(method, unit) for unit in sorted(concrete) or [None]]
+
+
+def generate(catalog):
+    table = catalog.table
+    stale_owners = (TYPES.keys() | RECEIVERS.keys()) - {m.owner for m in table.values()}
     if stale_owners:
         raise ValueError(f"Stale owner mappings: {sorted(stale_owners)}")
     for mapping in (FIELDS, NAMES, MOVED, CLIPBOARD):
@@ -262,34 +240,42 @@ def generate(table):
         "pub fn verify(comptime P: type) void {",
     ]
     last = None
-    for key, method in sorted(table.items()):
+    for _, method in sorted(table.items()):
         if last != method.owner:
             if last is not None:
                 lines.append("")
             last = method.owner
-            lines.append(f"    // {last}" + (" (trait)" if last in TRAITS else ""))
-        lines.append("    " + check_line(method))
+            lines.append(f"    // {last}" + (" (trait)" if last in catalog.traits else ""))
+        for line in checks_for(catalog, method):
+            lines.append("    " + line)
     return "\n".join(lines + ["}", ""])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkout", type=Path, required=True, help="Pinned zed-industries/gpui checkout")
-    parser.add_argument("--write", action="store_true", help="Regenerate the committed Zig fixture")
+    parser.add_argument("--write", action="store_true", help="Regenerate the committed Zig fixture and coverage report")
     args = parser.parse_args()
-    table = inventory(read_checkout(args.checkout))
-    expected = generate(table)
-    if args.write:
-        FIXTURE.write_bytes(expected.encode("utf-8"))
-    else:
-        actual = FIXTURE.read_text(encoding="utf-8") if FIXTURE.exists() else ""
+    catalog = Catalog(read_checkout(args.checkout))
+    outputs = {
+        FIXTURE: generate(catalog),
+        REPORT: catalog.report(len(FIELDS), len(CLIPBOARD)),
+    }
+    changes = []
+    for path, expected in outputs.items():
+        if args.write:
+            path.write_bytes(expected.encode("utf-8"))
+            continue
+        actual = path.read_text(encoding="utf-8") if path.exists() else ""
         if actual != expected:
-            diff = difflib.unified_diff(actual.splitlines(), expected.splitlines(),
-                                        fromfile=FIXTURE.name, tofile="pinned GPUI", lineterm="")
-            raise SystemExit("\n".join(diff) + "\nRegenerate with --write and review the diff.")
-    counts = Counter(method.owner for method in table.values())
-    print(f"{len(table)} Rust methods on {len(counts)} owners "
-          f"({len(TRAITS)} traits), {len(FIELDS)} typed fields or callbacks, "
+            changes.extend(difflib.unified_diff(
+                actual.splitlines(), expected.splitlines(),
+                fromfile=path.name, tofile="pinned GPUI", lineterm=""))
+    if changes:
+        raise SystemExit("\n".join(changes) + "\nRegenerate with --write and review the diff.")
+    owners = {method.owner for method in catalog.table.values()}
+    print(f"{len(catalog.table)} Rust methods on {len(owners)} owners "
+          f"({len(owners & catalog.traits)} traits), {len(FIELDS)} typed fields or callbacks, "
           f"{len(CLIPBOARD)} target-conditional functions. Run zig build consumer-test.")
 
 

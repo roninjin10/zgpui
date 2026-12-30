@@ -5,8 +5,19 @@ const g = @import("zgpui");
 const Div = g.Div(g.Window);
 
 pub fn verify(comptime P: type) void {
+    // A11ySubtreeBuilder
+    P.method(g.A11ySubtreeBuilder, "parentNode", "A11ySubtreeBuilder.parent_node");
+    P.method(g.A11ySubtreeBuilder, "pushChild", "A11ySubtreeBuilder.push_child");
+    P.method(g.A11ySubtreeBuilder, "syntheticNodeId", "A11ySubtreeBuilder.synthetic_node_id");
+
+    // AbsoluteLength
+    P.method(g.AbsoluteLength, "isZero", "AbsoluteLength.is_zero");
+    P.method(g.AbsoluteLength, "toPixels", "AbsoluteLength.to_pixels");
+    P.method(g.AbsoluteLength, "toRems", "AbsoluteLength.to_rems");
+
     // Action (trait)
     P.field(g.ActionData, "json_schema", ?*const fn (std.mem.Allocator) std.mem.Allocator.Error![]u8, "Action.action_json_schema");
+    P.method(g.Action, "cast", "Action.as_any");
     P.method(g.Action, "clone", "Action.boxed_clone");
     P.field(g.ActionData, "build", *const fn (std.mem.Allocator, []const u8) g.ActionBuildError!g.Action, "Action.build");
     P.field(g.ActionData, "deprecated_aliases", []const []const u8, "Action.deprecated_aliases");
@@ -16,6 +27,29 @@ pub fn verify(comptime P: type) void {
     P.field(g.ActionData, "name", []const u8, "Action.name_for_type");
     P.method(g.Action, "eql", "Action.partial_eq");
 
+    // ActivityGuard
+    P.function(g.ActivityGuard, "init", "ActivityGuard.new");
+    P.function(g.ActivityGuard, "noop", "ActivityGuard.noop");
+
+    // Along (trait)
+    P.extension(g.Along(g.Point(g.Pixels)), g.Point(g.Pixels), "along", "Along.along");
+    P.extension(g.Along(g.Point(g.Pixels)), g.Point(g.Pixels), "applyAlong", "Along.apply_along");
+
+    // Anchor
+    P.method(g.Anchor, "isBottom", "Anchor.is_bottom");
+    P.method(g.Anchor, "isCenter", "Anchor.is_center");
+    P.method(g.Anchor, "opposite", "Anchor.opposite");
+    P.method(g.Anchor, "otherSideAlong", "Anchor.other_side_along");
+
+    // Anchored
+    P.method(g.Anchored(g.Window), "anchor", "Anchored.anchor");
+    P.method(g.Anchored(g.Window), "attach", "Anchored.attach");
+    P.method(g.Anchored(g.Window), "offset", "Anchored.offset");
+    P.method(g.Anchored(g.Window), "position", "Anchored.position");
+    P.method(g.Anchored(g.Window), "positionMode", "Anchored.position_mode");
+    P.method(g.Anchored(g.Window), "snapToWindow", "Anchored.snap_to_window");
+    P.method(g.Anchored(g.Window), "snapToWindowWithMargin", "Anchored.snap_to_window_with_margin");
+
     // Animation
     P.function(g.Animation, "init", "Animation.new");
     P.method(g.Animation, "repeat", "Animation.repeat");
@@ -24,10 +58,20 @@ pub fn verify(comptime P: type) void {
     P.method(g.Animation, "withMaxFps", "Animation.with_max_fps");
     P.method(g.Animation, "withSteps", "Animation.with_steps");
 
+    // AnimationElement
+    P.method(g.AnimationElement(g.Window, Div, fn (Div, f32) Div), "mapElement", "AnimationElement.map_element");
+
     // AnimationExt (trait)
     P.extension(g.AnimationExt(g.Window, Div), Div, "withAnimation", "AnimationExt.with_animation");
     P.extension(g.AnimationExt(g.Window, Div), Div, "withAnimations", "AnimationExt.with_animations");
     P.extension(g.AnimationExt(g.Window, Div), Div, "withSpring", "AnimationExt.with_spring");
+
+    // AnimationPhase
+    P.method(g.AnimationPhase, "clamp", "AnimationPhase.clamp");
+    P.method(g.AnimationPhase, "interpolate", "AnimationPhase.interpolate");
+    P.method(g.AnimationPhase, "interpolateBetween", "AnimationPhase.interpolate_between");
+    P.method(g.AnimationPhase, "interpolateBetweenClamped", "AnimationPhase.interpolate_between_clamped");
+    P.method(g.AnimationPhase, "interpolateClamped", "AnimationPhase.interpolate_clamped");
 
     // AnyElement
     P.method(g.AnyElement(g.Window), "downcastMut", "AnyElement.downcast_mut");
@@ -176,7 +220,6 @@ pub fn verify(comptime P: type) void {
     P.clipboard("find", "readFromFindPasteboard", "App.read_from_find_pasteboard");
     P.clipboard("primary", "readFromPrimary", "App.read_from_primary");
     P.method(g.App, "reduceMotion", "App.reduce_motion");
-    P.method(g.App, "refCountsDropHandle", "App.ref_counts_drop_handle");
     P.method(g.App, "refreshWindows", "App.refresh_windows");
     P.method(g.App, "registerInspectorElement", "App.register_inspector_element");
     P.method(g.App, "registerUrlScheme", "App.register_url_scheme");
@@ -268,8 +311,26 @@ pub fn verify(comptime P: type) void {
     P.field(g.ApplicationOptions, "asset_source", g.AssetSource, "Application.with_shared_assets");
     P.field(g.ApplicationOptions, "windowing", ?g.WindowingRequest, "Application.with_windowing");
 
+    // ApplicationHandle
+    P.method(g.ApplicationHandle, "backgroundExecutor", "ApplicationHandle.background_executor");
+    P.method(g.ApplicationHandle, "foregroundExecutor", "ApplicationHandle.foreground_executor");
+    P.method(g.ApplicationHandle, "openWindow", "ApplicationHandle.open_window");
+    P.method(g.ApplicationHandle, "read", "ApplicationHandle.read");
+    P.method(g.ApplicationHandle, "textSystem", "ApplicationHandle.text_system");
+    P.method(g.ApplicationHandle, "toAsync", "ApplicationHandle.to_async");
+    P.method(g.ApplicationHandle, "tryRead", "ApplicationHandle.try_read");
+    P.method(g.ApplicationHandle, "tryUpdate", "ApplicationHandle.try_update");
+    P.method(g.ApplicationHandle, "update", "ApplicationHandle.update");
+
     // AsKeystroke (trait)
     P.method(g.Keystroke, "asKeystroke", "AsKeystroke.as_keystroke");
+
+    // Asset (trait)
+    P.function(g.Asset(g.ImageAssetLoader), "load", "Asset.load");
+
+    // AssetSource (trait)
+    P.method(g.AssetSource, "list", "AssetSource.list");
+    P.method(g.AssetSource, "load", "AssetSource.load");
 
     // AsyncApp
     P.method(g.AsyncApp, "backgroundExecutor", "AsyncApp.background_executor");
@@ -299,6 +360,138 @@ pub fn verify(comptime P: type) void {
     P.method(g.WindowContext, "updateRoot", "AsyncWindowContext.update_root");
     P.method(g.WindowContext, "windowHandle", "AsyncWindowContext.window_handle");
 
+    // AtlasKey
+    P.method(g.AtlasKey, "textureKind", "AtlasKey.texture_kind");
+
+    // AvailableSpace
+    P.function(g.AvailableSpace, "minSize", "AvailableSpace.min_size");
+
+    // Axis
+    P.method(g.Axis, "invert", "Axis.invert");
+
+    // Background
+    P.method(g.Background, "asSolid", "Background.as_solid");
+    P.method(g.Background, "colorSpace", "Background.color_space");
+    P.method(g.Background, "isTransparent", "Background.is_transparent");
+    P.method(g.Background, "opacity", "Background.opacity");
+
+    // BackgroundExecutor
+    P.method(g.BackgroundExecutor, "dedicated", "BackgroundExecutor.dedicated");
+    P.method(g.BackgroundExecutor, "dedicatedExecutor", "BackgroundExecutor.dedicated_executor");
+    P.method(g.BackgroundExecutor, "isMainThread", "BackgroundExecutor.is_main_thread");
+    P.method(g.BackgroundExecutor, "isTest", "BackgroundExecutor.is_test");
+    P.method(g.BackgroundExecutor, "now", "BackgroundExecutor.now");
+    P.method(g.BackgroundExecutor, "numCpus", "BackgroundExecutor.num_cpus");
+    P.method(g.BackgroundExecutor, "spawn", "BackgroundExecutor.spawn");
+    P.method(g.BackgroundExecutor, "spawnBlocking", "BackgroundExecutor.spawn_blocking");
+    P.method(g.BackgroundExecutor, "spawnDedicatedWithPriority", "BackgroundExecutor.spawn_dedicated_with_priority");
+    P.method(g.BackgroundExecutor, "spawnWithPriority", "BackgroundExecutor.spawn_with_priority");
+    P.method(g.BackgroundExecutor, "timer", "BackgroundExecutor.timer");
+    P.method(g.BackgroundExecutor, "utcNow", "BackgroundExecutor.utc_now");
+
+    // BenchAppContext
+    P.method(g.BenchAppContext, "addEmptyWindow", "BenchAppContext.add_empty_window");
+    P.method(g.BenchAppContext, "backgroundExecutor", "BenchAppContext.background_executor");
+    P.method(g.BenchAppContext, "benchBatchedTask", "BenchAppContext.bench_batched_task");
+    P.method(g.BenchAppContext, "benchIter", "BenchAppContext.bench_iter");
+    P.method(g.BenchAppContext, "benchRenderer", "BenchAppContext.bench_renderer");
+    P.method(g.BenchAppContext, "benchRendererSession", "BenchAppContext.bench_renderer_session");
+    P.method(g.BenchAppContext, "benchTask", "BenchAppContext.bench_task");
+    P.method(g.BenchAppContext, "benchmarkName", "BenchAppContext.benchmark_name");
+    P.method(g.BenchAppContext, "foregroundExecutor", "BenchAppContext.foreground_executor");
+    P.function(g.BenchAppContext, "init", "BenchAppContext.new");
+    P.method(g.BenchAppContext, "read", "BenchAppContext.read");
+    P.method(g.BenchAppContext, "runUntil", "BenchAppContext.run_until");
+    P.method(g.BenchAppContext, "runUntilIdle", "BenchAppContext.run_until_idle");
+    P.method(g.BenchAppContext, "setAssetSource", "BenchAppContext.set_asset_source");
+    P.method(g.BenchAppContext, "settle", "BenchAppContext.settle");
+    P.method(g.BenchAppContext, "teardown", "BenchAppContext.teardown");
+    P.method(g.BenchAppContext, "update", "BenchAppContext.update");
+
+    // BenchMeasurement
+    P.function(g.BenchMeasurement, "fromEnv", "BenchMeasurement.from_env");
+    P.function(g.BenchMeasurement, "fromEnvOrExit", "BenchMeasurement.from_env_or_exit");
+    P.method(g.BenchMeasurement, "named", "BenchMeasurement.named");
+    P.function(g.BenchMeasurement, "init", "BenchMeasurement.new");
+    P.method(g.BenchMeasurement, "withRatio", "BenchMeasurement.with_ratio");
+    P.method(g.BenchMeasurement, "withSecondary", "BenchMeasurement.with_secondary");
+
+    // BenchReport
+    P.method(g.BenchReport, "foregroundWork", "BenchReport.foreground_work");
+    P.method(g.BenchReport, "metrics", "BenchReport.metrics");
+    P.method(g.BenchReport, "print", "BenchReport.print");
+    P.function(g.BenchReport, "withFps", "BenchReport.with_fps");
+    P.function(g.BenchReport, "withFrameBudgetNanos", "BenchReport.with_frame_budget_nanos");
+
+    // BenchWindowContext
+    P.method(g.BenchWindowContext, "appContext", "BenchWindowContext.app_context");
+    P.method(g.BenchWindowContext, "benchWindow", "BenchWindowContext.bench_window");
+    P.method(g.BenchWindowContext, "runUntilIdle", "BenchWindowContext.run_until_idle");
+    P.method(g.BenchWindowContext, "simulateResize", "BenchWindowContext.simulate_resize");
+    P.method(g.BenchWindowContext, "update", "BenchWindowContext.update");
+    P.method(g.BenchWindowContext, "windowHandle", "BenchWindowContext.window_handle");
+
+    // BgraImage
+    P.method(g.BgraImage, "asBytes", "BgraImage.as_bytes");
+    P.function(g.BgraImage, "fromBgra", "BgraImage.from_bgra");
+    P.function(g.BgraImage, "fromPremultipliedBgra", "BgraImage.from_premultiplied_bgra");
+    P.function(g.image_codec, "fromRgba", "BgraImage.from_rgba");
+    P.method(g.BgraImage, "intoBytes", "BgraImage.into_bytes");
+    P.method(g.BgraImage, "pixels", "BgraImage.pixels");
+    P.method(g.BgraImage, "size", "BgraImage.size");
+
+    // Bounds
+    P.method(g.Bounds(g.Pixels), "bottom", "Bounds.bottom");
+    P.method(g.Bounds(g.Pixels), "bottomCenter", "Bounds.bottom_center");
+    P.method(g.Bounds(g.Pixels), "bottomLeft", "Bounds.bottom_left");
+    P.method(g.Bounds(g.Pixels), "bottomRight", "Bounds.bottom_right");
+    P.method(g.Bounds(g.Pixels), "center", "Bounds.center");
+    P.function(g, "centered", "Bounds.centered");
+    P.function(g.Bounds(g.Pixels), "centeredAt", "Bounds.centered_at");
+    P.method(g.Bounds(g.Pixels), "contains", "Bounds.contains");
+    P.method(g.Bounds(g.Pixels), "corner", "Bounds.corner");
+    P.method(g.Bounds(g.Pixels), "dilate", "Bounds.dilate");
+    P.method(g.Bounds(g.Pixels), "extend", "Bounds.extend");
+    P.function(g.Bounds(g.Pixels), "fromAnchorAndSize", "Bounds.from_anchor_and_size");
+    P.function(g.Bounds(g.Pixels), "fromCorners", "Bounds.from_corners");
+    P.method(g.Bounds(g.Pixels), "halfPerimeter", "Bounds.half_perimeter");
+    P.method(g.Bounds(g.Pixels), "inset", "Bounds.inset");
+    P.method(g.Bounds(g.Pixels), "intersect", "Bounds.intersect");
+    P.method(g.Bounds(g.Pixels), "intersects", "Bounds.intersects");
+    P.method(g.Bounds(g.Pixels), "isContainedWithin", "Bounds.is_contained_within");
+    P.method(g.Bounds(g.Pixels), "isEmpty", "Bounds.is_empty");
+    P.method(g.Bounds(g.Pixels), "join", "Bounds.join");
+    P.method(g.Bounds(g.Pixels), "left", "Bounds.left");
+    P.method(g.Bounds(g.Pixels), "leftCenter", "Bounds.left_center");
+    P.method(g.Bounds(g.Pixels), "localize", "Bounds.localize");
+    P.method(g.Bounds(g.Pixels), "map", "Bounds.map");
+    P.method(g.Bounds(g.Pixels), "mapOrigin", "Bounds.map_origin");
+    P.method(g.Bounds(g.Pixels), "mapSize", "Bounds.map_size");
+    P.function(g, "maximized", "Bounds.maximized");
+    P.function(g.Bounds(g.Pixels), "init", "Bounds.new");
+    P.method(g.Bounds(g.Pixels), "right", "Bounds.right");
+    P.method(g.Bounds(g.Pixels), "rightCenter", "Bounds.right_center");
+    P.method(g.Bounds(g.Pixels), "scale", "Bounds.scale");
+    P.method(g.Bounds(g.Pixels), "spaceWithin", "Bounds.space_within");
+    P.method(g.Bounds(g.Pixels), "toDevicePixels", "Bounds.to_device_pixels");
+    P.method(g.Bounds(g.DevicePixels), "toPixels", "Bounds.to_pixels");
+    P.method(g.Bounds(g.Pixels), "top", "Bounds.top");
+    P.method(g.Bounds(g.Pixels), "topCenter", "Bounds.top_center");
+    P.method(g.Bounds(g.Pixels), "topRight", "Bounds.top_right");
+    P.method(g.Bounds(g.Pixels), "unite", "Bounds.union");
+
+    // BoxShadow
+    P.method(g.BoxShadow, "blurRadius", "BoxShadow.blur_radius");
+    P.method(g.BoxShadow, "withInset", "BoxShadow.inset");
+    P.function(g.BoxShadow, "init", "BoxShadow.new");
+    P.method(g.BoxShadow, "spreadRadius", "BoxShadow.spread_radius");
+
+    // Cascade
+    P.method(g.Cascade(P.Settings), "base", "Cascade.base");
+    P.method(g.Cascade(P.Settings), "merged", "Cascade.merged");
+    P.method(g.Cascade(P.Settings), "reserve", "Cascade.reserve");
+    P.method(g.Cascade(P.Settings), "set", "Cascade.set");
+
     // ClickEvent
     P.method(g.ClickEvent, "clickCount", "ClickEvent.click_count");
     P.method(g.ClickEvent, "firstFocus", "ClickEvent.first_focus");
@@ -311,6 +504,11 @@ pub fn verify(comptime P: type) void {
     P.method(g.ClickEvent, "position", "ClickEvent.position");
     P.method(g.ClickEvent, "standardClick", "ClickEvent.standard_click");
 
+    // ClipboardImagePreferences
+    P.method(g.ClipboardImagePreferences, "formats", "ClipboardImagePreferences.formats");
+    P.function(g.ClipboardImagePreferences, "init", "ClipboardImagePreferences.new");
+    P.method(g.ClipboardImagePreferences, "rank", "ClipboardImagePreferences.rank");
+
     // ClipboardItem
     P.method(g.ClipboardItem, "entries", "ClipboardItem.entries");
     P.method(g.ClipboardItem, "intoEntries", "ClipboardItem.into_entries");
@@ -320,6 +518,18 @@ pub fn verify(comptime P: type) void {
     P.function(g.ClipboardItem, "newStringWithJsonMetadata", "ClipboardItem.new_string_with_json_metadata");
     P.function(g.ClipboardItem, "newStringWithMetadata", "ClipboardItem.new_string_with_metadata");
     P.method(g.ClipboardItem, "text", "ClipboardItem.text");
+
+    // ClipboardString
+    P.method(g.ClipboardString, "intoText", "ClipboardString.into_text");
+    P.method(g.ClipboardString, "metadataJson", "ClipboardString.metadata_json");
+    P.function(g.ClipboardString, "init", "ClipboardString.new");
+    P.method(g.ClipboardString, "text", "ClipboardString.text");
+    P.function(g.ClipboardString, "textHash", "ClipboardString.text_hash");
+    P.method(g.ClipboardString, "withJsonMetadata", "ClipboardString.with_json_metadata");
+
+    // ContentMask
+    P.method(g.ContentMask(g.Pixels), "intersect", "ContentMask.intersect");
+    P.method(g.ContentMask(g.Pixels), "scale", "ContentMask.scale");
 
     // Context
     P.method(g.Context(P.View), "deferIn", "Context.defer_in");
@@ -366,10 +576,71 @@ pub fn verify(comptime P: type) void {
     P.method(g.Context(P.View), "subscribeSelf", "Context.subscribe_self");
     P.method(g.Context(P.View), "weakEntity", "Context.weak_entity");
 
+    // Corners
+    P.function(g.Corners(g.Pixels), "all", "Corners.all");
+    P.method(g.Corners(g.Pixels), "clampRadiiForQuadSize", "Corners.clamp_radii_for_quad_size");
+    P.method(g.Corners(g.Pixels), "corner", "Corners.corner");
+    P.method(g.Corners(g.Pixels), "map", "Corners.map");
+    P.method(g.Corners(g.Pixels), "max", "Corners.max");
+    P.method(g.Corners(g.Pixels), "scale", "Corners.scale");
+    P.method(g.Corners(g.AbsoluteLength), "toPixels", "Corners.to_pixels");
+
+    // CountingAllocator
+    P.function(g.CountingAllocator, "init", "CountingAllocator.new");
+
+    // DebugFrameOverlayMode
+    P.method(g.DebugFrameOverlayMode, "next", "DebugFrameOverlayMode.next");
+
+    // DedicatedBuilder
+    P.method(g.DedicatedBuilder, "executor", "DedicatedBuilder.executor");
+    P.method(g.DedicatedBuilder, "name", "DedicatedBuilder.name");
+    P.method(g.DedicatedBuilder, "priority", "DedicatedBuilder.priority");
+    P.method(g.DedicatedBuilder, "spawn", "DedicatedBuilder.spawn");
+
+    // DedicatedExecutor
+    P.function(g.DedicatedExecutor, "fromDispatch", "DedicatedExecutor.from_dispatch");
+    P.function(g.DedicatedExecutor, "init", "DedicatedExecutor.new");
+    P.method(g.DedicatedExecutor, "spawn", "DedicatedExecutor.spawn");
+    P.function(g.DedicatedExecutor, "startThread", "DedicatedExecutor.start_thread");
+
+    // Deferred
+    P.method(g.Deferred(g.Window), "priority", "Deferred.priority");
+    P.method(g.Deferred(g.Window), "withPriority", "Deferred.with_priority");
+
+    // DefiniteLength
+    P.method(g.DefiniteLength, "toPixels", "DefiniteLength.to_pixels");
+
+    // DevicePixels
+    P.method(g.DevicePixels, "toBytes", "DevicePixels.to_bytes");
+
+    // DispatchPhase
+    P.method(g.DispatchPhase, "isBubble", "DispatchPhase.bubble");
+    P.method(g.DispatchPhase, "isCapture", "DispatchPhase.capture");
+
+    // DisplayId
+    P.function(g.DisplayId, "init", "DisplayId.new");
+
     // Div
     P.method(g.Div(g.Window), "imageCache", "Div.image_cache");
     P.method(g.Div(g.Window), "onChildrenPrepainted", "Div.on_children_prepainted");
     P.method(g.Div(g.Window), "withDynamicPrepaintOrder", "Div.with_dynamic_prepaint_order");
+
+    // DragMoveEvent
+    P.method(g.DragMoveEvent(u32), "drag", "DragMoveEvent.drag");
+    P.method(g.DragMoveEvent(u32), "draggedItem", "DragMoveEvent.dragged_item");
+
+    // Edges
+    P.function(g.Edges(g.Pixels), "all", "Edges.all");
+    P.method(g.Edges(g.Pixels), "any", "Edges.any");
+    P.function(g.Edges(g.Length), "auto", "Edges.auto");
+    P.method(g.Edges(g.Pixels), "map", "Edges.map");
+    P.method(g.Edges(g.Pixels), "max", "Edges.max");
+    P.method(g.Edges(g.Pixels), "scale", "Edges.scale");
+    P.method(g.Edges(g.AbsoluteLength), "toPixels", "Edges.to_pixels");
+    P.method(g.Edges(g.DefiniteLength), "toPixels", "Edges.to_pixels");
+    P.function(g.Edges(g.AbsoluteLength), "zero", "Edges.zero");
+    P.function(g.Edges(g.DefiniteLength), "zero", "Edges.zero");
+    P.function(g.Edges(g.Length), "zero", "Edges.zero");
 
     // Element (trait)
     P.extension(g.Element(g.Window, Div), Div, "a11yRole", "Element.a11y_role");
@@ -385,6 +656,9 @@ pub fn verify(comptime P: type) void {
     // ElementId
     P.function(g.ElementId, "namedUsize", "ElementId.named_usize");
 
+    // ElementInputHandler
+    P.function(g.ElementInputHandler(P.Editor), "init", "ElementInputHandler.new");
+
     // Entity
     P.method(g.Entity(P.View), "asMut", "Entity.as_mut");
     P.extension(g.Views(g.Window), g.Entity(P.View), "cached", "Entity.cached");
@@ -396,6 +670,41 @@ pub fn verify(comptime P: type) void {
     P.method(g.Entity(P.View), "update", "Entity.update");
     P.method(g.Entity(P.View), "updateIn", "Entity.update_in");
     P.method(g.Entity(P.View), "write", "Entity.write");
+
+    // EntityId
+    P.method(g.EntityId, "asNonZeroU64", "EntityId.as_non_zero_u64");
+    P.method(g.EntityId, "asU64", "EntityId.as_u64");
+
+    // EntityInputHandler (trait)
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "acceptsTextInput", "EntityInputHandler.accepts_text_input");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "boundsForRange", "EntityInputHandler.bounds_for_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "characterIndexForPoint", "EntityInputHandler.character_index_for_point");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "markedTextRange", "EntityInputHandler.marked_text_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "paste", "EntityInputHandler.paste");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "replaceAndMarkTextInRange", "EntityInputHandler.replace_and_mark_text_in_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "replaceTextInRange", "EntityInputHandler.replace_text_in_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "selectedTextRange", "EntityInputHandler.selected_text_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "selectionBoundsForRange", "EntityInputHandler.selection_bounds_for_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "setSelectedTextRange", "EntityInputHandler.set_selected_text_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "textForRange", "EntityInputHandler.text_for_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "textInputConfiguration", "EntityInputHandler.text_input_configuration");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "textInputEditableRange", "EntityInputHandler.text_input_editable_range");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "textLengthUtf16", "EntityInputHandler.text_length_utf16");
+    P.extension(g.EntityInputHandler(P.Editor), P.Editor, "unmarkText", "EntityInputHandler.unmark_text");
+
+    // ExternalPaths
+    P.method(g.ExternalPaths, "paths", "ExternalPaths.paths");
+
+    // FallibleTask
+    P.method(g.FallibleTask(u32), "detach", "FallibleTask.detach");
+    P.function(g.FallibleTask(u32), "ready", "FallibleTask.ready");
+
+    // FileDragPaths
+    P.method(g.FileDragPaths, "entries", "FileDragPaths.entries");
+    P.function(g.FileDragPaths, "init", "FileDragPaths.new");
+
+    // Fill
+    P.method(g.Fill, "asColor", "Fill.color");
 
     // FocusHandle
     P.method(g.FocusHandle, "contains", "FocusHandle.contains");
@@ -421,9 +730,20 @@ pub fn verify(comptime P: type) void {
     P.method(g.Font, "bold", "Font.bold");
     P.method(g.Font, "italic", "Font.italic");
 
+    // FontFaceInfo
+    P.method(g.FontFaceInfo, "fallbackClass", "FontFaceInfo.fallback_class");
+    P.function(g.FontFaceInfo, "fromFontData", "FontFaceInfo.from_font_data");
+    P.function(g.FontFaceInfo, "fromTables", "FontFaceInfo.from_tables");
+    P.method(g.FontFaceInfo, "isColorGlyph", "FontFaceInfo.is_color_glyph");
+
     // FontFallbacks
     P.method(g.FontFallbacks, "fallbackList", "FontFallbacks.fallback_list");
     P.function(g.FontFallbacks, "fromFonts", "FontFallbacks.from_fonts");
+
+    // FontFeatureTag
+    P.function(g.FontFeatureTag, "expectValid", "FontFeatureTag.expect_valid");
+    P.function(g.FontFeatureTag, "init", "FontFeatureTag.new");
+    P.method(g.FontFeatureTag, "toBytes", "FontFeatureTag.to_bytes");
 
     // FontFeatures
     P.function(g.FontFeatures, "disableLigatures", "FontFeatures.disable_ligatures");
@@ -431,14 +751,92 @@ pub fn verify(comptime P: type) void {
     P.function(g.FontFeatures, "init", "FontFeatures.new");
     P.method(g.FontFeatures, "tagValueList", "FontFeatures.tag_value_list");
 
+    // FontMetrics
+    P.method(g.FontMetrics, "ascentPx", "FontMetrics.ascent");
+    P.method(g.FontMetrics, "baselineOffset", "FontMetrics.baseline_offset");
+    P.method(g.FontMetrics, "boundingBoxPx", "FontMetrics.bounding_box");
+    P.method(g.FontMetrics, "capHeightPx", "FontMetrics.cap_height");
+    P.method(g.FontMetrics, "descentPx", "FontMetrics.descent");
+    P.method(g.FontMetrics, "lineGapPx", "FontMetrics.line_gap");
+    P.method(g.FontMetrics, "underlinePositionPx", "FontMetrics.underline_position");
+    P.method(g.FontMetrics, "underlineThicknessPx", "FontMetrics.underline_thickness");
+    P.method(g.FontMetrics, "xHeightPx", "FontMetrics.x_height");
+
+    // ForegroundExecutor
+    P.method(g.ForegroundExecutor, "backgroundExecutor", "ForegroundExecutor.background_executor");
+    P.method(g.ForegroundExecutor, "blockOn", "ForegroundExecutor.block_on");
+    P.method(g.ForegroundExecutor, "blockWithTimeout", "ForegroundExecutor.block_with_timeout");
+    P.method(g.ForegroundExecutor, "idleTimeRemaining", "ForegroundExecutor.idle_time_remaining");
+    P.function(g.ForegroundExecutor, "init", "ForegroundExecutor.new");
+    P.method(g.ForegroundExecutor, "spawn", "ForegroundExecutor.spawn");
+    P.method(g.ForegroundExecutor, "spawnWhenIdle", "ForegroundExecutor.spawn_when_idle");
+    P.method(g.ForegroundExecutor, "spawnWithPriority", "ForegroundExecutor.spawn_with_priority");
+    P.method(g.ForegroundExecutor, "toSend", "ForegroundExecutor.to_send");
+
+    // FrameTiming
+    P.method(g.FrameTiming, "budget", "FrameTiming.budget");
+    P.method(g.FrameTiming, "dirtyToDrawDuration", "FrameTiming.dirty_to_draw_duration");
+    P.method(g.FrameTiming, "drawDuration", "FrameTiming.draw_duration");
+    P.method(g.FrameTiming, "isLate", "FrameTiming.is_late");
+    P.method(g.FrameTiming, "missedRefreshes", "FrameTiming.missed_refreshes");
+    P.method(g.FrameTiming, "work", "FrameTiming.work");
+    P.method(g.FrameTiming, "workStart", "FrameTiming.work_start");
+
+    // FrameTimingCollector
+    P.method(g.FrameTimingCollector, "collectUnseen", "FrameTimingCollector.collect_unseen");
+    P.function(g.FrameTimingCollector, "init", "FrameTimingCollector.new");
+
+    // FutureExt (trait)
+    P.method(g.FutureExt, "withTimeout", "FutureExt.with_timeout");
+
     // GlobalContext (trait)
     P.extension(g.GlobalContext(g.App), g.App, "setGlobal", "GlobalContext.set_global");
     P.extension(g.GlobalContext(g.App), g.App, "updateDefaultGlobal", "GlobalContext.update_default_global");
     P.extension(g.GlobalContext(g.App), g.App, "updateGlobal", "GlobalContext.update_global");
 
+    // GraphicalEnvironment
+    P.method(g.GraphicalEnvironment, "applyTo", "GraphicalEnvironment.apply_to");
+    P.method(g.GraphicalEnvironment, "desktopEnvironment", "GraphicalEnvironment.desktop_environment");
+    P.function(g.GraphicalEnvironment, "detect", "GraphicalEnvironment.detect");
+
+    // Half (trait)
+    P.extension(g.Half(g.Pixels), g.Pixels, "half", "Half.half");
+
+    // HeadlessWindows
+    P.method(g.HeadlessWindows, "isEmpty", "HeadlessWindows.is_empty");
+    P.function(g.HeadlessWindows, "init", "HeadlessWindows.new");
+    P.method(g.HeadlessWindows, "open", "HeadlessWindows.open");
+
     // HighlightStyle
     P.function(g.HighlightStyle, "from", "HighlightStyle.color");
     P.method(g.HighlightStyle, "highlight", "HighlightStyle.highlight");
+
+    // Hitbox
+    P.method(g.Hitbox, "isHovered", "Hitbox.is_hovered");
+    P.method(g.Hitbox, "isHoveredAt", "Hitbox.is_hovered_at");
+    P.method(g.Hitbox, "shouldHandleScroll", "Hitbox.should_handle_scroll");
+
+    // HitboxId
+    P.method(g.HitboxId, "isHovered", "HitboxId.is_hovered");
+    P.function(g.HitboxId, "placeholder", "HitboxId.placeholder");
+    P.method(g.HitboxId, "shouldHandleScroll", "HitboxId.should_handle_scroll");
+
+    // Hsla
+    P.method(g.Hsla, "alpha", "Hsla.alpha");
+    P.function(g.Hsla, "black", "Hsla.black");
+    P.method(g.Hsla, "blend", "Hsla.blend");
+    P.function(g.Hsla, "blue", "Hsla.blue");
+    P.method(g.Hsla, "fadeOut", "Hsla.fade_out");
+    P.method(g.Hsla, "grayscale", "Hsla.grayscale");
+    P.function(g.Hsla, "green", "Hsla.green");
+    P.method(g.Hsla, "isOpaque", "Hsla.is_opaque");
+    P.method(g.Hsla, "isTransparent", "Hsla.is_transparent");
+    P.method(g.Hsla, "opacity", "Hsla.opacity");
+    P.function(g.Hsla, "opaqueStrategy", "Hsla.opaque_strategy");
+    P.function(g.Hsla, "red", "Hsla.red");
+    P.method(g.Hsla, "toRgb", "Hsla.to_rgb");
+    P.function(g.Hsla, "transparentBlack", "Hsla.transparent_black");
+    P.function(g.Hsla, "white", "Hsla.white");
 
     // Image
     P.method(g.Image, "bytes", "Image.bytes");
@@ -466,6 +864,11 @@ pub fn verify(comptime P: type) void {
     // ImageCacheProvider (trait)
     P.method(g.ImageCacheProvider(g.Window), "provide", "ImageCacheProvider.provide");
 
+    // ImageDecoder (trait)
+    P.method(g.ImageDecoder, "decode", "ImageDecoder.decode");
+    P.method(g.ImageDecoder, "extensions", "ImageDecoder.extensions");
+    P.method(g.ImageDecoder, "formats", "ImageDecoder.formats");
+
     // ImageFormat
     P.method(g.ImageFormat, "extension", "ImageFormat.extension");
     P.function(g.ImageFormat, "fromMimeType", "ImageFormat.from_mime_type");
@@ -488,6 +891,32 @@ pub fn verify(comptime P: type) void {
 
     // InputEvent (trait)
     P.method(g.KeyDownEvent, "toPlatformInput", "InputEvent.to_platform_input");
+
+    // InputHandler (trait)
+    P.method(P.Handler, "acceptsTextInput", "InputHandler.accepts_text_input");
+    P.method(P.Handler, "applePressAndHoldEnabled", "InputHandler.apple_press_and_hold_enabled");
+    P.method(P.Handler, "boundsForRange", "InputHandler.bounds_for_range");
+    P.method(P.Handler, "characterIndexForPoint", "InputHandler.character_index_for_point");
+    P.method(P.Handler, "elementBounds", "InputHandler.element_bounds");
+    P.method(P.Handler, "markedTextRange", "InputHandler.marked_text_range");
+    P.method(P.Handler, "paste", "InputHandler.paste");
+    P.method(P.Handler, "prefersImeForPrintableKeys", "InputHandler.prefers_ime_for_printable_keys");
+    P.method(P.Handler, "replaceAndMarkTextInRange", "InputHandler.replace_and_mark_text_in_range");
+    P.method(P.Handler, "replaceTextInRange", "InputHandler.replace_text_in_range");
+    P.method(P.Handler, "selectedTextRange", "InputHandler.selected_text_range");
+    P.method(P.Handler, "selectionBoundsForRange", "InputHandler.selection_bounds_for_range");
+    P.method(P.Handler, "setSelectedTextRange", "InputHandler.set_selected_text_range");
+    P.method(P.Handler, "textForRange", "InputHandler.text_for_range");
+    P.method(P.Handler, "textInputConfiguration", "InputHandler.text_input_configuration");
+    P.method(P.Handler, "textInputEditableRange", "InputHandler.text_input_editable_range");
+    P.method(P.Handler, "textLengthUtf16", "InputHandler.text_length_utf16");
+    P.method(P.Handler, "unmarkText", "InputHandler.unmark_text");
+
+    // Inspector
+    P.method(g.Inspector, "activeElementId", "Inspector.active_element_id");
+    P.method(g.Inspector, "isPicking", "Inspector.is_picking");
+    P.method(g.Inspector, "renderInspectorStates", "Inspector.render_inspector_states");
+    P.method(g.Inspector, "startPicking", "Inspector.start_picking");
 
     // InteractiveElement (trait)
     P.builder(g.InteractiveElement(g.Window, Div), Div, "blockMouseExceptScroll", "InteractiveElement.block_mouse_except_scroll");
@@ -544,9 +973,67 @@ pub fn verify(comptime P: type) void {
     P.method(g.InteractiveText(g.Window), "onHover", "InteractiveText.on_hover");
     P.method(g.InteractiveText(g.Window), "tooltip", "InteractiveText.tooltip");
 
+    // Interactivity
+    P.method(g.Interactivity(g.Window), "blockMouseExceptScroll", "Interactivity.block_mouse_except_scroll");
+    P.method(g.Interactivity(g.Window), "canDrop", "Interactivity.can_drop");
+    P.method(g.Interactivity(g.Window), "captureAction", "Interactivity.capture_action");
+    P.method(g.Interactivity(g.Window), "captureAnyMouseDown", "Interactivity.capture_any_mouse_down");
+    P.method(g.Interactivity(g.Window), "captureAnyMouseUp", "Interactivity.capture_any_mouse_up");
+    P.method(g.Interactivity(g.Window), "captureKeyDown", "Interactivity.capture_key_down");
+    P.method(g.Interactivity(g.Window), "captureKeyUp", "Interactivity.capture_key_up");
+    P.method(g.Interactivity(g.Window), "captureMousePressure", "Interactivity.capture_mouse_pressure");
+    P.method(g.Interactivity(g.Window), "capturePinch", "Interactivity.capture_pinch");
+    P.method(g.Interactivity(g.Window), "computeStyle", "Interactivity.compute_style");
+    P.method(g.Interactivity(g.Window), "externalDragPayload", "Interactivity.external_drag_payload");
+    P.method(g.Interactivity(g.Window), "hoverListenerMode", "Interactivity.hover_listener_mode");
+    P.method(g.Interactivity(g.Window), "hoverableTooltip", "Interactivity.hoverable_tooltip");
+    P.function(g.Interactivity(g.Window), "init", "Interactivity.new");
+    P.method(g.Interactivity(g.Window), "occludeMouse", "Interactivity.occlude_mouse");
+    P.method(g.Interactivity(g.Window), "onAction", "Interactivity.on_action");
+    P.method(g.Interactivity(g.Window), "onAnyMouseDown", "Interactivity.on_any_mouse_down");
+    P.method(g.Interactivity(g.Window), "onAnyMouseUp", "Interactivity.on_any_mouse_up");
+    P.method(g.Interactivity(g.Window), "onAuxClick", "Interactivity.on_aux_click");
+    P.method(g.Interactivity(g.Window), "onBackGesture", "Interactivity.on_back_gesture");
+    P.method(g.Interactivity(g.Window), "onBoxedAction", "Interactivity.on_boxed_action");
+    P.method(g.Interactivity(g.Window), "onClick", "Interactivity.on_click");
+    P.method(g.Interactivity(g.Window), "onDrag", "Interactivity.on_drag");
+    P.method(g.Interactivity(g.Window), "onDragMove", "Interactivity.on_drag_move");
+    P.method(g.Interactivity(g.Window), "onDrop", "Interactivity.on_drop");
+    P.method(g.Interactivity(g.Window), "onFileDropExit", "Interactivity.on_file_drop_exit");
+    P.method(g.Interactivity(g.Window), "onHover", "Interactivity.on_hover");
+    P.method(g.Interactivity(g.Window), "onKeyDown", "Interactivity.on_key_down");
+    P.method(g.Interactivity(g.Window), "onKeyUp", "Interactivity.on_key_up");
+    P.method(g.Interactivity(g.Window), "onModifiersChanged", "Interactivity.on_modifiers_changed");
+    P.method(g.Interactivity(g.Window), "onMouseDown", "Interactivity.on_mouse_down");
+    P.method(g.Interactivity(g.Window), "onMouseDownOut", "Interactivity.on_mouse_down_out");
+    P.method(g.Interactivity(g.Window), "onMouseExit", "Interactivity.on_mouse_exit");
+    P.method(g.Interactivity(g.Window), "onMouseMove", "Interactivity.on_mouse_move");
+    P.method(g.Interactivity(g.Window), "onMousePressure", "Interactivity.on_mouse_pressure");
+    P.method(g.Interactivity(g.Window), "onMouseUp", "Interactivity.on_mouse_up");
+    P.method(g.Interactivity(g.Window), "onMouseUpOut", "Interactivity.on_mouse_up_out");
+    P.method(g.Interactivity(g.Window), "onPinch", "Interactivity.on_pinch");
+    P.method(g.Interactivity(g.Window), "onScroll", "Interactivity.on_scroll");
+    P.method(g.Interactivity(g.Window), "onScrollWheel", "Interactivity.on_scroll_wheel");
+    P.method(g.Interactivity(g.Window), "paint", "Interactivity.paint");
+    P.method(g.Interactivity(g.Window), "prepaint", "Interactivity.prepaint");
+    P.method(g.Interactivity(g.Window), "requestLayout", "Interactivity.request_layout");
+    P.method(g.Interactivity(g.Window), "sourceLocation", "Interactivity.source_location");
+    P.method(g.Interactivity(g.Window), "tooltip", "Interactivity.tooltip");
+    P.method(g.Interactivity(g.Window), "tooltipShowDelay", "Interactivity.tooltip_show_delay");
+    P.method(g.Interactivity(g.Window), "windowControlArea", "Interactivity.window_control_area");
+
+    // Interpolate (trait)
+    P.function(g.Interpolate(f32), "interpolate", "Interpolate.interpolate");
+
     // IntoElement (trait)
     P.extension(g.IntoElement(g.Window, Div), Div, "intoAnyElement", "IntoElement.into_any_element");
     P.extension(g.IntoElement(g.Window, Div), Div, "intoElement", "IntoElement.into_element");
+
+    // IsEmpty (trait)
+    P.extension(g.IsEmpty(g.Refineable(P.Settings).Refinement), g.Refineable(P.Settings).Refinement, "isEmpty", "IsEmpty.is_empty");
+
+    // IsZero (trait)
+    P.extension(g.IsZero(g.Pixels), g.Pixels, "isZero", "IsZero.is_zero");
 
     // KeyBinding
     P.field(g.KeyBinding, "action", g.Action, "KeyBinding.action");
@@ -580,6 +1067,19 @@ pub fn verify(comptime P: type) void {
     P.method(g.KeyContext, "secondary", "KeyContext.secondary");
     P.method(g.KeyContext, "set", "KeyContext.set");
 
+    // KeybindingKeystroke
+    P.method(g.KeybindingKeystroke, "display", "KeybindingKeystroke.display");
+    P.function(g.KeybindingKeystroke, "fromKeystroke", "KeybindingKeystroke.from_keystroke");
+    P.field(g.KeybindingKeystroke, "inner", g.Keystroke, "KeybindingKeystroke.inner");
+    P.field(g.KeybindingKeystroke, "display_key", []const u8, "KeybindingKeystroke.key");
+    P.field(g.KeybindingKeystroke, "display_modifiers", g.Modifiers, "KeybindingKeystroke.modifiers");
+    P.function(g.KeybindingKeystroke, "init", "KeybindingKeystroke.new");
+    P.function(g.KeybindingKeystroke, "newWithMapper", "KeybindingKeystroke.new_with_mapper");
+    P.method(g.KeybindingKeystroke, "removeKeyChar", "KeybindingKeystroke.remove_key_char");
+    P.method(g.KeybindingKeystroke, "setKey", "KeybindingKeystroke.set_key");
+    P.method(g.KeybindingKeystroke, "setModifiers", "KeybindingKeystroke.set_modifiers");
+    P.method(g.KeybindingKeystroke, "unparse", "KeybindingKeystroke.unparse");
+
     // Keymap
     P.method(g.Keymap, "addBindings", "Keymap.add_bindings");
     P.method(g.Keymap, "allBindingsForInput", "Keymap.all_bindings_for_input");
@@ -602,6 +1102,10 @@ pub fn verify(comptime P: type) void {
     P.method(g.Keystroke, "unparse", "Keystroke.unparse");
     P.method(g.Keystroke, "withSimulatedIme", "Keystroke.with_simulated_ime");
 
+    // LineFragment
+    P.function(g.LineFragment, "fromElement", "LineFragment.element");
+    P.function(g.LineFragment, "fromText", "LineFragment.text");
+
     // LineLayout
     P.method(g.LineLayout, "closestIndexForX", "LineLayout.closest_index_for_x");
     P.method(g.LineLayout, "fontIdForIndex", "LineLayout.font_id_for_index");
@@ -616,6 +1120,9 @@ pub fn verify(comptime P: type) void {
     P.method(g.LineWrapper, "truncateWrappedLine", "LineWrapper.truncate_wrapped_line");
     P.method(g.LineWrapper, "truncationRange", "LineWrapper.truncation_range");
     P.method(g.LineWrapper, "wrapLine", "LineWrapper.wrap_line");
+
+    // LinearColorStop
+    P.method(g.LinearColorStop, "opacity", "LinearColorStop.opacity");
 
     // List
     P.method(g.List(g.Window), "withSizingBehavior", "List.with_sizing_behavior");
@@ -653,6 +1160,12 @@ pub fn verify(comptime P: type) void {
     P.method(g.ListState(g.Window), "viewportBounds", "ListState.viewport_bounds");
     P.method(g.ListState(g.Window), "withUniformItemHeight", "ListState.with_uniform_item_height");
 
+    // Menu
+    P.method(g.Menu, "withDisabled", "Menu.disabled");
+    P.method(g.Menu, "withItems", "Menu.items");
+    P.function(g.Menu, "init", "Menu.new");
+    P.method(g.Menu, "owned", "Menu.owned");
+
     // MenuItem
     P.function(g.MenuItem, "initAction", "MenuItem.action");
     P.method(g.MenuItem, "checked", "MenuItem.checked");
@@ -664,6 +1177,15 @@ pub fn verify(comptime P: type) void {
     P.method(g.MenuItem, "owned", "MenuItem.owned");
     P.field(g.MenuItem, "separator", void, "MenuItem.separator");
     P.field(g.MenuItem, "submenu", g.Menu, "MenuItem.submenu");
+
+    // MetricReport
+    P.method(g.MetricReport, "discardPending", "MetricReport.discard_pending");
+    P.method(g.MetricReport, "isEmpty", "MetricReport.is_empty");
+    P.method(g.MetricReport, "iter", "MetricReport.iter");
+    P.function(g.MetricReport, "init", "MetricReport.new");
+    P.method(g.MetricReport, "print", "MetricReport.print");
+    P.method(g.MetricReport, "recordSample", "MetricReport.record_sample");
+    P.method(g.MetricReport, "values", "MetricReport.values");
 
     // MissingGlyph
     P.field(g.MissingGlyph, "font_class", g.FallbackFontClass, "MissingGlyph.font_class");
@@ -691,11 +1213,40 @@ pub fn verify(comptime P: type) void {
     P.function(g.Modifiers, "superKey", "Modifiers.super_key");
     P.function(g.Modifiers, "windows", "Modifiers.windows");
 
+    // MouseButton
+    P.function(g.MouseButton, "all", "MouseButton.all");
+
     // MouseDownEvent
     P.method(g.MouseDownEvent, "isFocusing", "MouseDownEvent.is_focusing");
 
+    // MouseMoveEvent
+    P.method(g.MouseMoveEvent, "dragging", "MouseMoveEvent.dragging");
+
     // MouseUpEvent
     P.method(g.MouseUpEvent, "isFocusing", "MouseUpEvent.is_focusing");
+
+    // NativeView
+    P.function(g.NativeView, "init", "NativeView.new");
+    P.method(g.NativeView, "reserveAction", "NativeView.reserve_action");
+    P.method(g.NativeView, "setBackground", "NativeView.set_background");
+
+    // NativeViewId
+    P.function(g.NativeViewId, "forTest", "NativeViewId.for_test");
+
+    // NoopTextSystem
+    P.function(g.NoopTextSystem, "init", "NoopTextSystem.new");
+
+    // ObjectFit
+    P.method(g.ObjectFit, "getBounds", "ObjectFit.get_bounds");
+
+    // OngoingScroll
+    P.method(g.OngoingScroll, "filter", "OngoingScroll.filter");
+
+    // OsMenu
+    P.method(g.OsMenu, "owned", "OsMenu.owned");
+
+    // PaddedBool32
+    P.method(g.PaddedBool32, "asBool", "PaddedBool32.as_bool");
 
     // PaintQuad
     P.method(g.PaintQuad, "withBackground", "PaintQuad.background");
@@ -703,13 +1254,407 @@ pub fn verify(comptime P: type) void {
     P.method(g.PaintQuad, "borderWidths", "PaintQuad.border_widths");
     P.method(g.PaintQuad, "cornerRadii", "PaintQuad.corner_radii");
 
+    // PaintedPath
+    P.method(g.PaintedPath, "appendTo", "PaintedPath.append_to");
+    P.function(g.PaintedPath, "init", "PaintedPath.new");
+    P.method(g.PaintedPath, "tileCount", "PaintedPath.tile_count");
+
     // ParentElement (trait)
     P.extension(g.ParentElement(g.Window, Div), Div, "child", "ParentElement.child");
     P.extension(g.ParentElement(g.Window, Div), Div, "children", "ParentElement.children");
     P.extension(g.ParentElement(g.Window, Div), Div, "extend", "ParentElement.extend");
 
+    // ParsedSvg
+    P.method(g.ParsedSvg, "intrinsicSize", "ParsedSvg.intrinsic_size");
+
+    // PathBuilder
+    P.method(g.PathBuilder, "addPolygon", "PathBuilder.add_polygon");
+    P.method(g.PathBuilder, "arcTo", "PathBuilder.arc_to");
+    P.method(g.PathBuilder, "build", "PathBuilder.build");
+    P.method(g.PathBuilder, "close", "PathBuilder.close");
+    P.method(g.PathBuilder, "cubicBezierTo", "PathBuilder.cubic_bezier_to");
+    P.method(g.PathBuilder, "curveTo", "PathBuilder.curve_to");
+    P.method(g.PathBuilder, "dashArray", "PathBuilder.dash_array");
+    P.function(g.PathBuilder, "fill", "PathBuilder.fill");
+    P.method(g.PathBuilder, "lineTo", "PathBuilder.line_to");
+    P.method(g.PathBuilder, "moveTo", "PathBuilder.move_to");
+    P.method(g.PathBuilder, "relativeArcTo", "PathBuilder.relative_arc_to");
+    P.method(g.PathBuilder, "rotate", "PathBuilder.rotate");
+    P.method(g.PathBuilder, "scale", "PathBuilder.scale");
+    P.function(g.PathBuilder, "stroke", "PathBuilder.stroke");
+    P.method(g.PathBuilder, "transform", "PathBuilder.transform");
+    P.method(g.PathBuilder, "translate", "PathBuilder.translate");
+    P.method(g.PathBuilder, "withStyle", "PathBuilder.with_style");
+
+    // PendingInputStatus
+    P.field(g.PendingInputStatus, "keystrokes", []const g.Keystroke, "PendingInputStatus.keystrokes");
+    P.field(g.PendingInputStatus, "timeout", ?g.PendingInputTimeoutStatus, "PendingInputStatus.timeout");
+
+    // PendingInputTimeoutStatus
+    P.field(g.PendingInputTimeoutStatus, "duration_ns", u64, "PendingInputTimeoutStatus.duration");
+    P.method(g.PendingInputTimeoutStatus, "isPaused", "PendingInputTimeoutStatus.is_paused");
+    P.method(g.PendingInputTimeoutStatus, "remaining", "PendingInputTimeoutStatus.remaining");
+
+    // Pixels
+    P.method(g.Pixels, "abs", "Pixels.abs");
+    P.method(g.Pixels, "asF32", "Pixels.as_f32");
+    P.method(g.Pixels, "ceil", "Pixels.ceil");
+    P.method(g.Pixels, "floor", "Pixels.floor");
+    P.method(g.Pixels, "pow", "Pixels.pow");
+    P.method(g.Pixels, "round", "Pixels.round");
+    P.method(g.Pixels, "scale", "Pixels.scale");
+    P.method(g.Pixels, "signum", "Pixels.signum");
+    P.method(g.Pixels, "toF64", "Pixels.to_f64");
+    P.method(g.Pixels, "toI32", "Pixels.to_i32");
+
+    // PlacedLine
+    P.method(g.PlacedLine, "closestIndexForPosition", "PlacedLine.closest_index_for_position");
+    P.method(g.PlacedLine, "indexForPosition", "PlacedLine.index_for_position");
+    P.method(g.PlacedLine, "positionForIndex", "PlacedLine.position_for_index");
+
+    // Platform (trait)
+    P.method(g.Platform, "activate", "Platform.activate");
+    P.method(g.Platform, "activeWindow", "Platform.active_window");
+    P.method(g.Platform, "addRecentDocument", "Platform.add_recent_document");
+    P.method(g.Platform, "appPath", "Platform.app_path");
+    P.method(g.Platform, "backgroundExecutor", "Platform.background_executor");
+    P.method(g.Platform, "buttonLayout", "Platform.button_layout");
+    P.method(g.Platform, "canSelectMixedFilesAndDirs", "Platform.can_select_mixed_files_and_dirs");
+    P.method(g.Platform, "compositorName", "Platform.compositor_name");
+    P.method(g.Platform, "debugState", "Platform.debug_state");
+    P.method(g.Platform, "deleteCredentials", "Platform.delete_credentials");
+    P.method(g.Platform, "dismissSystemNotification", "Platform.dismiss_system_notification");
+    P.method(g.Platform, "displays", "Platform.displays");
+    P.method(g.Platform, "foregroundExecutor", "Platform.foreground_executor");
+    P.method(g.Platform, "gestures", "Platform.gestures");
+    P.method(g.Platform, "getMenus", "Platform.get_menus");
+    P.method(g.Platform, "graphicalEnvironment", "Platform.graphical_environment");
+    P.method(g.Platform, "hide", "Platform.hide");
+    P.method(g.Platform, "hideCursorUntilMouseMoves", "Platform.hide_cursor_until_mouse_moves");
+    P.method(g.Platform, "hideOtherApps", "Platform.hide_other_apps");
+    P.method(g.Platform, "installMenus", "Platform.install_menus");
+    P.method(g.Platform, "isCursorVisible", "Platform.is_cursor_visible");
+    P.method(g.Platform, "keyboardLayout", "Platform.keyboard_layout");
+    P.method(g.Platform, "keyboardMapper", "Platform.keyboard_mapper");
+    P.method(g.Platform, "onAppLifecycle", "Platform.on_app_lifecycle");
+    P.method(g.Platform, "onAppMenuAction", "Platform.on_app_menu_action");
+    P.method(g.Platform, "onDisplaysChanged", "Platform.on_displays_changed");
+    P.method(g.Platform, "onKeyboardLayoutChange", "Platform.on_keyboard_layout_change");
+    P.method(g.Platform, "onMemoryWarning", "Platform.on_memory_warning");
+    P.method(g.Platform, "onOpenUrls", "Platform.on_open_urls");
+    P.method(g.Platform, "onPowerModeChange", "Platform.on_power_mode_change");
+    P.method(g.Platform, "onQuit", "Platform.on_quit");
+    P.method(g.Platform, "onReopen", "Platform.on_reopen");
+    P.method(g.Platform, "onSystemNotificationResponse", "Platform.on_system_notification_response");
+    P.method(g.Platform, "onSystemSleep", "Platform.on_system_sleep");
+    P.method(g.Platform, "onSystemWake", "Platform.on_system_wake");
+    P.method(g.Platform, "onTextScaleFactorChange", "Platform.on_text_scale_factor_change");
+    P.method(g.Platform, "onThermalStateChange", "Platform.on_thermal_state_change");
+    P.method(g.Platform, "onValidateAppMenuCommand", "Platform.on_validate_app_menu_command");
+    P.method(g.Platform, "onWillOpenAppMenu", "Platform.on_will_open_app_menu");
+    P.method(g.Platform, "openUrl", "Platform.open_url");
+    P.method(g.Platform, "openWindow", "Platform.open_window");
+    P.method(g.Platform, "openWithSystem", "Platform.open_with_system");
+    P.method(g.Platform, "pathForAuxiliaryExecutable", "Platform.path_for_auxiliary_executable");
+    P.method(g.Platform, "performDockMenuAction", "Platform.perform_dock_menu_action");
+    P.method(g.Platform, "platformInfo", "Platform.platform_info");
+    P.method(g.Platform, "powerMode", "Platform.power_mode");
+    P.method(g.Platform, "preventAppNap", "Platform.prevent_app_nap");
+    P.method(g.Platform, "preventIdleSleep", "Platform.prevent_idle_sleep");
+    P.method(g.Platform, "primaryDisplay", "Platform.primary_display");
+    P.method(g.Platform, "promptForNewPath", "Platform.prompt_for_new_path");
+    P.method(g.Platform, "promptForPaths", "Platform.prompt_for_paths");
+    P.method(g.Platform, "quit", "Platform.quit");
+    P.method(g.Platform, "quitsAfterLastWindowByDefault", "Platform.quits_after_last_window_by_default");
+    P.method(g.Platform, "readClipboard", "Platform.read_clipboard");
+    P.method(g.Platform, "readClipboardAsync", "Platform.read_clipboard_async");
+    P.method(g.Platform, "readCredentials", "Platform.read_credentials");
+    P.method(g.Platform, "registerUrlScheme", "Platform.register_url_scheme");
+    P.method(g.Platform, "requestWindowing", "Platform.request_windowing");
+    P.method(g.Platform, "restart", "Platform.restart");
+    P.method(g.Platform, "revealPath", "Platform.reveal_path");
+    P.method(g.Platform, "run", "Platform.run");
+    P.method(g.Platform, "setActivationPolicy", "Platform.set_activation_policy");
+    P.method(g.Platform, "setAppIdentity", "Platform.set_app_identity");
+    P.method(g.Platform, "setClipboardImagePreferences", "Platform.set_clipboard_image_preferences");
+    P.method(g.Platform, "setCursorStyle", "Platform.set_cursor_style");
+    P.method(g.Platform, "setDockMenu", "Platform.set_dock_menu");
+    P.method(g.Platform, "setInitialWindowing", "Platform.set_initial_windowing");
+    P.method(g.Platform, "setMenus", "Platform.set_menus");
+    P.method(g.Platform, "setWindowAppearance", "Platform.set_window_appearance");
+    P.method(g.Platform, "shouldAutoHideScrollbars", "Platform.should_auto_hide_scrollbars");
+    P.method(g.Platform, "showSystemNotification", "Platform.show_system_notification");
+    P.method(g.Platform, "textScaleFactor", "Platform.text_scale_factor");
+    P.method(g.Platform, "textSystem", "Platform.text_system");
+    P.method(g.Platform, "thermalState", "Platform.thermal_state");
+    P.method(g.Platform, "unhideOtherApps", "Platform.unhide_other_apps");
+    P.method(g.Platform, "updateJumpList", "Platform.update_jump_list");
+    P.method(g.Platform, "windowAppearance", "Platform.window_appearance");
+    P.method(g.Platform, "windowStack", "Platform.window_stack");
+    P.method(g.Platform, "writeClipboard", "Platform.write_clipboard");
+    P.method(g.Platform, "writeCredentials", "Platform.write_credentials");
+    P.method(g.Platform, "writeCredentialsIfNotExists", "Platform.write_credentials_if_not_exists");
+
+    // PlatformAtlas (trait)
+    P.method(g.PlatformAtlas, "contains", "PlatformAtlas.contains");
+    P.method(g.PlatformAtlas, "getOrInsertSvgWith", "PlatformAtlas.get_or_insert_svg_with");
+    P.method(g.PlatformAtlas, "getOrInsertWith", "PlatformAtlas.get_or_insert_with");
+    P.method(g.PlatformAtlas, "maxTextureDimension", "PlatformAtlas.max_texture_dimension");
+    P.method(g.PlatformAtlas, "remove", "PlatformAtlas.remove");
+    P.method(g.PlatformAtlas, "removeWhere", "PlatformAtlas.remove_where");
+    P.method(g.PlatformAtlas, "takeGlyphsInvalidated", "PlatformAtlas.take_glyphs_invalidated");
+    P.method(g.PlatformAtlas, "textureBytes", "PlatformAtlas.texture_bytes");
+
+    // PlatformDisplay (trait)
+    P.method(g.PlatformDisplay, "bounds", "PlatformDisplay.bounds");
+    P.method(g.PlatformDisplay, "defaultBounds", "PlatformDisplay.default_bounds");
+    P.method(g.PlatformDisplay, "id", "PlatformDisplay.id");
+    P.method(g.PlatformDisplay, "refreshInterval", "PlatformDisplay.refresh_interval");
+    P.method(g.PlatformDisplay, "uuid", "PlatformDisplay.uuid");
+    P.method(g.PlatformDisplay, "visibleBounds", "PlatformDisplay.visible_bounds");
+
+    // PlatformFrameSignal
+    P.function(g.PlatformFrameSignal(false), "capture", "PlatformFrameSignal.capture");
+    P.function(g.PlatformFrameSignal(false), "init", "PlatformFrameSignal.new");
+    P.method(g.PlatformFrameSignal(false), "record", "PlatformFrameSignal.record");
+    P.method(g.PlatformFrameSignal(false), "take", "PlatformFrameSignal.take");
+
+    // PlatformGestures (trait)
+    P.method(g.PlatformGestures, "nativeRecognizers", "PlatformGestures.native_recognizers");
+    P.method(g.PlatformGestures, "tuning", "PlatformGestures.tuning");
+
+    // PlatformHeadlessRenderer (trait)
+    P.method(g.PlatformHeadlessRenderer, "renderScene", "PlatformHeadlessRenderer.render_scene");
+    P.method(g.PlatformHeadlessRenderer, "renderSceneToImage", "PlatformHeadlessRenderer.render_scene_to_image");
+    P.method(g.PlatformHeadlessRenderer, "spriteAtlas", "PlatformHeadlessRenderer.sprite_atlas");
+    P.method(g.PlatformHeadlessRenderer, "takeGpuStats", "PlatformHeadlessRenderer.take_gpu_stats");
+
+    // PlatformInfo
+    P.method(g.PlatformInfo, "isMac", "PlatformInfo.is_mac");
+
+    // PlatformInput
+    P.method(g.PlatformInput, "kindName", "PlatformInput.kind_name");
+    P.method(g.PlatformInput, "touchEvent", "PlatformInput.touch_event");
+
+    // PlatformInputHandler
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "acceptsTextInput", "PlatformInputHandler.accepts_text_input");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "applePressAndHoldEnabled", "PlatformInputHandler.apple_press_and_hold_enabled");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "boundsForRange", "PlatformInputHandler.bounds_for_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "characterIndexForPoint", "PlatformInputHandler.character_index_for_point");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "commitTextOnPointerPress", "PlatformInputHandler.commit_text_on_pointer_press");
+    P.function(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "computeImeCandidateBounds", "PlatformInputHandler.compute_ime_candidate_bounds");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "dispatchInput", "PlatformInputHandler.dispatch_input");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "elementBounds", "PlatformInputHandler.element_bounds");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "focusId", "PlatformInputHandler.focus_id");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "imeCandidateBounds", "PlatformInputHandler.ime_candidate_bounds");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "markedTextRange", "PlatformInputHandler.marked_text_range");
+    P.function(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "init", "PlatformInputHandler.new");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "paste", "PlatformInputHandler.paste");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "queryAcceptsFocusedTextInput", "PlatformInputHandler.query_accepts_focused_text_input");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "queryAcceptsTextInput", "PlatformInputHandler.query_accepts_text_input");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "queryPrefersImeForKeystroke", "PlatformInputHandler.query_prefers_ime_for_keystroke");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "queryPrefersImeForPrintableKeys", "PlatformInputHandler.query_prefers_ime_for_printable_keys");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "replaceAndMarkTextInRange", "PlatformInputHandler.replace_and_mark_text_in_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "replaceTextInRange", "PlatformInputHandler.replace_text_in_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "selectedBounds", "PlatformInputHandler.selected_bounds");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "selectedTextRange", "PlatformInputHandler.selected_text_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "selectionBoundsForRange", "PlatformInputHandler.selection_bounds_for_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "setSelectedTextRange", "PlatformInputHandler.set_selected_text_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "textForRange", "PlatformInputHandler.text_for_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "textInputConfiguration", "PlatformInputHandler.text_input_configuration");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "textInputEditableRange", "PlatformInputHandler.text_input_editable_range");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "textLengthUtf16", "PlatformInputHandler.text_length_utf16");
+    P.method(g.PlatformInputHandler(P.Handler, g.WindowContext, g.FocusId), "unmarkText", "PlatformInputHandler.unmark_text");
+
+    // PlatformKeyboardLayout (trait)
+    P.field(g.PlatformKeyboardLayout, "id", []const u8, "PlatformKeyboardLayout.id");
+    P.field(g.PlatformKeyboardLayout, "mapper", g.PlatformKeyboardMapper, "PlatformKeyboardLayout.mapper");
+    P.field(g.PlatformKeyboardLayout, "name", []const u8, "PlatformKeyboardLayout.name");
+
+    // PlatformKeyboardMapper (trait)
+    P.method(g.PlatformKeyboardMapper, "getKeyEquivalents", "PlatformKeyboardMapper.get_key_equivalents");
+    P.method(g.PlatformKeyboardMapper, "mapKeyEquivalent", "PlatformKeyboardMapper.map_key_equivalent");
+
+    // PlatformTextSystem (trait)
+    P.method(g.PlatformTextSystem, "addFonts", "PlatformTextSystem.add_fonts");
+    P.method(g.PlatformTextSystem, "advance", "PlatformTextSystem.advance");
+    P.method(g.PlatformTextSystem, "allFontNames", "PlatformTextSystem.all_font_names");
+    P.method(g.PlatformTextSystem, "fallbackFont", "PlatformTextSystem.fallback_font");
+    P.method(g.PlatformTextSystem, "fontData", "PlatformTextSystem.font_data");
+    P.method(g.PlatformTextSystem, "fontId", "PlatformTextSystem.font_id");
+    P.method(g.PlatformTextSystem, "fontMetrics", "PlatformTextSystem.font_metrics");
+    P.method(g.PlatformTextSystem, "genericFontFamily", "PlatformTextSystem.generic_font_family");
+    P.method(g.PlatformTextSystem, "glyphDilationForColor", "PlatformTextSystem.glyph_dilation_for_color");
+    P.method(g.PlatformTextSystem, "glyphForChar", "PlatformTextSystem.glyph_for_char");
+    P.method(g.PlatformTextSystem, "glyphRasterBounds", "PlatformTextSystem.glyph_raster_bounds");
+    P.method(g.PlatformTextSystem, "layoutLine", "PlatformTextSystem.layout_line");
+    P.method(g.PlatformTextSystem, "prewarmFonts", "PlatformTextSystem.prewarm_fonts");
+    P.method(g.PlatformTextSystem, "rasterizeGlyph", "PlatformTextSystem.rasterize_glyph");
+    P.method(g.PlatformTextSystem, "recommendedRenderingMode", "PlatformTextSystem.recommended_rendering_mode");
+    P.method(g.PlatformTextSystem, "setMissingGlyphSink", "PlatformTextSystem.set_missing_glyph_sink");
+    P.method(g.PlatformTextSystem, "typographicBounds", "PlatformTextSystem.typographic_bounds");
+
+    // PlatformWindow (trait)
+    P.method(g.PlatformWindow, "a11yInit", "PlatformWindow.a11y_init");
+    P.method(g.PlatformWindow, "a11yTreeUpdate", "PlatformWindow.a11y_tree_update");
+    P.method(g.PlatformWindow, "a11yUpdateWindowBounds", "PlatformWindow.a11y_update_window_bounds");
+    P.method(g.PlatformWindow, "activate", "PlatformWindow.activate");
+    P.method(g.PlatformWindow, "appearance", "PlatformWindow.appearance");
+    P.method(g.PlatformWindow, "attachNativeView", "PlatformWindow.attach_native_view");
+    P.method(g.PlatformWindow, "backgroundAppearance", "PlatformWindow.background_appearance");
+    P.method(g.PlatformWindow, "bounds", "PlatformWindow.bounds");
+    P.method(g.PlatformWindow, "canPreviewFiles", "PlatformWindow.can_preview_files");
+    P.method(g.PlatformWindow, "canStartExternalDrag", "PlatformWindow.can_start_external_drag");
+    P.method(g.PlatformWindow, "capslock", "PlatformWindow.capslock");
+    P.method(g.PlatformWindow, "contentSize", "PlatformWindow.content_size");
+    P.method(g.PlatformWindow, "debugState", "PlatformWindow.debug_state");
+    P.method(g.PlatformWindow, "display", "PlatformWindow.display");
+    P.method(g.PlatformWindow, "draw", "PlatformWindow.draw");
+    P.method(g.PlatformWindow, "frameWaker", "PlatformWindow.frame_waker");
+    P.method(g.PlatformWindow, "getRawHandle", "PlatformWindow.get_raw_handle");
+    P.method(g.PlatformWindow, "getTitle", "PlatformWindow.get_title");
+    P.method(g.PlatformWindow, "gpuSpecs", "PlatformWindow.gpu_specs");
+    P.method(g.PlatformWindow, "hideSoftKeyboard", "PlatformWindow.hide_soft_keyboard");
+    P.method(g.PlatformWindow, "innerWindowBounds", "PlatformWindow.inner_window_bounds");
+    P.method(g.PlatformWindow, "insets", "PlatformWindow.insets");
+    P.method(g.PlatformWindow, "isActive", "PlatformWindow.is_active");
+    P.method(g.PlatformWindow, "isFullscreen", "PlatformWindow.is_fullscreen");
+    P.method(g.PlatformWindow, "isHovered", "PlatformWindow.is_hovered");
+    P.method(g.PlatformWindow, "isMaximized", "PlatformWindow.is_maximized");
+    P.method(g.PlatformWindow, "isSimpleFullscreen", "PlatformWindow.is_simple_fullscreen");
+    P.method(g.PlatformWindow, "isSubpixelRenderingSupported", "PlatformWindow.is_subpixel_rendering_supported");
+    P.method(g.PlatformWindow, "mapWindow", "PlatformWindow.map_window");
+    P.method(g.PlatformWindow, "mergeAllWindows", "PlatformWindow.merge_all_windows");
+    P.method(g.PlatformWindow, "minimize", "PlatformWindow.minimize");
+    P.method(g.PlatformWindow, "modifiers", "PlatformWindow.modifiers");
+    P.method(g.PlatformWindow, "mousePosition", "PlatformWindow.mouse_position");
+    P.method(g.PlatformWindow, "moveTabToNewWindow", "PlatformWindow.move_tab_to_new_window");
+    P.method(g.PlatformWindow, "nativeWindowState", "PlatformWindow.native_window_state");
+    P.method(g.PlatformWindow, "onActiveStatusChange", "PlatformWindow.on_active_status_change");
+    P.method(g.PlatformWindow, "onAppearanceChanged", "PlatformWindow.on_appearance_changed");
+    P.method(g.PlatformWindow, "onButtonLayoutChanged", "PlatformWindow.on_button_layout_changed");
+    P.method(g.PlatformWindow, "onClose", "PlatformWindow.on_close");
+    P.method(g.PlatformWindow, "onDisplayChanged", "PlatformWindow.on_display_changed");
+    P.method(g.PlatformWindow, "onHitTestNativeView", "PlatformWindow.on_hit_test_native_view");
+    P.method(g.PlatformWindow, "onHitTestWindowControl", "PlatformWindow.on_hit_test_window_control");
+    P.method(g.PlatformWindow, "onHoverStatusChange", "PlatformWindow.on_hover_status_change");
+    P.method(g.PlatformWindow, "onInput", "PlatformWindow.on_input");
+    P.method(g.PlatformWindow, "onInsetsChanged", "PlatformWindow.on_insets_changed");
+    P.method(g.PlatformWindow, "onKeyDownBeforeNativeView", "PlatformWindow.on_key_down_before_native_view");
+    P.method(g.PlatformWindow, "onMergeAllWindows", "PlatformWindow.on_merge_all_windows");
+    P.method(g.PlatformWindow, "onMoveTabToNewWindow", "PlatformWindow.on_move_tab_to_new_window");
+    P.method(g.PlatformWindow, "onMoved", "PlatformWindow.on_moved");
+    P.method(g.PlatformWindow, "onNativeViewFocused", "PlatformWindow.on_native_view_focused");
+    P.method(g.PlatformWindow, "onRequestFrame", "PlatformWindow.on_request_frame");
+    P.method(g.PlatformWindow, "onResize", "PlatformWindow.on_resize");
+    P.method(g.PlatformWindow, "onSelectNextTab", "PlatformWindow.on_select_next_tab");
+    P.method(g.PlatformWindow, "onSelectPreviousTab", "PlatformWindow.on_select_previous_tab");
+    P.method(g.PlatformWindow, "onShouldClose", "PlatformWindow.on_should_close");
+    P.method(g.PlatformWindow, "onToggleTabBar", "PlatformWindow.on_toggle_tab_bar");
+    P.method(g.PlatformWindow, "onVisibilityChange", "PlatformWindow.on_visibility_change");
+    P.method(g.PlatformWindow, "onVisualViewportChanged", "PlatformWindow.on_visual_viewport_changed");
+    P.method(g.PlatformWindow, "playSystemBell", "PlatformWindow.play_system_bell");
+    P.method(g.PlatformWindow, "prepareFrame", "PlatformWindow.prepare_frame");
+    P.method(g.PlatformWindow, "previewFile", "PlatformWindow.preview_file");
+    P.method(g.PlatformWindow, "prompt", "PlatformWindow.prompt");
+    P.method(g.PlatformWindow, "renderToImage", "PlatformWindow.render_to_image");
+    P.method(g.PlatformWindow, "requestAttention", "PlatformWindow.request_attention");
+    P.method(g.PlatformWindow, "requestDecorations", "PlatformWindow.request_decorations");
+    P.method(g.PlatformWindow, "resize", "PlatformWindow.resize");
+    P.method(g.PlatformWindow, "restoreNativeWindowState", "PlatformWindow.restore_native_window_state");
+    P.method(g.PlatformWindow, "scaleFactor", "PlatformWindow.scale_factor");
+    P.method(g.PlatformWindow, "scheduleFrame", "PlatformWindow.schedule_frame");
+    P.method(g.PlatformWindow, "setAppId", "PlatformWindow.set_app_id");
+    P.method(g.PlatformWindow, "setBackEnabled", "PlatformWindow.set_back_enabled");
+    P.method(g.PlatformWindow, "setBackHandler", "PlatformWindow.set_back_handler");
+    P.method(g.PlatformWindow, "setBackgroundAppearance", "PlatformWindow.set_background_appearance");
+    P.method(g.PlatformWindow, "setBounds", "PlatformWindow.set_bounds");
+    P.method(g.PlatformWindow, "setClientCornerRadii", "PlatformWindow.set_client_corner_radii");
+    P.method(g.PlatformWindow, "setClientInset", "PlatformWindow.set_client_inset");
+    P.method(g.PlatformWindow, "setDocumentPath", "PlatformWindow.set_document_path");
+    P.method(g.PlatformWindow, "setEdited", "PlatformWindow.set_edited");
+    P.method(g.PlatformWindow, "setExclusiveEdge", "PlatformWindow.set_exclusive_edge");
+    P.method(g.PlatformWindow, "setExclusiveZone", "PlatformWindow.set_exclusive_zone");
+    P.method(g.PlatformWindow, "setFocusedNativeView", "PlatformWindow.set_focused_native_view");
+    P.method(g.PlatformWindow, "setInputHandler", "PlatformWindow.set_input_handler");
+    P.method(g.PlatformWindow, "setInputRegion", "PlatformWindow.set_input_region");
+    P.method(g.PlatformWindow, "setNativeTitlebarVisibility", "PlatformWindow.set_native_titlebar_visibility");
+    P.method(g.PlatformWindow, "setTabbingIdentifier", "PlatformWindow.set_tabbing_identifier");
+    P.method(g.PlatformWindow, "setTextInputConfiguration", "PlatformWindow.set_text_input_configuration");
+    P.method(g.PlatformWindow, "setTitle", "PlatformWindow.set_title");
+    P.method(g.PlatformWindow, "setTrafficLightPosition", "PlatformWindow.set_traffic_light_position");
+    P.method(g.PlatformWindow, "showCharacterPalette", "PlatformWindow.show_character_palette");
+    P.method(g.PlatformWindow, "showSoftKeyboard", "PlatformWindow.show_soft_keyboard");
+    P.method(g.PlatformWindow, "showWindowMenu", "PlatformWindow.show_window_menu");
+    P.method(g.PlatformWindow, "spriteAtlas", "PlatformWindow.sprite_atlas");
+    P.method(g.PlatformWindow, "startExternalDrag", "PlatformWindow.start_external_drag");
+    P.method(g.PlatformWindow, "startWindowMove", "PlatformWindow.start_window_move");
+    P.method(g.PlatformWindow, "startWindowResize", "PlatformWindow.start_window_resize");
+    P.method(g.PlatformWindow, "tabBarVisible", "PlatformWindow.tab_bar_visible");
+    P.method(g.PlatformWindow, "tabbedWindows", "PlatformWindow.tabbed_windows");
+    P.method(g.PlatformWindow, "takeInputHandler", "PlatformWindow.take_input_handler");
+    P.method(g.PlatformWindow, "textInputStateChanged", "PlatformWindow.text_input_state_changed");
+    P.method(g.PlatformWindow, "titlebarDoubleClick", "PlatformWindow.titlebar_double_click");
+    P.method(g.PlatformWindow, "toggleFullscreen", "PlatformWindow.toggle_fullscreen");
+    P.method(g.PlatformWindow, "toggleSimpleFullscreen", "PlatformWindow.toggle_simple_fullscreen");
+    P.method(g.PlatformWindow, "toggleWindowTabOverview", "PlatformWindow.toggle_window_tab_overview");
+    P.method(g.PlatformWindow, "updateImePosition", "PlatformWindow.update_ime_position");
+    P.method(g.PlatformWindow, "visibility", "PlatformWindow.visibility");
+    P.method(g.PlatformWindow, "visualViewportBounds", "PlatformWindow.visual_viewport_bounds");
+    P.method(g.PlatformWindow, "windowBounds", "PlatformWindow.window_bounds");
+    P.method(g.PlatformWindow, "windowControls", "PlatformWindow.window_controls");
+    P.method(g.PlatformWindow, "windowDecorations", "PlatformWindow.window_decorations");
+    P.method(g.PlatformWindow, "zoom", "PlatformWindow.zoom");
+
+    // Point
+    P.method(g.Point(g.Pixels), "clamp", "Point.clamp");
+    P.method(g.Point(g.Pixels), "magnitude", "Point.magnitude");
+    P.method(g.Point(g.Pixels), "map", "Point.map");
+    P.method(g.Point(g.Pixels), "max", "Point.max");
+    P.method(g.Point(g.Pixels), "min", "Point.min");
+    P.function(g.Point(g.Pixels), "init", "Point.new");
+    P.method(g.Point(g.Pixels), "relativeTo", "Point.relative_to");
+    P.method(g.Point(g.Pixels), "scale", "Point.scale");
+
+    // PresentTiming
+    P.method(g.PresentTiming, "presentDuration", "PresentTiming.present_duration");
+
+    // Primitive
+    P.method(g.Primitive, "bounds", "Primitive.bounds");
+    P.method(g.Primitive, "contentMask", "Primitive.content_mask");
+
+    // PrimitiveBatch
+    P.method(g.PrimitiveBatch, "label", "PrimitiveBatch.label");
+
+    // Priority
+    P.method(g.Priority, "weight", "Priority.weight");
+
+    // PromptButton
+    P.function(g.PromptButton, "initCancel", "PromptButton.cancel");
+    P.method(g.PromptButton, "isCancel", "PromptButton.is_cancel");
+    P.method(g.PromptButton, "label", "PromptButton.label");
+    P.function(g.PromptButton, "init", "PromptButton.new");
+    P.function(g.PromptButton, "initOk", "PromptButton.ok");
+
+    // PromptHandle
+    P.method(g.PromptHandle, "withView", "PromptHandle.with_view");
+
     // ReadGlobal (trait)
     P.function(g.ReadGlobal(g.GlobalColors), "global", "ReadGlobal.global");
+
+    // Refineable (trait)
+    P.function(g.Refineable(P.Settings), "fromCascade", "Refineable.from_cascade");
+    P.method(g.Refineable(P.Settings), "isSupersetOf", "Refineable.is_superset_of");
+    P.method(g.Refineable(P.Settings), "refine", "Refineable.refine");
+    P.method(g.Refineable(P.Settings), "refined", "Refineable.refined");
+    P.method(g.Refineable(P.Settings), "subtract", "Refineable.subtract");
+
+    // RefreshIntervalFrames
+    P.method(g.RefreshIntervalFrames, "since", "RefreshIntervalFrames.since");
+
+    // Rems
+    P.function(g.Rems, "fromPixels", "Rems.from_pixels");
+    P.method(g.Rems, "toPixels", "Rems.to_pixels");
 
     // Render (trait)
     P.extension(g.Render(g.Window, P.View), P.View, "render", "Render.render");
@@ -726,6 +1671,9 @@ pub fn verify(comptime P: type) void {
     // RenderOnce (trait)
     P.extension(g.RenderOnce(g.Window, P.Component), P.Component, "render", "RenderOnce.render");
 
+    // Reservation
+    P.method(g.Reservation(u32), "entityId", "Reservation.entity_id");
+
     // RetainAllImageCache
     P.method(g.RetainAllImageCache, "clear", "RetainAllImageCache.clear");
     P.method(g.RetainAllImageCache, "isEmpty", "RetainAllImageCache.is_empty");
@@ -733,6 +1681,57 @@ pub fn verify(comptime P: type) void {
     P.method(g.RetainAllImageCache, "load", "RetainAllImageCache.load");
     P.function(g.RetainAllImageCache, "init", "RetainAllImageCache.new");
     P.method(g.RetainAllImageCache, "remove", "RetainAllImageCache.remove");
+
+    // Rgba
+    P.method(g.Rgba, "alpha", "Rgba.alpha");
+    P.method(g.Rgba, "blend", "Rgba.blend");
+    P.method(g.Rgba, "opacity", "Rgba.opacity");
+
+    // RunnableMeta
+    P.function(g.RunnableMeta, "init", "RunnableMeta.new_with_callers_location");
+
+    // ScaledPixels
+    P.method(g.ScaledPixels, "asF32", "ScaledPixels.as_f32");
+    P.method(g.ScaledPixels, "ceil", "ScaledPixels.ceil");
+    P.method(g.ScaledPixels, "floor", "ScaledPixels.floor");
+    P.method(g.ScaledPixels, "round", "ScaledPixels.round");
+
+    // Scene
+    P.method(g.Scene, "batches", "Scene.batches");
+    P.method(g.Scene, "clear", "Scene.clear");
+    P.method(g.Scene, "finish", "Scene.finish");
+    P.method(g.Scene, "insertPrimitive", "Scene.insert_primitive");
+    P.method(g.Scene, "len", "Scene.len");
+    P.method(g.Scene, "popLayer", "Scene.pop_layer");
+    P.method(g.Scene, "primitiveCounts", "Scene.primitive_counts");
+    P.method(g.Scene, "pushLayer", "Scene.push_layer");
+    P.extension(g, g.Scene, "reportSceneStats", "Scene.report_scene_stats");
+
+    // SchedulerLocalExecutor
+    P.method(g.SchedulerLocalExecutor, "blockOn", "SchedulerLocalExecutor.block_on");
+    P.method(g.SchedulerLocalExecutor, "blockWithTimeout", "SchedulerLocalExecutor.block_with_timeout");
+    P.method(g.SchedulerLocalExecutor, "dedicated", "SchedulerLocalExecutor.dedicated");
+    P.function(g.SchedulerLocalExecutor, "forSession", "SchedulerLocalExecutor.for_session");
+    P.method(g.SchedulerLocalExecutor, "isTest", "SchedulerLocalExecutor.is_test");
+    P.function(g.SchedulerLocalExecutor, "init", "SchedulerLocalExecutor.new");
+    P.method(g.SchedulerLocalExecutor, "now", "SchedulerLocalExecutor.now");
+    P.method(g.SchedulerLocalExecutor, "scheduler", "SchedulerLocalExecutor.scheduler");
+    P.method(g.SchedulerLocalExecutor, "sessionId", "SchedulerLocalExecutor.session_id");
+    P.method(g.SchedulerLocalExecutor, "spawn", "SchedulerLocalExecutor.spawn");
+    P.method(g.SchedulerLocalExecutor, "spawnDedicated", "SchedulerLocalExecutor.spawn_dedicated");
+    P.method(g.SchedulerLocalExecutor, "spawnWhenIdle", "SchedulerLocalExecutor.spawn_when_idle");
+    P.method(g.SchedulerLocalExecutor, "spawnWithDispatch", "SchedulerLocalExecutor.spawn_with_dispatch");
+    P.method(g.SchedulerLocalExecutor, "timer", "SchedulerLocalExecutor.timer");
+    P.method(g.SchedulerLocalExecutor, "toSend", "SchedulerLocalExecutor.to_send");
+
+    // ScrollAnchor
+    P.function(g.ScrollAnchor, "forHandle", "ScrollAnchor.for_handle");
+    P.method(g.ScrollAnchor, "scrollTo", "ScrollAnchor.scroll_to");
+
+    // ScrollDelta
+    P.method(g.ScrollDelta, "coalesce", "ScrollDelta.coalesce");
+    P.method(g.ScrollDelta, "pixelDelta", "ScrollDelta.pixel_delta");
+    P.method(g.ScrollDelta, "precise", "ScrollDelta.precise");
 
     // ScrollHandle
     P.method(g.ScrollHandle, "bottomItem", "ScrollHandle.bottom_item");
@@ -750,6 +1749,28 @@ pub fn verify(comptime P: type) void {
     P.method(g.ScrollHandle, "setOffset", "ScrollHandle.set_offset");
     P.method(g.ScrollHandle, "topItem", "ScrollHandle.top_item");
 
+    // ScrollPhysics
+    P.function(g.ScrollPhysics, "android", "ScrollPhysics.android");
+    P.function(g.ScrollPhysics, "ios", "ScrollPhysics.ios");
+
+    // SendForegroundExecutor
+    P.method(g.SendForegroundExecutor, "spawn", "SendForegroundExecutor.spawn");
+
+    // SerializedTaskTiming
+    P.function(g.SerializedTaskTiming, "convert", "SerializedTaskTiming.convert");
+    P.function(g.SerializedTaskTiming, "from", "SerializedTaskTiming.from");
+
+    // SerializedThreadTaskTimings
+    P.function(g.SerializedThreadTaskTimings, "convert", "SerializedThreadTaskTimings.convert");
+
+    // ShapedGlyphs
+    P.method(g.ShapedGlyphs, "append", "ShapedGlyphs.append");
+    P.function(g.ShapedGlyphs, "fromVec", "ShapedGlyphs.from_vec");
+    P.method(g.ShapedGlyphs, "intoVec", "ShapedGlyphs.into_vec");
+    P.method(g.ShapedGlyphs, "push", "ShapedGlyphs.push");
+    P.method(g.ShapedGlyphs, "translate", "ShapedGlyphs.translate");
+    P.function(g.ShapedGlyphs, "withCapacity", "ShapedGlyphs.with_capacity");
+
     // ShapedLine
     P.method(g.ShapedLine, "cursor", "ShapedLine.cursor");
     P.method(g.ShapedLine, "len", "ShapedLine.len");
@@ -759,6 +1780,50 @@ pub fn verify(comptime P: type) void {
     P.method(g.ShapedLine, "splitAt", "ShapedLine.split_at");
     P.method(g.ShapedLine, "width", "ShapedLine.width");
     P.method(g.ShapedLine, "withLen", "ShapedLine.with_len");
+
+    // ShapedLineCursor
+    P.method(g.ShapedLineCursor, "takeUntil", "ShapedLineCursor.take_until");
+    P.method(g.ShapedLineCursor, "xOffset", "ShapedLineCursor.x_offset");
+
+    // SharedString
+    P.method(g.SharedString, "asStr", "SharedString.as_str");
+    P.function(g.SharedString, "init", "SharedString.new");
+    P.function(g.SharedString, "newStatic", "SharedString.new_static");
+
+    // Size
+    P.function(g.Size(g.Length), "auto", "Size.auto");
+    P.method(g.Size(g.Pixels), "center", "Size.center");
+    P.function(g.Size(g.Length), "full", "Size.full");
+    P.method(g.Size(g.Pixels), "map", "Size.map");
+    P.method(g.Size(g.Pixels), "max", "Size.max");
+    P.method(g.Size(g.Pixels), "min", "Size.min");
+    P.function(g.Size(g.Pixels), "init", "Size.new");
+    P.method(g.Size(g.Pixels), "scale", "Size.scale");
+    P.method(g.Size(g.Pixels), "toDevicePixels", "Size.to_device_pixels");
+    P.method(g.Size(g.DevicePixels), "toPixels", "Size.to_pixels");
+
+    // SpringAnimation
+    P.method(g.SpringAnimation(f32), "from", "SpringAnimation.from");
+    P.function(g.SpringAnimation(void), "init", "SpringAnimation.new");
+    P.method(g.SpringAnimation(f32), "playback", "SpringAnimation.playback");
+    P.method(g.SpringAnimation(void), "to", "SpringAnimation.to");
+    P.method(g.SpringAnimation(f32), "withEpsilon", "SpringAnimation.with_epsilon");
+
+    // SpringAnimationElement
+    P.method(g.SpringAnimationElement(g.Window, Div, g.SpringAnimation(f32), fn (Div, f32) Div), "mapElement", "SpringAnimationElement.map_element");
+
+    // SpringConfig
+    P.method(g.SpringConfig, "canonical", "SpringConfig.canonical");
+    P.method(g.SpringConfig, "isSettled", "SpringConfig.is_settled");
+    P.function(g.SpringConfig, "init", "SpringConfig.new");
+    P.method(g.SpringConfig, "propagator", "SpringConfig.propagator");
+    P.method(g.SpringConfig, "settleTime", "SpringConfig.settle_time");
+    P.method(g.SpringConfig, "step", "SpringConfig.step");
+    P.method(g.SpringConfig, "stepRamp", "SpringConfig.step_ramp");
+
+    // SpringTarget (trait)
+    P.extension(g.SpringTarget(f32), f32, "resolve", "SpringTarget.resolve");
+    P.extension(g.SpringTarget(f32), f32, "target", "SpringTarget.target");
 
     // StatefulInteractiveElement (trait)
     P.builder(g.StatefulInteractiveElement(g.Window, Div), Div, "a11ySyntheticChildren", "StatefulInteractiveElement.a11y_synthetic_children");
@@ -805,6 +1870,12 @@ pub fn verify(comptime P: type) void {
     P.builder(g.StatefulInteractiveElement(g.Window, Div), Div, "tooltip", "StatefulInteractiveElement.tooltip");
     P.builder(g.StatefulInteractiveElement(g.Window, Div), Div, "tooltipShowDelay", "StatefulInteractiveElement.tooltip_show_delay");
     P.builder(g.StatefulInteractiveElement(g.Window, Div), Div, "trackScroll", "StatefulInteractiveElement.track_scroll");
+
+    // Style
+    P.method(g.Style, "hasOpaqueBackground", "Style.has_opaque_background");
+    P.method(g.Style, "overflowMask", "Style.overflow_mask");
+    P.method(g.Style, "paint", "Style.paint");
+    P.method(g.Style, "textStyle", "Style.text_style");
 
     // StyleRefinement
     P.method(g.StyleRefinement, "gridLocationMut", "StyleRefinement.grid_location_mut");
@@ -943,6 +2014,60 @@ pub fn verify(comptime P: type) void {
     P.method(g.StyledText, "withHighlights", "StyledText.with_highlights");
     P.method(g.StyledText, "withRuns", "StyledText.with_runs");
 
+    // Subscription
+    P.method(g.Subscription, "detach", "Subscription.detach");
+    P.function(g.Subscription, "join", "Subscription.join");
+    P.function(g.Subscription, "init", "Subscription.new");
+
+    // Surface
+    P.method(g.Surface(g.Window), "objectFit", "Surface.object_fit");
+
+    // Svg
+    P.method(g.Svg(g.Window), "data", "Svg.data");
+    P.method(g.Svg(g.Window), "externalPath", "Svg.external_path");
+    P.method(g.Svg(g.Window), "path", "Svg.path");
+    P.method(g.Svg(g.Window), "withTimedTransformation", "Svg.with_timed_transformation");
+    P.method(g.Svg(g.Window), "withTransformation", "Svg.with_transformation");
+
+    // SvgRenderer
+    P.method(g.SvgRenderer, "measureTextWidth", "SvgRenderer.measure_text_width");
+    P.function(g.SvgRenderer, "init", "SvgRenderer.new");
+    P.method(g.SvgRenderer, "parseSvg", "SvgRenderer.parse_svg");
+    P.method(g.SvgRenderer, "renderParsed", "SvgRenderer.render_parsed");
+    P.method(g.SvgRenderer, "renderSingleFrame", "SvgRenderer.render_single_frame");
+
+    // SystemWindowTabController
+    P.function(g.SystemWindowTabController, "addTab", "SystemWindowTabController.add_tab");
+    P.function(g.SystemWindowTabController, "getNextTabGroupWindow", "SystemWindowTabController.get_next_tab_group_window");
+    P.function(g.SystemWindowTabController, "getPrevTabGroupWindow", "SystemWindowTabController.get_prev_tab_group_window");
+    P.function(g.SystemWindowTabController, "init", "SystemWindowTabController.init");
+    P.function(g.SystemWindowTabController, "initVisible", "SystemWindowTabController.init_visible");
+    P.method(g.SystemWindowTabController, "isVisible", "SystemWindowTabController.is_visible");
+    P.function(g.SystemWindowTabController, "mergeAllWindows", "SystemWindowTabController.merge_all_windows");
+    P.function(g.SystemWindowTabController, "moveTabToNewWindow", "SystemWindowTabController.move_tab_to_new_window");
+    P.function(g.SystemWindowTabController, "init", "SystemWindowTabController.new");
+    P.function(g.SystemWindowTabController, "removeTab", "SystemWindowTabController.remove_tab");
+    P.function(g.SystemWindowTabController, "selectNextTab", "SystemWindowTabController.select_next_tab");
+    P.function(g.SystemWindowTabController, "selectPreviousTab", "SystemWindowTabController.select_previous_tab");
+    P.function(g.SystemWindowTabController, "setVisible", "SystemWindowTabController.set_visible");
+    P.function(g.SystemWindowTabController, "syncTabGroup", "SystemWindowTabController.sync_tab_group");
+    P.method(g.SystemWindowTabController, "tabGroups", "SystemWindowTabController.tab_groups");
+    P.method(g.SystemWindowTabController, "tabs", "SystemWindowTabController.tabs");
+    P.function(g.SystemWindowTabController, "updateLastActive", "SystemWindowTabController.update_last_active");
+    P.function(g.SystemWindowTabController, "updateTabPosition", "SystemWindowTabController.update_tab_position");
+    P.function(g.SystemWindowTabController, "updateTabTitle", "SystemWindowTabController.update_tab_title");
+
+    // Task
+    P.method(g.Task(u32), "detach", "Task.detach");
+    P.method(g.Task(u32), "fallible", "Task.fallible");
+    P.function(g.Task(u32), "fromAsyncTask", "Task.from_async_task");
+    P.method(g.Task(u32), "isReady", "Task.is_ready");
+    P.function(g.Task(u32), "ready", "Task.ready");
+
+    // TaskExt (trait)
+    P.method(g.TaskExt, "detachAndLogErr", "TaskExt.detach_and_log_err");
+    P.method(g.TaskExt, "detachAndLogErrWithBacktrace", "TaskExt.detach_and_log_err_with_backtrace");
+
     // TestAppBuilder
     P.method(g.TestAppBuilder, "build", "TestAppBuilder.build");
     P.method(g.TestAppBuilder, "withAssets", "TestAppBuilder.with_assets");
@@ -965,7 +2090,6 @@ pub fn verify(comptime P: type) void {
     P.method(g.TestAppContext, "dispatchKeystroke", "TestAppContext.dispatch_keystroke");
     P.method(g.TestAppContext, "events", "TestAppContext.events");
     P.method(g.TestAppContext, "executor", "TestAppContext.executor");
-    P.function(g.TestAppContext, "forTest", "TestAppContext.for_test");
     P.method(g.TestAppContext, "foregroundExecutor", "TestAppContext.foreground_executor");
     P.method(g.TestAppContext, "hasGlobal", "TestAppContext.has_global");
     P.method(g.TestAppContext, "newApp", "TestAppContext.new_app");
@@ -995,10 +2119,68 @@ pub fn verify(comptime P: type) void {
     P.method(g.TestAppContext, "updateGlobal", "TestAppContext.update_global");
     P.method(g.TestAppContext, "windows", "TestAppContext.windows");
 
+    // TestBackgroundExecutorExt (trait)
+    P.method(g.TestBackgroundExecutorExt, "advanceClock", "TestBackgroundExecutorExt.advance_clock");
+    P.method(g.TestBackgroundExecutorExt, "allowBlockingThreads", "TestBackgroundExecutorExt.allow_blocking_threads");
+    P.method(g.TestBackgroundExecutorExt, "allowParking", "TestBackgroundExecutorExt.allow_parking");
+    P.method(g.TestBackgroundExecutorExt, "forbidBlockingThreads", "TestBackgroundExecutorExt.forbid_blocking_threads");
+    P.method(g.TestBackgroundExecutorExt, "forbidParking", "TestBackgroundExecutorExt.forbid_parking");
+    P.method(g.TestBackgroundExecutorExt, "rng", "TestBackgroundExecutorExt.rng");
+    P.method(g.TestBackgroundExecutorExt, "runUntilParked", "TestBackgroundExecutorExt.run_until_parked");
+    P.method(g.TestBackgroundExecutorExt, "setBlockOnTicks", "TestBackgroundExecutorExt.set_block_on_ticks");
+    P.method(g.TestBackgroundExecutorExt, "setNumCpus", "TestBackgroundExecutorExt.set_num_cpus");
+    P.method(g.TestBackgroundExecutorExt, "simulateRandomDelay", "TestBackgroundExecutorExt.simulate_random_delay");
+    P.method(g.TestBackgroundExecutorExt, "tick", "TestBackgroundExecutorExt.tick");
+
     // TestEntityExt (trait)
     P.method(g.TestEntityExt(P.View), "condition", "TestEntityExt.condition");
     P.method(g.TestEntityExt(P.View), "nextEvent", "TestEntityExt.next_event");
     P.method(g.TestEntityExt(P.View), "nextNotification", "TestEntityExt.next_notification");
+
+    // TestForegroundExecutorExt (trait)
+    P.method(g.TestForegroundExecutorExt, "blockTest", "TestForegroundExecutorExt.block_test");
+
+    // TestPlatform
+    P.method(g.TestPlatform, "activeIdleSleepPreventions", "TestPlatform.active_idle_sleep_preventions");
+    P.method(g.TestPlatform, "appIdentity", "TestPlatform.app_identity");
+    P.method(g.TestPlatform, "deliveredSystemNotifications", "TestPlatform.delivered_system_notifications");
+    P.method(g.TestPlatform, "didPromptForNewPath", "TestPlatform.did_prompt_for_new_path");
+    P.method(g.TestPlatform, "didPromptForPaths", "TestPlatform.did_prompt_for_paths");
+    P.method(g.TestPlatform, "dismissedSystemNotifications", "TestPlatform.dismissed_system_notifications");
+    P.method(g.TestPlatform, "expectRestart", "TestPlatform.expect_restart");
+    P.method(g.TestPlatform, "hasPendingPrompt", "TestPlatform.has_pending_prompt");
+    P.method(g.TestPlatform, "openedPath", "TestPlatform.opened_path");
+    P.method(g.TestPlatform, "openedUrl", "TestPlatform.opened_url");
+    P.method(g.TestPlatform, "pendingPrompt", "TestPlatform.pending_prompt");
+    P.method(g.TestPlatform, "revealedPath", "TestPlatform.revealed_path");
+    P.method(g.TestPlatform, "setIdleSleepPreventionDelay", "TestPlatform.set_idle_sleep_prevention_delay");
+    P.method(g.TestPlatform, "setIdleSleepPreventionFails", "TestPlatform.set_idle_sleep_prevention_fails");
+    P.method(g.TestPlatform, "setPlatformInfo", "TestPlatform.set_platform_info");
+    P.method(g.TestPlatform, "shownSystemNotifications", "TestPlatform.shown_system_notifications");
+    P.method(g.TestPlatform, "simulateDisplayAdded", "TestPlatform.simulate_display_added");
+    P.method(g.TestPlatform, "simulateDisplayRefreshIntervalChange", "TestPlatform.simulate_display_refresh_interval_change");
+    P.method(g.TestPlatform, "simulateDisplayRemoved", "TestPlatform.simulate_display_removed");
+    P.method(g.TestPlatform, "simulateNewPathSelection", "TestPlatform.simulate_new_path_selection");
+    P.method(g.TestPlatform, "simulatePathPromptResponse", "TestPlatform.simulate_path_prompt_response");
+    P.method(g.TestPlatform, "simulatePromptAnswer", "TestPlatform.simulate_prompt_answer");
+    P.method(g.TestPlatform, "simulateSystemNotificationResponse", "TestPlatform.simulate_system_notification_response");
+    P.method(g.TestPlatform, "window", "TestPlatform.window");
+
+    // TestWindow
+    P.method(g.TestWindow, "drawCount", "TestWindow.draw_count");
+    P.method(g.TestWindow, "forceFrame", "TestWindow.force_frame");
+    P.method(g.TestWindow, "frameScheduled", "TestWindow.frame_scheduled");
+    P.method(g.TestWindow, "minimizeCount", "TestWindow.minimize_count");
+    P.method(g.TestWindow, "simulateDecorationsChange", "TestWindow.simulate_decorations_change");
+    P.method(g.TestWindow, "simulateFrameRequest", "TestWindow.simulate_frame_request");
+    P.method(g.TestWindow, "simulateMoveToDisplay", "TestWindow.simulate_move_to_display");
+    P.method(g.TestWindow, "simulateResize", "TestWindow.simulate_resize");
+    P.method(g.TestWindow, "simulateScaleFactorChange", "TestWindow.simulate_scale_factor_change");
+    P.method(g.TestWindow, "simulateScheduledFrame", "TestWindow.simulate_scheduled_frame");
+    P.method(g.TestWindow, "simulateVisibilityChange", "TestWindow.simulate_visibility_change");
+    P.method(g.TestWindow, "simulateVisualViewportChange", "TestWindow.simulate_visual_viewport_change");
+    P.method(g.TestWindow, "windowMenuPosition", "TestWindow.window_menu_position");
+    P.method(g.TestWindow, "windowMoveCount", "TestWindow.window_move_count");
 
     // Text
     P.method(g.Text, "id", "Text.id");
@@ -1041,6 +2223,54 @@ pub fn verify(comptime P: type) void {
     P.method(g.TextSystem, "resolveFont", "TextSystem.resolve_font");
     P.method(g.TextSystem, "typographicBounds", "TextSystem.typographic_bounds");
 
+    // ThreadedDispatcher
+    P.method(g.ThreadedDispatcher, "cancelPendingTimers", "ThreadedDispatcher.cancel_pending_timers");
+    P.method(g.ThreadedDispatcher, "debugState", "ThreadedDispatcher.debug_state");
+    P.function(g.ThreadedDispatcher, "init", "ThreadedDispatcher.new");
+    P.method(g.ThreadedDispatcher, "runReadyMainTasks", "ThreadedDispatcher.run_ready_main_tasks");
+    P.method(g.ThreadedDispatcher, "runUntilIdle", "ThreadedDispatcher.run_until_idle");
+
+    // Tiling
+    P.method(g.Tiling, "isTiled", "Tiling.is_tiled");
+    P.function(g.Tiling, "tiled", "Tiling.tiled");
+
+    // TimedTransformation
+    P.method(g.TimedTransformation, "alternate", "TimedTransformation.alternate");
+    P.method(g.TimedTransformation, "from", "TimedTransformation.from");
+    P.function(g.TimedTransformation, "init", "TimedTransformation.new");
+    P.function(g.TimedTransformation, "rotation", "TimedTransformation.rotation");
+    P.method(g.TimedTransformation, "to", "TimedTransformation.to");
+    P.method(g.TimedTransformation, "withAlphaEasing", "TimedTransformation.with_alpha_easing");
+    P.method(g.TimedTransformation, "withEasing", "TimedTransformation.with_easing");
+    P.method(g.TimedTransformation, "withMaxFps", "TimedTransformation.with_max_fps");
+    P.method(g.TimedTransformation, "withRotationEasing", "TimedTransformation.with_rotation_easing");
+    P.method(g.TimedTransformation, "withScaleEasing", "TimedTransformation.with_scale_easing");
+    P.method(g.TimedTransformation, "withTranslationEasing", "TimedTransformation.with_translation_easing");
+
+    // Timer
+    P.function(g.Timer, "init", "Timer.new");
+
+    // TooltipId
+    P.method(g.TooltipId, "isHovered", "TooltipId.is_hovered");
+
+    // Transformation
+    P.function(g.Transformation, "alpha", "Transformation.alpha");
+    P.function(g.Transformation, "rotate", "Transformation.rotate");
+    P.function(g.Transformation, "scale", "Transformation.scale");
+    P.function(g.Transformation, "translate", "Transformation.translate");
+    P.method(g.Transformation, "withAlpha", "Transformation.with_alpha");
+    P.method(g.Transformation, "withRotation", "Transformation.with_rotation");
+    P.method(g.Transformation, "withScaling", "Transformation.with_scaling");
+    P.method(g.Transformation, "withTranslation", "Transformation.with_translation");
+
+    // TransformationMatrix
+    P.method(g.TransformationMatrix, "apply", "TransformationMatrix.apply");
+    P.method(g.TransformationMatrix, "compose", "TransformationMatrix.compose");
+    P.method(g.TransformationMatrix, "rotate", "TransformationMatrix.rotate");
+    P.method(g.TransformationMatrix, "scale", "TransformationMatrix.scale");
+    P.method(g.TransformationMatrix, "translate", "TransformationMatrix.translate");
+    P.function(g.TransformationMatrix, "unit", "TransformationMatrix.unit");
+
     // UniformList
     P.method(g.UniformList(g.Window), "trackScroll", "UniformList.track_scroll");
     P.method(g.UniformList(g.Window), "withDecoration", "UniformList.with_decoration");
@@ -1071,6 +2301,14 @@ pub fn verify(comptime P: type) void {
     // View (trait)
     P.extension(g.View(g.Window, g.Entity(P.View)), g.Entity(P.View), "entityId", "View.entity_id");
     P.extension(g.View(g.Window, g.Entity(P.View)), g.Entity(P.View), "render", "View.render");
+
+    // ViewPhase
+    P.method(g.ViewPhase, "asStr", "ViewPhase.as_str");
+
+    // VisualRow
+    P.method(g.VisualRow, "runs", "VisualRow.runs");
+    P.method(g.VisualRow, "startX", "VisualRow.start_x");
+    P.method(g.VisualRow, "width", "VisualRow.width");
 
     // VisualTestAppContext
     P.method(g.VisualTestAppContext, "advanceClock", "VisualTestAppContext.advance_clock");
@@ -1125,6 +2363,9 @@ pub fn verify(comptime P: type) void {
     P.method(g.VisualTestContext, "simulateVisibilityChange", "VisualTestContext.simulate_visibility_change");
     P.method(g.VisualTestContext, "update", "VisualTestContext.update");
     P.method(g.VisualTestContext, "windowTitle", "VisualTestContext.window_title");
+
+    // VisualTestPlatform
+    P.function(g.VisualTestPlatform, "init", "VisualTestPlatform.new");
 
     // WeakEntity
     P.function(g.WeakEntity(P.View), "newInvalid", "WeakEntity.new_invalid");
@@ -1269,7 +2510,6 @@ pub fn verify(comptime P: type) void {
     P.method(g.Window, "pixelSnapPoint", "Window.pixel_snap_point");
     P.method(g.Window, "playSystemBell", "Window.play_system_bell");
     P.method(g.Window, "possibleBindingsForInput", "Window.possible_bindings_for_input");
-    P.method(g.Window, "presentIfNeeded", "Window.present_if_needed");
     P.method(g.Window, "preventDefault", "Window.prevent_default");
     P.method(g.Window, "previewFile", "Window.preview_file");
     P.method(g.Window, "prompt", "Window.prompt");
@@ -1375,6 +2615,13 @@ pub fn verify(comptime P: type) void {
     P.function(g.WindowBounds, "centered", "WindowBounds.centered");
     P.method(g.WindowBounds, "getBounds", "WindowBounds.get_bounds");
 
+    // WindowButton
+    P.method(g.WindowButton, "id", "WindowButton.id");
+
+    // WindowButtonLayout
+    P.function(g.WindowButtonLayout, "linuxDefault", "WindowButtonLayout.linux_default");
+    P.function(g.WindowButtonLayout, "parse", "WindowButtonLayout.parse");
+
     // WindowContext (trait)
     P.windowContext("focus", "WindowContext.focus");
     P.windowContext("newWindowEntity", "WindowContext.new_window_entity");
@@ -1392,6 +2639,30 @@ pub fn verify(comptime P: type) void {
     P.method(g.WindowHandle(P.View), "entity", "WindowHandle.root");
     P.method(g.WindowHandle(P.View), "update", "WindowHandle.update");
 
+    // WindowId
+    P.method(g.WindowId, "asU64", "WindowId.as_u64");
+
+    // WindowInsets
+    P.method(g.WindowInsets, "effective", "WindowInsets.effective");
+
+    // WindowProfiler
+    P.method(g.WindowProfiler, "beginActionHandler", "WindowProfiler.begin_action_handler");
+    P.method(g.WindowProfiler, "beginDraw", "WindowProfiler.begin_draw");
+    P.method(g.WindowProfiler, "beginInput", "WindowProfiler.begin_input");
+    P.method(g.WindowProfiler, "beginView", "WindowProfiler.begin_view");
+    P.method(g.WindowProfiler, "endActionHandler", "WindowProfiler.end_action_handler");
+    P.method(g.WindowProfiler, "endDraw", "WindowProfiler.end_draw");
+    P.method(g.WindowProfiler, "endInput", "WindowProfiler.end_input");
+    P.method(g.WindowProfiler, "endView", "WindowProfiler.end_view");
+    P.method(g.WindowProfiler, "frameDurationSnapshot", "WindowProfiler.frame_duration_snapshot");
+    P.method(g.WindowProfiler, "inputLatencySnapshot", "WindowProfiler.input_latency_snapshot");
+    P.function(g.WindowProfiler, "init", "WindowProfiler.new");
+    P.method(g.WindowProfiler, "recordDrawPhases", "WindowProfiler.record_draw_phases");
+    P.method(g.WindowProfiler, "recordFrameSignal", "WindowProfiler.record_frame_signal");
+    P.method(g.WindowProfiler, "recordFrameThrottled", "WindowProfiler.record_frame_throttled");
+    P.method(g.WindowProfiler, "recordPresent", "WindowProfiler.record_present");
+    P.method(g.WindowProfiler, "setRefreshInterval", "WindowProfiler.set_refresh_interval");
+
     // WindowTextSystem
     P.method(g.WindowTextSystem, "emLayoutWidth", "WindowTextSystem.em_layout_width");
     P.method(g.WindowTextSystem, "layoutLine", "WindowTextSystem.layout_line");
@@ -1399,6 +2670,9 @@ pub fn verify(comptime P: type) void {
     P.method(g.WindowTextSystem, "resolveFont", "WindowTextSystem.resolve_font");
     P.method(g.WindowTextSystem, "shapeLine", "WindowTextSystem.shape_line");
     P.method(g.WindowTextSystem, "shapeText", "WindowTextSystem.shape_text");
+
+    // WindowVisibility
+    P.method(g.WindowVisibility, "isVisible", "WindowVisibility.is_visible");
 
     // WrappedLine
     P.method(g.WrappedLine, "len", "WrappedLine.len");
@@ -1421,4 +2695,126 @@ pub fn verify(comptime P: type) void {
     P.method(g.WrappedLineLayout, "size", "WrappedLineLayout.size");
     P.method(g.WrappedLineLayout, "width", "WrappedLineLayout.width");
     P.method(g.WrappedLineLayout, "wrapBoundaries", "WrappedLineLayout.wrap_boundaries");
+
+    // colors.Colors
+    P.function(g.colors.Colors, "dark", "colors.Colors.dark");
+    P.function(g.colors.Colors, "forAppearance", "colors.Colors.for_appearance");
+    P.function(g.colors.Colors, "getGlobal", "colors.Colors.get_global");
+    P.function(g.colors.Colors, "light", "colors.Colors.light");
+
+    // colors.DefaultColors (trait)
+    P.extension(g, g.App, "defaultColors", "colors.DefaultColors.default_colors");
+
+    // prelude.FluentBuilder (trait)
+    P.extension(g.prelude.FluentBuilder(Div), Div, "map", "prelude.FluentBuilder.map");
+    P.extension(g.prelude.FluentBuilder(Div), Div, "when", "prelude.FluentBuilder.when");
+    P.extension(g.prelude.FluentBuilder(Div), Div, "whenElse", "prelude.FluentBuilder.when_else");
+    P.extension(g.prelude.FluentBuilder(Div), Div, "whenNone", "prelude.FluentBuilder.when_none");
+    P.extension(g.prelude.FluentBuilder(Div), Div, "whenSome", "prelude.FluentBuilder.when_some");
+
+    // profiler.hang.HangDetector
+    P.method(g.profiler.hang.HangDetector, "firstPresentAt", "profiler.hang.HangDetector.first_present_at");
+    P.function(g.profiler.hang.HangDetector, "init", "profiler.hang.HangDetector.new");
+    P.method(g.profiler.hang.HangDetector, "poll", "profiler.hang.HangDetector.poll");
+    P.method(g.profiler.hang.HangDetector, "takeActiveTime", "profiler.hang.HangDetector.take_active_time");
+
+    // profiler.hang.HangIncident
+    P.method(g.profiler.hang.HangIncident, "activeWindow", "profiler.hang.HangIncident.active_window");
+    P.function(g.profiler.hang.HangIncident, "detect", "profiler.hang.HangIncident.detect");
+
+    // profiler.hang.HangTrigger
+    P.method(g.profiler.hang.HangTrigger, "asStr", "profiler.hang.HangTrigger.as_str");
+
+    // profiler.hang.SerializedHangIncident
+    P.function(g.profiler.hang.SerializedHangIncident, "convert", "profiler.hang.SerializedHangIncident.convert");
+
+    // profiler.journal.ForegroundEvent
+    P.method(g.profiler.journal.ForegroundEvent, "duration", "profiler.journal.ForegroundEvent.duration");
+    P.method(g.profiler.journal.ForegroundEvent, "endTime", "profiler.journal.ForegroundEvent.end_time");
+    P.method(g.profiler.journal.ForegroundEvent, "startTime", "profiler.journal.ForegroundEvent.start_time");
+
+    // profiler.journal.ForegroundJournal
+    P.method(g.profiler.journal.ForegroundJournal, "collector", "profiler.journal.ForegroundJournal.collector");
+
+    // profiler.journal.ForegroundJournalCollector
+    P.method(g.profiler.journal.ForegroundJournalCollector, "collectUnseen", "profiler.journal.ForegroundJournalCollector.collect_unseen");
+
+    // profiler.journal.FrameSnapshot
+    P.method(g.profiler.journal.FrameSnapshot, "busyFraction", "profiler.journal.FrameSnapshot.busy_fraction");
+    P.method(g.profiler.journal.FrameSnapshot, "intervalEnd", "profiler.journal.FrameSnapshot.interval_end");
+    P.method(g.profiler.journal.FrameSnapshot, "occupancy", "profiler.journal.FrameSnapshot.occupancy");
+    P.method(g.profiler.journal.FrameSnapshot, "occupancyWithin", "profiler.journal.FrameSnapshot.occupancy_within");
+    P.method(g.profiler.journal.FrameSnapshot, "smallPollSummary", "profiler.journal.FrameSnapshot.small_poll_summary");
+
+    // profiler.journal.IntervalBoundary
+    P.method(g.profiler.journal.IntervalBoundary, "dirtyAt", "profiler.journal.IntervalBoundary.dirty_at");
+    P.method(g.profiler.journal.IntervalBoundary, "endTime", "profiler.journal.IntervalBoundary.end_time");
+
+    // profiler.journal.IntervalSealer
+    P.function(g.profiler.journal.IntervalSealer, "init", "profiler.journal.IntervalSealer.new");
+    P.method(g.profiler.journal.IntervalSealer, "noteLost", "profiler.journal.IntervalSealer.note_lost");
+    P.method(g.profiler.journal.IntervalSealer, "pushEntries", "profiler.journal.IntervalSealer.push_entries");
+
+    // profiler.journal.PresentedFrame
+    P.method(g.profiler.journal.PresentedFrame, "dirtyToPresentDuration", "profiler.journal.PresentedFrame.dirty_to_present_duration");
+
+    // randomized_element_tree.PrimitiveCounts
+    P.method(g.randomized_element_tree.PrimitiveCounts, "total", "randomized_element_tree.PrimitiveCounts.total");
+
+    // randomized_element_tree.RandomizedElementTree
+    P.method(g.randomized_element_tree.RandomizedElementTree, "alternateElementColor", "randomized_element_tree.RandomizedElementTree.alternate_element_color");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "applyMutation", "randomized_element_tree.RandomizedElementTree.apply_mutation");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "applyRandomMutation", "randomized_element_tree.RandomizedElementTree.apply_random_mutation");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "churnElementIds", "randomized_element_tree.RandomizedElementTree.churn_element_ids");
+    P.function(g.randomized_element_tree.RandomizedElementTree, "controlUpdate", "randomized_element_tree.RandomizedElementTree.control_update");
+    P.function(g.randomized_element_tree.RandomizedElementTree, "fromSnapshot", "randomized_element_tree.RandomizedElementTree.from_snapshot");
+    P.function(g.randomized_element_tree.RandomizedElementTree, "fromSnapshotWithEntities", "randomized_element_tree.RandomizedElementTree.from_snapshot_with_entities");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "insertChild", "randomized_element_tree.RandomizedElementTree.insert_child");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "mutate", "randomized_element_tree.RandomizedElementTree.mutate");
+    P.function(g.randomized_element_tree.RandomizedElementTree, "init", "randomized_element_tree.RandomizedElementTree.new");
+    P.function(g.randomized_element_tree.RandomizedElementTree, "initWithConfig", "randomized_element_tree.RandomizedElementTree.new_with_config");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "randomElementId", "randomized_element_tree.RandomizedElementTree.random_element_id");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "recolorChildren", "randomized_element_tree.RandomizedElementTree.recolor_children");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "removeChild", "randomized_element_tree.RandomizedElementTree.remove_child");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "resizeControl", "randomized_element_tree.RandomizedElementTree.resize_control");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "snapshot", "randomized_element_tree.RandomizedElementTree.snapshot");
+    P.method(g.randomized_element_tree.RandomizedElementTree, "toggleSharedStyle", "randomized_element_tree.RandomizedElementTree.toggle_shared_style");
+    P.function(g.randomized_element_tree.RandomizedElementTree, "workspaceUpdate", "randomized_element_tree.RandomizedElementTree.workspace_update");
+
+    // randomized_element_tree.RandomizedElementTreeBounds
+    P.function(g.randomized_element_tree.RandomizedElementTreeBounds, "init", "randomized_element_tree.RandomizedElementTreeBounds.new");
+    P.method(g.randomized_element_tree.RandomizedElementTreeBounds, "sample", "randomized_element_tree.RandomizedElementTreeBounds.sample");
+    P.method(g.randomized_element_tree.RandomizedElementTreeBounds, "withEntityDensity", "randomized_element_tree.RandomizedElementTreeBounds.with_entity_density");
+    P.method(g.randomized_element_tree.RandomizedElementTreeBounds, "withHandlerDensity", "randomized_element_tree.RandomizedElementTreeBounds.with_handler_density");
+    P.method(g.randomized_element_tree.RandomizedElementTreeBounds, "withTopologies", "randomized_element_tree.RandomizedElementTreeBounds.with_topologies");
+
+    // randomized_element_tree.RandomizedElementTreeConfig
+    P.function(g.randomized_element_tree.RandomizedElementTreeConfig, "controls", "randomized_element_tree.RandomizedElementTreeConfig.controls");
+    P.field(g.randomized_element_tree.RandomizedElementTreeConfig, "element_count", usize, "randomized_element_tree.RandomizedElementTreeConfig.element_count");
+    P.field(g.randomized_element_tree.RandomizedElementTreeConfig, "entity_density", f64, "randomized_element_tree.RandomizedElementTreeConfig.entity_density");
+    P.field(g.randomized_element_tree.RandomizedElementTreeConfig, "handler_density", f64, "randomized_element_tree.RandomizedElementTreeConfig.handler_density");
+    P.function(g.randomized_element_tree.RandomizedElementTreeConfig, "init", "randomized_element_tree.RandomizedElementTreeConfig.new");
+    P.function(g.randomized_element_tree.RandomizedElementTreeConfig, "oracle", "randomized_element_tree.RandomizedElementTreeConfig.oracle");
+    P.field(g.randomized_element_tree.RandomizedElementTreeConfig, "seed", u64, "randomized_element_tree.RandomizedElementTreeConfig.seed");
+    P.field(g.randomized_element_tree.RandomizedElementTreeConfig, "topology", g.randomized_element_tree.RandomizedElementTreeTopology, "randomized_element_tree.RandomizedElementTreeConfig.topology");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withAnimationDensity", "randomized_element_tree.RandomizedElementTreeConfig.with_animation_density");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withCachedViews", "randomized_element_tree.RandomizedElementTreeConfig.with_cached_views");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withDeferredViews", "randomized_element_tree.RandomizedElementTreeConfig.with_deferred_views");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withEntityDensity", "randomized_element_tree.RandomizedElementTreeConfig.with_entity_density");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withHandlerDensity", "randomized_element_tree.RandomizedElementTreeConfig.with_handler_density");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withHoverStyles", "randomized_element_tree.RandomizedElementTreeConfig.with_hover_styles");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withPaint", "randomized_element_tree.RandomizedElementTreeConfig.with_paint");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withPaths", "randomized_element_tree.RandomizedElementTreeConfig.with_paths");
+    P.method(g.randomized_element_tree.RandomizedElementTreeConfig, "withTopology", "randomized_element_tree.RandomizedElementTreeConfig.with_topology");
+    P.function(g.randomized_element_tree.RandomizedElementTreeConfig, "workspace", "randomized_element_tree.RandomizedElementTreeConfig.workspace");
+
+    // randomized_element_tree.RandomizedElementTreeSnapshot
+    P.method(g.randomized_element_tree.RandomizedElementTreeSnapshot, "descendantCount", "randomized_element_tree.RandomizedElementTreeSnapshot.descendant_count");
+    P.method(g.randomized_element_tree.RandomizedElementTreeSnapshot, "elementIds", "randomized_element_tree.RandomizedElementTreeSnapshot.element_ids");
+    P.method(g.randomized_element_tree.RandomizedElementTreeSnapshot, "entityCount", "randomized_element_tree.RandomizedElementTreeSnapshot.entity_count");
+    P.method(g.randomized_element_tree.RandomizedElementTreeSnapshot, "handlerCount", "randomized_element_tree.RandomizedElementTreeSnapshot.handler_count");
+    P.method(g.randomized_element_tree.RandomizedElementTreeSnapshot, "maxDepth", "randomized_element_tree.RandomizedElementTreeSnapshot.max_depth");
+
+    // randomized_element_tree.RandomizedElementTreeTopology
+    P.method(g.randomized_element_tree.RandomizedElementTreeTopology, "isTall", "randomized_element_tree.RandomizedElementTreeTopology.is_tall");
 }

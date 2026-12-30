@@ -5,6 +5,10 @@ const builtin = @import("builtin");
 const g = @import("zgpui");
 const t = std.testing;
 
+pub const Settings = struct { size: u32 = 0 };
+pub const Editor = @import("view_example/example_editor.zig").Editor;
+pub const Handler = g.InputHandler(g.Window, g.App, g.ClipboardItem);
+
 pub const View = struct {
     focus: g.FocusHandle,
 
@@ -142,7 +146,9 @@ test "keymap retains its own binding and predicate across the package boundary" 
 
 test "typed, erased, scoped and async window handles resolve a common root" {
     const Example = struct {
-        fn open(_: *g.Window, app: *g.App) !g.Entity(View) {
+        fn open(window: *g.Window, app: *g.App) !g.Entity(View) {
+            const size = window.remSize();
+            try t.expectEqual(g.rems(2), g.Rems.fromPixels(size.mul(2), window));
             var focus = try app.focusHandle();
             errdefer focus.deinit();
             return app.create(View{ .focus = focus });
@@ -159,6 +165,7 @@ test "typed, erased, scoped and async window handles resolve a common root" {
         fn run(app: *g.App) !void {
             const handle = try app.openWindow(.{}, open);
             const erased = handle.erase();
+            try t.expectEqual(@backingInt(handle.windowId()), erased.windowId().asU64());
             try t.expect(erased.downcast(Component) == null);
             const typed = erased.downcast(View) orelse return error.MissingView;
             const from_id = g.WindowHandle(View){ .id = typed.windowId() };
@@ -209,4 +216,109 @@ test "image adapters preserve frame duration, channel order and owned bytes" {
     try t.expectEqual(1, image.frameCount());
     try t.expectEqual(delay, image.frameDuration(0));
     try t.expectEqualSlices(u8, &.{ 42, 23, 11, 255 }, image.asBytes(0).?);
+}
+
+test "public geometry specializations preserve device units and axis-relative lengths" {
+    const px = g.px;
+    const bounds = g.Bounds(g.Pixels).fromCorners(.init(px(4), px(8)), .init(px(84), px(48)));
+    const device = bounds.toDevicePixels(1.25);
+    try t.expectEqual(bounds, device.toPixels(1.25));
+    try t.expectEqual(bounds.size, device.size.toPixels(1.25));
+    const edges = g.Edges(g.DefiniteLength).all(g.relative(0.25));
+    const resolved = edges.toPixels(bounds.size.toAbsoluteLength(), px(16));
+    try t.expectEqual(px(20), resolved.right);
+    try t.expectEqual(px(10), resolved.bottom);
+    const inset = g.Edges(g.AbsoluteLength).all(.from(g.rems(0.5)));
+    try t.expectEqual(g.Edges(g.Pixels).all(px(8)), inset.toPixels(px(16)));
+    try t.expect(g.Size(g.Length).auto().height == .auto);
+    try t.expect(g.Size(g.Length).full().height != .auto);
+    const empty = g.Bounds(g.Pixels).init(.{}, .{});
+    try t.expectEqual(bounds, bounds.join(empty));
+    try t.expectEqual(g.Point(g.Pixels){}, bounds.unite(empty).origin);
+}
+
+test "a ready fallible task transfers a generated opaque color" {
+    var generator = g.property_test.Generator.init(t.allocator, 37);
+    const value = try generator.draw(g.Hsla.opaqueStrategy());
+    try t.expectEqual(1, value.a);
+    var task = g.Task(g.Hsla).ready(value);
+    defer task.deinit();
+    try t.expect(task.isReady());
+    var fallible = task.fallible();
+    defer fallible.deinit();
+    try t.expectEqual(value, fallible.poll(.noop).ready.?);
+}
+
+test "a canvas can call Style.paint with the real window and app" {
+    const Paint = struct {
+        const Bounds = g.Bounds(g.Pixels);
+        count: usize = 0,
+
+        fn prepare(_: Bounds, _: *g.Window, _: *g.App) void {}
+
+        pub fn call(self: *@This(), _: *g.Window, _: *g.App) void {
+            self.count += 1;
+        }
+
+        fn draw(bounds: Bounds, _: void, window: *g.Window, app: *g.App) !void {
+            var inner = @This(){};
+            const style = g.Style{
+                .background = g.Fill.from(g.black()),
+                .border_color = g.red(),
+                .border_widths = .all(.from(g.px(1))),
+            };
+            try style.paint(bounds, window, app, &inner);
+            try t.expectEqual(1, inner.count);
+        }
+
+        fn build(_: *g.Window, app: *g.App) !g.Canvas(g.Window, void) {
+            return (try g.canvas(g.Window, app.allocator, prepare, draw)).sizeFull();
+        }
+    };
+    var cx = try g.TestAppContext.single(t.allocator, t.io);
+    defer cx.deinit();
+    var visual = try cx.addEmptyWindow();
+    defer visual.deinit();
+    const size = g.Size(g.Pixels).init(g.px(120), g.px(80));
+    var frame = try visual.draw(.{}, size, Paint.build);
+    defer frame.deinit();
+    try t.expect(frame.prepaint == null);
+}
+
+test "a spring builder gains a typed target before taking its initial value" {
+    const untargeted = g.SpringAnimation(void).init(g.SpringConfig.init(80, 8, 1));
+    var targeted: g.SpringAnimation(f32) = untargeted.to(@as(f32, 12)).from(3);
+    defer targeted.deinit(t.allocator);
+    try t.expectEqual(3, targeted.initial.?);
+    try t.expectEqual(12, targeted.scalarTarget());
+}
+
+test "the public prelude applies a typed tree configuration update" {
+    const Config = g.randomized_element_tree.RandomizedElementTreeConfig;
+    const Builder = g.prelude.FluentBuilder(Config);
+    const Update = struct {
+        fn tall(config: Config) Config {
+            return config.withTopology(.deep).withEntityDensity(0.25).withHandlerDensity(0.5);
+        }
+    };
+    const original = Config.init(4, 15).withTopology(.wide);
+    const unchanged = Builder.when(original, false, Update.tall);
+    const changed = Builder.when(original, true, Update.tall);
+    try t.expectEqual(original, unchanged);
+    try t.expect(changed.topology.isTall());
+    try t.expectEqual(original.seed, changed.seed);
+    try t.expectEqual(original.element_count, changed.element_count);
+    try t.expectEqual(0.25, changed.entity_density);
+    try t.expectEqual(0.5, changed.handler_density);
+}
+
+test "the foreground interval collector carries lost events across an empty batch" {
+    var sealer = g.profiler.journal.IntervalSealer.init(t.allocator, .zero);
+    defer sealer.deinit();
+    sealer.noteLost(2);
+    const empty = try sealer.pushEntries(&.{});
+    defer t.allocator.free(empty);
+    try t.expectEqual(0, empty.len);
+    try t.expectEqual(2, sealer.dropped_events);
+    try t.expect(sealer.journal_discontinuous);
 }
