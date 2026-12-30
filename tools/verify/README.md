@@ -6,9 +6,10 @@ Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
 | `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing, draw order, glyph substitution and reflow checks |
-| `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 production list traces with seed 200111698 |
+| `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 traces each for production lists and the atlas with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
-| `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 list operations with the shipping tree fan-out |
+| `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 list operations with the shipping tree fan-out and 12,800,000 atlas operations |
+| `zig build verify-run -- atlas-replay 0c151617b515b656b777f1` | Rebuild retired SVG keys with short and long paths, empty results and builder errors |
 | `zig build verify-run -- replay 2406190302870000141100241481040c00210c10284204000003810000800b0e06080414000b100000` | One exact scroll trace |
 
 ## Hit-test contract
@@ -63,10 +64,16 @@ The verifier checks the production `Baseline.axisX` at all 16,385 sixteenth-pixe
 
 The Zig verifier drives the production headless cache with 2,564 transitions from Lean. It uses 254, 255, 256 and 511 colliding keys, alternating removals from the two ends, repeated hits, duplicate removals, reuse of an empty bucket and device loss. After every step it compares the entire counter table, key count and live backend texture count with the expected state. The proof covers the counter invariant. Pixel upload and GPU lifetime are tested separately.
 
+## Stateful atlas testing
+
+The [atlas model](../../src/verification/atlas.zig) stores up to 32 live tiles in a flat array. Operations check builder invocation, tile identity, immutable SVG keys, cache presence and the number of live textures. The model also checks every key at the end of the trace. Each byte selects a key with its low five bits and an operation with the remaining three bits. In order these are insert, replace, empty builder, failing builder, remove, independent eviction, lookup and group removal or device loss. The maximum length is 128 bytes.
+
+The verifier uses a separate random stream so the same seed still yields the previous list traces. To reproduce a failure use the printed `atlas-replay` command. Reduce a trace by removing whole bytes and add it to the Smith corpus with the four-byte length prefix.
+
 ## Stateful list testing
 
 [scroll.zig](../../src/verification/scroll.zig) compares the production list and its persistent tree with an independent flat array using integer quarter-pixels. Operations edit, measure, invalidate, resize, navigate, scroll, drag, follow and reset state through shared handles. The checks include retained snapshots, invalid ranges, anchor offsets, scrollbar extent, bounds, visibility and end detection. The fixture supplies measurements. The [dashboard tests](../../src/bench_workloads/real/dashboard_table.zig) exercise public input, layout, hit testing and scene generation separately in a virtual window. Native GPU rendering is covered by the visual workflow.
 
 A trace starts with seven bits of row count and one bit of bottom alignment. Each subsequent four-byte word has an action in the low nibble and action-specific modifiers and operands. Partial words are zero-padded. There are at most 128 steps per trace. Replay accepts raw hex without the length word used by Zig's Smith corpus. Keep the first failing prefix, seed and build mode. Remove complete action words only when the same assertion still fails. Check the independent model against the upstream behavior before changing production code. Add the reduced trace to the fixed tests and the Smith corpus.
 
-Scheduled and manually dispatched checks use the workflow run ID as the seed. The executable checks that a campaign exercised all 16 action codes. The test build uses smaller tree nodes to force splits earlier. A successful finite campaign gives no guarantee about all possible sequences.
+Scheduled and manually dispatched checks use the workflow run ID as the seed. The executable checks that a campaign exercised all 16 list actions and all eight atlas actions. The test build uses smaller tree nodes to force splits earlier. A successful finite campaign gives no guarantee about all possible sequences.

@@ -1477,5 +1477,6 @@ test {
     _ = bench;
     _ = @import("bench_workloads/real/dashboard_table.zig");
     _ = @import("verification/scroll.zig");
+    _ = @import("verification/atlas.zig");
     _ = property_test;
 }

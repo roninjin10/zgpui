@@ -158,7 +158,7 @@ pub fn build(b: *std.Build) void {
     b.step("verify-run", "Compare hit, scene, font, placement, atlas or reflow traces, or replay scroll operations").dependOn(&verify_run.step);
     const campaign = b.addRunArtifact(verifier);
     campaign.addArgs(&.{ "campaign", "0xbed7652", "512" });
-    b.step("verify-fuzz", "Exercise 65536 scroll operations against the independent list model").dependOn(&campaign.step);
+    b.step("verify-fuzz", "Check 65536 operations each against the list and atlas models").dependOn(&campaign.step);
     const hits = b.addSystemCommand(&.{ "python3", "tools/verify/hits.py" });
     hits.addArtifactArg(verifier);
     b.step("verify-lean", "Prove hit-test, draw-order, font, placement, atlas and reflow invariants and compare Lean with Zig").dependOn(&hits.step);

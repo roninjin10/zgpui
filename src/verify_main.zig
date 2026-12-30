@@ -5,6 +5,7 @@ const g = @import("geometry.zig");
 const p = @import("window_pointer.zig");
 const native = @import("native_view.zig");
 const scroll = @import("verification/scroll.zig");
+const atlas_trace = @import("verification/atlas.zig");
 
 fn verifyHits(init: std.process.Init) !void {
     const cursor = g.point(g.px(5), g.px(5));
@@ -267,6 +268,19 @@ fn campaign(seed: u64, traces: usize) !void {
     }
     if (coverage != 0xffff) return error.IncompleteOpcodeCoverage;
     std.debug.print("scroll seed {d}, {d} traces, {d} transitions, all 16 opcodes\n", .{ seed, traces, traces * ((bytes.len - 1) / 4) });
+
+    // Use a separate stream so the original list sequence remains stable.
+    var atlas_random = std.Random.DefaultPrng.init(seed ^ 0x4d6c_9aa6);
+    var seen: u8 = 0;
+    var actions: [atlas_trace.trace_limit]u8 = undefined;
+    for (0..traces) |i| {
+        atlas_random.random().bytes(&actions);
+        for (actions) |action| seen |= @as(u8, 1) << @intCast(action >> 5);
+        errdefer std.debug.print("atlas seed {d}, trace {d}\n", .{ seed, i });
+        try atlas_trace.replay(&actions);
+    }
+    if (seen != 0xff) return error.IncompleteAtlasCoverage;
+    std.debug.print("atlas seed {d}, {d} traces, {d} transitions, all 8 opcodes\n", .{ seed, traces, traces * actions.len });
 }
 
 /// Compare a single collision bucket with the Lean counter after every
@@ -357,6 +371,11 @@ pub fn main(init: std.process.Init) !void {
         var bytes: [scroll.trace_limit]u8 = undefined;
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scroll.replay(try std.fmt.hexToBytes(&bytes, args[2]));
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "atlas-replay")) {
+        var bytes: [atlas_trace.trace_limit]u8 = undefined;
+        if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
+        return atlas_trace.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
     return error.ExpectedHitsOrdersFixedLatinReflowGridAtlasCampaignOrReplay;
 }
