@@ -391,10 +391,17 @@ fn systemDescriptors(result: Ref, family: []const u8) !void {
     }
 }
 
+// font-kit's RectF stores two f32 corners. Scale the corners before
+// recovering the dimensions, preserving the API's rounding at each step.
 pub fn rectInUnits(rect: cf.Rect, factor: f64) g.Bounds(f32) {
+    const scale: f32 = @floatCast(factor);
+    const x: f32 = @floatCast(rect.origin.x);
+    const y: f32 = @floatCast(rect.origin.y);
+    const width: f32 = @floatCast(rect.size.width);
+    const height: f32 = @floatCast(rect.size.height);
     return .{
-        .origin = .{ .x = @floatCast(rect.origin.x * factor), .y = @floatCast(rect.origin.y * factor) },
-        .size = .{ .width = @floatCast(rect.size.width * factor), .height = @floatCast(rect.size.height * factor) },
+        .origin = .{ .x = x * scale, .y = y * scale },
+        .size = .{ .width = (x + width) * scale - x * scale, .height = (y + height) * scale - y * scale },
     };
 }
 

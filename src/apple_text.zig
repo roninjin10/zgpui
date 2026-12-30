@@ -178,8 +178,9 @@ pub const AppleTextSystem = struct {
         const native = try self.baseFont(id);
         var size: [1]cf.Size = undefined;
         _ = cf.CTFontGetAdvancesForGlyphs(native, 0, &.{try raster.glyphIndex(glyph)}, &size, 1);
-        const factor = fonts.unitsPerPoint(native);
-        return .{ .width = @floatCast(size[0].width * factor), .height = @floatCast(size[0].height * factor) };
+        // font-kit converts the advance and scale to f32 independently.
+        const factor: f32 = @floatCast(fonts.unitsPerPoint(native));
+        return .{ .width = @as(f32, @floatCast(size[0].width)) * factor, .height = @as(f32, @floatCast(size[0].height)) * factor };
     }
 
     pub fn glyphForChar(self: *AppleTextSystem, id: f.FontId, character: u21) !?f.GlyphId {

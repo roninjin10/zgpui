@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Match the pinned Core Text backend’s rounding for advances and glyph and font bounds.
 - Preserve HarfBuzz byte offsets for caret placement and hit testing inside Indic graphemes on Linux.
 - Retain mutable byte keys in the asset cache. Loaders may request other assets or replace the cache. A cycle returns `error.RecursiveAssetLoad`.
 - Keep image notifications consistent when a listener closes or adds windows. Respect request cancellation, release failed animation subscriptions and show the fallback for invalid raster scales.
