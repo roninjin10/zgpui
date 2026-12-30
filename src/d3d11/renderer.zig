@@ -222,13 +222,14 @@ pub const D3D11Renderer = struct {
     /// A window resize failure is reported asynchronously to the frame monitor.
     pub fn resize(self: *D3D11Renderer, size: a.DeviceSize) void {
         self.tryResize(size) catch |err| {
+            if (err == error.InvalidTargetSize) return;
             std.log.warn("Direct3D resize failed ({s}), requesting device recovery", .{@errorName(err)});
             self.session.invalidateDevices();
         };
     }
 
     pub fn tryResize(self: *D3D11Renderer, size: a.DeviceSize) !void {
-        const extent = try targets.Extent.init(size, false);
+        const extent = try targets.Extent.init(size, self.target == .offscreen, self.session.devices.feature_level);
         if (self.target == .window) self.extent = extent;
         if (self.state == null) return error.DeviceLost;
         const state = &self.state.?;
@@ -249,7 +250,8 @@ pub const D3D11Renderer = struct {
     }
 
     fn rebuild(self: *D3D11Renderer, session: Session) !void {
-        var state = try State.init(session, self.target, self.extent);
+        const extent = self.extent.forRecovery(session.devices.feature_level);
+        var state = try State.init(session, self.target, extent);
         errdefer state.deinit(session.devices);
         const d = session.devices;
         try state.resources.bind(d.device_context);
@@ -257,6 +259,7 @@ pub const D3D11Renderer = struct {
         const replacement = session.clone();
         self.session.deinit();
         self.session = replacement;
+        self.extent = extent;
         self.state = state;
     }
 

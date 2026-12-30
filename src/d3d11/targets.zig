@@ -3,6 +3,8 @@
 const std = @import("std");
 const n = @import("native.zig");
 const Devices = @import("devices.zig").DirectXDevices;
+const FeatureLevel = @import("devices.zig").FeatureLevel;
+const textureLimit = @import("devices.zig").textureLimit;
 const BgraImage = @import("../assets.zig").BgraImage;
 const Appearance = @import("../platform_types/window.zig").WindowBackgroundAppearance;
 const a = @import("../atlas.zig");
@@ -17,11 +19,21 @@ pub const Extent = struct {
     width: u32 = 1,
     height: u32 = 1,
 
-    pub fn init(size: a.DeviceSize, headless: bool) !Extent {
+    /// Reject invalid offscreen reads before any GPU state changes. Clamp
+    /// visible windows to a legal drawable size, including while minimized.
+    pub fn init(size: a.DeviceSize, headless: bool, level: FeatureLevel) !Extent {
         const w = size.width.value;
         const h = size.height.value;
-        if (headless and (w < 1 or h < 1 or w > max_dimension or h > max_dimension)) return error.InvalidTargetSize;
-        return .{ .width = @intCast(@max(w, 1)), .height = @intCast(@max(h, 1)) };
+        const limit = textureLimit(@backingInt(level));
+        if (headless and (w < 1 or h < 1 or w > limit or h > limit)) return error.InvalidTargetSize;
+        return .{ .width = @intCast(std.math.clamp(w, 1, limit)), .height = @intCast(std.math.clamp(h, 1, limit)) };
+    }
+
+    /// The replacement adapter may have a lower feature level. Never feed
+    /// dimensions from a higher-capability adapter into device recreation.
+    pub fn forRecovery(self: Extent, level: FeatureLevel) Extent {
+        const limit: u32 = @intCast(textureLimit(@backingInt(level)));
+        return .{ .width = @min(self.width, limit), .height = @min(self.height, limit) };
     }
 
     fn swapDesc(self: Extent, composition: bool) n.SwapDesc {
@@ -208,10 +220,16 @@ fn copyRows(allocator: Allocator, mapped: n.Mapped, extent: Extent, background: 
 
 test "d3d11 window clamping, headless size bounds and flip chain modes" {
     const t = std.testing;
-    try t.expectEqual(Extent{}, try Extent.init(a.deviceSize(-5, 0), false));
-    try t.expectError(error.InvalidTargetSize, Extent.init(a.deviceSize(-1, 5), true));
-    try t.expectError(error.InvalidTargetSize, Extent.init(a.deviceSize(16385, 5), true));
-    const extent = try Extent.init(a.deviceSize(16384, 50), true);
+    try t.expectEqual(Extent{}, try Extent.init(a.deviceSize(-5, 0), false, .d3d11_0));
+    try t.expectError(error.InvalidTargetSize, Extent.init(a.deviceSize(-1, 5), true, .d3d11_0));
+    try t.expectError(error.InvalidTargetSize, Extent.init(a.deviceSize(16385, 5), true, .d3d11_0));
+    const extent = try Extent.init(a.deviceSize(16384, 50), true, .d3d11_1);
+    try t.expectEqual(extent, try Extent.init(a.deviceSize(std.math.maxInt(i32), 50), false, .d3d11_0));
+    try t.expectError(error.InvalidTargetSize, Extent.init(a.deviceSize(1, 8193), true, .d3d10_1));
+    const smaller = try Extent.init(a.deviceSize(16384, 50), false, .d3d10_1);
+    try t.expectEqual(Extent{ .width = 8192, .height = 50 }, smaller);
+    try t.expectEqual(smaller, extent.forRecovery(.d3d10_1));
+    try t.expectEqual(extent, extent.forRecovery(.d3d11_0));
     const comp = extent.swapDesc(true);
     const hwnd = extent.swapDesc(false);
     try t.expectEqual(3, hwnd.buffer_count);

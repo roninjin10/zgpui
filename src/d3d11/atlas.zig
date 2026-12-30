@@ -4,13 +4,14 @@
 const std = @import("std");
 const a = @import("../atlas.zig");
 const n = @import("native.zig");
+const devices = @import("devices.zig");
 const Allocator = std.mem.Allocator;
 const Kind = a.AtlasTextureKind;
 const Id = a.AtlasTextureId;
 const Tile = a.AtlasTile;
 const Size = a.DeviceSize;
 const dims = a.deviceSize;
-pub const max_dimension = 16384;
+pub const max_dimension = devices.textureLimit(@backingInt(devices.FeatureLevel.d3d11_1));
 
 fn format(kind: Kind) n.Format {
     return switch (kind) {
@@ -23,6 +24,7 @@ fn format(kind: Kind) n.Format {
 const Gpu = struct {
     device: *n.Device,
     context: *n.Context,
+    limit: i32,
 
     const Texture = struct {
         resource: *n.Object,
@@ -30,7 +32,7 @@ const Gpu = struct {
     };
 
     fn init(device: *n.Device, context: *n.Context) Gpu {
-        return .{ .device = device.retain(), .context = context.retain() };
+        return .{ .device = device.retain(), .context = context.retain(), .limit = devices.textureLimit(device.v.get_feature_level(device)) };
     }
 
     fn deinit(self: Gpu) void {
@@ -104,8 +106,8 @@ fn Backend(comptime Store: type) type {
             }
         }
 
-        pub fn maxTextureDimension(_: *const Self) a.DevicePixels {
-            return .init(max_dimension);
+        pub fn maxTextureDimension(self: *const Self) a.DevicePixels {
+            return .init(self.store.limit);
         }
 
         fn get(self: *const Self, id: Id) ?*Page {
@@ -129,7 +131,7 @@ fn Backend(comptime Store: type) type {
 
         pub fn insert(self: *Self, kind: Kind, is_image: bool, size: Size, bytes: []const u8) !Tile {
             if (size.width.value <= 0 or size.height.value <= 0) return error.InvalidAtlasSize;
-            if (size.width.value > max_dimension or size.height.value > max_dimension) return error.TextureTooLarge;
+            if (size.width.value > self.store.limit or size.height.value > self.store.limit) return error.TextureTooLarge;
             // Never give UpdateSubresource an undersized source or cache a
             // tile with uninitialized pixels. No fallible steps after packing.
             if (bytes.len < kind.byteCount(size)) return error.ShortBuffer;
@@ -243,6 +245,7 @@ pub const DirectXAtlas = struct {
 const Recorder = struct {
     const Texture = struct { kind: Kind, size: Size };
     live: *usize,
+    limit: i32 = max_dimension,
 
     fn create(self: Recorder, kind: Kind, size: Size) !Texture {
         self.live.* += 1;
@@ -292,6 +295,23 @@ fn checkInsert(allocator: Allocator) !void {
 
 test "d3d11 atlas page isolation, eviction, recycling and failure rollback" {
     try testing.checkAllAllocationFailures(testing.allocator, checkInsert, .{});
+}
+
+test "d3d11 atlas follows the device texture limit across recovery" {
+    var live: usize = 0;
+    var data = Recorded{ .allocator = testing.allocator, .store = .{ .live = &live, .limit = devices.textureLimit(@backingInt(devices.FeatureLevel.d3d10_1)) } };
+    defer data.deinit();
+    try testing.expectEqual(8192, data.maxTextureDimension().value);
+    try testing.expectError(error.TextureTooLarge, data.insert(.monochrome, false, dims(8193, 1), &.{}));
+    try testing.expectError(error.TextureTooLarge, data.insert(.monochrome, false, dims(1, 8193), &.{}));
+    try testing.expectEqual(0, live);
+    const bytes: [8193]u8 = @splat(0);
+    const old = try data.insert(.monochrome, false, dims(8192, 1), &bytes);
+    data.reset();
+    data.store.limit = devices.textureLimit(@backingInt(devices.FeatureLevel.d3d11_0));
+    try testing.expectEqual(16384, data.maxTextureDimension().value);
+    const new = try data.insert(.monochrome, false, dims(8193, 1), &bytes);
+    try testing.expect(!data.isTileLive(old) and data.isTileLive(new));
 }
 
 test "d3d11 atlas format, dimension and upload guards" {

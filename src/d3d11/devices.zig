@@ -12,6 +12,12 @@ pub const AdapterPreference = enum { automatic, warp };
 pub const FeatureLevel = enum(u32) { d3d10_1 = 0xa100, d3d11_0 = 0xb000, d3d11_1 = 0xb100 };
 const levels = [_]u32{ 0xb100, 0xb000, 0xa100 };
 
+/// D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION and its D3D11 counterpart.
+/// Also accepts higher feature levels from an externally supplied device.
+pub fn textureLimit(feature_level: u32) i32 {
+    return if (feature_level < @backingInt(FeatureLevel.d3d11_0)) 8192 else 16384;
+}
+
 fn debugAvailable() bool {
     if (!n.debug) return false;
     var queue: ?*n.Object = null;

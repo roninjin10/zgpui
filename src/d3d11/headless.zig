@@ -3,7 +3,6 @@
 const std = @import("std");
 const api = @import("../d3d11.zig");
 const n = @import("native.zig");
-const Extent = @import("targets.zig").Extent;
 const Devices = api.DirectXDevices;
 const Allocator = std.mem.Allocator;
 const Duration = std.Io.Duration;
@@ -48,7 +47,6 @@ pub const D3D11HeadlessRenderer = struct {
     }
 
     fn render(self: *D3D11HeadlessRenderer, scene: *const api.Scene, size: api.DeviceSize) !void {
-        _ = try Extent.init(size, true);
         try self.renderer.tryResize(size);
         try self.renderer.render(scene, clear_color);
         try self.renderer.checkDevice();

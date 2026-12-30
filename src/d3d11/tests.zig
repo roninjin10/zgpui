@@ -169,6 +169,9 @@ test "d3d11 Windows WARP resizes and reuses targets, measures frames and drains 
     try backend.renderScene(&one, dims(16, 16));
     const target = backend.renderer.renderTarget().?.retain();
     defer target.release();
+    try t.expectError(error.InvalidTargetSize, backend.renderer.tryResize(dims(0, 16)));
+    try t.expectError(error.InvalidTargetSize, backend.renderer.tryResize(dims(16, 16385)));
+    try t.expectEqual(target, backend.renderer.renderTarget().?);
     try backend.renderScene(&one, dims(16, 16));
     try t.expectEqual(target, backend.renderer.renderTarget().?);
     try backend.renderScene(&one, dims(16, 17));

@@ -267,7 +267,9 @@ const DeviceVTable = extern struct {
     create_query: *const fn (This, *const QueryDesc, Out) callconv(cc) Hr,
     unused25: [8]usize,
     check_feature_support: *const fn (This, u32, *anyopaque, u32) callconv(cc) Hr,
-    unused34: [5]usize,
+    unused34: [3]usize,
+    get_feature_level: *const fn (This) callconv(cc) u32,
+    unused38: usize,
     get_device_removed_reason: *const fn (This) callconv(cc) Hr,
 };
 pub const Device = Interface(DeviceVTable);
@@ -370,6 +372,7 @@ fn checkSlot(comptime T: type, comptime field: []const u8, comptime index: usize
 }
 comptime {
     checkSlot(Device, "check_feature_support", 33);
+    checkSlot(Device, "get_feature_level", 37);
     checkSlot(Device, "get_device_removed_reason", 39);
     checkSlot(Context, "draw_instanced", 21);
     checkSlot(Context, "om_set_render_targets", 33);

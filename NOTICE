@@ -29,3 +29,8 @@ The gallery includes GPUI example artwork, a Lucide icon and Lilex. See
 examples/media/README.md, examples/media/color.svg.LICENSE and examples/fonts/lilex/OFL.txt.
 The visual catalog includes GPUI test fixtures, IBM Plex Sans, Lilex and Noto.
 See src/visual_tests/README.md and the license files under src/visual_tests/fonts/.
+
+The Linux glyph rasterizer adapts Zeno 0.3.3 and Swash 0.2, copyright 2020
+Chad Brokaw, and Skrifa 0.40.0, copyright the Fontations authors.
+These adaptations are distributed under the Apache License 2.0.
+See src/linux_text/coverage.zig and src/linux_text/raster.zig.
