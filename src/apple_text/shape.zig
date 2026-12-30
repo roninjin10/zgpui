@@ -14,16 +14,29 @@ pub const Tabs = std.AutoHashMapUnmanaged(raster.Key, Ref);
 
 /// Bounded, backend-local reuse for recurring short labels with different
 /// font runs. The frame cache still owns wrapping, placement and replay.
-/// Only fully resolved faces qualify. A second observation admits a key,
+/// Only fully resolved faces qualify. A second observation of a label at
+/// the same size admits its style variants (for example, search matches),
 /// so streaming edits do not continually allocate or evict useful shapes.
 /// All access, including invalidation, is under the backend's state lock.
 pub const ShortLines = struct {
     const max_bytes = 128;
     const max_runs = 8;
-    const Slot = struct { previous: u64 = 0, entry: ?*Entry = null };
-    slots: [256]Slot = @splat(.{}),
+    // Separate admission from eviction. A scrolling document can change
+    // the observations without displacing the working set. Each bucket
+    // holds four independent shapes in most-recently-used order.
+    const Bucket = struct {
+        entries: [4]?*Entry = @splat(null),
+
+        fn promote(self: *Bucket, index: usize, entry: *Entry) void {
+            std.mem.copyBackwards(?*Entry, self.entries[1..][0..index], self.entries[0..index]);
+            self.entries[0] = entry;
+        }
+    };
+    observed: [256]u64 = @splat(0),
+    buckets: [64]Bucket = @splat(.{}),
 
     const Entry = struct {
+        hash: u64,
         text: []const u8,
         runs: []const l.FontRun,
         layout: l.LineLayout,
@@ -42,18 +55,25 @@ pub const ShortLines = struct {
     }
 
     const Probe = struct {
-        slot: *Slot,
+        observed: *u64,
+        label: u64,
+        bucket: *Bucket,
         hash: u64,
         text: []const u8,
         size: g.Pixels,
         runs: []const l.FontRun,
 
         fn lookup(self: Probe) ?*const l.LineLayout {
-            const entry = self.slot.entry orelse return null;
-            // Hash collisions can influence admission, never equality.
-            if (!self.size.eql(entry.layout.font_size) or !std.mem.eql(u8, self.text, entry.text) or
-                !std.mem.eql(u8, runBytes(self.runs), runBytes(entry.runs))) return null;
-            return &entry.layout;
+            for (self.bucket.entries, 0..) |item, index| {
+                const entry = item orelse break;
+                // Hash collisions can influence admission, never equality.
+                if (entry.hash != self.hash or !self.size.eql(entry.layout.font_size) or
+                    !std.mem.eql(u8, self.text, entry.text) or
+                    !std.mem.eql(u8, runBytes(self.runs), runBytes(entry.runs))) continue;
+                if (index != 0) self.bucket.promote(index, entry);
+                return &entry.layout;
+            }
+            return null;
         }
 
         fn remember(self: Probe, a: Allocator, layout: *const l.LineLayout) !void {
@@ -61,33 +81,44 @@ pub const ShortLines = struct {
             var glyphs: usize = 0;
             for (layout.runs.items) |*run| glyphs += run.glyphs.items().len;
             if (glyphs > max_bytes) return;
-            if (self.slot.previous != self.hash) {
-                self.slot.previous = self.hash;
+            if (self.observed.* != self.label) {
+                self.observed.* = self.label;
                 return;
             }
             const entry = try a.create(Entry);
             errdefer a.destroy(entry);
+            entry.hash = self.hash;
             entry.text = try a.dupe(u8, self.text);
             errdefer a.free(entry.text);
             entry.runs = try a.dupe(l.FontRun, self.runs);
             errdefer a.free(entry.runs);
             entry.layout = try layout.clone(a);
-            if (self.slot.entry) |old| old.destroy(a);
-            self.slot.entry = entry;
+            const last = self.bucket.entries.len - 1;
+            if (self.bucket.entries[last]) |old| old.destroy(a);
+            self.bucket.promote(last, entry);
         }
     };
 
     fn probe(self: *ShortLines, text: []const u8, size: g.Pixels, runs: []const l.FontRun) ?Probe {
         if (text.len == 0 or text.len > max_bytes or runs.len == 0 or runs.len > max_runs) return null;
-        const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(size.bits(), text), runBytes(runs));
-        return .{ .slot = &self.slots[hash % self.slots.len], .hash = hash, .text = text, .size = size, .runs = runs };
+        const label = std.hash.Wyhash.hash(size.bits(), text);
+        const hash = std.hash.Wyhash.hash(label, runBytes(runs));
+        return .{
+            .observed = &self.observed[label % self.observed.len],
+            .label = label,
+            .bucket = &self.buckets[hash % self.buckets.len],
+            .hash = hash,
+            .text = text,
+            .size = size,
+            .runs = runs,
+        };
     }
 
     pub fn clear(self: *ShortLines, a: Allocator) void {
-        for (&self.slots) |*slot| {
-            if (slot.entry) |entry| entry.destroy(a);
-            slot.* = .{};
+        for (&self.buckets) |*bucket| {
+            for (bucket.entries) |item| if (item) |entry| entry.destroy(a);
         }
+        self.* = .{};
     }
 };
 
@@ -125,6 +156,20 @@ fn exerciseCache(a: Allocator) !void {
         try t.expect(key.lookup() != null);
         return err;
     };
+    // Force a full hash collision, fill this bucket, then exercise
+    // promotion and eviction. Allocation failure must preserve old shapes.
+    try t.expect(key.lookup() != null);
+    for (16..19) |pt| {
+        var other = key;
+        other.size = g.px(@floatFromInt(pt));
+        line.font_size = other.size;
+        other.remember(a, &line) catch |err| {
+            try t.expect(collision.lookup() != null);
+            try t.expect(key.lookup() != null);
+            return err;
+        };
+        if (pt == 17) try t.expect(collision.lookup() != null);
+    }
     try t.expect(key.lookup() == null);
     var copy = try collision.lookup().?.clone(a);
     defer copy.deinit(a);
@@ -137,6 +182,38 @@ fn exerciseCache(a: Allocator) !void {
 
 test "short shapes compare complete keys and replace owned buffers atomically" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseCache, .{});
+}
+
+test "highlight variants of a recurring native label keep independent shapes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var backend = @import("../apple_text.zig").AppleTextSystem.init(a, t.io);
+    defer backend.deinit();
+    const api = backend.platform();
+    const regular = try api.fontId(.{ .family = "Helvetica" });
+    const bold = try api.fontId(.{ .family = "Helvetica", .weight = .BOLD });
+    var runs = [_]l.FontRun{ .{ .font_id = bold, .len = 1 }, .{ .font_id = regular, .len = 5 } };
+    const label = "Sample";
+    const size = g.px(14);
+    for (1..5) |prefix| {
+        runs[0].len = prefix;
+        runs[1].len = label.len - prefix;
+        var line = try api.layoutLine(a, label, size, &runs);
+        defer line.deinit(a);
+        const key = backend.short_lines.probe(label, size, &runs).?;
+        if (prefix == 1) {
+            try t.expect(key.lookup() == null);
+            continue;
+        }
+        const cached = key.lookup().?;
+        try t.expectEqual(2, cached.runs.items.len);
+        try t.expectEqual(prefix, cached.runs.items[0].glyphs.items().len);
+        try t.expectEqual(prefix, cached.runs.items[1].glyphs.items()[0].index);
+    }
+    runs[0].len = 2;
+    runs[1].len = label.len - 2;
+    const previous = backend.short_lines.probe(label, size, &runs).?.lookup().?;
+    try t.expectEqual(2, previous.runs.items[0].glyphs.items().len);
 }
 
 test "native short shapes are isolated from callers, new fonts and missing glyph reporting" {
