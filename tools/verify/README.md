@@ -30,6 +30,8 @@ The Lean program also computes expected orders using a linear scan of all earlie
 
 The verifier also checks each frame on the [scene order cache](../../src/scene/orders.zig), first after a different frame and then after an exact repeat. Only an unbroken prefix of identical ordering inputs can reuse results. Separate unit tests change positions, sharing limits, and kinds, shorten frames, exceed the cache capacity, and force allocation failure after replay.
 
+The `repeat_shareable` theorem applies to a successful draw with a sharing limit equal to its kind. An immediate duplicate gets the same order and cannot affect a later query. The verifier inserts 153 such duplicates in the spatial tree alone and checks the remaining orders against the original Lean stream. For those same inputs it checks reuse of the unclipped bounds with the original mask. A different mask must miss, including when only the sign of zero changes. The conversion of floating-point bounds to clipped corners is tested separately.
+
 ## Fixed-pitch text
 
 [FixedLatin.lean](FixedLatin.lean) models decoded Apple Advanced Typography ligature transitions. It proves that the two byte masks reject exactly the forbidden adjacent pairs. For any admitted string, every inspected machine starting in either initial state consumes each letter and the terminal marker in at most two transitions apiece, resets and performs no substitution.

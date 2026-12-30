@@ -344,6 +344,48 @@ theorem draw_order_exact (h : Indexed g d es) (spill : Plan) (valid : spill.Vali
   rw [search_exact h spill valid, repr.exact]
   exact floor_safe byte (winner_range q history keys)
 
+/-- When the sharing limit is exactly the kind, a second consecutive draw
+with the identical rectangle gets the same order. Materializing the second
+entry cannot change the result of any subsequent intersection query. A
+successful first draw is required, so overflow is never bypassed. -/
+theorem repeat_shareable (r : Rect) (history : List Entry) (kind order : Nat)
+    (byte : kind < 256) (keys : ∀ e ∈ history, 256 ≤ e.key)
+    (first : nextOrder kind (maxHit r history) = some order) :
+    let e : Entry := ⟨r, order * 256 + kind⟩
+    nextOrder kind (maxHit r (e :: history)) = some order ∧
+      ∀ q, maxHit q (e :: e :: history) = maxHit q (e :: history) := by
+  dsimp only
+  constructor
+  · rw [maxHit]
+    split
+    · have range := winner_range r history keys
+      have bound : 1 ≤ order ∧ order ≤ 4294967295 ∧ maxHit r history ≤ order * 256 + kind := by
+        by_cases zero : maxHit r history = 0
+        · simp [nextOrder, zero] at first
+          omega
+        · by_cases high : kind < maxHit r history % 256
+          · simp only [nextOrder, ite_eq_right zero, ite_eq_left high] at first
+            split at first
+            · contradiction
+            · simp only [Option.some.injEq] at first
+              omega
+          · simp only [nextOrder, ite_eq_right zero, ite_eq_right high] at first
+            split at first
+            · contradiction
+            · simp only [Option.some.injEq] at first
+              omega
+      dsimp only
+      rw [Nat.max_eq_left bound.2.2]
+      have nz : order * 256 + kind ≠ 0 := by omega
+      have rem : (order * 256 + kind) % 256 = kind := by omega
+      have div : (order * 256 + kind) / 256 = order := by omega
+      simp only [nextOrder, ite_eq_right nz, rem, div, ite_eq_right (Nat.lt_irrefl kind),
+        ite_eq_right (Nat.not_lt.mpr bound.2.1)]
+    · simpa using first
+  · intro q
+    apply subsumption (outer := ⟨r, order * 256 + kind⟩) (by simp)
+    simp [Entry.covers, Rect.contains]
+
 structure Command where
   rect : Rect
   kind : Nat

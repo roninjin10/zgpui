@@ -74,7 +74,17 @@ fn verifyOrders(init: std.process.Init) !void {
         kind: bounds.PrimitiveKind,
         limit: bounds.PrimitiveKind,
         order: u32,
+
+        fn shareable(self: @This()) bool {
+            return self.kind == self.limit and !self.rect.isEmpty() and switch (self.kind) {
+                .quad, .shadow, .underline => true,
+                else => false,
+            };
+        }
     };
+    // A single mask strictly contains the entire quarter-pixel corpus.
+    const mask = g.Bounds(g.ScaledPixels).init(.init(.init(-16384), .init(-16384)), .init(.init(32768), .init(32768)));
+    var repeated: usize = 0;
     var frame: [256]Input = undefined;
     var buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
@@ -107,16 +117,28 @@ fn verifyOrders(init: std.process.Init) !void {
             std.debug.print("frame {d}, insertion {d}, Lean {d}, Zig {d}\n", .{ v[0], v[1], v[8], order });
             return error.DrawOrderMismatch;
         }
-        if (try retained.insert(item.rect, item.kind, item.limit) != order) return error.ChangedFrameMismatch;
+        if (item.shareable()) {
+            // Insert the extra draw only in the spatial tree. The remaining
+            // Lean orders and unmodified prefix cache must still agree.
+            if (try tree.insert(item.rect, item.kind, item.limit) != order) return error.RepeatedDrawMismatch;
+            if (try retained.insertDirect(item.rect.intersect(mask), item.rect, mask, item.kind) != order)
+                return error.DirectDrawMismatch;
+            repeated += 1;
+        } else if (try retained.insert(item.rect, item.kind, item.limit) != order) return error.ChangedFrameMismatch;
         if (v[1] == 255) {
             retained.clear();
             for (&frame) |*prior| {
-                if (try retained.insert(prior.rect, prior.kind, prior.limit) != prior.order)
-                    return error.RepeatedFrameMismatch;
+                if (prior.shareable()) {
+                    const reused = switch (prior.kind) {
+                        inline .quad, .underline, .shadow => |kind| retained.reuseDirect(&prior.rect, &mask, kind),
+                        else => unreachable,
+                    };
+                    if (reused != prior.order) return error.DirectReplayMismatch;
+                } else if (try retained.insert(prior.rect, prior.kind, prior.limit) != prior.order) return error.RepeatedFrameMismatch;
             }
         }
     }
-    if (rows != 4096) return error.IncompleteOrderTrace;
+    if (rows != 4096 or repeated != 153) return error.IncompleteOrderTrace;
 }
 
 /// Feed the two matrices in each Lean row through the production AAT

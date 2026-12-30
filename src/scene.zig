@@ -253,7 +253,11 @@ const Summary = struct {
     max_shared_kind: PrimitiveKind = .native_view,
 
     inline fn include(self: *Summary, kind: PrimitiveKind, clipped: Rect) void {
-        self.bounds = joinVisible(self.bounds, clipped);
+        joinVisible(&self.bounds, clipped);
+        self.includeKind(kind);
+    }
+
+    inline fn includeKind(self: *Summary, kind: PrimitiveKind) void {
         self.max_kind = self.max_kind.max(kind);
         self.max_shared_kind = self.max_shared_kind.min(kind.maxSharedKind());
     }
@@ -261,21 +265,27 @@ const Summary = struct {
 
 /// A layer only includes visible rectangles. Compare both axes together on
 /// finite inputs, retaining the tie choices and per-join rounding of Rect.join.
-inline fn joinVisible(bounds: Rect, clipped: Rect) Rect {
+/// Write each result directly to the running bounds so the next primitive
+/// does not depend on a temporary rectangle at a branch merge.
+inline fn joinVisible(bounds: *Rect, clipped: Rect) void {
     std.debug.assert(!clipped.isEmpty());
     const extent: Pair = .{ bounds.size.width.value, bounds.size.height.value };
-    if (@reduce(.Or, extent <= @as(Pair, @splat(0)))) return clipped;
+    if (@reduce(.Or, extent <= @as(Pair, @splat(0)))) {
+        bounds.* = clipped;
+        return;
+    }
     const a: Pair = .{ bounds.left().value, bounds.top().value };
     const b: Pair = .{ clipped.left().value, clipped.top().value };
     const a_end = a + extent;
     const b_end = b + Pair{ clipped.size.width.value, clipped.size.height.value };
     if (!finiteCorners(a_end, b_end)) {
         @branchHint(.cold);
-        return bounds.join(clipped);
+        bounds.* = bounds.join(clipped);
+        return;
     }
     const first = @select(f32, a <= b, a, b);
     const last = @select(f32, a_end > b_end, a_end, b_end);
-    return rectFromAxes(first, last - first);
+    bounds.* = rectFromAxes(first, last - first);
 }
 
 /// A recording-time layer. Invalidate it before recording a nested layer,
@@ -509,34 +519,24 @@ pub const Scene = struct {
                         prefix.* = start + count;
                     }
                 } else {
-                    var sorted_live = prefix.* == start;
-                    var prev_tex: u32 = 0;
-                    if (sorted_live and start != 0) {
-                        const prev = &list.items[start - 1];
-                        if (prev.order > order) {
-                            sorted_live = false;
-                        } else if (prev.order == order) {
-                            prev_tex = prev.tile.texture_id.index;
+                    // A first inversion freezes the prefix. Beyond it only
+                    // stamp the order, without reading any more textures.
+                    var pos = start;
+                    if (prefix.* == start and (start == 0 or list.items[start - 1].order <= order)) {
+                        var texture = if (start != 0 and list.items[start - 1].order == order)
+                            list.items[start - 1].tile.texture_id.index
+                        else
+                            @as(u32, 0);
+                        while (pos < list.items.len) : (pos += 1) {
+                            const item = &list.items[pos];
+                            const next = item.tile.texture_id.index;
+                            if (next < texture) break;
+                            item.order = order;
+                            texture = next;
                         }
+                        prefix.* = pos;
                     }
-                    if (!sorted_live) {
-                        for (slice) |*p| p.order = order;
-                    } else {
-                        var sorted = start;
-                        for (slice) |*p| {
-                            p.order = order;
-                            if (sorted_live) {
-                                const tex = p.tile.texture_id.index;
-                                if (tex >= prev_tex) {
-                                    prev_tex = tex;
-                                    sorted += 1;
-                                } else {
-                                    sorted_live = false;
-                                }
-                            }
-                        }
-                        prefix.* = sorted;
-                    }
+                    for (list.items[pos..]) |*p| p.order = order;
                 }
             }
         }
@@ -596,7 +596,20 @@ pub const Scene = struct {
         };
     }
 
+    fn plainDraw(comptime kind: PrimitiveKind) bool {
+        return kind == .quad or kind == .shadow or kind == .underline;
+    }
+
     inline fn insertInstance(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind)) InsertError!bool {
+        if (comptime plainDraw(kind)) {
+            const list = &@field(self, listName(kind));
+            if (self.layer_stack.items.len == 0 and list.items.len < list.capacity) {
+                if (self.primitive_bounds.reuseDirect(&p.bounds, &p.content_mask.bounds, kind)) |order| {
+                    self.appendInstance(kind, p, order, .borrow);
+                    return true;
+                }
+            }
+        }
         var clipped: Rect = undefined;
         if (!clipInto(transformedBounds(kind, p), instanceMask(kind, p).bounds, &clipped)) return false;
         try self.insertVisible(kind, p, clipped);
@@ -634,9 +647,12 @@ pub const Scene = struct {
         const source = try self.reserveInstance(kind, p, &saved, 0);
         // Both kinds are known here. Specialize the prefix comparison
         // while keeping spatial indexing on the out-of-line miss path.
-        const order = try @call(.always_inline, BoundsTree.insert, .{
-            &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
-        });
+        const order = if (comptime plainDraw(kind))
+            try self.primitive_bounds.insertDirect(clipped, source.bounds, source.content_mask.bounds, kind)
+        else
+            try @call(.always_inline, BoundsTree.insert, .{
+                &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
+            });
         self.appendInstance(kind, source, order, .borrow);
     }
 
@@ -647,11 +663,17 @@ pub const Scene = struct {
         var saved: Instance(kind) = undefined;
         const source = try self.reserveInstance(kind, p, &saved, staged.* + pending.*);
         if (kind != .native_view and layer_ix == 0 and !layer.has_native_view) {
-            layer.summary.include(kind, clipped);
+            // Grow the bounds in paint order, including interleaved kinds
+            // and returns from nested layers. Each kind affects the limits
+            // and membership mask only on its first staged instance.
+            const index = staged.*;
             const list = &@field(self, listName(kind));
-            list.unusedCapacitySlice()[staged.*] = retainInstance(kind, source);
-            staged.* += 1;
-            self.staged_mask |= @as(u16, 1) << @backingInt(kind);
+            const slot = &list.unusedCapacitySlice()[index];
+            joinVisible(&layer.summary.bounds, clipped);
+            if (index == 0) layer.summary.includeKind(kind);
+            slot.* = retainInstance(kind, source);
+            staged.* = index + 1;
+            if (index == 0) self.staged_mask |= @as(u16, 1) << @backingInt(kind);
         } else {
             try self.queuePrimitive(layer, .from(source.*), clipped);
             pending.* += 1;
@@ -1348,6 +1370,7 @@ test "scene counts finished instances, excluding open layers and commands" {
 }
 
 test "scene layers draw in paint order and nested layers above their parents" {
+    @setEvalBranchQuota(2048);
     var scene = Scene.init(testing.allocator);
     defer scene.deinit();
     try scene.insertPrimitive(quad(0));
@@ -2042,9 +2065,90 @@ test "scene visible joins retain geometry rounding, signed zeros and exceptional
         if (i % 4 == 3) next.size.height.value = edges[rng.uintLessThan(usize, edges.len)];
         if (next.isEmpty()) continue;
         const expected = bounds.join(next);
-        const actual = joinVisible(bounds, next);
+        var actual = bounds;
+        joinVisible(&actual, next);
         try testing.expectEqualSlices(u8, std.mem.asBytes(&expected), std.mem.asBytes(&actual));
         bounds = actual;
+    }
+}
+
+test "scene staged summary follows each visible join across kind changes and pending children" {
+    @setEvalBranchQuota(8192);
+    var s = Scene.init(testing.allocator);
+    defer s.deinit();
+    for (0..5) |pass| {
+        s.clear();
+        try s.pushLayer();
+        var bounds: Rect = .{};
+        var kinds_seen: u16 = 0;
+        var highest: PrimitiveKind = .shadow;
+        var limit: PrimitiveKind = .native_view;
+        for (0..97) |i| {
+            if (i % 17 == 0) {
+                try s.pushLayer();
+                try s.insertPrimitive(mono(-1000, 3));
+                try s.insertPrimitive(quad(2048));
+                try s.popLayer();
+            }
+            const x = @as(f32, @floatFromInt(i)) * 0.375 - 13.3;
+            const input: Primitive = switch ((pass + i / 4) % 5) {
+                0 => .from(mono(x, 4)),
+                1 => .from(subpixel(x, 3)),
+                2 => .from(quad(x)),
+                3 => .from(underline(x)),
+                else => .from(polychrome(x, 7)),
+            };
+            try s.insertPrimitive(&input);
+            const kind = input.kind();
+            kinds_seen |= @as(u16, 1) << @intCast(@backingInt(kind));
+            highest = highest.max(kind);
+            limit = limit.min(kind.maxSharedKind());
+            bounds = bounds.join(input.clippedBounds());
+            const summary = &s.layers.items[0].summary;
+            try testing.expectEqualSlices(u8, std.mem.asBytes(&bounds), std.mem.asBytes(&summary.bounds));
+            try testing.expectEqual(highest, summary.max_kind);
+            try testing.expectEqual(limit, summary.max_shared_kind);
+            try testing.expectEqual(kinds_seen, s.staged_mask);
+            try testing.expectEqual(0, s.len());
+        }
+        try s.popLayer();
+        try testing.expectEqual(0, s.staged_mask);
+        try testing.expectEqual(109, s.len());
+        try s.finish();
+    }
+}
+
+test "scene staged sprites stamp the complete tail at every possible first texture inversion" {
+    var s = Scene.init(testing.allocator);
+    defer s.deinit();
+    const sprite_kind = @backingInt(PrimitiveKind.monochrome_sprite);
+    // The second layer shares an order, the third overlaps it and the
+    // fourth is disjoint. Its smaller order must also freeze the prefix.
+    for (0..10) |inversion| {
+        s.clear();
+        for ([_]f32{ 0, 32, 32, 64 }, [_]u32{ 1, 1, 2, 1 }, 0..) |x, order, layer| {
+            try s.pushLayer();
+            for (0..9) |i| {
+                const texture: u32 = if (layer == 1 and i == inversion)
+                    0
+                else
+                    @intCast(1 + (layer % 2) * 9 + i);
+                var sprite = mono(x, texture);
+                sprite.order = std.math.maxInt(u32);
+                try s.insertPrimitive(sprite);
+            }
+            try s.popLayer();
+            for (s.monochrome_sprites.items[layer * 9 ..]) |sprite| try testing.expectEqual(order, sprite.order);
+            const expected: usize = if (layer == 0)
+                9
+            else if (inversion < 9)
+                9 + inversion
+            else
+                @as(usize, @min(3, layer + 1)) * 9;
+            try testing.expectEqual(expected, s.sorted_prefix[sprite_kind]);
+        }
+        try s.finish();
+        try testing.expectEqual(36, s.sorted_prefix[sprite_kind]);
     }
 }
 
@@ -2278,6 +2382,90 @@ test "scene compact and wide sort keys match a stable reference including consta
                 try testing.expectEqual(entry.source, sprite.tile.tile_id.value);
             }
         }
+    }
+}
+
+test "scene direct repetitions stop at ordinary and flat layers, mask changes and inversions" {
+    var scene = Scene.init(testing.allocator);
+    defer scene.deinit();
+    try scene.quads.ensureTotalCapacityPrecise(scene.allocator, 16);
+    var ops = [_]Op{ .start_layer, primitiveOp(underline(0)), .end_layer };
+    var flat = OpenLayer.init(0);
+    flat.recordPrimitive(&ops[1].primitive, square(0));
+    flat.finish(&ops);
+    for (0..3) |_| {
+        scene.clear();
+        try scene.insertPrimitive(quad(0));
+        try scene.insertPrimitive(quad(0));
+        try scene.pushLayer();
+        try scene.insertPrimitive(quad(0));
+        try scene.insertPrimitive(underline(0));
+        try testing.expectEqual(2, scene.quads.items.len);
+        try scene.popLayer();
+        try scene.insertPrimitive(quad(0));
+        try testing.expectEqual(2, scene.quads.items[3].order);
+        try scene.replayOperations(&ops, {}, noChild);
+        try scene.insertPrimitive(quad(0));
+        try testing.expectEqual(3, scene.quads.items[4].order);
+        try scene.insertPrimitive(quad(20));
+        try scene.insertPrimitive(quad(20));
+        try testing.expectEqual(5, scene.sorted_prefix[@backingInt(PrimitiveKind.quad)]);
+        try scene.finish();
+        // The initial two draws and the first layer share order one.
+        // Stable sorting leaves them ahead of the two disjoint draws.
+        for (scene.quads.items, [_]f32{ 0, 0, 0, 20, 20, 0, 0 }, [_]u32{ 1, 1, 1, 1, 1, 2, 3 }) |q, x, order| {
+            try testing.expectEqual(x, q.bounds.left().value);
+            try testing.expectEqual(order, q.order);
+        }
+        try scene.insertPrimitive(quad(0));
+        try testing.expectEqual(3, scene.quads.items[7].order);
+    }
+    scene.clear();
+    try scene.insertPrimitive(underline(20));
+    var wide = quad(0);
+    wide.bounds.size.width = .init(30);
+    try scene.insertPrimitive(wide);
+    wide.content_mask.bounds = square(20);
+    try scene.insertPrimitive(wide);
+    wide.content_mask.bounds = square(30);
+    try testing.expect(!try scene.tryInsertPrimitive(.from(wide)));
+    try testing.expectEqual(1, scene.quads.items[0].order);
+    try testing.expectEqual(2, scene.quads.items[1].order);
+}
+
+test "scene mixed repeated draws agree with independent spatial inserts across frame divergence" {
+    var scene = Scene.init(testing.allocator);
+    defer scene.deinit();
+    var orders = tree.BoundsTree.init(testing.allocator);
+    defer orders.deinit();
+    var gen = std.Random.DefaultPrng.init(0xd165dd0);
+    const rng = gen.random();
+    for (0..24) |frame| {
+        scene.clear();
+        orders.clear();
+        for (0..72) |run| {
+            const x: f32 = if (run < 8) -0.0 else @floatFromInt(rng.int(i5));
+            const k = if (run < 8) run % 4 else rng.uintLessThan(usize, 4);
+            const p: Primitive = switch (k) {
+                0 => .{ .shadow = shadow(x) },
+                1 => .{ .quad = quad(x) },
+                2 => .{ .underline = underline(x) },
+                else => .{ .monochrome_sprite = mono(x, @intCast(frame)) },
+            };
+            const count = rng.uintLessThan(usize, 12) + 1;
+            for (0..count) |_| {
+                const expected = try orders.insert(p.clippedBounds(), p.kind(), p.kind().maxSharedKind());
+                try scene.insertPrimitive(p);
+                switch (p) {
+                    inline .shadow, .quad, .underline, .monochrome_sprite => |_, kind| {
+                        const list = &@field(scene, listName(kind));
+                        try testing.expectEqual(expected, list.items[list.items.len - 1].order);
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+        try scene.finish();
     }
 }
 

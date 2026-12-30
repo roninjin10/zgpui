@@ -16,11 +16,12 @@ const Entry = struct {
     kind: Kind,
     limit: Kind,
     order: u32,
+    raw: bool = false,
 
     inline fn matches(self: *const Entry, bounds: *const Rect, kind: Kind, limit: Kind) bool {
         // Exact input bits preserve signed zero and do not trust a hash.
         comptime std.debug.assert(@sizeOf(Rect) == 4 * @sizeOf(f32));
-        return self.kind == kind and self.limit == limit and
+        return !self.raw and self.kind == kind and self.limit == limit and
             std.mem.eql(u8, std.mem.asBytes(&self.bounds), std.mem.asBytes(bounds));
     }
 };
@@ -41,6 +42,9 @@ fn Index(comptime capacity: usize) type {
         known: usize = 0,
         cursor: usize = 0,
         live: usize = 0,
+        // Raw entries share one exact mask. It is immutable until the
+        // entire prefix has been invalidated. The flag fits Entry padding.
+        mask: ?Rect = null,
 
         pub fn init(a: Allocator) Self {
             return .{ .tree = Tree.init(a) };
@@ -72,9 +76,39 @@ fn Index(comptime capacity: usize) type {
             const history = self.buffer();
             while (self.live < self.cursor) : (self.live += 1) {
                 const prior = &history[self.live];
-                const actual = try self.tree.insert(prior.bounds, prior.kind, prior.limit);
+                const clipped = if (prior.raw) prior.bounds.intersect(self.mask.?) else prior.bounds;
+                const actual = try self.tree.insert(clipped, prior.kind, prior.limit);
                 std.debug.assert(actual == prior.order);
             }
+        }
+
+        /// Reuse clipping and ordering together. A miss consumes nothing,
+        /// including when the new input is invisible or reservation fails.
+        pub inline fn reuseDirect(self: *Self, bounds: *const Rect, mask: *const Rect, comptime kind: Kind) ?u32 {
+            if (self.cursor >= self.known) return null;
+            const old = &self.buffer()[self.cursor];
+            if (!old.raw or old.kind != kind or
+                !std.mem.eql(u8, std.mem.asBytes(&old.bounds), std.mem.asBytes(bounds)) or
+                !std.mem.eql(u8, std.mem.asBytes(&self.mask.?), std.mem.asBytes(mask))) return null;
+            self.cursor += 1;
+            return old.order;
+        }
+
+        /// Call only for an instance for which clipping produced a visible
+        /// rectangle. Keep just the original inputs for the common mask.
+        pub noinline fn insertDirect(self: *Self, clipped: Rect, bounds: Rect, mask: Rect, kind: Kind) InsertError!u32 {
+            const n = self.cursor;
+            const order = try self.insert(clipped, kind, kind.maxSharedKind());
+            if (n >= capacity) return order;
+            if (self.mask == null or (n == 0 and self.known == 1)) self.mask = mask;
+            if (std.mem.eql(u8, std.mem.asBytes(&self.mask.?), std.mem.asBytes(&mask))) {
+                const entry = &self.buffer()[n];
+                const expected = bounds.intersect(mask);
+                std.debug.assert(std.mem.eql(u8, std.mem.asBytes(&expected), std.mem.asBytes(&clipped)));
+                entry.bounds = bounds;
+                entry.raw = true;
+            }
+            return order;
         }
 
         pub fn insert(self: *Self, bounds: Rect, kind: Kind, limit: Kind) InsertError!u32 {
@@ -110,6 +144,54 @@ fn Index(comptime capacity: usize) type {
 const t = std.testing;
 fn box(x: f32, y: f32, w: f32, h: f32) Rect {
     return .init(.init(.init(x), .init(y)), .init(.init(w), .init(h)));
+}
+
+test "scene orders verify the raw mask and reclip the prefix before any spatial query" {
+    try t.expect(@sizeOf(Entry) <= 24);
+    var index = Orders.init(t.allocator);
+    defer index.deinit();
+    const mask = box(0, 0, 9, 12);
+    const wide = box(-20, -2, 40, 32);
+    const clipped = wide.intersect(mask);
+    try t.expectEqual(1, try index.insertDirect(clipped, wide, mask, .underline));
+    index.clear();
+    // A changed input must not consume the current record, even if it
+    // would have produced the same clipped rectangle.
+    try t.expectEqual(null, index.reuseDirect(&wide, &mask, .quad));
+    try t.expectEqual(null, index.reuseDirect(&wide, &box(-0.0, 0, 9, 12), .underline));
+    try t.expectEqual(null, index.reuseDirect(&clipped, &mask, .underline));
+    try t.expectEqual(0, index.cursor);
+    try t.expectEqual(1, index.reuseDirect(&wide, &mask, .underline).?);
+    try t.expectEqual(0, index.live);
+    try t.expectEqual(1, try index.insert(box(10, 0, 2, 2), .quad, .quad));
+    try t.expectEqual(2, try index.insert(box(8, 0, 2, 2), .quad, .quad));
+    // A caller providing only a clipped rect must never match a raw
+    // record merely because its bytes equal the unclipped input.
+    index.clear();
+    try t.expectEqual(1, try index.insert(wide, .underline, .underline));
+    try t.expectEqual(2, try index.insert(box(10, 0, 2, 2), .quad, .quad));
+}
+
+test "scene orders retain one mask through mixed prefix hits and change it only after invalidation" {
+    var index = Index(8).init(t.allocator);
+    defer index.deinit();
+    const left = box(0, 0, 9, 12);
+    const right = box(11, 0, 9, 12);
+    const wide = box(-20, -2, 40, 32);
+    try t.expectEqual(1, try index.insertDirect(left, wide, left, .underline));
+    try t.expectEqual(1, try index.insertDirect(right, wide, right, .quad));
+    index.clear();
+    try t.expectEqual(1, index.reuseDirect(&wide, &left, .underline).?);
+    try t.expectEqual(null, index.reuseDirect(&wide, &right, .quad));
+    try t.expectEqual(1, try index.insertDirect(right, wide, right, .quad));
+    try t.expectEqual(0, index.live);
+    try t.expectEqual(2, try index.insert(left, .quad, .quad));
+    index.clear();
+    try t.expectEqual(1, try index.insertDirect(right, wide, right, .underline));
+    index.clear();
+    try t.expectEqual(null, index.reuseDirect(&wide, &left, .underline));
+    try t.expectEqual(1, index.reuseDirect(&wide, &right, .underline).?);
+    try t.expectEqual(1, try index.insert(left, .quad, .quad));
 }
 
 test "scene orders reuse only a bit-exact common prefix and materialize before divergence" {
