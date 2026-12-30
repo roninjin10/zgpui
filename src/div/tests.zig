@@ -400,6 +400,64 @@ test "div active click state survives redraw, mouse filters exclude prompts and 
     try t.expectEqualStrings("O", w.trace[0..w.len]);
 }
 
+test "div public callbacks and custom host painters receive all layout and paint fields" {
+    const Observe = struct {
+        expected: styles.Style,
+
+        pub fn call(self: *const @This(), style: *const styles.Style, w: *Window, _: *App) !void {
+            try t.expect(self.expected.eql(style.*));
+            w.callbacks += 1;
+        }
+
+        const Before = struct {
+            expected: styles.Style,
+            pub fn call(self: *const @This(), style: *const styles.Style, _: Point, _: ?p.Hitbox, w: *Window, _: *App) !usize {
+                try t.expect(self.expected.eql(style.*));
+                return w.text_depth + w.opacity_depth;
+            }
+        };
+    };
+    var app = try App.init(allocator, t.io);
+    defer app.deinit();
+    var w: Window = undefined;
+    try w.init(&app);
+    defer w.deinit();
+    var scope = try w.begin();
+    defer scope.deinit();
+    defer w.element_states.endFrame() catch unreachable;
+    var item = d.Interactivity(Window).init(allocator);
+    defer item.deinit();
+    item.base_style = .{
+        .display = .flex,
+        .size = .{ .width = .from(px(120)) },
+        .min_size = .{ .height = .from(px(24)) },
+        .padding = .{ .bottom = .from(px(2)) },
+        .inset = .{ .left = .from(px(7)) },
+        .align_items = .center,
+        .flex_grow = 2,
+        .text = .{ .font_family = "UI" },
+        .opacity = 0.6,
+    };
+    const full = item.base_style.resolve();
+    const pre = Observe.Before{ .expected = full };
+    const rect = Bounds.init(.{}, viewport);
+    try t.expectEqual(2, try item.prepaint(null, null, rect, viewport, &w, &app, &pre));
+    const paint = Observe{ .expected = full };
+    try item.paint(null, null, rect, null, &w, &app, &paint);
+    try t.expectEqual(1, w.callbacks);
+    try t.expect(full.eql(w.paints[0]));
+    const Display = struct {
+        fn call(mode: styles.Display, win: *Window, _: *App) !void {
+            try t.expectEqual(styles.Display.flex, mode);
+            win.callbacks += 1;
+        }
+    };
+    try item.paintDisplay(null, null, rect, null, &w, &app, Display.call);
+    try t.expectEqual(2, w.callbacks);
+    try t.expect(full.eql(w.paints[1]));
+    try t.expectEqual(0, w.text_depth + w.opacity_depth);
+}
+
 test "div resolves each phase again when focus changes during prepaint" {
     var cx = try App.init(allocator, t.io);
     defer cx.deinit();

@@ -323,8 +323,8 @@ pub fn Div(comptime W: type) type {
             const Children = struct {
                 container: *Self,
                 reports: []const Bounds,
-                pub fn call(body: *@This(), resolved: *const styles.Style, offset: Point, hitbox: PrepaintState, win: *W, app: *App) anyerror!PrepaintState {
-                    if (resolved.display == .none) return hitbox;
+                pub fn call(body: *@This(), display_mode: styles.Display, offset: Point, hitbox: PrepaintState, win: *W, app: *App) anyerror!PrepaintState {
+                    if (display_mode == .none) return hitbox;
                     const container = body.container;
                     var cache = try CacheScope.enter(container, win, app);
                     defer cache.leave(win, container.allocator);
@@ -339,7 +339,7 @@ pub fn Div(comptime W: type) type {
                 }
             };
             var body = Children{ .container = self, .reports = reports };
-            return i.prepaint(global_id, inspector_id, bounds, content, window, cx, &body);
+            return i.prepaintDisplay(global_id, inspector_id, bounds, content, window, cx, &body);
         }
 
         pub fn paint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, _: *RequestLayoutState, hitbox: *PrepaintState, window: *W, cx: *App) anyerror!void {
@@ -347,13 +347,13 @@ pub fn Div(comptime W: type) type {
             defer cache.leave(window, self.allocator);
             const Paint = struct {
                 container: *Self,
-                pub fn call(body: *@This(), resolved: *const styles.Style, win: *W, app: *App) anyerror!void {
-                    if (resolved.display == .none) return;
+                pub fn call(body: *@This(), display_mode: styles.Display, win: *W, app: *App) anyerror!void {
+                    if (display_mode == .none) return;
                     for (body.container.items.items) |*item| try item.paint(win, app);
                 }
             };
             var body = Paint{ .container = self };
-            try self.interactivity().paint(global_id, inspector_id, bounds, hitbox.*, window, cx, &body);
+            try self.interactivity().paintDisplay(global_id, inspector_id, bounds, hitbox.*, window, cx, &body);
         }
 
         const Fluent = e.FluentBuilder(Self);

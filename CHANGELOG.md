@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reduce the size of conditional style and ARIA fields on `Interactivity`. The field types retain frame validity and allocator ownership but no longer expose `ElementBox.map`. Builders and `Interactivity.boxed` are unchanged.
 - Keep text editors valid through nested repaints and prevent Wayland composition from moving to a different window. Backends use typed handler slots internally.
 - Report missing glyphs for browser-registered fonts and honor disabled, emoji and CJK fallback policies.
 - Connect browser Fetch to `App.setHttpClient` and `img`. Image loads can yield while waiting for headers or body chunks.

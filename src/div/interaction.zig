@@ -23,7 +23,128 @@ const Point = g.Point(g.Pixels);
 const Bounds = g.Bounds(g.Pixels);
 const Size = g.Size(g.Pixels);
 const Id = ?*const e.GlobalElementId;
-const Box = e.ElementBox;
+
+// Conditional styles and ARIA are independent, move-only values. They
+// never point into an erased owner, unlike general ElementBox projections.
+// Keep the arena validity token and store heap ownership with the payload,
+// so each *absent* condition only reserves room for an arena view and tag.
+fn FieldBox(comptime T: type) type {
+    return union(enum) {
+        const Self = @This();
+        const Owned = struct { allocator: Allocator, value: T };
+        arena: @import("../arena.zig").ArenaBox(T),
+        heap: *Owned,
+
+        /// Takes ownership only on success, matching ElementBox.init.
+        pub fn init(allocator: Allocator, value: T) !Self {
+            if (e.drawInProgress()) {
+                const arena = try e.elementArena();
+                if (arena.fitsInChunk(T)) return .{ .arena = try arena.alloc(value) };
+            }
+            const owned = try allocator.create(Owned);
+            owned.* = .{ .allocator = allocator, .value = value };
+            return .{ .heap = owned };
+        }
+
+        pub fn deinit(self: *Self) void {
+            switch (self.*) {
+                .arena => |*view| view.deinit(),
+                .heap => |owned| {
+                    const allocator = owned.allocator;
+                    common.drop(allocator, &owned.value);
+                    allocator.destroy(owned);
+                },
+            }
+            self.* = undefined;
+        }
+
+        pub fn isValid(self: *const Self) bool {
+            return switch (self.*) {
+                .arena => |*view| view.isValid(),
+                .heap => true,
+            };
+        }
+
+        pub fn tryGet(self: *const Self) error{InvalidArenaBox}!*const T {
+            return switch (self.*) {
+                .arena => |*view| view.tryGet(),
+                .heap => |owned| &owned.value,
+            };
+        }
+
+        pub fn tryGetMut(self: *Self) error{InvalidArenaBox}!*T {
+            return switch (self.*) {
+                .arena => |*view| view.tryGetMut(),
+                .heap => |owned| &owned.value,
+            };
+        }
+
+        pub fn get(self: *const Self) *const T {
+            return self.tryGet() catch @panic("expired GPUI element box");
+        }
+
+        pub fn getMut(self: *Self) *T {
+            return self.tryGetMut() catch @panic("expired GPUI element box");
+        }
+    };
+}
+
+test "div conditional values retain their allocator and die exactly once on clear, errors and heap fallback" {
+    const t = std.testing;
+    const Payload = struct {
+        bytes: []u8,
+        drops: *usize,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            allocator.free(self.bytes);
+            self.drops.* += 1;
+        }
+
+        fn create(allocator: Allocator, drops: *usize) !FieldBox(@This()) {
+            var value = @This(){ .bytes = try allocator.alloc(u8, 3), .drops = drops };
+            errdefer value.deinit(allocator);
+            return FieldBox(@This()).init(allocator, value);
+        }
+
+        fn exercise(allocator: Allocator) !void {
+            var drops: usize = 0;
+            var persistent = try create(allocator, &drops);
+            defer persistent.deinit();
+            try t.expect(persistent == .heap);
+            persistent.getMut().bytes[0] = 17;
+            for ([_]usize{ 1, 256 }) |chunk_size| {
+                var arena = try e.ElementArena.init(allocator, chunk_size);
+                defer arena.deinit();
+                const before = drops;
+                var live = blk: {
+                    var frame = e.ElementArenaScope.enter(&arena);
+                    defer frame.deinit();
+                    var first = try create(allocator, &drops);
+                    defer first.deinit();
+                    try t.expectEqual(chunk_size == 1, first == .heap);
+                    var second = try create(allocator, &drops);
+                    second.getMut().bytes[0] = 23;
+                    break :blk second;
+                };
+                if (chunk_size == 1) {
+                    try t.expect(live.isValid());
+                    try t.expectEqual(23, (try live.tryGet()).bytes[0]);
+                    try t.expectEqual(before + 1, drops);
+                } else {
+                    try t.expect(!live.isValid());
+                    try t.expectError(error.InvalidArenaBox, live.tryGet());
+                    try t.expectError(error.InvalidArenaBox, live.tryGetMut());
+                    try t.expectEqual(before + 2, drops);
+                }
+                live.deinit();
+                try t.expectEqual(before + 2, drops);
+                try t.expectEqual(17, persistent.get().bytes[0]);
+            }
+        }
+    };
+    try t.expect(@sizeOf(?FieldBox(Patch)) < @sizeOf(?e.ElementBox(Patch)));
+    try t.checkAllAllocationFailures(t.allocator, Payload.exercise, .{});
+}
 
 pub const DivInspectorState = struct {
     base_style: Patch,
@@ -49,7 +170,7 @@ pub fn InteractiveElementState(comptime W: type) type {
 
 const GroupStyle = struct {
     name: []const u8,
-    patch: Box(Patch),
+    patch: FieldBox(Patch),
     pub fn deinit(self: *GroupStyle) void {
         self.patch.deinit();
     }
@@ -62,7 +183,7 @@ const DragStyle = struct {
     }
 };
 
-fn condition(allocator: Allocator, builder: anytype) !Box(Patch) {
+fn condition(allocator: Allocator, builder: anytype) !FieldBox(Patch) {
     // Run user code before borrowing the draw arena. The builder may itself
     // construct elements and use the same allocator.
     const patch: Patch = if (@TypeOf(builder) == Patch) builder else try unwrap(entity.invoke(builder, .{Patch{}}));
@@ -87,11 +208,11 @@ pub fn Interactivity(comptime W: type) type {
         active: ?bool = null,
         hovered: ?bool = null,
         group_name: ?[]const u8 = null,
-        hover_style: ?Box(Patch) = null,
-        focus_style: ?Box(Patch) = null,
-        in_focus_style: ?Box(Patch) = null,
-        focus_visible_style: ?Box(Patch) = null,
-        active_style: ?Box(Patch) = null,
+        hover_style: ?FieldBox(Patch) = null,
+        focus_style: ?FieldBox(Patch) = null,
+        in_focus_style: ?FieldBox(Patch) = null,
+        focus_visible_style: ?FieldBox(Patch) = null,
+        active_style: ?FieldBox(Patch) = null,
         group_hover_style: ?GroupStyle = null,
         group_active_style: ?GroupStyle = null,
         group_drag_styles: std.ArrayList(DragStyle) = .empty,
@@ -113,7 +234,7 @@ pub fn Interactivity(comptime W: type) type {
         tooltip_options: tips.TooltipOptions = .{},
         tooltip_id: ?p.TooltipId = null,
         override_role: ?a.Role = null,
-        aria: ?Box(a.AriaProperties) = null,
+        aria: ?FieldBox(a.AriaProperties) = null,
         report_active_descendant_focus: bool = false,
         synthetic: ?Synthetic = null,
         a11y_listeners: std.ArrayList(a.Registration) = .empty,
@@ -180,7 +301,7 @@ pub fn Interactivity(comptime W: type) type {
                 .source_location = if (@import("../inspector.zig").enabled) location else null,
             };
         }
-        pub fn boxed(allocator: Allocator) !Box(Self) {
+        pub fn boxed(allocator: Allocator) !e.ElementBox(Self) {
             return .init(allocator, init(allocator));
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
@@ -326,8 +447,39 @@ pub fn Interactivity(comptime W: type) type {
             if (apply.failure) |err| return err;
         }
 
-        inline fn resolve(self: *Self, state: ?*State, hitbox: ?p.Hitbox, window: *W, cx: *App, style: *Style) !void {
-            self.base_style.resolveInto(style);
+        const Projection = enum { full, prepaint, paint };
+
+        // Div child traversal only needs the display mode. Give the
+        // interaction machinery the fields it consumes in this phase,
+        // keeping every other field at its ordinary Style default. All
+        // interactive layers are still applied in the same order.
+        inline fn resolve(self: *Self, comptime projection: Projection, state: ?*State, hitbox: ?p.Hitbox, window: *W, cx: *App, style: *Style) !void {
+            const base = &self.base_style;
+            if (projection == .full) {
+                base.resolveInto(style);
+            } else {
+                const defaults = Style{};
+                style.* = .{
+                    .display = base.display orelse defaults.display,
+                    .overflow = defaults.overflow.refined(base.overflow),
+                    .opacity = base.opacity,
+                    .text = base.text,
+                    .mouse_cursor = base.mouse_cursor,
+                    .border_widths = defaults.border_widths.refined(base.border_widths),
+                    .border_color = base.border_color,
+                };
+                if (projection == .paint) {
+                    style.visibility = base.visibility orelse defaults.visibility;
+                    style.allow_concurrent_scroll = base.allow_concurrent_scroll orelse defaults.allow_concurrent_scroll;
+                    style.restrict_scroll_to_axis = base.restrict_scroll_to_axis orelse defaults.restrict_scroll_to_axis;
+                    style.debug = base.debug orelse defaults.debug;
+                    style.debug_below = base.debug_below orelse defaults.debug_below;
+                    style.background = base.background;
+                    style.border_style = base.border_style orelse defaults.border_style;
+                    style.corner_radii = defaults.corner_radii.refined(base.corner_radii);
+                    style.box_shadow = base.box_shadow orelse defaults.box_shadow;
+                }
+            }
             // Focus needs a tracked handle, drag needs a hitbox, and active
             // and remembered hover depend on persistent state.
             if (state == null and hitbox == null and self.tracked_focus_handle == null) return;
@@ -372,7 +524,7 @@ pub fn Interactivity(comptime W: type) type {
                 app: *App,
                 pub fn call(context: *@This(), state: ?*State, w: *W) !Style {
                     var style: Style = undefined;
-                    try context.item.resolve(state, context.box, w, context.app, &style);
+                    try context.item.resolve(.full, state, context.box, w, context.app, &style);
                     return style;
                 }
             };
@@ -405,7 +557,7 @@ pub fn Interactivity(comptime W: type) type {
                     const item = context.item;
                     if (state) |s| try item.initializeState(s, w, context.app);
                     var style: Style = undefined;
-                    try item.resolve(state, null, w, context.app, &style);
+                    try item.resolve(.full, state, null, w, context.app, &style);
                     return entity.invoke(if (function) callback else context.body, .{ if (borrow) &style else style, w, context.app });
                 }
             };
@@ -415,6 +567,15 @@ pub fn Interactivity(comptime W: type) type {
 
         pub fn prepaint(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!common.Payload(@TypeOf(entity.invoke(callback, .{ @as(*const Style, undefined), Point{}, @as(?p.Hitbox, null), window, cx }))) {
             const R = common.Payload(@TypeOf(entity.invoke(callback, .{ @as(*const Style, undefined), Point{}, @as(?p.Hitbox, null), window, cx })));
+            return self.prepaintImpl(R, false, global_id, inspector_id, bounds, content_size, window, cx, callback);
+        }
+
+        /// Div's child pass receives only the resolved display mode.
+        pub fn prepaintDisplay(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!?p.Hitbox {
+            return self.prepaintImpl(?p.Hitbox, true, global_id, inspector_id, bounds, content_size, window, cx, callback);
+        }
+
+        fn prepaintImpl(self: *Self, comptime R: type, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!R {
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
                 if (try window.divInspectorState(inspector_id, null)) |state| {
                     state.bounds = bounds;
@@ -434,7 +595,7 @@ pub fn Interactivity(comptime W: type) type {
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!R {
                     const item = context.item;
                     var style: Style = undefined;
-                    try item.resolve(state, null, w, context.app, &style);
+                    try item.resolve(if (display_only) .prepaint else .full, state, null, w, context.app, &style);
                     if (state) |s| {
                         item.active = if (s.events) |data| data.clicked.element else false;
                         if (item.tooltip_builder == null) {
@@ -471,7 +632,7 @@ pub fn Interactivity(comptime W: type) type {
                     defer if (group) w.interactions.popGroup();
                     if (style.opacity != null) try unwrap(w.pushElementOpacity(style.opacity));
                     defer if (style.opacity != null) w.popElementOpacity();
-                    return entity.invoke(if (function) callback else context.body, .{ &style, offset, box, w, context.app });
+                    return entity.invoke(if (function) callback else context.body, .{ if (display_only) style.display else &style, offset, box, w, context.app });
                 }
             };
             var prepare = Prepaint{ .item = self, .app = cx, .body = if (function) {} else callback, .rect = bounds, .size = content_size };
@@ -540,6 +701,16 @@ pub fn Interactivity(comptime W: type) type {
         }
 
         pub fn paint(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            return self.paintImpl(false, global_id, inspector_id, bounds, hitbox, window, cx, callback);
+        }
+
+        /// A custom host may inspect layout fields in paintStyle or
+        /// finishStyle. Only the built-in painter can skip them.
+        pub fn paintDisplay(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            return self.paintImpl(true, global_id, inspector_id, bounds, hitbox, window, cx, callback);
+        }
+
+        fn paintImpl(self: *Self, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
             self.hovered = if (hitbox) |hit| hit.isHovered(&window.pointer) else null;
             const F = @TypeOf(callback);
             const function = @typeInfo(F) == .@"fn";
@@ -554,7 +725,7 @@ pub fn Interactivity(comptime W: type) type {
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!void {
                     const item = context.item;
                     var style: Style = undefined;
-                    try item.resolve(state, context.box, w, context.app, &style);
+                    try item.resolve(if (display_only and W == @import("../window.zig").Window) .paint else .full, state, context.box, w, context.app, &style);
                     if (comptime std.meta.hasFn(W, "recordDebugBounds")) {
                         if (item.debug_selector) |selector| try unwrap(w.recordDebugBounds(selector, context.rect));
                     }
@@ -596,7 +767,7 @@ pub fn Interactivity(comptime W: type) type {
                         if (group) try w.interactions.pushGroup(w, item.group_name.?, context.box.?, false);
                         defer if (group) w.interactions.popGroup();
                         try item.install(context.id, state, &style, context.box, w, context.app);
-                        try unwrap(entity.invoke(if (function) callback else context.body, .{ &style, w, context.app }));
+                        try unwrap(entity.invoke(if (function) callback else context.body, .{ if (display_only) style.display else &style, w, context.app }));
                         if (comptime std.meta.hasFn(W, "insertInspectorHitbox")) {
                             if (context.box) |hit| try unwrap(w.insertInspectorHitbox(hit.id, context.inspector, context.app));
                         }
@@ -608,4 +779,72 @@ pub fn Interactivity(comptime W: type) type {
             try Methods.withOptionalStateMut(window, State, global_id, &render);
         }
     };
+}
+
+test "div display traversal preserves mask, cursor, focus, scroll policy and every painter input" {
+    const t = std.testing;
+    const Window = @import("../window.zig").Window;
+    const ts = @import("../text_system.zig");
+    const c = @import("../color.zig");
+    const eql = @import("../arc_cow.zig").valueEql;
+    var app = try App.init(t.allocator, t.io);
+    defer app.deinit();
+    var fonts = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&fonts));
+    defer system.deinit();
+    const window = try Window.create(&app, &system, .{ .viewport = g.size(g.px(160), g.px(60)) });
+    defer window.destroy();
+    try window.element_states.beginFrame();
+    defer window.element_states.endFrame() catch unreachable;
+    var item = Interactivity(Window).init(t.allocator);
+    defer item.deinit();
+    var focus_handle = try app.focusHandle();
+    defer focus_handle.deinit();
+    item.tracked_focus_handle = focus_handle.clone();
+    const shadows = [_]styles.BoxShadow{.init(g.px(2), g.px(0), c.black())};
+    item.base_style = .{
+        .display = .grid,
+        .visibility = .hidden,
+        .overflow = .{ .x = .scroll, .y = .hidden },
+        .allow_concurrent_scroll = true,
+        .restrict_scroll_to_axis = true,
+        .size = .{ .width = .from(g.px(72)) },
+        .margin = .{ .top = .auto },
+        .background = .from(c.blue()),
+        .border_widths = .{ .bottom = .from(g.px(1)), .left = .from(g.rems(0.5)) },
+        .border_color = c.red(),
+        .border_style = .dashed,
+        .corner_radii = .{ .top_left = .from(g.px(4)) },
+        .box_shadow = &shadows,
+        .text = .{ .font_family = "Editor", .line_clamp = 2 },
+        .mouse_cursor = .pointing_hand,
+        .opacity = 0.5,
+        .debug = true,
+        .debug_below = true,
+    };
+    try item.setConditional("focus_style", Patch{
+        .display = .flex,
+        .visibility = .visible,
+        .overflow = .{ .y = .scroll },
+        .border_widths = .{ .right = .from(g.px(3)) },
+        .corner_radii = .{ .top_right = .from(g.px(5)) },
+        .text = .{ .color = c.white() },
+        .opacity = 0.75,
+    });
+    for ([_]bool{ false, true }) |focused| {
+        if (focused) try window.focus(&focus_handle, &app);
+        const full = try item.computeStyle(null, null, window, &app);
+        try t.expectEqual(if (focused) styles.Display.flex else styles.Display.grid, full.display);
+        try t.expectEqual(g.Length.from(g.px(72)), full.size.width);
+        var prepaint: Style = undefined;
+        try item.resolve(.prepaint, null, null, window, &app, &prepaint);
+        var paint: Style = undefined;
+        try item.resolve(.paint, null, null, window, &app, &paint);
+        inline for (.{ "display", "overflow", "opacity", "text", "mouse_cursor", "border_widths", "border_color" }) |field| {
+            try t.expect(eql(@field(full, field), @field(prepaint, field)));
+            try t.expect(eql(@field(full, field), @field(paint, field)));
+        }
+        inline for (.{ "visibility", "allow_concurrent_scroll", "restrict_scroll_to_axis", "background", "corner_radii", "border_style", "box_shadow", "debug", "debug_below" }) |field|
+            try t.expect(eql(@field(full, field), @field(paint, field)));
+    }
 }
