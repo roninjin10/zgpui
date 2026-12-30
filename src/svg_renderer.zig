@@ -13,6 +13,7 @@ const a = @import("atlas.zig");
 const assets = @import("assets.zig");
 const fonts = @import("svg_renderer/fonts.zig");
 const references = @import("svg_renderer/references.zig");
+const path_coverage = @import("svg_renderer/coverage.zig");
 const TextSystem = @import("text_system.zig").TextSystem;
 const FileSystem = @import("file_system.zig").FileSystem;
 const Allocator = std.mem.Allocator;
@@ -285,6 +286,12 @@ pub const ParsedSvg = struct {
         var tree = doc.tree;
         const scale = z2d.Transformation.identity.scale(size.width / tree.width, size.height / tree.height);
         try svg.raster.drawFrom(doc.allocator, &surface, &tree, tree.paths(), scale.mul(tree.transformFor(0, 0, tree.width, tree.height)), .{
+            .path_coverage = .{
+                .fill = path_coverage.fill,
+                .stroke = path_coverage.tryStroke,
+                .mask_region = path_coverage.maskRegion,
+                .apply_mask = path_coverage.applyMask,
+            },
             .images = doc.images.resolver(),
             .platform_fonts = doc.fonts.provider(),
             .omit_missing_resources = true,
@@ -350,5 +357,6 @@ const Raster = struct {
 };
 
 test {
+    _ = path_coverage;
     _ = @import("svg_renderer/tests.zig");
 }

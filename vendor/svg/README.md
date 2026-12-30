@@ -37,6 +37,11 @@ Trailing whitespace in license files has been normalized.
   glyph drawing all use the selected face. It also adds a mode for omitting
   unavailable fonts and unresolved or malformed image resources. Other
   errors, including resource limit and allocation errors, still propagate.
+* `svg/src/raster.zig` also accepts synchronous path and mask callbacks.
+  GPUI uses these to rasterize fills, strokes and hairlines with the
+  [coverage implementation](../../src/svg_renderer/coverage.zig). A callback
+  may decline an unsupported operation before writing any pixels. In that
+  case the SVG backend performs the operation.
 * `z2d/src/text.zig` exposes character coverage from the retained
   font file for SVG font selection and preserves zero-width advances.
 * `z2d/src/font.zig` and `z2d/src/internal/Glyph.zig` add the Unicode

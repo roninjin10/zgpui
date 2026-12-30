@@ -186,8 +186,20 @@ pub const PlatformFonts = struct {
     select: *const fn (*const anyopaque, []const u8, []const FontChunks.Span, []?*const z2d.font.Font) void,
 };
 
+/// Optional per-render path backend. All nodes, paint sources and surfaces
+/// are synchronous borrows. The original painter remains the default.
+/// A false return from stroke or mask_region requests the original operation
+/// and guarantees that the destination is still untouched.
+pub const PathCoverage = struct {
+    fill: *const fn (Allocator, *z2d.Surface, *const z2d.Pattern, []const PathNode, z2d.painter.FillOptions, z2d.Transformation) z2d.painter.FillError!void,
+    stroke: *const fn (Allocator, *z2d.Surface, *const z2d.Pattern, []const PathNode, z2d.painter.StrokeOptions) z2d.painter.StrokeError!bool,
+    mask_region: *const fn (Allocator, *const z2d.Surface, *z2d.Surface, z2d.Transformation, [4]f64, bool) Allocator.Error!bool,
+    apply_mask: *const fn (*z2d.Surface, *const z2d.Surface) void,
+};
+
 /// How to draw.
 pub const Options = struct {
+    path_coverage: ?PathCoverage = null,
     platform_fonts: ?PlatformFonts = null,
     omit_missing_resources: bool = false,
 
@@ -890,13 +902,13 @@ fn paintSvg(
         .ry = null,
     } }, ctm, .{ .max_nodes = 16 });
     if (outline.nodes.items.len == 0) return;
-    var cut = try fillCoverage(gpa, &ink, outline.nodes.items, .{
+    var cut = try fillCoverage(opts.path_coverage, ctm, gpa, &ink, outline.nodes.items, .{
         .anti_aliasing_mode = opts.anti_aliasing_mode,
         .tolerance = opts.tolerance,
     });
     defer cut.deinit(gpa);
     const precision: z2d.compositor.SurfaceCompositor.RunOptions = .{ .precision = .float };
-    ink.composite(&cut, .dst_in, 0, 0, precision);
+    applyCut(opts.path_coverage, &ink, &cut);
     if (opacity < 1.0) {
         const faded: z2d.Pixel = .{ .alpha8 = .{ .a = alphaByte(opacity) } };
         z2d.compositor.SurfaceCompositor.run(&ink, 0, 0, 1, .{
@@ -1026,7 +1038,7 @@ fn drawItems(
                 continue;
             },
             .close_group => {
-                try layers.close(gpa);
+                try layers.close(gpa, opts.path_coverage);
                 continue;
             },
             .image => |im| {
@@ -1140,7 +1152,7 @@ fn drawItems(
         // Closed here rather than from a `defer`, because closing a layer can
         // now fail: a filter allocates. The failure path does not need it --
         // `drawDocument` unwinds the whole stack when a draw gives up.
-        if (shape_layer) try layers.close(gpa);
+        if (shape_layer) try layers.close(gpa, opts.path_coverage);
     }
 }
 
@@ -1271,7 +1283,7 @@ fn paintFill(
             // needs is the region rather than a source: the same fill,
             // into an alpha mask, which then cuts the lattice.
             .tiled => |t| {
-                var region = try fillCoverage(gpa, surface, p.nodes.items, .{
+                var region = try fillCoverage(opts.path_coverage, ctm, gpa, surface, p.nodes.items, .{
                     .fill_rule = fill_rule,
                     .anti_aliasing_mode = antiAliasing(shape, opts),
                     .tolerance = opts.tolerance,
@@ -1291,7 +1303,7 @@ fn paintFill(
                 );
             },
             else => if (built.pattern()) |source| {
-                try z2d.painter.fill(gpa, surface, &source, p.nodes.items, .{
+                try fillPath(opts.path_coverage, ctm, gpa, surface, &source, p.nodes.items, .{
                     .fill_rule = fill_rule,
                     .anti_aliasing_mode = antiAliasing(shape, opts),
                     .tolerance = opts.tolerance,
@@ -1374,12 +1386,20 @@ fn paintStroke(
             .anti_aliasing_mode = antiAliasing(shape, opts),
             .tolerance = opts.tolerance,
         };
+        // Stroke in user space for the native backend, retaining the
+        // original device-space pen for every fallback.
+        var native_opts = stroke_opts;
+        native_opts.line_width = s.width;
+        native_opts.dashes = s.dashes();
+        native_opts.dash_offset = s.dash_offset;
+        native_opts.transformation = pen_space;
+
         // A pattern on a `stroke` covers the stroked outline rather
         // than the filled one, and that outline is the only thing that
         // differs from the fill case -- so the mask is stroked and
         // everything after it is the same.
         if (built == .tiled) {
-            var region = try strokeCoverage(gpa, surface, p.nodes.items, stroke_opts);
+            var region = try strokeCoverage(opts.path_coverage, gpa, surface, p.nodes.items, stroke_opts, native_opts);
             defer region.deinit(gpa);
             try paintTiled(
                 gpa,
@@ -1396,7 +1416,7 @@ fn paintStroke(
             return;
         }
         const source = built.pattern() orelse return;
-        z2d.painter.stroke(gpa, surface, &source, p.nodes.items, stroke_opts) catch |err| switch (err) {
+        strokePath(opts.path_coverage, gpa, surface, &source, p.nodes.items, stroke_opts, native_opts) catch |err| switch (err) {
             // A `transform` that collapses the plane -- `scale(0)` --
             // has nothing to stroke through. Filling it draws nothing
             // and stroking it should too, rather than failing.
@@ -1610,7 +1630,7 @@ fn drawMarker(
     }, to_cell.mul(place), fw, fh, opts)).?;
     defer cut.deinit(gpa);
     const precision: z2d.compositor.SurfaceCompositor.RunOptions = .{ .precision = .float };
-    ink.composite(&cut, .dst_in, 0, 0, precision);
+    applyCut(opts.path_coverage, &ink, &cut);
     target.composite(&ink, .src_over, fx, fy, precision);
 }
 
@@ -1716,7 +1736,7 @@ fn drawImage(
         .bitmap => |b| try paintImage(gpa, layers.target(), pass.images, b, im, rect, size, ctm, opacity, opts),
         .svg => |d| try paintSvg(gpa, layers.target(), d, im, rect, ctm, opacity, pass, opts),
     }
-    if (own_layer) try layers.close(gpa);
+    if (own_layer) try layers.close(gpa, opts.path_coverage);
 }
 
 /// Paint a decoded picture onto `target`, placed and cut.
@@ -1810,7 +1830,7 @@ fn paintImage(
             .ry = null,
         } }, to_footprint, .{ .max_nodes = 16 });
         if (outline.nodes.items.len == 0) return;
-        try z2d.painter.fill(gpa, &ink, &pattern_, outline.nodes.items, .{
+        try fillPath(opts.path_coverage, to_footprint, gpa, &ink, &pattern_, outline.nodes.items, .{
             .anti_aliasing_mode = opts.anti_aliasing_mode,
             .tolerance = opts.tolerance,
         });
@@ -2920,7 +2940,7 @@ const Layers = struct {
         self.depth += 1;
     }
 
-    fn close(self: *Layers, gpa: Allocator) Error!void {
+    fn close(self: *Layers, gpa: Allocator, hooks: ?PathCoverage) Error!void {
         if (self.depth == 0) return;
         self.depth -= 1;
         var entry = self.stack[self.depth];
@@ -2939,7 +2959,7 @@ const Layers = struct {
         // place of a uniform alpha: where the clip path covered nothing the
         // mask is zero, and the layer's alpha goes with it.
         if (entry.clip) |*c| {
-            entry.surface.composite(c, .dst_in, 0, 0, .{ .precision = .float });
+            applyCut(hooks, &entry.surface, c);
         }
         // `dst_in` against a uniform alpha multiplies the layer's own alpha by
         // it, which is the group opacity; then `src_over` paints the result
@@ -3090,7 +3110,7 @@ fn buildCut(
         var m = try buildMask(gpa, doc, id, ctm, &measure, pass, width, height, opts);
         if (result) |*r| {
             defer m.deinit(gpa);
-            r.composite(&m, .dst_in, 0, 0, .{ .precision = .float });
+            applyCut(opts.path_coverage, r, &m);
         } else {
             result = m;
         }
@@ -3178,7 +3198,7 @@ fn buildClip(
         // after it starts from.
         if (!shape.visible) continue;
 
-        try z2d.painter.fill(gpa, &mask, &white, p.nodes.items, .{
+        try fillPath(opts.path_coverage, shape.transform, gpa, &mask, &white, p.nodes.items, .{
             // §14.3's `clip-rule`, which is a property of its own: a document
             // can fill nonzero and clip even-odd, so reading `fill-rule` here
             // would cut the wrong hole.
@@ -3196,7 +3216,7 @@ fn buildClip(
         deeper.depth += 1;
         var second = try buildClip(gpa, doc, outer, ctm, measure, deeper, width, height, opts);
         defer second.deinit(gpa);
-        mask.composite(&second, .dst_in, 0, 0, .{ .precision = .float });
+        applyCut(opts.path_coverage, &mask, &second);
     }
     return mask;
 }
@@ -3291,7 +3311,12 @@ fn buildMask(
         }, opts);
     }
 
-    try coverage(kind, &canvas, &out, ctm.mul(region_units.placement(box)), region);
+    const placement = ctm.mul(region_units.placement(box));
+    const handled = if (opts.path_coverage) |hooks|
+        try hooks.mask_region(gpa, &canvas, &out, placement, .{ region.x, region.y, region.width, region.height }, kind == .luminance)
+    else
+        false;
+    if (!handled) try coverage(kind, &canvas, &out, placement, region);
 
     // §14.4: a `mask` on the `<mask>` itself masks the mask.
     if (try maskOnMask(doc, node)) |outer| {
@@ -3299,7 +3324,7 @@ fn buildMask(
         deeper.depth += 1;
         var second = try buildMask(gpa, doc, outer, ctm, measure, deeper, width, height, opts);
         defer second.deinit(gpa);
-        out.composite(&second, .dst_in, 0, 0, .{ .precision = .float });
+        applyCut(opts.path_coverage, &out, &second);
     }
     return out;
 }
@@ -3693,7 +3718,7 @@ fn paintTiled(
                 // *content's* own anti-aliasing wherever it reaches the tile
                 // boundary, which for a tile whose content fills it is every
                 // edge in the picture.
-                try z2d.painter.fill(gpa, cut_surface, &white, rect.nodes.items, .{
+                try fillPath(opts.path_coverage, to_cell, gpa, cut_surface, &white, rect.nodes.items, .{
                     .anti_aliasing_mode = opts.anti_aliasing_mode,
                     .tolerance = opts.tolerance,
                 });
@@ -3717,7 +3742,7 @@ fn paintTiled(
                 }, opts);
             }
 
-            if (cut) |*c| ink.composite(c, .dst_in, 0, 0, precision);
+            if (cut) |*c| applyCut(opts.path_coverage, &ink, c);
             // `plus`, not `src_over`. Neighboring cells share an edge, and
             // the anti-aliased clip gives each of them part of the pixels
             // along it. Painting one over the other leaves about three
@@ -3737,7 +3762,7 @@ fn paintTiled(
             .{ .operator = .dst_in, .src = .{ .pixel = faded } },
         }, precision);
     }
-    plane.composite(mask, .dst_in, 0, 0, precision);
+    applyCut(opts.path_coverage, &plane, mask);
     target.composite(&plane, .src_over, 0, 0, precision);
 }
 
@@ -3776,22 +3801,57 @@ fn clipToViewport(
         } }, ctm, .{ .max_nodes = 16 });
         if (outline.nodes.items.len != 0) {
             const white: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = 255 } } } };
-            try z2d.painter.fill(gpa, &mask, &white, outline.nodes.items, .{
+            try fillPath(opts.path_coverage, ctm, gpa, &mask, &white, outline.nodes.items, .{
                 .anti_aliasing_mode = opts.anti_aliasing_mode,
                 .tolerance = opts.tolerance,
             });
         }
     }
     if (owned) |*c| {
-        c.composite(&mask, .dst_in, 0, 0, .{ .precision = .float });
+        applyCut(opts.path_coverage, c, &mask);
         mask.deinit(gpa);
         return c.*;
     }
     return mask;
 }
 
+fn fillPath(
+    hooks: ?PathCoverage,
+    ctm: z2d.Transformation,
+    gpa: Allocator,
+    surface: *z2d.Surface,
+    source: *const z2d.Pattern,
+    nodes: []const PathNode,
+    options: z2d.painter.FillOptions,
+) z2d.painter.FillError!void {
+    if (hooks) |h| return h.fill(gpa, surface, source, nodes, options, ctm);
+    return z2d.painter.fill(gpa, surface, source, nodes, options);
+}
+
+fn strokePath(
+    hooks: ?PathCoverage,
+    gpa: Allocator,
+    surface: *z2d.Surface,
+    source: *const z2d.Pattern,
+    nodes: []const PathNode,
+    options: z2d.painter.StrokeOptions,
+    native_opts: z2d.painter.StrokeOptions,
+) z2d.painter.StrokeError!void {
+    if (hooks) |h| {
+        if (try h.stroke(gpa, surface, source, nodes, native_opts)) return;
+    }
+    return z2d.painter.stroke(gpa, surface, source, nodes, options);
+}
+
+fn applyCut(hooks: ?PathCoverage, surface: *z2d.Surface, mask: *const z2d.Surface) void {
+    if (hooks) |h| return h.apply_mask(surface, mask);
+    surface.composite(mask, .dst_in, 0, 0, .{ .precision = .float });
+}
+
 /// The region a fill would cover, as an alpha mask the size of the picture.
 fn fillCoverage(
+    hooks: ?PathCoverage,
+    ctm: z2d.Transformation,
     gpa: Allocator,
     like: *const z2d.Surface,
     nodes: []const PathNode,
@@ -3805,16 +3865,18 @@ fn fillCoverage(
     );
     errdefer mask.deinit(gpa);
     const white: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = 255 } } } };
-    try z2d.painter.fill(gpa, &mask, &white, nodes, fill_opts);
+    try fillPath(hooks, ctm, gpa, &mask, &white, nodes, fill_opts);
     return mask;
 }
 
 /// The region a stroke would cover, as an alpha mask the size of the picture.
 fn strokeCoverage(
+    hooks: ?PathCoverage,
     gpa: Allocator,
     like: *const z2d.Surface,
     nodes: []const PathNode,
     stroke_opts: z2d.painter.StrokeOptions,
+    native_opts: z2d.painter.StrokeOptions,
 ) Error!z2d.Surface {
     var mask = try z2d.Surface.init(
         .image_surface_alpha8,
@@ -3824,7 +3886,7 @@ fn strokeCoverage(
     );
     errdefer mask.deinit(gpa);
     const white: z2d.Pattern = .{ .opaque_pattern = .{ .pixel = .{ .alpha8 = .{ .a = 255 } } } };
-    z2d.painter.stroke(gpa, &mask, &white, nodes, stroke_opts) catch |err| switch (err) {
+    strokePath(hooks, gpa, &mask, &white, nodes, stroke_opts, native_opts) catch |err| switch (err) {
         // As in the ordinary stroke: a matrix that collapses the plane has
         // nothing to stroke through, and covers nothing.
         error.InvalidMatrix => {},
