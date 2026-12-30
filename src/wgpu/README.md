@@ -76,6 +76,12 @@ The native C API can abort on an invalid window handle or a failed surface
 configuration. Supply valid live handles and call `unconfigureSurface`
 before releasing the native window.
 
+Native adapter selection checks that the device can both sample a color
+atlas and accept copies into it. It tries BGRA8 first, then RGBA8. Each
+probe creates a one-pixel texture inside a validation error scope. If
+neither format works, selection proceeds to the next adapter. Pass
+`Options.diagnostics` to capture per-adapter failures.
+
 A skipped frame returns false. Handle `needsRedraw()` and device loss on the
 window event thread. Suspend with `unconfigureSurface`, then resume with
 `replaceSurface`. For a lost device the host schedules a retry after its

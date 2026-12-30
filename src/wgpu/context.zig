@@ -149,6 +149,65 @@ const Candidate = struct {
     }
 };
 
+// The native C ABI has no adapter texture-format feature query. Test
+// the same two usages as the atlas before committing to an adapter. Scope
+// expected validation failures so they never reach a later frame.
+const AtlasProbe = struct {
+    ctx: *WgpuContext,
+    device: c.WGPUDevice,
+
+    const Result = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        status: c.WGPUPopErrorScopeStatus = undefined,
+        kind: c.WGPUErrorType = undefined,
+
+        fn complete(status: c.WGPUPopErrorScopeStatus, kind: c.WGPUErrorType, _: c.WGPUStringView, raw: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+            const result: *Result = @ptrCast(@alignCast(raw.?));
+            result.status = status;
+            result.kind = kind;
+            result.ready.store(true, .release);
+        }
+    };
+
+    fn supports(self: AtlasProbe, format: c.WGPUTextureFormat) !bool {
+        const g = &self.ctx.api;
+        const native = &g.native.?;
+        var generation = self.ctx.errors.currentGeneration();
+        var result = Result{};
+        native.devicePushErrorScope(self.device, c.WGPUErrorFilter_Validation);
+        const texture = g.deviceCreateTexture(self.device, &.{
+            .label = api.string("gpui atlas format probe"),
+            .usage = c.WGPUTextureUsage_TextureBinding | c.WGPUTextureUsage_CopyDst,
+            .dimension = c.WGPUTextureDimension_2D,
+            .size = .{ .width = 1, .height = 1, .depthOrArrayLayers = 1 },
+            .format = format,
+            .mipLevelCount = 1,
+            .sampleCount = 1,
+        });
+        defer if (texture != null) g.textureRelease(texture);
+        _ = native.devicePopErrorScope(self.device, .{
+            .mode = c.WGPUCallbackMode_AllowSpontaneous,
+            .callback = Result.complete,
+            .userdata1 = &result,
+        });
+        while (!result.ready.load(.acquire)) native.instanceProcessEvents(self.ctx.instance);
+        try self.ctx.check(&generation);
+        if (result.status != c.WGPUPopErrorScopeStatus_Success) return error.AtlasProbeFailed;
+        return switch (result.kind) {
+            c.WGPUErrorType_Validation => false,
+            c.WGPUErrorType_NoError => if (texture == null) error.TextureCreationFailed else true,
+            else => error.AtlasProbeFailed,
+        };
+    }
+};
+
+fn chooseAtlasFormat(probe: anytype) !c.WGPUTextureFormat {
+    for ([_]c.WGPUTextureFormat{ c.WGPUTextureFormat_BGRA8Unorm, c.WGPUTextureFormat_RGBA8Unorm }) |format| {
+        if (try probe.supports(format)) return format;
+    }
+    return error.UnsupportedAtlasFormat;
+}
+
 const DeviceRequest = struct {
     device: c.WGPUDevice = null,
     ready: std.atomic.Value(bool) = .init(false),
@@ -421,6 +480,7 @@ pub const WgpuContext = struct {
         const device = request.device orelse return error.DeviceRequestFailed;
         errdefer g.deviceRelease(device);
         if (g.deviceGetLimits(device, &self.limits) != c.WGPUStatus_Success) return error.DeviceLimitsUnavailable;
+        const atlas_format = try chooseAtlasFormat(AtlasProbe{ .ctx = self, .device = device });
         self.queue = g.native.?.deviceGetQueue(device) orelse return error.QueueUnavailable;
         self.device = device;
         self.adapter = adapter;
@@ -430,7 +490,7 @@ pub const WgpuContext = struct {
         self.statistics = g.deviceHasFeature(device, c.WGPUNativeFeature_PipelineStatisticsQuery) != 0;
         const gl = info.backendType == c.WGPUBackendType_OpenGL or info.backendType == c.WGPUBackendType_OpenGLES;
         self.texture_instances = opts.force_texture_instances or gl or self.limits.maxStorageBuffersPerShaderStage < 3;
-        if (gl) self.color_texture_format = c.WGPUTextureFormat_RGBA8Unorm;
+        self.color_texture_format = atlas_format;
     }
 
     pub fn gpuSpecs(self: *WgpuContext, a: Allocator) !?GpuSpecs {
@@ -516,4 +576,35 @@ test "wgpu per-window errors coalesce and remain available to other observers" {
     try t.expectEqualStrings("latest", errors.observeError(&right).?.bytes());
     try t.expect(errors.observeError(&left) == null);
     try t.expectEqual(left, errors.currentGeneration());
+}
+
+test "wgpu native color atlas tries BGRA before RGBA and distinguishes unsupported formats from device failures" {
+    const Fake = struct {
+        bgra: bool = false,
+        rgba: bool = false,
+        fail: bool = false,
+        calls: usize = 0,
+        fn supports(self: *@This(), format: c.WGPUTextureFormat) !bool {
+            self.calls += 1;
+            if (self.fail) return error.DeviceLost;
+            return switch (format) {
+                c.WGPUTextureFormat_BGRA8Unorm => self.bgra,
+                c.WGPUTextureFormat_RGBA8Unorm => self.rgba,
+                else => unreachable,
+            };
+        }
+    };
+    const t = std.testing;
+    var probe = Fake{ .bgra = true, .rgba = true };
+    try t.expectEqual(@as(c.WGPUTextureFormat, c.WGPUTextureFormat_BGRA8Unorm), try chooseAtlasFormat(&probe));
+    try t.expectEqual(1, probe.calls);
+    probe = .{ .rgba = true };
+    try t.expectEqual(@as(c.WGPUTextureFormat, c.WGPUTextureFormat_RGBA8Unorm), try chooseAtlasFormat(&probe));
+    try t.expectEqual(2, probe.calls);
+    probe = .{};
+    try t.expectError(error.UnsupportedAtlasFormat, chooseAtlasFormat(&probe));
+    try t.expectEqual(2, probe.calls);
+    probe = .{ .fail = true };
+    try t.expectError(error.DeviceLost, chooseAtlasFormat(&probe));
+    try t.expectEqual(1, probe.calls);
 }

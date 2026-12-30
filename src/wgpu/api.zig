@@ -114,6 +114,8 @@ pub const Api = struct {
         adapterRequestDevice: c.Proc.wgpuAdapterRequestDevice,
         deviceGetQueue: c.Proc.wgpuDeviceGetQueue,
         devicePoll: c.Proc.wgpuDevicePoll,
+        devicePushErrorScope: c.Proc.wgpuDevicePushErrorScope,
+        devicePopErrorScope: c.Proc.wgpuDevicePopErrorScope,
         instanceCreateSurface: c.Proc.wgpuInstanceCreateSurface,
         surfacePresent: c.Proc.wgpuSurfacePresent,
         instanceProcessEvents: c.Proc.wgpuInstanceProcessEvents,
