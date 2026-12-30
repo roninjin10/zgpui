@@ -2365,3 +2365,82 @@ test "scene two-pass radix sort matches stable comparison sort across widths 9 t
     orderIndices(keys[0..64], 0);
     for (keys[0..64], 0..) |k, i| try testing.expectEqual(i, k.index);
 }
+
+test "direct scene replay matches freshly clipped draws across masks, layer changes and paint mutations" {
+    @setEvalBranchQuota(8192);
+    const a = testing.allocator;
+    var replay = Scene.init(a);
+    defer replay.deinit();
+    const full = rectFromAxes(.{ -50, -10 }, .{ 200, 40 });
+    for (0..28) |pass| {
+        replay.clear();
+        var fresh = Scene.init(a);
+        defer fresh.deinit();
+        const animated: f32 = @as(f32, @floatFromInt(pass)) / 32;
+        const changed = (pass / 2) % 7;
+        const count: usize = if (changed == 5) 13 else 93;
+        for (0..count) |i| {
+            if (changed == 3 and i == 22) {
+                try fresh.pushLayer();
+                try replay.pushLayer();
+            }
+            const x: f32 = if (changed == 4 and i >= 60) 77.25 else @as(f32, @floatFromInt(i % 13)) * 3;
+            const mask = if (changed == 1 and i == 51)
+                square(x + 8)
+            else if (changed == 2 and i == 37)
+                square(x + 15)
+            else if (changed == 6)
+                rectFromAxes(.{ 0, -10 }, .{ 80, 20 })
+            else
+                full;
+            const input: Primitive = switch (i % 4) {
+                0 => .{ .quad = quad(x) },
+                1 => .{ .shadow = shadow(x) },
+                2 => .{ .underline = underline(x) },
+                else => .{ .polychrome_sprite = polychrome(x, @intCast((pass + i) % 7)) },
+            };
+            switch (input) {
+                inline .quad, .shadow, .underline, .polychrome_sprite => |value, k| {
+                    var p = value;
+                    p.order = @intCast(pass + 91);
+                    p.content_mask.bounds = mask;
+                    switch (k) {
+                        .quad => {
+                            p.border_color = color.red().alpha(animated);
+                            p.background = .from(p.border_color);
+                            p.corner_radii = .all(.init(animated));
+                        },
+                        .shadow => p.blur_radius = .init(animated),
+                        .underline => p.wave_thickness = .init(animated),
+                        .polychrome_sprite => p.opacity = animated,
+                        else => unreachable,
+                    }
+                    // Bypass the optimized
+                    // intersection in the reference frame.
+                    const clipped = p.bounds.intersect(mask);
+                    if (!clipped.isEmpty()) try fresh.insertVisible(k, &p, clipped);
+                    if (pass % 2 == 0) {
+                        try replay.insertPrimitive(p);
+                    } else {
+                        try replay.insertPrimitive(&p);
+                    }
+                },
+                else => unreachable,
+            }
+            if (changed == 3 and i == 30) {
+                try fresh.popLayer();
+                try replay.popLayer();
+            }
+        }
+        try fresh.finish();
+        try replay.finish();
+        try testing.expectEqualDeep(fresh.quads.items, replay.quads.items);
+        try testing.expectEqualDeep(fresh.shadows.items, replay.shadows.items);
+        try testing.expectEqualDeep(fresh.underlines.items, replay.underlines.items);
+        try testing.expectEqualDeep(fresh.polychrome_sprites.items, replay.polychrome_sprites.items);
+        var expected = fresh.batches();
+        var actual = replay.batches();
+        while (expected.next()) |batch| try testing.expectEqualDeep(batch, actual.next().?);
+        try testing.expect(actual.next() == null);
+    }
+}
