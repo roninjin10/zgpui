@@ -15,7 +15,7 @@ const px = g.px;
 pub const Cell = extern struct { end_utf16: u32, face: u32, left: f32 = 0, right: f32 = 0 };
 const Face = struct { font: f.FontId, color: bool };
 const Cluster = struct { start: usize, end: usize, isolate: bool, word: usize = 0 };
-const Word = struct { start: usize, end: usize, left: f32, right: f32 };
+const Word = struct { start: usize, end: usize, left: f32, right: f32, rtl: bool };
 const max_word = 64;
 fn fraction(x: f32, word: Word) u16 {
     return @intFromFloat(@round(65535 * std.math.clamp((x - word.left) / (word.right - word.left), 0, 1)));
@@ -28,26 +28,42 @@ fn before(cells: []const Cell, x: usize, y: usize) bool {
 fn partition(a: A, clusters: []Cluster, cells: []const Cell) ![]Word {
     var words: std.ArrayList(Word) = .empty;
     errdefer words.deinit(a);
+    const overlap = 4;
     var i: usize = 0;
     while (i < clusters.len) {
-        var word = Word{ .start = clusters[i].start, .end = clusters[i].end, .left = cells[i].left, .right = cells[i].right };
-        clusters[i].word = words.items.len;
         var j = i + 1;
+        var dir: std.math.Order = .eq;
         if (!clusters[i].isolate) {
-            var dir: std.math.Order = .eq;
-            while (j < clusters.len and j - i < max_word and !clusters[j].isolate and cells[j].face == cells[i].face) : (j += 1) {
+            var left = cells[i].left;
+            var right = cells[i].right;
+            while (j < clusters.len and !clusters[j].isolate and cells[j].face == cells[i].face) : (j += 1) {
                 const cell = cells[j];
                 const next = std.math.order(cell.left, cells[j - 1].left);
                 if (next != .eq and dir != .eq and dir != next) break;
+                if (cell.left > right + 0.5 or cell.right < left - 0.5) break;
                 if (next != .eq) dir = next;
-                if (cell.left > word.right + 0.5 or cell.right < word.left - 0.5) break;
-                word.left = @min(word.left, cell.left);
-                word.right = @max(word.right, cell.right);
-                word.end = clusters[j].end;
-                clusters[j].word = words.items.len;
+                left = @min(left, cell.left);
+                right = @max(right, cell.right);
             }
         }
-        try words.append(a, word);
+
+        // Keep the joining form of both letters that straddle a long-run
+        // boundary. The context overlaps, but each output cell has one owner.
+        var start = i;
+        while (start < j) {
+            const first = @max(i, start -| overlap);
+            const limit = @min(j, first +| max_word);
+            const end = if (limit == j) j else limit - overlap;
+            var left = cells[first].left;
+            var right = cells[first].right;
+            for (cells[first..limit]) |cell| {
+                left = @min(left, cell.left);
+                right = @max(right, cell.right);
+            }
+            for (clusters[start..end]) |*cluster| cluster.word = words.items.len;
+            try words.append(a, .{ .start = clusters[first].start, .end = clusters[limit - 1].end, .left = left, .right = right, .rtl = dir == .lt });
+            start = end;
+        }
         i = j;
     }
     return words.toOwnedSlice(a);
@@ -80,7 +96,8 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
         const start = it.offset() - cluster.len;
         while (end <= start) : (next += 1) end += fonts[next].len;
         const eligible = classify.classifyCanvasFallback(cluster);
-        const face = Face{ .font = fonts[next - 1].font_id, .color = if (eligible) |hint| hint.emoji_presentation else false };
+        const selected = try system.clusterFace(fonts[next - 1].font_id, cluster, if (eligible) |hint| hint.emoji_presentation else false);
+        const face = Face{ .font = selected.font, .color = selected.color };
         const slot = try faces.getOrPut(a, face);
         if (!slot.found_existing) {
             const name = try system.css(face.font, size.value, face.color);
@@ -93,7 +110,7 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
         }
         utf16 = std.math.add(u32, utf16, @intCast(try std.unicode.calcUtf16LeLen(cluster))) catch return error.LineTooLong;
         try cells.append(a, .{ .end_utf16 = utf16, .face = @intCast(slot.index) });
-        try clusters.append(a, .{ .start = start, .end = it.offset(), .isolate = eligible != null or cluster[0] <= 32 });
+        try clusters.append(a, .{ .start = start, .end = it.offset(), .isolate = face.color or eligible != null or cluster[0] <= 32 });
     }
     // Embedders with a Canvas-only host may have no DOM. In that case each
     // grapheme is still measured and rendered intact, including ZWJ sequences.
@@ -129,8 +146,12 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
         else blk: {
             // DOM ranges for ligature components can overlap. Each pixel
             // belongs to precisely one of the visual neighbors.
-            const next_left = if (vi + 1 < order.len and clusters.items[order[vi + 1]].word == cluster.word) cells.items[order[vi + 1]].left else word.right;
-            break :blk try system.glyphs.getSlice(system.allocator, face.font, text[word.start..word.end], .{ .begin = fraction(cell.left, word), .end = fraction(next_left, word) });
+            const next_left = if (vi + 1 < order.len) edge: {
+                const neighbor = order[vi + 1];
+                const other = clusters.items[neighbor];
+                break :edge if (other.start >= word.start and other.end <= word.end) cells.items[neighbor].left else word.right;
+            } else word.right;
+            break :blk try system.glyphs.getDirectionalSlice(system.allocator, face.font, text[word.start..word.end], .{ .begin = fraction(cell.left, word), .end = fraction(next_left, word) }, word.rtl);
         };
         try line.runs.items[line.runs.items.len - 1].glyphs.push(a, .{ .id = glyph, .position = .init(px(cell.left), .{}), .index = cluster.start, .is_emoji = face.color });
     }

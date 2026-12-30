@@ -28,15 +28,15 @@ function counts(canvas){
 function checkShape(wasm){
     const encoder=new TextEncoder();
     const ref=document.createElement("canvas");
-    ref.width=2048;ref.height=256;
+    ref.width=4096;ref.height=256;
     const ctx=ref.getContext("2d",{willReadFrequently:true});
-    function layout(value,scale){
+    function layout(value,scale,kern=true){
         const bytes=encoder.encode(value);
         const n=bytes.length,outBytes=4*(4+3*n);
         const ptr=wasm.gpui_allocate(n),out=wasm.gpui_allocate(outBytes);
         try{
             new Uint8Array(wasm.memory.buffer,ptr,n).set(bytes);
-            const count=wasm.gpui_shape(ptr,n,scale,out);
+            const count=(kern?wasm.gpui_shape:wasm.gpui_shape_no_kern)(ptr,n,scale,out);
             assert(count>0,"no shaped glyphs for "+value);
             const f=new Float32Array(wasm.memory.buffer,out,4+count*3);
             const glyphs=[];
@@ -50,7 +50,8 @@ function checkShape(wasm){
         ctx.direction="ltr";ctx.textAlign="left";ctx.textBaseline="alphabetic";
         ctx.fontKerning="normal";ctx.textRendering="geometricPrecision";
     }
-    for(const value of ["AVATAR","office","العربية","שלום","Ág","abc אבג xyz"]){
+    const joined="ب".repeat(76);
+    for(const value of ["AVATAR","office","العربية","שלום","Ág","abc אבג xyz",joined]){
         for(const scale of [1,1.5,2]){
             const line=layout(value,scale);
             font(1);
@@ -58,6 +59,7 @@ function checkShape(wasm){
             const detail=value+" @"+scale+" "+JSON.stringify(line);
             assert(Math.abs(m.width-line.width)<.05,"wrong contextual advance "+m.width+" "+detail);
             assert(line.ascent>20 && line.descent>2,"bad line metrics "+detail);
+            if(value===joined)assert(line.glyphs.length===76 && line.glyphs.every((g,i)=>g.index===(75-i)*2),"long joining sequence lost byte positions");
             if(value==="שלום")assert(line.glyphs.map(g=>g.index).join()==="6,4,2,0","Hebrew byte indices "+detail);
             if(value==="Ág")assert(line.glyphs.map(g=>g.index).join()==="0,3","combining mark split "+detail);
             if(value==="abc אבג xyz")assert(line.glyphs.map(g=>g.index).join()==="0,1,2,3,8,6,4,10,11,12,13","mixed bidi "+detail);
@@ -70,6 +72,12 @@ function checkShape(wasm){
             assert(Math.abs(expected-line.coverage)<expected*.12,"wrong mask coverage "+expected+" "+detail);
         }
     }
+    const pair="AVATAR To WA";
+    const noKern=layout(pair,1,false);
+    font(1);ctx.fontKerning="none";
+    assert(Math.abs(noKern.width-ctx.measureText(pair).width)<.05,"kern=0 contextual advance");
+    font(1);
+    assert(Math.abs(layout(pair,1).width-ctx.measureText(pair).width)<.05,"kerning state leaked across descriptors");
     const emoji=layout("X👩‍💻Y",1).glyphs;
     assert(emoji.length===3 && emoji[1].color && emoji[2].index===12,"ZWJ fallback grapheme");
 }
@@ -86,6 +94,14 @@ async function checkFonts(wasm){
     const entries=[...document.fonts].filter(face=>face.family==="GpuiTestFallback");
     await Promise.all(entries.map(face=>face.loaded));
     assert(entries.map(face=>face.weight).sort().join()==="400,700","missing browser font styles");
+    const probe=wasm.gpui_font_probe();
+    assert(probe===0,"registered family metrics or fallback failed at "+probe);
+    if("featureSettings" in FontFace.prototype){
+        const alternates=[...document.fonts].filter(face=>face.family.startsWith("gpui-feature-"));
+        assert(alternates.length===2,"feature aliases must share a family across weights");
+        await Promise.all(alternates.map(face=>face.loaded));
+        assert(wasm.gpui_font_probe()===0,"font fallback changed after loading feature aliases");
+    }
 }
 async function run(backend,errors){
     const snapshots=[],events=new Set();
@@ -173,7 +189,7 @@ async function run(backend,errors){
         app.stop();
         assert(app.liveHandles()===0,"leaked GPU handles");
         assert(!ime.isConnected,"IME not released");
-        assert(![...document.fonts].some(face=>face.family==="GpuiTestFallback"),"font leak");
+        assert(![...document.fonts].some(face=>face.family==="GpuiTestFallback"||face.family.startsWith("gpui-feature-")),"font leak");
     }
 }
 async function clipboardTest(){
@@ -199,7 +215,7 @@ async function clipboardTest(){
     assert(png.text==="image/png" && png.data[0]===42,"empty clipboard image fallback");
 }
 // Probe each WebGL2 packet type independently of the demo layout.
-function glPackets(){
+async function glPackets(){
     const canvas=document.createElement("canvas");
     const renderer=createWebGL(canvas),gl=canvas.getContext("webgl2");
     const empty=new Uint8Array(),data=new Uint8Array(160);
@@ -214,7 +230,13 @@ function glPackets(){
         return out;
     }
     try{
-        renderer.command(62,0,0,0,32,16);begin();
+        renderer.command(62,0,0,0,32,16);
+        assert(renderer.command(74,0)===gl.getParameter(gl.MAX_TEXTURE_SIZE),"WebGL texture limits");
+        const adapterBytes=new Uint8Array(2048);
+        const n=renderer.command(74,1,0,0,0,0,empty,empty,adapterBytes);
+        assert(new TextDecoder().decode(adapterBytes.subarray(0,n))===gl.getParameter(gl.RENDERER)+"\0"+gl.getParameter(gl.VERSION),
+            "WebGL adapter metadata");
+        begin();
         f.set(rect,2);f.set(rect,6);
         u[10]=1;f[16]=90;f.set(red,17);f.set(blue,22);f[26]=1;
         packet(65,160);end();
@@ -236,10 +258,91 @@ function glPackets(){
         renderer.command(67,1,0,0,0,0,data.subarray(0,96),Uint8Array.of(60,100,240,255));end();
         const image=pixel(4,4);
         assert(image[0]===120 && image[1]===50 && image[2]===30 && Math.abs(image[3]-128)<2,"BGRA and opacity");
+
+        renderer.command(63,1,0,0,0,0,empty,empty);end();
+        assert(pixel(12,6)[3]===255,"opaque window clears alpha");
+        begin();
+        f.set(rect,2);f.set(rect,6);f.set([0,1,.5,.5],12);f.set([2/3,1,.5,.5],28);
+        f.fill(2,36,40);packet(65,160);end();
+        const border=pixel(8,0);
+        assert(Math.abs(border[0]-64)<=1&&Math.abs(border[2]-128)<=1&&Math.abs(border[3]-191)<=1,
+            "translucent border composites over background");
+        begin();
+        u[1]=1;f.set(rect,2);f.set(rect,6);f.set(red,28);f.fill(2,36,40);
+        packet(65,160);end();
+        assert(pixel(2,0)[0]>250&&pixel(5,0)[3]===0&&pixel(9,0)[0]>250,"fitted dashed border period");
+        begin();
+        f[1]=2;f.set(rect,2);f.set(rect,10);f.set(red,14);f.set([8,2,16,12],18);
+        packet(68,112);end();
+        const penumbra=pixel(7,8)[3];
+        assert(Math.abs(penumbra-102)<5&&pixel(4,8)[3]>5&&pixel(15,8)[3]>247,"Gaussian shadow profile");
+        renderer.command(63,0,0,0,0,0,empty,empty);
+        u[26]=1;packet(68,112);end();
+        assert(Math.abs(pixel(7,8)[3]+penumbra-255)<=1&&pixel(15,8)[3]<8,"inset shadow complement");
+        begin();
+        f.set(rect,2);f.set(rect,6);f.set([0,0,1,.5],10);
+        packet(69,64);end();
+        assert(Math.abs(pixel(8,3)[3]-64)<=1,"underline shader opacity");
+        begin();
+        f.set(rect);f.set(rect,4);f.set(red,10);
+        const paint=data.subarray(0,112),tiles=new Uint8Array(56);
+        const info=new Uint32Array(tiles.buffer),coords=new Float32Array(tiles.buffer);
+        info[2]=1;coords.set(rect,4);coords.set(rect,10);
+        const curve=new Uint8Array(Float32Array.of(4.25,0,4.25,16,0,0,0,16,1,0).buffer);
+        const paths=()=>{
+            assert(renderer.command(72,0,0,0,0,0,empty,curve),"curve texture");
+            assert(renderer.command(66,1,0,0,0,0,paint,tiles),"tile stream");end();
+        };
+        paths();
+        assert(pixel(3,8)[3]===0&&Math.abs(pixel(4,8)[3]-191)<=1&&pixel(6,8)[3]===255,
+            "dual-ray fractional path edge");
+        renderer.command(63,0,0,0,0,0,empty,empty);info[3]=1;u[26]=1;paths();
+        assert(pixel(3,8)[3]===255&&Math.abs(pixel(4,8)[3]-64)<=1&&pixel(6,8)[3]===0,
+            "even-odd path with nonzero backdrop");
+
+        // Two instances share a one-pixel atlas tile with transparent
+        // neighbors. Magnification must clamp to the tile's texel centers.
+        const gamma=new Uint8Array(Float32Array.of(.148,-.8946,1.476,-.3247).buffer);
+        const header=new Uint8Array(Uint32Array.of(4,0,16,0,1,1,1,1).buffer);
+        const sprites=new Uint8Array(224);
+        for(let i=0;i<2;i++){
+            const record=new Float32Array(sprites.buffer,i*112,28);
+            sprites.set(header,i*112+8);
+            record.set([i*16,0,16,16],10);record.set(rect,14);
+            record.set([0,0,i,1],18);record.set([1,0,0,1,0,0],22);
+        }
+        function glyphs(generation,miss){
+            assert(renderer.command(63,0,0,0,0,0,empty,gamma),"glyph begin");
+            const update=bytes=>renderer.command(73,0,generation,0,4,4,header,bytes);
+            assert(update(empty)===(miss?2:1),"atlas generation and residency");
+            if(miss)assert(update(Uint8Array.of(128))===1,"glyph upload");
+            const before=renderer.stats.draws;
+            assert(renderer.command(67,0,0,0,0,0,sprites,empty),"sprite batch");end();
+            assert(renderer.stats.draws===before+1,"one draw per shared texture");
+            assert(Math.abs(pixel(0,0)[3]-119)<3&&Math.abs(pixel(31,15)[3]-177)<3,
+                "dark and light glyph contrast, gamma and tile clamping");
+        }
+        glyphs(7,true);glyphs(7,false);glyphs(8,true);
+        assert(renderer.stats.uploads===2&&renderer.stats.pages===1,"atlas upload count");
+        const loss=gl.getExtension("WEBGL_lose_context");
+        if(loss){
+            let lost=false,restored=false;
+            canvas.addEventListener("webglcontextlost",()=>{lost=true;},{once:true});
+            canvas.addEventListener("gpui-redraw",()=>{restored=true;},{once:true});
+            loss.loseContext();
+            await until(()=>lost,()=>"WebGL context loss event missing");
+            assert(packet(63,0)===0&&renderer.stats.pages===0,"lost context retained an atlas page");
+            loss.restoreContext();
+            await until(()=>restored,()=>"WebGL restore did not request redraw");
+            glyphs(8,true);
+            assert(renderer.stats.uploads===3,"restored atlas did not reupload tile");
+        }
+        begin();end();
+        assert(renderer.stats.pages===0,"unused atlas retired");
     }finally{renderer.dispose();}
 }
 export async function check(){
-    glPackets();
+    await glPackets();
     await clipboardTest();
     const point=predicted({timeStamp:5,clientX:1,clientY:11},[
         {timeStamp:5,clientX:3,clientY:7},{timeStamp:7,clientX:49,clientY:89},{timeStamp:20,clientX:31,clientY:71}

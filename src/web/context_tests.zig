@@ -16,6 +16,7 @@ const Browser = struct {
     widths: usize = 0,
     last_x: f64 = 0,
     last_text: Str = "",
+    last_flags: u32 = 0,
     invalid: bool = false,
     rtl: bool = false,
     weights: [2]f64 = @splat(0),
@@ -44,10 +45,11 @@ const Browser = struct {
             .raster => {
                 self.last_x = p.x;
                 self.last_text = p.text;
+                self.last_flags = p.flags;
                 @memset(p.out, 128);
             },
             .font_add => {
-                self.weights[self.added] = p.x;
+                if (self.added < self.weights.len) self.weights[self.added] = p.x;
                 self.added += 1;
             },
             else => return 0,
@@ -175,4 +177,85 @@ test "web: native emoji and CJK policy respects native color, preserves baseline
         try t.expect(glyphs[glyphs.len - 2].is_emoji);
     }
     try t.expectEqual(2, browser.widths);
+}
+
+test "web: installed fonts expose sorted families, real units, color glyphs and cascade exclusions" {
+    const a = t.allocator;
+    var browser = Browser{};
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    try web.addFonts(&.{
+        @embedFile("../apple_text/fixtures/GpuiTestWithoutM.ttf"),
+        @embedFile("../apple_text/fixtures/GpuiTestFallback-Regular.ttf"),
+        @embedFile("../apple_text/fixtures/GpuiTestFallback-Bold.ttf"),
+        @embedFile("../apple_text/fixtures/GpuiTestFormat13.ttf"),
+        @embedFile("../font/fixtures/GpuiTestColor.ttf"),
+    });
+    const names = try web.allFontNames(a);
+    defer @import("../text_system/platform.zig").freeFontNames(a, names);
+    try t.expectEqual(4, names.len);
+    for (names[1..], names[0 .. names.len - 1]) |name, prev| try t.expect(std.mem.lessThan(u8, prev, name));
+    const without = try web.fontId(.{ .family = "GpuiTestWithoutM" });
+    try t.expectEqual(1024, (try web.fontMetrics(without)).units_per_em);
+    try t.expectEqual(0, browser.widths);
+    const primary = try web.fontId(.{ .family = "GpuiTestColor", .fallbacks = .fromFonts(&.{ "GpuiTestFallback", "GpuiTestFormat13" }) });
+    const regular = try web.fontId(.{ .family = "GpuiTestFallback" });
+    const heavy = try web.fontId(f.Font.init("GpuiTestFallback").bold());
+    try t.expect(try web.glyphForChar(primary, 'y') == null);
+    try t.expect(try web.glyphForChar(regular, 'x') == null);
+    try t.expect(try web.glyphForChar(heavy, 'x') != null);
+    try t.expectEqual(regular, (try web.fallbackFont(primary, 'y', &.{})).?);
+    try t.expectEqual(heavy, (try web.fallbackFont(primary, 'y', &.{regular})).?);
+    try t.expect(try web.fallbackFont(primary, 0x10ffff, &.{}) == null);
+    const value = "Ayx\u{e000}";
+    var line = try web.layoutLine(a, value, px(16), &.{.{ .font_id = primary, .len = value.len }});
+    defer line.deinit(a);
+    try t.expectEqual(4, line.runs.items.len);
+    try t.expectEqual(primary, line.runs.items[0].font_id);
+    try t.expect(line.runs.items[0].glyphs.items()[0].is_emoji);
+    try t.expectEqual(regular, line.runs.items[1].font_id);
+    try t.expectEqual(heavy, line.runs.items[2].font_id);
+    try t.expectEqual(try web.fontId(.{ .family = "GpuiTestFormat13" }), line.runs.items[3].font_id);
+}
+
+test "web: long RTL spans share joining context at boundaries and use directional atlas keys" {
+    const a = t.allocator;
+    var browser = Browser{ .rtl = true };
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    const id = try web.fontId(.{});
+    const letters: [128][2]u8 = @splat("ب".*);
+    const text = std.mem.asBytes(&letters);
+    var line = try web.layoutLine(a, text, px(20), &.{.{ .font_id = id, .len = text.len }});
+    defer line.deinit(a);
+    const glyphs = line.runs.items[0].glyphs.items();
+    try t.expectEqual(128, glyphs.len);
+    for (glyphs, 0..) |glyph, i| {
+        const entry = web.glyphs.glyph(id, glyph.id).?;
+        try t.expect(entry.rtl and entry.text.len <= 64 * 2);
+        if (i != 0) try t.expect(entry.crop.begin > 0);
+        if (i + 1 != glyphs.len) try t.expect(entry.crop.end < 65535);
+        try t.expectEqual(2 * (127 - i), glyph.index);
+    }
+    const entry = web.glyphs.glyph(id, glyphs[70].id).?;
+    const ltr = try web.glyphs.getSlice(a, id, entry.text, entry.crop);
+    try t.expect(!ltr.eql(glyphs[70].id));
+    const params = f.RenderGlyphParams{ .font_id = id, .glyph_id = glyphs[70].id, .scale_factor = 1, .font_size = px(20) };
+    var mask = try web.rasterizeGlyph(a, params, .init(.{}, .init(.init(4), .init(5))));
+    defer mask.deinit(a);
+    try t.expectEqual(4, browser.last_flags);
+}
+
+test "web: feature-bearing CSS separates escaped families from validated tags" {
+    const a = t.allocator;
+    var browser = Browser{};
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    const id = try web.fontId(.{ .family = "A\tB", .features = .init(&.{
+        .{ .tag = .expectValid("kern".*), .value = 0 },
+        .{ .tag = .expectValid("ss01".*), .value = 1 },
+    }) });
+    const desc = try web.css(id, 24, false);
+    defer a.free(desc);
+    try t.expectEqualStrings("normal 400 24px \"A B\", sans-serif\t\"kern\" 0, \"ss01\" 1", desc);
 }

@@ -54,6 +54,9 @@ pub const Op = enum(u32) {
     render_line,
     render_surface,
     presented,
+    render_curves,
+    render_tile,
+    render_info,
 };
 pub const Event = enum(u32) {
     job = 1,

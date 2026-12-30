@@ -192,6 +192,54 @@ function textSystem(send){
     canvas.width=canvas.height=1;
     const ctx=canvas.getContext("2d",{willReadFrequently:true});
     const fonts=new Map();
+    const aliases=new Map();
+    let aliasId=0;
+    function clearAliases(){
+        for(const entry of aliases.values())for(const face of entry.faces)document.fonts.delete(face);
+        aliases.clear();
+    }
+    // Canvas has no general font-feature-settings property. For application
+    // fonts, apply the settings on a private FontFace for the same font bytes.
+    // Keep the family shared by all weights and across CSS sizes.
+    function alternate(name,features){
+        if(!("featureSettings" in FontFace.prototype))return null;
+        const key=JSON.stringify([name.toLowerCase(),features]);
+        if(aliases.has(key))return aliases.get(key).family;
+        const family="gpui-feature-"+(++aliasId);
+        const faces=[];
+        for(const entry of fonts.values()){
+            if(entry.name.toLowerCase()!==name.toLowerCase())continue;
+            let face;
+            try{
+                face=new FontFace(family,entry.bytes,{weight:entry.face.weight,style:entry.face.style,featureSettings:features});
+            }catch{continue;}
+            if(face.status==="error"){face.loaded.catch(()=>{});continue;}
+            faces.push(face);
+            document.fonts.add(face);
+            face.loaded.then(()=>{if(aliases.get(key)?.faces===faces)send(12);}).catch(console.warn);
+        }
+        if(!faces.length)return null;
+        aliases.set(key,{family,faces});
+        return family;
+    }
+    function descriptor(css){
+        const tab=css.indexOf("\t");
+        if(tab<0)return {font:css,kerning:"normal",caps:"normal",features:"normal"};
+        const features=css.slice(tab+1);
+        const tags=new Map([...features.matchAll(/"([a-zA-Z0-9]{4})" (\d+)/g)].map(m=>[m[1],Number(m[2])]));
+        const kerning=tags.get("kern")===0?"none":"normal";
+        let caps="normal";
+        if(tags.get("smcp"))caps=tags.get("c2sc")?"all-small-caps":"small-caps";
+        else if(tags.get("pcap"))caps=tags.get("c2pc")?"all-petite-caps":"petite-caps";
+        else if(tags.get("unic"))caps="unicase";
+        else if(tags.get("titl"))caps="titling-caps";
+        const font=css.slice(0,tab).replace(/"(?:[^"\\]|\\.)*"/g,quoted=>{
+            const name=quoted.slice(1,-1).replace(/\\(.)/g,"$1");
+            const alias=alternate(name,features);
+            return alias?'"'+alias+'", '+quoted:quoted;
+        });
+        return {font,kerning,caps,features};
+    }
     // Range offsets use UTF-16, just like selectionStart. Isolate the
     // measurement spans from author styles and keep them out of the a11y tree.
     const probe=document.createElement("div");
@@ -204,7 +252,7 @@ function textSystem(send){
     function shape(value,data,out){
         if(!document.body)return 0;
         if(!probe.isConnected)document.body.append(probe);
-        const faces=text(data).split("\n");
+        const faces=text(data).split("\n").map(descriptor);
         const u=new Uint32Array(out.buffer,out.byteOffset,out.byteLength/4);
         const coord=new Float32Array(out.buffer,out.byteOffset,u.length);
         const spans=[];
@@ -216,8 +264,11 @@ function textSystem(send){
                 while(i<u.length && u[i+1]===face)i+=4;
                 const end=u[i-4];
                 const span=document.createElement("span");
-                span.style.font=faces[face];
-                span.style.fontKerning="normal";
+                const style=faces[face];
+                span.style.font=style.font;
+                span.style.fontKerning=style.kerning;
+                span.style.fontVariantCaps=style.caps;
+                span.style.fontFeatureSettings=style.features;
                 span.textContent=value.slice(start,end);
                 row.append(span);
                 spans.push({node:span.firstChild,first,limit:i,start});
@@ -246,19 +297,19 @@ function textSystem(send){
             return 1;
         }finally{row.replaceChildren();}
     }
-    function configure(css){
-        ctx.font="10px sans-serif";ctx.font=css;
-        ctx.fontKerning="normal";ctx.textRendering="geometricPrecision";
-        ctx.direction="ltr";ctx.textAlign="left";ctx.textBaseline="alphabetic";
+    function configure(style,flags=0){
+        ctx.font="10px sans-serif";ctx.font=style.font;
+        ctx.fontKerning=style.kerning;ctx.fontVariantCaps=style.caps;ctx.textRendering="geometricPrecision";
+        ctx.direction=(flags&4)?"rtl":"ltr";ctx.textAlign="left";ctx.textBaseline="alphabetic";
         ctx.fillStyle="#fff";
     }
-    function remove(name){const face=fonts.get(name);if(face){document.fonts.delete(face);fonts.delete(name);}}
+    function remove(name){const entry=fonts.get(name);if(entry){document.fonts.delete(entry.face);fonts.delete(name);}}
     const loaded=()=>send(12);
     document.fonts.addEventListener("loadingdone",loaded);
     function command(op,flags,x,y,w,h,value,data,out){
         switch(op){
         case 34:{
-            configure(text(data));
+            configure(descriptor(text(data)),flags);
             const m=ctx.measureText(value);
             new Float32Array(out.buffer,out.byteOffset,7).set([m.width,-m.actualBoundingBoxLeft,m.actualBoundingBoxRight,
                 m.actualBoundingBoxAscent,m.actualBoundingBoxDescent,m.fontBoundingBoxAscent??0,m.fontBoundingBoxDescent??0]);
@@ -268,7 +319,8 @@ function textSystem(send){
             if(h<canvas.height)canvas.height=h;
             if(canvas.width!==w)canvas.width=w;
             if(canvas.height!==h)canvas.height=h;
-            configure(text(data));
+            configure(descriptor(text(data)),flags);
+            flags&=3;
             ctx.clearRect(0,0,w,h);ctx.fillText(value,x,y);
             const rgba=ctx.getImageData(0,0,w,h).data;
             for(let i=0;i<rgba.length;i+=4){
@@ -281,19 +333,20 @@ function textSystem(send){
         case 36:{
             const style=["normal","italic","oblique"][flags]??"normal";
             const key=JSON.stringify([value,x,style]);
-            const face=new FontFace(value,data.slice().buffer,{weight:String(x),style});
+            const bytes=data.slice().buffer;
+            const face=new FontFace(value,bytes,{weight:String(x),style});
             if(face.status==="error"){face.loaded.catch(()=>{});return 0;}
-            remove(key);
-            fonts.set(key,face);document.fonts.add(face);
-            face.loaded.then(()=>{if(fonts.get(key)===face)send(12);}).catch(console.warn);
+            clearAliases();remove(key);
+            fonts.set(key,{name:value,face,bytes});document.fonts.add(face);
+            face.loaded.then(()=>{if(fonts.get(key)?.face===face)send(12);}).catch(console.warn);
             break;
         }
-        case 37:for(const [key,face] of fonts)if(face.family===value)remove(key);break;
+        case 37:clearAliases();for(const [key,entry] of fonts)if(entry.name===value)remove(key);break;
         case 38:return shape(value,data,out);
         }
         return 1;
     }
-    return {command,stop(){document.fonts.removeEventListener("loadingdone",loaded);probe.remove();for(const name of fonts.keys())remove(name);}};
+    return {command,stop(){document.fonts.removeEventListener("loadingdone",loaded);probe.remove();clearAliases();for(const name of fonts.keys())remove(name);}};
 }
 
 /**
@@ -370,7 +423,9 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
         case 61:gl?.dispose();gl=undefined;return 1;
         case 71:presented=true;return 1;
         default:
-            if(op>=62 && op<=70)return gl.command(op,flags,x,y,w,h,t,d);
+            if(op>=62 && op<=74){
+                try{return gl.command(op,flags,x,y,w,h,t,d,out);}catch(err){console.warn(err);return 0;}
+            }
             return 0;
         }
     }

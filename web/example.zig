@@ -153,10 +153,16 @@ export fn gpui_field(which: u32) usize {
 // Browser integration probe. Shape through the live PlatformTextSystem and
 // include mask coverage in the results so a placement-only fix cannot pass.
 export fn gpui_shape(ptr: usize, n: usize, scale: f32, result: usize) usize {
+    return shape(ptr, n, scale, result, .{ .family = "serif" });
+}
+export fn gpui_shape_no_kern(ptr: usize, n: usize, scale: f32, result: usize) usize {
+    return shape(ptr, n, scale, result, .{ .family = "serif", .features = .init(&.{.{ .tag = .expectValid("kern".*), .value = 0 }}) });
+}
+fn shape(ptr: usize, n: usize, scale: f32, result: usize, desc: ui.Font) usize {
     const text = @as([*]const u8, @ptrFromInt(ptr))[0..n];
     const out = @as([*]align(1) f32, @ptrFromInt(result))[0 .. 4 + n * 3];
     const system = &(backend orelse return 0).system;
-    const id = system.fontId(.{ .family = "serif" }) catch return 0;
+    const id = system.fontId(desc) catch return 0;
     const size = ui.px(32);
     var line = system.layoutLine(A, text, size, &.{.{ .len = text.len, .font_id = id }}) catch return 0;
     defer line.deinit(A);
@@ -184,5 +190,25 @@ export fn gpui_add_font(ptr: usize, n: usize) u32 {
     const bytes = @as([*]const u8, @ptrFromInt(ptr))[0..n];
     const app = if (application) |*app| app else return 1;
     app.textSystem().addFonts(&.{bytes}) catch return 2;
+    return 0;
+}
+
+// The installed regular fixture omits x, but the bold face includes it.
+// Verify the actual selected runs, feature descriptors and source metrics.
+export fn gpui_font_probe() u32 {
+    const system = &(backend orelse return 1).system;
+    const desc = ui.Font{ .family = "GpuiTestFallback", .features = .disableLigatures() };
+    const regular = system.fontId(desc) catch return 2;
+    const heavy = system.fontId(desc.bold()) catch return 3;
+    const m = system.fontMetrics(regular) catch return 4;
+    if (m.units_per_em != 1000 or m.ascent != 800 or m.descent != -200) return 5;
+    if ((system.glyphForChar(regular, 'x') catch return 6) != null) return 7;
+    if ((system.glyphForChar(heavy, 'x') catch return 8) == null) return 9;
+    var line = system.layoutLine(A, "yxy", ui.px(20), &.{.{ .len = 3, .font_id = regular }}) catch return 10;
+    defer line.deinit(A);
+    if (line.runs.items.len != 3) return 11;
+    for (line.runs.items, [_]ui.FontId{ regular, heavy, regular }) |run, expected| {
+        if (!run.font_id.eql(expected)) return 12;
+    }
     return 0;
 }

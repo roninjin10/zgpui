@@ -16,12 +16,18 @@ const Mock = struct {
     scheduled: usize = 0,
     inputs: usize = 0,
     draws: usize = 0,
+    opaque_canvas: bool = false,
+    gamma_bytes: usize = 0,
     launched: bool = false,
     fn invoke(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
         const self: *Mock = @ptrCast(@alignCast(raw.?));
         switch (op) {
             .snapshot => @memcpy(packet.out, std.mem.asBytes(&self.sample.sample)),
             .raf => self.scheduled += 1,
+            .render_begin => {
+                self.opaque_canvas = packet.flags != 0;
+                self.gamma_bytes = packet.data.len;
+            },
             .render_end => self.draws += 1,
             .now => return 4,
             .idle_remaining => return 2.5,
@@ -86,6 +92,14 @@ test "web: typed platform and window own callbacks, coalesce frames and reject a
         defer scene.deinit();
         try t.expectEqual(.presented, window.draw(&scene));
         try t.expectEqual(1, mock.draws);
+        try t.expect(mock.opaque_canvas);
+        try t.expectEqual(16, mock.gamma_bytes);
+        window.setBackgroundAppearance(.transparent);
+        try t.expectEqual(.presented, window.draw(&scene));
+        try t.expect(!mock.opaque_canvas);
+        window.setBackgroundAppearance(.@"opaque");
+        try t.expectEqual(.presented, window.draw(&scene));
+        try t.expect(mock.opaque_canvas);
         platform.hideCursorUntilMouseMoves();
         try t.expect(!platform.isCursorVisible());
         _ = try backend.deliver(.motion, .{});

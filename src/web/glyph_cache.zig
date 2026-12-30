@@ -21,12 +21,13 @@ pub const CanvasGlyph = struct {
     text: []const u8,
     color: bool,
     crop: Crop = .{},
+    rtl: bool = false,
     word: ?f.GlyphId = null,
     pub fn hash(_: void, k: CanvasGlyph) u64 {
-        return std.hash.Wyhash.hash((@as(u64, k.crop.begin) << 32) ^ (@as(u64, k.crop.end) << 16) ^ k.font_id.value ^ (@as(u64, @intFromBool(k.color)) << 63), k.text);
+        return std.hash.Wyhash.hash((@as(u64, k.crop.begin) << 32) ^ (@as(u64, k.crop.end) << 16) ^ k.font_id.value ^ (@as(u64, @intFromBool(k.rtl)) << 62) ^ (@as(u64, @intFromBool(k.color)) << 63), k.text);
     }
     pub fn eql(_: void, x: CanvasGlyph, y: CanvasGlyph) bool {
-        return x.font_id.eql(y.font_id) and x.color == y.color and std.meta.eql(x.crop, y.crop) and std.mem.eql(u8, x.text, y.text);
+        return x.font_id.eql(y.font_id) and x.color == y.color and x.rtl == y.rtl and std.meta.eql(x.crop, y.crop) and std.mem.eql(u8, x.text, y.text);
     }
 };
 const Context = struct {
@@ -50,20 +51,26 @@ pub const GlyphCache = struct {
         return self.keys.get(.{ .font_id = font, .text = text, .color = color });
     }
     pub fn getOrInsert(self: *GlyphCache, a: Allocator, font: f.FontId, text: []const u8, color: bool) !f.GlyphId {
-        if (self.idFor(font, text, color)) |id| return id;
+        return self.getDirected(a, font, text, color, false);
+    }
+    fn getDirected(self: *GlyphCache, a: Allocator, font: f.FontId, text: []const u8, color: bool, rtl: bool) !f.GlyphId {
+        if (self.keys.get(.{ .font_id = font, .text = text, .color = color, .rtl = rtl })) |id| return id;
         if (self.entries.items.len >= std.math.maxInt(u32)) return error.GlyphIdExhausted;
         try self.entries.ensureUnusedCapacity(a, 1);
         try self.keys.ensureUnusedCapacity(a, 1);
-        const entry = CanvasGlyph{ .font_id = font, .text = try a.dupe(u8, text), .color = color };
+        const entry = CanvasGlyph{ .font_id = font, .text = try a.dupe(u8, text), .color = color, .rtl = rtl };
         self.entries.appendAssumeCapacity(entry);
         const id = f.GlyphId.init(@intCast(self.entries.items.len));
         self.keys.putAssumeCapacity(entry, id);
         return id;
     }
     pub fn getSlice(self: *GlyphCache, a: Allocator, font: f.FontId, text: []const u8, crop: Crop) !f.GlyphId {
-        const whole = try self.getOrInsert(a, font, text, false);
+        return self.getDirectionalSlice(a, font, text, crop, false);
+    }
+    pub fn getDirectionalSlice(self: *GlyphCache, a: Allocator, font: f.FontId, text: []const u8, crop: Crop, rtl: bool) !f.GlyphId {
+        const whole = try self.getDirected(a, font, text, false, rtl);
         if (crop.full()) return whole;
-        const entry = CanvasGlyph{ .font_id = font, .text = self.glyph(font, whole).?.text, .color = false, .crop = crop, .word = whole };
+        const entry = CanvasGlyph{ .font_id = font, .text = self.glyph(font, whole).?.text, .color = false, .crop = crop, .word = whole, .rtl = rtl };
         if (self.keys.get(entry)) |id| return id;
         if (self.entries.items.len >= std.math.maxInt(u32)) return error.GlyphIdExhausted;
         try self.entries.ensureUnusedCapacity(a, 1);

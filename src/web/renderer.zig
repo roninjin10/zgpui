@@ -17,6 +17,7 @@ pub const Graphics = struct {
     atlas: *const fn (*anyopaque) p.PlatformAtlas,
     specs: *const fn (*anyopaque) anyerror!?p.GpuSpecs,
     subpixel: *const fn (*anyopaque) bool,
+    transparency: ?*const fn (*anyopaque, bool) anyerror!void = null,
     pub const Factory = *const fn (A, u32, Size) anyerror!Graphics;
     pub fn factory(comptime Backend: type) Factory {
         const Bridge = struct {
@@ -43,11 +44,18 @@ pub const Graphics = struct {
             fn subpixel(ptr: *anyopaque) bool {
                 return if (@hasDecl(Backend, "supportsDualSourceBlending")) cast(ptr).supportsDualSourceBlending() else false;
             }
+            fn transparency(ptr: *anyopaque, transparent: bool) !void {
+                if (@hasDecl(Backend, "updateTransparency")) {
+                    try cast(ptr).updateTransparency(transparent);
+                } else if (comptime h.wasm and Backend == @import("../wgpu.zig").WebRenderer) {
+                    try cast(ptr).renderer.updateTransparency(transparent);
+                }
+            }
             fn init(allocator: A, id: u32, size: Size) !Graphics {
                 const ptr = try allocator.create(Backend);
                 errdefer allocator.destroy(ptr);
                 ptr.* = try Backend.init(allocator, id, size);
-                return .{ .context = ptr, .drop = drop, .render = draw, .change = resize, .atlas = atlas, .specs = specs, .subpixel = subpixel };
+                return .{ .context = ptr, .drop = drop, .render = draw, .change = resize, .atlas = atlas, .specs = specs, .subpixel = subpixel, .transparency = transparency };
             }
         };
         return Bridge.init;
@@ -65,6 +73,8 @@ pub const Renderer = union(enum) {
         var gl = WebGL{ .allocator = allocator, .host = host, .store = try .init(allocator) };
         errdefer gl.store.deinit();
         if (host.call(.render_init, .{ .id = id }) == 0) return error.WebGL2Unavailable;
+        const limit = host.call(.render_info, .{});
+        if (limit >= 1024 and limit < 16384) gl.store.backend.max_dimension = .init(@intFromFloat(limit));
         gl.resize(size);
         return .{ .gl = gl };
     }
@@ -75,6 +85,7 @@ pub const Renderer = union(enum) {
                 gl.host.send(.render_close, .{});
                 gl.store.deinit();
                 gl.buffer.deinit(allocator);
+                gl.seen.deinit(allocator);
             },
         }
     }
@@ -93,9 +104,22 @@ pub const Renderer = union(enum) {
     pub fn gpuSpecs(self: *Renderer) !?p.GpuSpecs {
         if (self.* == .gpu) return self.gpu.specs(self.gpu.context);
         const alloc = self.gl.allocator;
-        const name = try alloc.dupe(u8, "Browser canvas");
+        var buf: [2048]u8 = @splat(0);
+        const n = self.gl.host.call(.render_info, .{ .flags = 1, .out = &buf });
+        if (!(n >= 3 and n <= buf.len)) return null;
+        const text = buf[0..@as(usize, @intFromFloat(n))];
+        const separator = std.mem.indexOfScalar(u8, text, 0) orelse return null;
+        if (separator == 0 or separator + 1 == text.len) return null;
+        const name = try alloc.dupe(u8, text[0..separator]);
         errdefer alloc.free(name);
-        return .{ .allocator = alloc, .device_name = name, .driver_name = "WebGL2", .driver_info = try alloc.dupe(u8, "WebGL 2.0") };
+        const software = std.ascii.findIgnoreCase(name, "swiftshader") != null or std.ascii.findIgnoreCase(name, "llvmpipe") != null;
+        return .{ .allocator = alloc, .is_software_emulated = software, .device_name = name, .driver_name = "WebGL2", .driver_info = try alloc.dupe(u8, text[separator + 1 ..]) };
+    }
+    pub fn updateTransparency(self: *Renderer, transparent: bool) !void {
+        switch (self.*) {
+            .gpu => |gpu| if (gpu.transparency) |set| try set(gpu.context, transparent),
+            .gl => |*gl| gl.transparent = transparent,
+        }
     }
     pub fn draw(self: *Renderer, s: *const p.Scene) !void {
         switch (self.*) {
@@ -109,18 +133,22 @@ const WebGL = struct {
     host: h.Host,
     store: a.PackedAtlas,
     buffer: std.ArrayList(u8) = .empty,
+    seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    transparent: bool = false,
     fn resize(self: *WebGL, size: Size) void {
         self.host.send(.render_size, .{ .w = @floatFromInt(size.width.value), .h = @floatFromInt(size.height.value) });
     }
     fn draw(self: *WebGL, s: *const p.Scene) !void {
-        if (self.host.call(.render_begin, .{}) == 0) return error.GraphicsUnavailable;
+        const gamma = @import("../text_system/platform.zig").getGammaCorrectionRatios(1.8);
+        if (self.host.call(.render_begin, .{ .flags = @intFromBool(!self.transparent), .data = std.mem.asBytes(&gamma) }) == 0) return error.GraphicsUnavailable;
+        self.seen.clearRetainingCapacity();
         var batches = s.batches();
         while (batches.next()) |batch| {
             const range = batch.range();
             switch (batch) {
                 inline .shadows, .quads, .underlines => |_, tag| {
                     const records = @field(s, @tagName(tag)).items[range.start..range.end];
-                    self.host.send(switch (tag) {
+                    try self.submit(switch (tag) {
                         .shadows => .render_shadow,
                         .quads => .render_quad,
                         .underlines => .render_line,
@@ -128,32 +156,27 @@ const WebGL = struct {
                     }, .{ .data = std.mem.sliceAsBytes(records) });
                 },
                 inline .monochrome_sprites, .polychrome_sprites, .subpixel_sprites => |_, tag| {
-                    for (@field(s, @tagName(tag)).items[range.start..range.end]) |*sprite| {
-                        const tile = sprite.tile;
-                        const len = tile.texture_id.kind.byteCount(tile.bounds.size.toGeometry());
-                        if (len == 0) continue;
-                        try self.buffer.resize(self.allocator, len);
-                        try self.store.backend.readTile(tile, self.buffer.items);
-                        self.host.send(.render_sprite, .{ .flags = @backingInt(tile.texture_id.kind), .text = std.mem.asBytes(sprite), .data = self.buffer.items });
+                    const records = @field(s, @tagName(tag)).items[range.start..range.end];
+                    // A retained scene can outlive parts of its atlas. Split at
+                    // every stale tile and keep all other instances in order.
+                    const flags = @backingInt(records[0].tile.texture_id.kind);
+                    var start: usize = 0;
+                    for (records, 0..) |*sprite, i| {
+                        if (try self.ensureTile(sprite.tile)) continue;
+                        if (start < i) try self.submit(.render_sprite, .{ .flags = flags, .text = std.mem.sliceAsBytes(records[start..i]) });
+                        start = i + 1;
                     }
+                    if (start < records.len) try self.submit(.render_sprite, .{ .flags = flags, .text = std.mem.sliceAsBytes(records[start..]) });
                 },
                 .paths => for (s.paths.items[range.start..range.end]) |*path| {
                     const tiles = &path.shared.tiles;
-                    for (tiles.tiles()) |tile| {
-                        const left = @floor(tile.top_left.x);
-                        const top = @floor(tile.top_left.y);
-                        const w = @ceil(tile.bottom_right.x) - left;
-                        const height = @ceil(tile.bottom_right.y) - top;
-                        if (w <= 0 or height <= 0 or w > 16384 or height > 16384) continue;
-                        const width: usize = @intFromFloat(w);
-                        try self.buffer.resize(self.allocator, width * @as(usize, @intFromFloat(height)));
-                        @import("coverage.zig").fill(tiles, tile, path.paint.even_odd == .yes, @intFromFloat(left), @intFromFloat(top), width, self.buffer.items);
-                        self.host.send(.render_path, .{ .text = std.mem.asBytes(&path.paint), .data = self.buffer.items, .x = left, .y = top, .w = w, .h = height });
-                    }
+                    if (tiles.tiles().len == 0) continue;
+                    try self.submit(.render_curves, .{ .data = std.mem.sliceAsBytes(tiles.curves()) });
+                    try self.submit(.render_path, .{ .flags = 1, .text = std.mem.asBytes(&path.paint), .data = std.mem.sliceAsBytes(tiles.tiles()) });
                 },
                 .native_views => for (s.native_views.items[range.start..range.end]) |v| {
                     const quad = scene.Quad{ .bounds = v.bounds, .content_mask = v.content_mask, .background = .{ .solid = v.background } };
-                    self.host.send(.render_quad, .{ .data = std.mem.asBytes(&quad) });
+                    try self.submit(.render_quad, .{ .data = std.mem.asBytes(&quad) });
                 },
                 // CVPixelBuffer-backed surfaces have no browser handle.
                 .surfaces => {},
@@ -161,4 +184,103 @@ const WebGL = struct {
         }
         if (self.host.call(.render_end, .{}) == 0) return error.PresentationFailed;
     }
+
+    fn submit(self: *WebGL, op: h.Op, packet: h.Packet) !void {
+        if (self.host.call(op, packet) == 0) return error.GraphicsSubmissionFailed;
+    }
+
+    // The browser owns the GPU copy and may discard it on context loss.
+    // Probe once per distinct immutable tile and only read back a cache miss.
+    fn ensureTile(self: *WebGL, tile: a.AtlasTile) !bool {
+        const info = self.store.backend.resolveTile(tile) orelse return false;
+        if ((try self.seen.getOrPut(self.allocator, tile.tile_id.value)).found_existing) return true;
+        var packet = h.Packet{
+            .text = std.mem.asBytes(&tile),
+            .x = @floatFromInt(info.generation),
+            .w = @floatFromInt(info.size.width.value),
+            .h = @floatFromInt(info.size.height.value),
+        };
+        const status = self.host.call(.render_tile, packet);
+        if (status == 1) return true;
+        if (status != 2) return error.GraphicsSubmissionFailed;
+        const len = tile.texture_id.kind.byteCount(tile.bounds.size.toGeometry());
+        try self.buffer.resize(self.allocator, len);
+        try self.store.backend.readTile(tile, self.buffer.items);
+        packet.data = self.buffer.items;
+        try self.submit(.render_tile, packet);
+        return true;
+    }
 };
+
+test "web: replay skips retired tiles, batches live runs and uploads each missing tile once" {
+    const Probe = struct {
+        uploads: usize = 0,
+        probes: usize = 0,
+        counts: [2]usize = @splat(0),
+        draws: usize = 0,
+        frames: usize = 0,
+        resident: bool = false,
+        fail: bool = false,
+        fn call(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (op) {
+                .render_info => {
+                    if (packet.flags == 0) return 2048;
+                    const text = "SwiftShader\x00WebGL 2.0";
+                    @memcpy(packet.out[0..text.len], text);
+                    return text.len;
+                },
+                .render_tile => {
+                    if (packet.data.len == 0) {
+                        self.probes += 1;
+                        return if (self.resident) 1 else 2;
+                    }
+                    if (self.fail or !std.mem.eql(u8, packet.data, &.{127})) return 0;
+                    self.uploads += 1;
+                },
+                .render_sprite => {
+                    self.counts[self.draws] = packet.text.len / @sizeOf(scene.MonochromeSprite);
+                    self.draws += 1;
+                },
+                .render_end => self.frames += 1,
+                else => {},
+            }
+            return 1;
+        }
+    };
+    const t = std.testing;
+    const alloc = t.allocator;
+    var probe = Probe{};
+    var renderer = try Renderer.init(alloc, .{ .context = &probe, .invoke = Probe.call }, 1, a.deviceSize(32, 32), .webgl2, null);
+    defer renderer.deinit(alloc);
+    const atlas = &renderer.gl.store.backend;
+    try t.expectEqual(2048, atlas.maxTextureDimension().value);
+    var specs = (try renderer.gpuSpecs()).?;
+    defer specs.deinit();
+    try t.expect(specs.is_software_emulated);
+    try t.expectEqualStrings("SwiftShader", specs.device_name);
+    try t.expectEqualStrings("WebGL 2.0", specs.driver_info);
+    const dead = try atlas.insert(.monochrome, false, a.deviceSize(1, 1), &.{42});
+    const live = try atlas.insert(.monochrome, false, a.deviceSize(1, 1), &.{127});
+    atlas.remove(dead);
+    var frame = p.Scene.init(alloc);
+    defer frame.deinit();
+    for ([_]a.AtlasTile{ dead, live, live, dead, live, dead }) |tile| {
+        try frame.monochrome_sprites.append(alloc, .{ .tile = tile, .bounds = .{}, .content_mask = .{} });
+    }
+    try renderer.draw(&frame);
+    try t.expectEqual([2]usize{ 2, 1 }, probe.counts);
+    try t.expectEqual(1, probe.probes);
+    try t.expectEqual(1, probe.uploads);
+    probe = .{ .resident = true };
+    try renderer.draw(&frame);
+    try t.expectEqual([2]usize{ 2, 1 }, probe.counts);
+    try t.expectEqual(0, probe.uploads);
+    probe = .{ .fail = true };
+    try t.expectError(error.GraphicsSubmissionFailed, renderer.draw(&frame));
+    try t.expectEqual(0, probe.frames);
+    atlas.remove(live);
+    try renderer.draw(&frame);
+    try t.expectEqual(1, probe.frames);
+    try t.expectEqual(0, probe.draws);
+}

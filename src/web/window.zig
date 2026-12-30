@@ -369,6 +369,7 @@ pub const WebWindow = struct {
             self.renderer.resize(target) catch return .deferred;
             self.physical = target;
         }
+        self.renderer.updateTransparency(self.background != .@"opaque") catch return .deferred;
         self.renderer.draw(scene) catch |err| {
             std.log.warn("Browser presentation failed ({s})", .{@errorName(err)});
             return .deferred;
