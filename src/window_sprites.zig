@@ -299,6 +299,7 @@ pub const SpritePainter = struct {
         try self.checkPaint();
         const scale = self.scale_factor;
         const records = self.journal();
+        const native = if (records) |r| r.native_records else null;
         const prepared = WindowGlyphCache.PreparedKey.init(run, scale);
         const default_y, const default_dy = glyph.Baseline.axisY((row_y + 0.0) * scale);
         const mask = run.content_mask.bounds;
@@ -327,7 +328,9 @@ pub const SpritePainter = struct {
                     .tile = resolved.tile,
                     .subpixel = subpixel,
                 };
-                try rec.paintGlyph(&sprite);
+                if (native) |journal_records| {
+                    try journal_records.insertGlyph(&sprite);
+                } else try rec.paintGlyph(&sprite);
             } else if (subpixel) {
                 const sprite = sc.SubpixelSprite{
                     .bounds = resolved.bounds,

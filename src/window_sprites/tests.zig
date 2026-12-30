@@ -283,6 +283,57 @@ test "prepared glyph spans agree with individual painting across cache collision
     }
 }
 
+test "retained glyph spans agree with adapter replay through atlas misses, nested layers and clipping" {
+    const Native = @import("../frame_records.zig").FrameRecords(@import("../window.zig").Window.Payloads);
+    var fx: Fixture = .{};
+    try fx.init(t.allocator);
+    defer fx.deinit();
+    const painter = &fx.painter;
+    var glyphs: [128]layout.ShapedGlyph = undefined;
+    for (&glyphs, 0..) |*glyph, i| glyph.* = .{
+        .index = i,
+        .id = .init(@intCast(i % 31)),
+        .position = point(@as(f32, @floatFromInt(i)) * 0.75 - 12, if (i % 3 == 0) -0.5 else 0),
+        .is_emoji = i % 11 == 2,
+    };
+    for ([_]bool{ true, false }) |subpixel| {
+        painter.content_mask.bounds = box(0, 0, 70, 12);
+        painter.beginFrame(.{ .scale_factor = 1.25, .full_refresh = true, .subpixel_supported = subpixel });
+        var expected = sc.Scene.init(t.allocator);
+        defer expected.deinit();
+        var actual = sc.Scene.init(t.allocator);
+        defer actual.deinit();
+        for ([_]*sc.Scene{ &actual, &expected }) |target| {
+            var records = try Native.init(t.allocator);
+            defer records.deinit();
+            const child = try records.beginPrepaint();
+            records.endRecord();
+            try records.beginPaint(child);
+            painter.records = .init(&records);
+            defer painter.records = null;
+            try expect(painter.records.?.native_records == &records);
+            if (target == &expected) painter.records.?.native_records = null;
+            var state = painter.glyphPaintState();
+            const run = try painter.prepareGlyphRun(&state, .init(2), px(14), black);
+            for ([_]bool{ false, true }) |nested| {
+                try records.pushLayer();
+                if (nested) try records.pushLayer();
+                try painter.paintGlyphSpan(&run, &state, px(0), px(3), 5.125, &glyphs);
+                if (nested) try records.popLayer();
+                try records.popLayer();
+            }
+            records.endRecord();
+            try records.flattenRecord(child, target);
+            try target.finish();
+        }
+        try expect(actual.polychrome_sprites.items.len > 0);
+        try expect(actual.monochrome_sprites.items.len + actual.subpixel_sprites.items.len > 0);
+        inline for (.{ "monochrome_sprites", "subpixel_sprites", "polychrome_sprites" }) |field| {
+            try t.expectEqualDeep(@field(expected, field).items, @field(actual, field).items);
+        }
+    }
+}
+
 test "run state resolves font, mode, color and clip independently at fractional scale" {
     var fx: Fixture = .{};
     try fx.init(t.allocator);

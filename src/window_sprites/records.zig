@@ -40,7 +40,12 @@ pub const FrameRecords = struct {
     record_glyph: ?*const fn (*anyopaque, *const Glyph) anyerror!void = null,
     image: *const fn (*anyopaque, atlas.ImageTileKey) anyerror!void,
 
+    /// The built-in adapter can record a span directly. Keep a pointer to
+    /// the records object, never to a movable record or layer.
+    native_records: ?*Native = null,
+
     const Operation = scene.PaintOperation(void);
+    const Native = @import("../frame_records.zig").FrameRecords(@import("../window.zig").Window.Payloads);
 
     pub fn init(records: anytype) FrameRecords {
         const Adapter = struct {
@@ -73,6 +78,7 @@ pub const FrameRecords = struct {
             .record = Adapter.paint,
             .image = Adapter.push,
             .record_glyph = if (@hasDecl(@TypeOf(records.*), "insertGlyph")) Adapter.glyph else null,
+            .native_records = if (@TypeOf(records) == *Native) records else null,
         };
     }
 
