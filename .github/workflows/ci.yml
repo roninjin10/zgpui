@@ -76,7 +76,9 @@ jobs:
         run: zig build appkit-test -j2 --summary all
       - name: Exercise WebGL2 and WebGPU with and without Wasm threads
         if: runner.os == 'macOS'
-        run: zig build web-test -Dweb-threads=true -j2 --summary all
+        run: |
+          python3 -B web/test_cleanup.py
+          zig build web-test -Dweb-threads=true -j2 --summary all
       - name: Test benchmark fixtures and sampling
         if: runner.os == 'macOS'
         run: |

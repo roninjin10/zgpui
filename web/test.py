@@ -1,15 +1,42 @@
 """Sandboxed headless browser verification, launched by zig build web-test."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 
 HERE = Path(__file__).resolve().parent
 DEFAULT = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+
+def stop_browser(proc, timeout=15):
+    """Wait for the browser and its profile-writing helpers before cleanup."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    if os.name != "posix":
+        return
+    # Chrome may exit while its storage process still has open directories.
+    # start_new_session confines this wait to the browser we just launched.
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # A sandboxed helper can still exist but reject signal probes.
+            pass
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired("Chrome helpers", timeout)
+        time.sleep(0.02)
 
 
 def main(binary, browser=None, *, threads=None):
@@ -87,15 +114,14 @@ def main(binary, browser=None, *, threads=None):
                 browser, "--headless", "--no-first-run", "--no-default-browser-check",
                 "--use-mock-keychain", "--disable-background-networking", "--disable-extensions", "--window-size=800,600",
                 "--user-data-dir=" + profile, origin + page,
-            ]) as proc:
+            ], start_new_session=os.name == "posix") as proc:
                 try:
                     if not done.wait(45):
                         raise SystemExit("Timed out waiting for GPUI browser test")
+                    print(results[0], flush=True)
                 finally:
                     server.shutdown()
-                    proc.terminate()
-                    proc.wait(timeout=15)
-    print(results[0])
+                    stop_browser(proc)
     if not results[0].startswith("PASS "):
         raise SystemExit(1)
 
