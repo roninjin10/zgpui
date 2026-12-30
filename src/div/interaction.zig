@@ -481,7 +481,11 @@ pub fn Interactivity(comptime W: type) type {
         fn requestLayoutImpl(self: *Self, comptime borrow: bool, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
             try self.check();
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
-                if (try window.divInspectorState(inspector_id, self.base_style)) |state| self.base_style = state.base_style;
+                // An anonymous built-in inspector lookup has no target. Don't
+                // copy a full refinement into the optional payload for it.
+                if (W != @import("../window.zig").Window or inspector_id != null) {
+                    if (try window.divInspectorState(inspector_id, self.base_style)) |state| self.base_style = state.base_style;
+                }
             }
             const F = @TypeOf(callback);
             const function = @typeInfo(F) == .@"fn";
@@ -603,6 +607,23 @@ pub fn Interactivity(comptime W: type) type {
             }
         };
 
+        fn needsHandlers(self: *const Self, stateful: bool) bool {
+            return self.bindings != null or stateful or self.hover_style != null or self.tracked_focus_handle != null or
+                self.tracked_scroll_handle != null or self.group_hover_style != null;
+        }
+
+        // An anonymous container can still provide text inheritance even when
+        // it has no paint operations or event registrations of its own.
+        fn childrenOnly(self: *const Self, w: *W) bool {
+            const base = &self.base_style;
+            if (self.needsHandlers(false) or self.tab_group or self.debug_selector != null or
+                base.visibility == .hidden or base.opacity != null or base.background != null or
+                base.border_color != null or base.box_shadow != null or
+                (base.overflow.x orelse .visible) != .visible or (base.overflow.y orelse .visible) != .visible) return false;
+            return @import("builtin").mode != .debug or
+                (base.debug != true and base.debug_below != true and !@import("../window.zig").DebugBelow.isActive(w));
+        }
+
         fn install(self: *Self, global_id: Id, state: ?*State, style: *const Style, box: ?p.Hitbox, w: *W, cx: *App) !void {
             if (box) |hit| {
                 if (w.pointer.hasActiveDrag()) {
@@ -611,7 +632,7 @@ pub fn Interactivity(comptime W: type) type {
                 if (self.window_control) |area| try w.pointer.insertWindowControlHitbox(area, hit.id);
             }
             const stateful = state != null and box != null;
-            if (self.bindings != null or stateful or self.hover_style != null or self.tracked_focus_handle != null or self.tracked_scroll_handle != null or self.group_hover_style != null) {
+            if (self.needsHandlers(stateful)) {
                 const handlers = try self.listeners();
                 handlers.cursor = self.base_style.mouse_cursor;
                 handlers.hover_mode = self.hover_listener_mode;
@@ -673,8 +694,16 @@ pub fn Interactivity(comptime W: type) type {
                 body: if (function) void else F,
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!void {
                     const item = context.item;
+                    const built_in = display_only and W == @import("../window.zig").Window;
+                    if (built_in and state == null and context.box == null and item.childrenOnly(w)) {
+                        const base = &item.base_style;
+                        const text = base.text.isSome();
+                        if (text) try w.pushTextStyle(&base.text);
+                        defer if (text) w.popTextStyle();
+                        return unwrap(entity.invoke(if (function) callback else context.body, .{ base.display orelse .block, w, context.app }));
+                    }
                     var style: Style = undefined;
-                    try item.resolve(if (display_only and W == @import("../window.zig").Window) .paint else .full, state, context.box, w, context.app, &style);
+                    try item.resolve(if (built_in) .paint else .full, state, context.box, w, context.app, &style);
                     if (comptime std.meta.hasFn(W, "recordDebugBounds")) {
                         if (item.debug_selector) |selector| try unwrap(w.recordDebugBounds(selector, context.rect));
                     }
@@ -795,5 +824,55 @@ test "div display traversal preserves mask, cursor, focus, scroll policy and eve
         }
         inline for (.{ "visibility", "allow_concurrent_scroll", "restrict_scroll_to_axis", "background", "corner_radii", "border_style", "box_shadow", "debug", "debug_below" }) |field|
             try t.expect(eql(@field(full, field), @field(paint, field)));
+    }
+}
+
+test "anonymous div paint restores text after child failure and respects visibility and debug scopes" {
+    const t = std.testing;
+    const Window = @import("../window.zig").Window;
+    const ts = @import("../text_system.zig");
+    var app = try App.init(t.allocator, t.io);
+    defer app.deinit();
+    var fonts = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&fonts));
+    defer system.deinit();
+    const window = try Window.create(&app, &system, .{ .viewport = .init(g.px(100), g.px(50)) });
+    defer window.destroy();
+    try window.element_states.beginFrame();
+    defer window.element_states.endFrame() catch unreachable;
+    const Child = struct {
+        calls: usize = 0,
+        pub fn call(self: *@This(), display: styles.Display, w: *Window, _: *App) !void {
+            self.calls += 1;
+            try t.expectEqual(styles.Display.flex, display);
+            try t.expectEqualStrings("Nested family", w.textStyle().font_family);
+            return error.ChildFailed;
+        }
+    };
+    var child: Child = .{};
+    var container = Interactivity(Window).init(t.allocator);
+    defer container.deinit();
+    const patch = &container.base_style;
+    patch.text.font_family = "Nested family";
+    patch.display = .flex;
+    const initial = window.textStyle();
+    try t.expect(container.childrenOnly(window));
+    try t.expectError(error.ChildFailed, container.paintDisplay(null, null, .{}, null, window, &app, &child));
+    try t.expectEqual(1, child.calls);
+    try t.expect(initial.eql(window.textStyle()));
+    try t.expectEqual(0, window.text_style_stack.items.len);
+
+    patch.visibility = .hidden;
+    try t.expect(!container.childrenOnly(window));
+    try container.paintDisplay(null, null, .{}, null, window, &app, &child);
+    try t.expectEqual(1, child.calls);
+    patch.visibility = null;
+    patch.overflow.y = .hidden;
+    try t.expect(!container.childrenOnly(window));
+    patch.overflow.y = null;
+    if (@import("builtin").mode == .debug) {
+        try @import("../window.zig").DebugBelow.enter(window);
+        defer @import("../window.zig").DebugBelow.leave(window);
+        try t.expect(!container.childrenOnly(window));
     }
 }

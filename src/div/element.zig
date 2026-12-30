@@ -229,18 +229,21 @@ pub fn Div(comptime W: type) type {
         }
         const CacheScope = struct {
             value: ?Cache = null,
-            fn enter(container: *Self, window: *W, cx: *App) !@This() {
+            inline fn enter(container: *Self, window: *W, cx: *App) !@This() {
                 if (Cache != void) {
                     if (container.interaction_box.get().children.image_cache) |provider| {
-                        var value = try provider.call(.{ window, cx });
-                        errdefer common.drop(container.allocator, &value);
-                        try common.unwrap(window.pushImageCache(value));
-                        return .{ .value = value };
+                        return push(provider, window, cx, container.allocator);
                     }
                 }
                 return .{};
             }
-            fn leave(scope: *@This(), window: *W, allocator: Allocator) void {
+            noinline fn push(provider: ImageProvider, window: *W, cx: *App, allocator: Allocator) !@This() {
+                var value = try provider.call(.{ window, cx });
+                errdefer common.drop(allocator, &value);
+                try common.unwrap(window.pushImageCache(value));
+                return .{ .value = value };
+            }
+            inline fn leave(scope: *@This(), window: *W, allocator: Allocator) void {
                 if (Cache != void and scope.value != null) {
                     window.popImageCache();
                     common.drop(allocator, &scope.value);

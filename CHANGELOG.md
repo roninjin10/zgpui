@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Skip paint setup on anonymous containers that draw only their children. Preserve inherited text, visibility, clipping, listener handling and debug scopes.
 - Preserve the Windows exit code and pending quit request when allocation failure forces synchronous window cleanup.
 - A task installed by an output destructor or join waiter now survives cleanup of the previous task.
 - Keep offscreen cached animations moving through their final frame and retain unaffected sibling views.
