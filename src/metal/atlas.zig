@@ -440,7 +440,12 @@ pub const MetalAtlasTextures = struct {
         }
     }
 
-    fn allocate(self: *MetalAtlasTextures, kind: Kind, image: bool, size: Size) !Tile {
+    /// The slot table cannot change between reservation and upload. Carry
+    /// the selected page through that interval instead of resolving its ID
+    /// again. No pointer is retained in the tile or across a builder call.
+    const Reservation = struct { page: *Texture, allocation: a.Allocation };
+
+    inline fn allocate(self: *MetalAtlasTextures, kind: Kind, image: bool, size: Size) !Reservation {
         const list = &self.pages[@backingInt(kind)];
         const dedicated = a.isDedicatedSize(size);
         if (!dedicated) {
@@ -448,9 +453,14 @@ pub const MetalAtlasTextures = struct {
             while (it.nextBack()) |page| {
                 if (page.info.dedicated or page.info.is_image != image) continue;
                 const allocation = try page.layout.allocate(size, self.last_tile) orelse continue;
-                return .{ .texture_id = page.info.id, .tile_id = allocation.id, .bounds = .fromGeometry(allocation.rectangle) };
+                return .{ .page = page, .allocation = allocation };
             }
         }
+        return self.newPage(kind, image, size, dedicated);
+    }
+
+    noinline fn newPage(self: *MetalAtlasTextures, kind: Kind, image: bool, size: Size, dedicated: bool) !Reservation {
+        const list = &self.pages[@backingInt(kind)];
         const extent = if (dedicated) size else dims(a.default_atlas_size, a.default_atlas_size);
         var layout = if (!dedicated and self.spare_layout != null) blk: {
             const spare = self.spare_layout.?;
@@ -487,7 +497,7 @@ pub const MetalAtlasTextures = struct {
         });
         const page = list.get(index).?;
         page.info.id.index = index;
-        return .{ .texture_id = page.info.id, .tile_id = allocation.id, .bounds = .fromGeometry(allocation.rectangle) };
+        return .{ .page = page, .allocation = allocation };
     }
 
     pub fn insert(self: *MetalAtlasTextures, kind: Kind, image: bool, size: Size, bytes: []const u8) !Tile {
@@ -495,10 +505,15 @@ pub const MetalAtlasTextures = struct {
         const data = try Upload.init(kind, size, bytes);
         if (self.last_tile == std.math.maxInt(u32)) return error.AtlasIdExhausted;
         self.reclaim();
-        const tile = try self.allocate(kind, image, size);
+        const slot = try self.allocate(kind, image, size);
+        const tile = Tile{
+            .texture_id = slot.page.info.id,
+            .tile_id = slot.allocation.id,
+            .bounds = .fromGeometry(slot.allocation.rectangle),
+        };
         self.last_tile = tile.tile_id.value;
         errdefer self.remove(tile);
-        try self.texture(tile.texture_id).?.upload(tile.bounds.origin.toGeometry(), data);
+        try slot.page.upload(slot.allocation.rectangle.origin, data);
         return tile;
     }
 

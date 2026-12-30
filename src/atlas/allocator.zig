@@ -119,22 +119,24 @@ const Shelf = struct {
         for (self.gaps.items) |gap| self.max_gap = @max(self.max_gap, gap.width());
     }
 
-    fn take(self: *Shelf, width: i32, gpu: bool) Span {
-        if (self.gaps.items.len == 1) {
-            const gap = &self.gaps.items[0];
-            const x = gap.left;
-            const span_w = gap.width();
-            const reserved = if (gpu and span_w - width <= 8) span_w else width;
-            gap.left += reserved;
-            if (gap.left == gap.right) {
-                self.gaps.items.len = 0;
-                self.max_gap = 0;
-            } else {
-                self.max_gap = gap.width();
-            }
-            self.live += 1;
-            return .{ .left = x, .right = x + reserved };
+    inline fn takeOnly(self: *Shelf, width: i32, gpu: bool) Span {
+        const gap = &self.gaps.items[0];
+        const x = gap.left;
+        const span_w = gap.width();
+        const reserved = if (gpu and span_w - width <= 8) span_w else width;
+        gap.left += reserved;
+        if (gap.left == gap.right) {
+            self.gaps.items.len = 0;
+            self.max_gap = 0;
+        } else {
+            self.max_gap = gap.width();
         }
+        self.live += 1;
+        return .{ .left = x, .right = x + reserved };
+    }
+
+    fn take(self: *Shelf, width: i32, gpu: bool) Span {
+        if (self.gaps.items.len == 1) return self.takeOnly(width, gpu);
         var best: ?usize = null;
         for (self.gaps.items, 0..) |span, i| {
             if (span.width() < width) continue;
@@ -354,6 +356,27 @@ pub const AtlasAllocator = struct {
         const w = size.width.value;
         const h = self.shelfHeight(size.height.value);
         if (w <= 0 or size.height.value <= 0 or w > self.size.width.value or h > self.size.height.value) return null;
+        // A run of glyphs normally extends the previous shelf into its
+        // only gap. The hint is invalidated on every release. Check room
+        // both for the dense record and for a later out-of-order free.
+        if (self.last_shelf) |i| {
+            const row = &self.shelves.items[i];
+            const n = self.dense.items.len;
+            if (row.height == h and w >= self.last_width and row.max_gap >= w and
+                row.gaps.items.len == 1 and row.gaps.capacity >= row.live + 2 and
+                n < @min(dense_limit, self.dense.capacity) and n != 0 and
+                self.last_id != std.math.maxInt(u32) and self.last_id + 1 -% self.dense_first == n)
+            {
+                const span = row.takeOnly(w, true);
+                const id = Id.deserialize(self.last_id + 1);
+                self.last_width = w;
+                return self.commit(size, id, row.top, span, true);
+            }
+        }
+        return self.allocateSlow(size, w, h);
+    }
+
+    noinline fn allocateSlow(self: *AtlasAllocator, size: Size, w: i32, h: i32) !?Allocation {
         if (self.shelves.items.len == 0) try self.shelves.append(self.allocator, .{ .top = 0, .height = self.size.height.value });
         const index = (if (self.gpu) self.selectGpu(w, h) else self.select(w, h)) orelse return null;
         if (self.last_id == std.math.maxInt(u32)) return error.AtlasIdExhausted;
@@ -381,11 +404,15 @@ pub const AtlasAllocator = struct {
             shelf.max_gap = self.size.width.value;
         }
         const span = shelf.take(w, self.gpu);
-        const bounds = Bounds.init(.init(.init(span.left), .init(shelf.top)), size);
         if (self.gpu) {
             self.last_shelf = if (shelf.height == h) index else null;
             self.last_width = w;
         }
+        return self.commit(size, id, shelf.top, span, consecutive);
+    }
+
+    inline fn commit(self: *AtlasAllocator, size: Size, id: Id, top: i32, span: Span, consecutive: bool) Allocation {
+        const bounds = Bounds.init(.init(.init(span.left), .init(top)), size);
         self.last_id = id.value;
         const record = Record{ .bounds = bounds, .reserved_right = span.right };
         if (consecutive) {
@@ -562,6 +589,37 @@ test "GPU shelf selection, split tails and hole reuse match the pinned etagere t
         try testing.expectEqual(0, atlas.allocated_area);
         try testing.expect(try atlas.allocate(dims(side, side)) != null);
     }
+}
+
+test "dense GPU shelf append preserves gaps, the final ID and allocation-free frees" {
+    var failure = testing.FailingAllocator.init(testing.allocator, .{});
+    var atlas = try AtlasAllocator.initGpu(failure.allocator(), dims(128, 64));
+    defer atlas.deinit();
+    atlas.last_id = std.math.maxInt(u32) - 6;
+    try atlas.dense.ensureUnusedCapacity(atlas.allocator, 6);
+    var blocks: [6]Allocation = undefined;
+    blocks[0] = (try atlas.allocate(dims(20, 14))).?;
+    try atlas.shelves.items[0].gaps.ensureTotalCapacity(atlas.allocator, 7);
+    failure.fail_index = failure.alloc_index;
+    failure.resize_fail_index = failure.resize_index;
+    // Heights share the same rounded shelf. The last span absorbs exactly
+    // eight trailing pixels, leaving a free shelf beneath the full row.
+    for (blocks[1..], 1..) |*block, i| {
+        block.* = (try atlas.allocate(dims(20, @intCast(9 + i)))).?;
+        try testing.expectEqual(i * 20, @as(usize, @intCast(block.rectangle.left().value)));
+        try testing.expectEqual(0, block.rectangle.top().value);
+    }
+    try testing.expectEqual(0, atlas.shelves.items[0].max_gap);
+    try testing.expectEqual(std.math.maxInt(u32), blocks[5].id.value);
+    try testing.expectError(error.AtlasIdExhausted, atlas.allocate(dims(20, 12)));
+    for ([_]usize{ 4, 2, 0, 3, 1, 5 }) |i| {
+        const item = blocks[i];
+        try testing.expectEqual(item.rectangle, atlas.lookup(item.id).?);
+        try testing.expect(atlas.deallocate(item.id));
+    }
+    try testing.expectEqual(0, atlas.allocated_area);
+    try testing.expectEqual(0, atlas.count());
+    try testing.expect(!failure.has_induced_failure);
 }
 
 test "GPU dense rectangles and shelf hints agree with full scans under interleaved retirement" {

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Reuse space on the last GPU atlas shelf when both insertion and a later free fit in existing storage. Metal uploads now use the reserved page directly. Tile placement, retirement, and the fallback for fragmented shelves are unchanged.
+
+- Preserve typed and boxed actions during listener growth. A click, mouse or key callback can register more handlers without invalidating the remaining listeners in its dispatch phase.
+
+- Keep styles and layouts alive through nested platform shaping. Recursive requests for an in-progress base line in the same font generation now return `error.LayoutInProgress`. A nested font change leaves the old result owned by its caller and outside the new cache.
+
+- Reuse exact clipping and draw order for unchanged geometry and refresh the mask after the last dependent draw changes. Verify caret selection across repeated glyph positions and clusters with Lean and the production Zig implementation.
+
 - Reduce the size of the frame journal. A retained animation now allocates one payload and the journal owns it until removal. Code inspecting `FrameRecord.paint_operations.items` directly should use `item.clone()` to obtain an independent `PaintOperation` and call `deinit()` on that clone. The public `PaintOperation` type is unchanged.
 
 - Reuse empty Metal heaps for packed glyph and color pages on Apple Silicon Macs. The atlas can hold one purgeable backing allocation per format while idle, about 5 MiB total before driver alignment. A retained buffer or texture keeps its own live allocation. Reset releases both cached heaps.
