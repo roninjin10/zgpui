@@ -758,6 +758,76 @@ pub const Scene = struct {
         self.animations.appendAssumeCapacity(retained);
     }
 
+    /// Keep the large typed insertion switch out of the recursive child
+    /// traversal. Its input is borrowed from the operation until return.
+    noinline fn replayPrimitive(self: *Scene, primitive: *const Primitive) InsertError!void {
+        switch (primitive.*) {
+            inline else => |*p, k| _ = try self.insertInstance(k, p),
+        }
+    }
+
+    /// No callbacks or allocation occur inside a flat sprite span. Write
+    /// up to the next operation of another kind or the current capacity,
+    /// whichever comes first. Commit the length and sorted prefix together
+    /// before the next reservation, including when that reservation fails.
+    inline fn replaySprites(self: *Scene, comptime kind: PrimitiveKind, ops: anytype, order: DrawOrder) Allocator.Error!usize {
+        const list = &@field(self, listName(kind));
+        const start = list.items.len;
+        if (start == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
+        const tail = list.unusedCapacitySlice();
+        const prefix = &self.sorted_prefix[@backingInt(kind)];
+        var sorted = prefix.*;
+        var checking = sorted == start;
+        var texture: u32 = 0;
+        if (checking and start != 0) {
+            const prior = &list.items[start - 1];
+            checking = prior.order <= order;
+            if (prior.order == order) texture = prior.tile.texture_id.index;
+        }
+
+        var written: usize = 0;
+        const end = @min(ops.len, tail.len);
+        while (written < end) : (written += 1) {
+            const op = &ops[written];
+            if (op.* != .primitive or op.primitive != kind) break;
+            const sprite = &@field(op.primitive, @tagName(kind));
+            const dst = &tail[written];
+            dst.* = sprite.*;
+            dst.order = order;
+            if (checking) {
+                const next = sprite.tile.texture_id.index;
+                checking = texture <= next;
+                sorted += @intFromBool(checking);
+                texture = next;
+            }
+        }
+        std.debug.assert(written != 0);
+        list.items.len = start + written;
+        prefix.* = sorted;
+        return written;
+    }
+
+    noinline fn replayFlat(self: *Scene, header: FlatLayerHeader, ops: anytype) !void {
+        const order = try self.primitive_bounds.insert(header.bounds, header.max_kind, header.max_shared_kind);
+        var i: usize = 0;
+        while (i < ops.len) {
+            const body = &ops[i];
+            if (body.* != .primitive) return error.InvalidFlatLayer;
+            switch (body.primitive) {
+                .native_view => return error.InvalidFlatLayer,
+                inline .monochrome_sprite, .subpixel_sprite, .polychrome_sprite => |_, k| {
+                    i += try self.replaySprites(k, ops[i..], order);
+                },
+                inline else => |*p, k| {
+                    const list = &@field(self, listName(k));
+                    if (list.items.len == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
+                    self.appendInstance(k, p, order, .borrow);
+                    i += 1;
+                },
+            }
+        }
+    }
+
     /// Replay a slice of PaintOperation(Child) in paint order. onChild takes
     /// (context, *Scene, Child) and returns void or !void. It may recursively
     /// replay another record. Errors stop replay, leaving the frame incomplete.
@@ -768,7 +838,7 @@ pub const Scene = struct {
             const op = &operations[index];
             index += 1;
             switch (op.*) {
-                .primitive => |*primitive| _ = try self.tryInsertPrimitive(primitive.*),
+                .primitive => |*primitive| try self.replayPrimitive(primitive),
                 .animated_sprite => |*a| try self.insertAnimatedSprite(a.sprite, a.animation),
                 .start_layer => try self.pushLayer(),
                 .end_layer => try self.popLayer(),
@@ -784,56 +854,7 @@ pub const Scene = struct {
                     }
                     if (header.len >= operations.len - index or operations[index + header.len] != .end_layer)
                         return error.InvalidFlatLayer;
-                    if (header.len != 0) {
-                        const order = try self.primitive_bounds.insert(header.bounds, header.max_kind, header.max_shared_kind);
-                        const body_ops = operations[index..][0..header.len];
-                        var j: usize = 0;
-                        while (j < body_ops.len) {
-                            const body = &body_ops[j];
-                            if (body.* != .primitive) return error.InvalidFlatLayer;
-                            // Reserve before retaining, then copy just the
-                            // active payload into its final scene buffer.
-                            switch (body.primitive) {
-                                .native_view => return error.InvalidFlatLayer,
-                                .monochrome_sprite => {
-                                    const list = &self.monochrome_sprites;
-                                    const prefix = &self.sorted_prefix[@backingInt(PrimitiveKind.monochrome_sprite)];
-                                    var sorted_live = prefix.* == list.items.len;
-                                    var prev_tex: u32 = 0;
-                                    if (sorted_live and list.items.len != 0) {
-                                        const prev = &list.items[list.items.len - 1];
-                                        if (prev.order > order) {
-                                            sorted_live = false;
-                                        } else if (prev.order == order) {
-                                            prev_tex = prev.tile.texture_id.index;
-                                        }
-                                    }
-                                    while (j < body_ops.len and body_ops[j] == .primitive and body_ops[j].primitive == .monochrome_sprite) : (j += 1) {
-                                        if (list.items.len == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
-                                        const src = &body_ops[j].primitive.monochrome_sprite;
-                                        const dst = list.addOneAssumeCapacity();
-                                        dst.* = src.*;
-                                        dst.order = order;
-                                        if (sorted_live) {
-                                            const tex = dst.tile.texture_id.index;
-                                            if (tex >= prev_tex) {
-                                                prev_tex = tex;
-                                                prefix.* = list.items.len;
-                                            } else {
-                                                sorted_live = false;
-                                            }
-                                        }
-                                    }
-                                },
-                                inline else => |*p, k| {
-                                    const list = &@field(self, listName(k));
-                                    if (list.items.len == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
-                                    self.appendInstance(k, p, order, .borrow);
-                                    j += 1;
-                                },
-                            }
-                        }
-                    }
+                    if (header.len != 0) try self.replayFlat(header, operations[index..][0..header.len]);
                     index += @as(usize, header.len) + 1;
                 },
             }
@@ -1131,6 +1152,31 @@ pub const BatchIterator = struct {
         return (@as(u64, order) << 8) | @backingInt(kind);
     }
 
+    inline fn textureKey(texture: AtlasTextureId) u64 {
+        return (@as(u64, @backingInt(texture.kind)) << 32) | texture.index;
+    }
+
+    /// Texture identity includes its format, even for a sprite whose
+    /// kind would usually imply that format. Consume full groups only
+    /// when every binding matches and the last sorted order still fits.
+    fn spriteEnd(items: anytype, start: usize, texture: AtlasTextureId, limit: u64) usize {
+        var i = start + 1;
+        // Avoid reading ahead in alternating-texture streams.
+        if (i == items.len or items[i].order >= limit or !items[i].tile.texture_id.eql(texture)) return i;
+        i += 1;
+        const expected = textureKey(texture);
+        while (items.len - i >= 4) {
+            const group = items[i..][0..4];
+            if (group[3].order >= limit) break;
+            var changed: u64 = 0;
+            inline for (0..4) |j| changed |= expected ^ textureKey(group[j].tile.texture_id);
+            if (changed != 0) break;
+            i += 4;
+        }
+        while (i < items.len and items[i].order < limit and items[i].tile.texture_id.eql(texture)) i += 1;
+        return i;
+    }
+
     pub fn next(self: *BatchIterator) ?PrimitiveBatch {
         var first: u64 = std.math.maxInt(u64);
         var second: u64 = std.math.maxInt(u64);
@@ -1157,24 +1203,14 @@ pub const BatchIterator = struct {
                 const textured = comptime isSprite(k);
                 const texture = if (textured) items[start].tile.texture_id else {};
                 const limit: u64 = (second >> 8) + @as(u64, @intFromBool(@backingInt(k) < @as(u8, @truncate(second))));
-                if (limit > std.math.maxInt(u32)) {
-                    if (!textured) {
-                        cursor.* = items.len;
-                    } else {
-                        cursor.* += 1;
-                        while (cursor.* < items.len and items[cursor.*].tile.texture_id.eql(texture)) : (cursor.* += 1) {}
-                    }
+                if (textured) {
+                    cursor.* = spriteEnd(items, start, texture, limit);
+                } else if (limit > std.math.maxInt(u32)) {
+                    cursor.* = items.len;
                 } else {
                     const order_limit: u32 = @intCast(limit);
                     cursor.* += 1;
-                    if (!textured) {
-                        while (cursor.* < items.len and items[cursor.*].order < order_limit) : (cursor.* += 1) {}
-                    } else {
-                        while (cursor.* < items.len) : (cursor.* += 1) {
-                            const item = &items[cursor.*];
-                            if (item.order >= order_limit or !item.tile.texture_id.eql(texture)) break;
-                        }
-                    }
+                    while (cursor.* < items.len and items[cursor.*].order < order_limit) : (cursor.* += 1) {}
                 }
                 const range = Range{ .start = start, .end = cursor.* };
                 const payload = if (textured) SpriteBatch{ .texture_id = texture, .range = range } else range;
@@ -1534,6 +1570,130 @@ test "scene open layer rejects unrepresentable or invalid summaries and truncate
     ops[1] = primitiveOp(viewAt(3, .FIRST, 0));
     try testing.expectError(error.InvalidFlatLayer, scene.replayOperations(&ops, {}, noChild));
     try testing.expectEqual(0, scene.len());
+}
+
+test "flat sprite runs match layer insertion across growing buffers, texture inversions and mixed operations" {
+    @setEvalBranchQuota(10_000);
+    var direct = Scene.init(testing.allocator);
+    defer direct.deinit();
+    var replay = Scene.init(testing.allocator);
+    defer replay.deinit();
+    var ops: [99]Op = undefined;
+    var rng = std.Random.DefaultPrng.init(0xfee7_0511);
+    const random = rng.random();
+    for (0..16) |frame| {
+        direct.clear();
+        replay.clear();
+        for (0..7) |layer| {
+            const len = random.intRangeLessThan(usize, 10, ops.len - 1);
+            ops[0] = .start_layer;
+            var flat = OpenLayer.init(0);
+            try direct.pushLayer();
+            for (ops[1..][0..len], 0..) |*op, i| {
+                const x: f32 = @floatFromInt((i % 13) * 3 + (layer % 2) * 60);
+                const texture: u32 = switch (frame % 4) {
+                    0 => 0,
+                    1 => @intCast(100 - i),
+                    2 => @intCast((i + layer) / 7),
+                    else => random.int(u3),
+                };
+                op.* = switch ((layer + i / 19) % 4) {
+                    0 => primitiveOp(mono(x, texture)),
+                    1 => primitiveOp(subpixel(x, texture)),
+                    2 => primitiveOp(polychrome(x, texture)),
+                    else => if (i % 8 == 0) primitiveOp(quad(x)) else primitiveOp(mono(x, texture)),
+                };
+                if (i % 11 == 3 and op.primitive == .monochrome_sprite)
+                    op.primitive.monochrome_sprite.tile.texture_id.kind = .subpixel;
+                flat.recordPrimitive(&op.primitive, op.primitive.clippedBounds());
+                try direct.insertPrimitive(&op.primitive);
+            }
+            try direct.popLayer();
+            ops[len + 1] = .end_layer;
+            flat.finish(&ops);
+            try replay.replayOperations(ops[0 .. len + 2], {}, noChild);
+            try testing.expectEqual(direct.sorted_prefix, replay.sorted_prefix);
+        }
+        for (0..2) |pass| {
+            if (pass != 0) {
+                try direct.finish();
+                try replay.finish();
+            }
+            inline for (.{ "monochrome_sprites", "subpixel_sprites", "polychrome_sprites", "quads" }) |name|
+                try testing.expectEqualDeep(@field(direct, name).items, @field(replay, name).items);
+        }
+    }
+}
+
+test "flat sprite replay commits exactly the completed prefix on growth failure and malformed operations" {
+    @setEvalBranchQuota(10_000);
+    inline for (.{ PrimitiveKind.monochrome_sprite, PrimitiveKind.subpixel_sprite, PrimitiveKind.polychrome_sprite }) |k| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+        var output = Scene.init(failing.allocator());
+        defer output.deinit();
+        const list = &@field(output, listName(k));
+        try list.ensureTotalCapacityPrecise(output.allocator, 7);
+        var ops: [19]Op = undefined;
+        ops[0] = .start_layer;
+        ops[ops.len - 1] = .end_layer;
+        var flat = OpenLayer.init(0);
+        for (ops[1 .. ops.len - 1], 0..) |*op, i| {
+            const texture: u32 = if (i == 5) 0 else 3;
+            op.* = switch (k) {
+                .monochrome_sprite => primitiveOp(mono(0, texture)),
+                .subpixel_sprite => primitiveOp(subpixel(0, texture)),
+                .polychrome_sprite => primitiveOp(polychrome(0, texture)),
+                else => unreachable,
+            };
+            flat.recordPrimitive(&op.primitive, op.primitive.clippedBounds());
+        }
+        flat.finish(&ops);
+        const header = ops[0].flat_layer;
+        _ = try output.primitive_bounds.insert(header.bounds, header.max_kind, header.max_shared_kind);
+        output.clear();
+        failing.fail_index = failing.alloc_index;
+        try testing.expectError(error.OutOfMemory, output.replayOperations(&ops, {}, noChild));
+        try testing.expectEqual(7, list.items.len);
+        try testing.expectEqual(5, output.sorted_prefix[@backingInt(k)]);
+        for (list.items, 0..) |sprite, i| {
+            try testing.expectEqual(1, sprite.order);
+            try testing.expectEqual(if (i == 5) @as(u32, 0) else 3, sprite.tile.texture_id.index);
+        }
+        output.clear();
+        ops[4] = .start_layer;
+        try testing.expectError(error.InvalidFlatLayer, output.replayOperations(&ops, {}, noChild));
+        try testing.expectEqual(3, list.items.len);
+        try testing.expectEqual(3, output.sorted_prefix[@backingInt(k)]);
+    }
+}
+
+test "sprite batch groups stop at every texture format change and competing order" {
+    var scene = Scene.init(testing.allocator);
+    defer scene.deinit();
+    for (1..20) |split| {
+        scene.clear();
+        for (0..24) |i| {
+            var sprite = mono(0, 9);
+            if (i >= split) sprite.tile.texture_id.kind = .subpixel;
+            try scene.insertPrimitive(sprite);
+        }
+        try scene.finish();
+        var batches = scene.batches();
+        try testing.expectEqual(Range{ .start = 0, .end = split }, batches.next().?.range());
+        try testing.expectEqual(Range{ .start = split, .end = 24 }, batches.next().?.range());
+        try testing.expect(batches.next() == null);
+        scene.clear();
+        for (0..24) |i| {
+            if (i == split) try scene.insertPrimitive(quad(0));
+            try scene.insertPrimitive(mono(0, 9));
+        }
+        try scene.finish();
+        batches = scene.batches();
+        try testing.expectEqual(Range{ .start = 0, .end = split }, batches.next().?.monochrome_sprites.range);
+        try testing.expectEqual(Range{ .start = 0, .end = 1 }, batches.next().?.quads);
+        try testing.expectEqual(Range{ .start = split, .end = 24 }, batches.next().?.monochrome_sprites.range);
+        try testing.expect(batches.next() == null);
+    }
 }
 
 test "scene flat replay preserves clip, texture and paint order across sprite types" {
