@@ -599,7 +599,29 @@ pub const DispatchTree = struct {
     }
 
     pub fn clearPaintState(self: *DispatchTree, ids: []const DispatchNodeId) void {
-        for (ids) |id| if (self.live(id)) self.nodes.items[id.index()].clearPaintState(self.allocator);
+        for (ids) |id| {
+            if (!self.live(id)) continue;
+            const item = &self.nodes.items[id.index()];
+            if (!item.hasState()) continue;
+            // Detach all three lists together. Release can register on
+            // this same node, free it, or grow the node array. Only the
+            // registrations present at entry belong to this cleanup.
+            var retired = item.*;
+            item.key_listeners = .{};
+            item.action_listeners = .{};
+            item.modifiers_changed_listeners = .{};
+            if (item.context != null) {
+                item.context = null;
+                if (std.mem.findScalar(DispatchNodeId, self.node_stack.items, id) != null)
+                    self.rebuildContexts();
+            }
+            retired.clearPaintState(self.allocator);
+        }
+    }
+
+    // The stack borrows the contexts. Remove a retired context before
+    // invoking callbacks that can inspect or change the traversal.
+    fn rebuildContexts(self: *DispatchTree) void {
         self.context_stack.clearRetainingCapacity();
         self.scope_depth = 0;
         for (self.node_stack.items, 1..) |id, depth| {
@@ -609,29 +631,32 @@ pub const DispatchTree = struct {
         }
     }
 
-    noinline fn clearNode(self: *DispatchTree, item: *DispatchNode, id: DispatchNodeId) void {
+    noinline fn retireNode(self: *DispatchTree, item: *DispatchNode, id: DispatchNodeId) void {
         if (item.published_focus) |key| self.focusable_node_ids.remove(self.allocator, key, id);
         if (item.published_view) |key| self.view_node_ids.remove(self.allocator, key, id);
-        item.clearPaintState(self.allocator);
-        item.focus_id = null;
-        item.view_id = null;
-        item.published_focus = null;
-        item.published_view = null;
-        // A destructor can register a listener of a kind already cleared.
-        item.touched = item.key_listeners.head != null or item.action_listeners.head != null or item.modifiers_changed_listeners.head != null;
+        // Publish the retirement before running destructors. A recursive
+        // free sees an inactive slot and a new push can safely reuse it.
+        // No pointer into nodes may be used after the first release.
+        var retired = item.*;
+        item.* = .{ .generation = retired.generation, .free = true, .next_free = self.free_head, .touched = false };
+        self.free_head = id;
+        retired.clearPaintState(self.allocator);
     }
 
     pub fn freeNodes(self: *DispatchTree, ids: []const DispatchNodeId) void {
         for (ids) |id| {
             if (!self.live(id)) continue;
             if (std.mem.findScalar(DispatchNodeId, self.node_stack.items, id) != null) self.clearStacks();
+            if (self.root_node == id) self.root_node = null;
             const item = &self.nodes.items[id.index()];
-            if (item.hasState()) self.clearNode(item, id);
+            if (item.hasState()) {
+                self.retireNode(item, id);
+                continue;
+            }
             item.parent = null;
             item.free = true;
             item.next_free = self.free_head;
             self.free_head = id;
-            if (self.root_node == id) self.root_node = null;
         }
     }
 
@@ -978,6 +1003,135 @@ const alloc = testing.allocator;
 const FocusRegistry = @import("focus.zig").FocusRegistry;
 const alpha = Action.unit("test::Alpha");
 const beta = Action.unit("test::Beta");
+
+test "dispatch retirement permits recursive release of the same slot exactly once" {
+    const Hook = struct {
+        tree: *DispatchTree,
+        id: DispatchNodeId,
+        count: usize = 0,
+        fn call(_: ?*anyopaque, _: events.KeyEvent, _: DispatchPhase, _: *Propagation) void {}
+        fn release(raw: ?*anyopaque) void {
+            const hook: *@This() = @ptrCast(@alignCast(raw.?));
+            hook.count += 1;
+            hook.tree.freeNodes(&.{hook.id});
+        }
+    };
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var tree = DispatchTree.init(alloc, &map, &registry);
+    defer tree.deinit();
+    const id = try tree.pushNode();
+    var hook = Hook{ .tree = &tree, .id = id };
+    try tree.onKeyEvent(.{ .context = &hook, .call = Hook.call, .release = Hook.release });
+    try tree.publish(id);
+    tree.freeNodes(&.{id});
+    try testing.expectEqual(1, hook.count);
+    try testing.expectEqual(id, tree.free_head.?);
+    try testing.expect(tree.nodes.items[id.index()].next_free == null);
+    try testing.expectEqual(id, try tree.pushNode());
+    try testing.expect(try tree.pushNode() != id);
+}
+
+test "dispatch paint cleanup keeps registrations made by the release callback" {
+    const Hook = struct {
+        tree: *DispatchTree,
+        drops: usize = 0,
+        fn call(_: ?*anyopaque, _: events.KeyEvent, _: DispatchPhase, _: *Propagation) void {}
+        fn release(raw: ?*anyopaque) void {
+            const hook: *@This() = @ptrCast(@alignCast(raw.?));
+            hook.drops += 1;
+            if (hook.drops == 1) hook.tree.onKeyEvent(.{
+                .context = hook,
+                .call = call,
+                .release = release,
+            }) catch @panic("failed to install replacement");
+        }
+    };
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var tree = DispatchTree.init(alloc, &map, &registry);
+    defer tree.deinit();
+    const id = try tree.pushNode();
+    var hook = Hook{ .tree = &tree };
+    try tree.onKeyEvent(.{ .context = &hook, .call = Hook.call, .release = Hook.release });
+    tree.clearPaintState(&.{id});
+    try testing.expectEqual(1, hook.drops);
+    try testing.expectEqual(1, tree.node(id).key_listeners.len());
+    tree.clearPaintState(&.{id});
+    try testing.expectEqual(2, hook.drops);
+    try testing.expectEqual(0, tree.node(id).key_listeners.len());
+}
+
+test "dispatch cleanup preserves a replacement root and its context through node array growth" {
+    const Hook = struct {
+        tree: *DispatchTree,
+        id: DispatchNodeId,
+        replacement: KeyContext,
+        calls: usize = 0,
+        failure: ?anyerror = null,
+
+        fn call(_: ?*anyopaque, _: events.KeyEvent, _: DispatchPhase, _: *Propagation) void {}
+        fn release(raw: ?*anyopaque) void {
+            const hook: *@This() = @ptrCast(@alignCast(raw.?));
+            hook.calls += 1;
+            hook.replace() catch |err| {
+                hook.failure = err;
+            };
+        }
+        fn replace(self: *@This()) !void {
+            const tree = self.tree;
+            try testing.expectEqual(0, tree.context_stack.items.len);
+            if (tree.rootNodeId() == null) {
+                try testing.expect(tree.activeNodeId() == null);
+                try testing.expectEqual(self.id, try tree.pushNode());
+            }
+            try tree.setKeyContext(self.replacement);
+            try tree.setViewId(.fromU64(23));
+            try tree.onKeyEvent(.{ .call = call });
+            const capacity = tree.nodes.capacity;
+            while (tree.nodes.capacity == capacity) {
+                _ = try tree.pushNode();
+                tree.popNode();
+            }
+            try tree.publish(self.id);
+        }
+    };
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var original = try KeyContext.parse(alloc, "Original");
+    defer original.deinit(alloc);
+    var next = try KeyContext.parse(alloc, "Next");
+    defer next.deinit(alloc);
+    for ([_]bool{ false, true }) |retire| {
+        var tree = DispatchTree.init(alloc, &map, &registry);
+        defer tree.deinit();
+        const id = try tree.pushNode();
+        var hook = Hook{ .tree = &tree, .id = id, .replacement = next };
+        try tree.setKeyContext(original);
+        try tree.setViewId(.fromU64(17));
+        try tree.onKeyEvent(.{ .context = &hook, .call = Hook.call, .release = Hook.release });
+        try tree.publish(id);
+        const generation = tree.node(id).generation;
+        if (retire) tree.freeNodes(&.{id}) else tree.clearPaintState(&.{id});
+        if (hook.failure) |err| return err;
+        try testing.expectEqual(1, hook.calls);
+        try testing.expectEqual(id, tree.rootNodeId().?);
+        try testing.expectEqual(id, tree.activeNodeId().?);
+        try testing.expectEqual(generation + @as(usize, @intFromBool(retire)), tree.node(id).generation);
+        try testing.expectEqual(1, tree.node(id).key_listeners.len());
+        try testing.expectEqual(1, tree.context_stack.items.len);
+        try testing.expect(next.eql(tree.context_stack.items[0]));
+        try testing.expectEqual(1, tree.view_stack.items.len);
+        try testing.expect(tree.view_stack.items[0].eql(.fromU64(23)));
+        try testing.expect(tree.node(id).published_view.?.eql(.fromU64(23)));
+    }
+}
 
 test "dispatch reuse preserves shuffled free order, generation and parent through a failed stack growth" {
     var registry = try ActionRegistry.init(alloc);
