@@ -15,7 +15,7 @@ zig build examples-test -j1 --summary all
 - **Local control state.** The [editor form](../examples/view_example.zig#L53-L95) calls `w.useState(Editor, @src(), cx.app, notesEditor)` during render and releases the returned handle with `defer`. The window keeps a handle under the current element path and call site. For rows created at one call site, use [`useKeyedState`](../src/element/state.zig#L322-L363) with a stable row ID so that state follows the row when it moves.
 - **A single frame.** A view renders through `self: *T` and `*gpui.Context(T)`. A Rust `RenderOnce` component such as [`CursorReadout`](../examples/view_example.zig#L17-L29) receives `self` by value and `*gpui.App`. Its `render` releases the editor clone it received. For custom layout, [`EditorText`](../examples/view_example/example_editor.zig#L271-L331) requests a height, shapes lines in `prepaint` and uses them in `paint`. Its `PrepaintState.deinit` releases those lines.
 
-If a parent owns a child, keep the reverse link weak with `parent.downgrade()` to avoid a reference cycle. [`try weak.upgrade()`](../src/entity.zig#L1259-L1271) returns an owned entity or `null` after release. Deinitialize the weak handle too.
+If a parent owns a child, keep the reverse link weak with `parent.downgrade()` to avoid a reference cycle. [`try weak.upgrade()`](../src/entity.zig#L1284-L1296) returns an owned entity or `null` after release. Deinitialize the weak handle too.
 
 ## Use the context of the current update
 
@@ -29,7 +29,7 @@ A handler receives temporary pointers. Keep handles for later work. Inside neste
 
 For an entity that can move between windows, [`entity.updateIn`](../src/window_context.zig#L407-L432) with a `WindowContext` uses its most recently published window. If that window is missing or busy, expect `error.NoCurrentWindow`.
 
-An update [leases its entity](../src/app.zig#L1314-L1327) until the callback returns. Reading it again through `readWith` or trying another update during the lease returns `error.AlreadyLeased`. Plain [`read`](../src/entity.zig#L691-L710) panics on invalid access. Read the supplied `*T` directly. To replace the entire value, [`write`](../src/entity.zig#L1132-L1138) consumes the replacement even on failure and notifies on success.
+An update [leases its entity](../src/app.zig#L1314-L1327) until the callback returns. Reading it again through `readWith` or trying another update during the lease returns `error.AlreadyLeased`. Plain [`read`](../src/entity.zig#L708-L727) panics on invalid access. Read the supplied `*T` directly. To replace the entire value, [`write`](../src/entity.zig#L1157-L1163) consumes the replacement even on failure and notifies on success.
 
 ## Choose a notification or an event
 
@@ -66,4 +66,4 @@ Use [`TestAppContext.single`](../examples/testing.zig#L230-L243) for a model. Dr
 
 For [repeatable tests](../src/property_test.zig#L16-L35), `gpui.gpuiTest` accepts `SEED` and `ITERATIONS`. Use `gpui.propertyTest` to generate and shrink inputs. Replay a failing case with the printed `GPUI_PROPTEST_REPLAY` token.
 
-To catch new entities that outlive a test, take a [`leakDetectorSnapshot`](../src/test_context/entities_tests.zig#L40-L57), close the view, release any clones, flush effects and call `assertNoNewLeaks` with the snapshot. [Release the snapshot](../src/entity.zig#L118-L142) with `deinit()`. A [weak handle](../src/entity.zig#L980-L1008) can already fail to upgrade while final cleanup is pending. Call `assertReleased` only after that cleanup.
+To catch new entities that outlive a test, take a [`leakDetectorSnapshot`](../src/test_context/entities_tests.zig#L40-L57), close the view, release any clones, flush effects and call `assertNoNewLeaks` with the snapshot. [Release the snapshot](../src/entity.zig#L118-L142) with `deinit()`. A [weak handle](../src/entity.zig#L1005-L1033) can already fail to upgrade while final cleanup is pending. Call `assertReleased` only after that cleanup.

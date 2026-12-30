@@ -1,6 +1,6 @@
 # Choose a platform and troubleshoot startup
 
-Use Zig 0.17.1 and run the commands in this guide from a repository checkout. For a new project, start with the [desktop setup](../README.md#start-a-desktop-application). The [platform factory](../src/gpui_platform.zig) selects the host for the build target. The [build script](../build.zig#L3-L45) supplies its native link dependencies.
+Use Zig 0.17.1 and run the commands in this guide from a repository checkout. For a new project, start with the [desktop setup](../README.md#start-a-desktop-application). The [platform factory](../src/gpui_platform.zig) selects the host for the build target. The [build script](../build.zig#L3-L47) supplies its native link dependencies.
 
 ## Check a desktop build
 
@@ -108,7 +108,7 @@ Install the [native build dependencies](../src/linux_native/README.md#build-requ
 printenv GPUI_HEADLESS WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR
 ```
 
-The [default factory](../src/linux_native.zig#L126-L159) selects headless mode if `GPUI_HEADLESS` is present, even with an empty value. Otherwise [display selection](../src/linux_platform/display_connection.zig#L18-L22) prefers a nonempty `WAYLAND_DISPLAY`, then a nonempty `DISPLAY`. With neither, the default factory permits virtual windows. An unreachable Wayland display causes a connection error without a retry on X11. Use a terminal in the intended graphical session. A display name alone does not grant access. In a running app, inspect [`cx.compositorName()` and `cx.graphicalEnvironment()`](../src/app.zig#L523-L537).
+The [default factory](../src/linux_native.zig#L129-L163) selects headless mode if `GPUI_HEADLESS` is present, even with an empty value. Otherwise [display selection](../src/linux_platform/display_connection.zig#L18-L22) prefers a nonempty `WAYLAND_DISPLAY`, then a nonempty `DISPLAY`. With neither, the default factory permits virtual windows. An unreachable Wayland display causes a connection error without a retry on X11. Use a terminal in the intended graphical session. A display name alone does not grant access. In a running app, inspect [`cx.compositorName()` and `cx.graphicalEnvironment()`](../src/app.zig#L523-L537).
 
 **Missing library or service.** For a linker error, install the matching development package. For a runtime text failure, check Fontconfig, FreeType, HarfBuzz, FriBidi and the installed fonts. For file pickers, check the session bus and desktop portal backend. Credential storage uses libsecret and a Secret Service provider. [`gpui.linuxPlatformWithOptions`](../src/linux_native.zig) lets an app set a specific graphics library path or disable keyring integration.
 

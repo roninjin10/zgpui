@@ -52,3 +52,7 @@ The OpenEXR decoder adapts exr 1.74.3 and the OpenEXR image format.
 See src/image_codec/exr/LICENSE.md for BSD-3-Clause notices and terms.
 The TIFF fax codewords use fax 0.2.7 under the MIT license.
 See src/image_codec/tiff/fax_codes.zig for its copyright and terms.
+
+Font selection adapts zed-font-kit 94b0f281 under Apache-2.0.
+Copyright 2018 The Pathfinder Project Developers.
+See https://github.com/zed-industries/font-kit.
