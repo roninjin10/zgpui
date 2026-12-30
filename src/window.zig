@@ -592,7 +592,10 @@ pub const Window = struct {
         host.wakePlatform();
     }
     pub fn requestAnimationFrame(self: *Window) void {
-        if (self.host == null) return self.markDirty();
+        // A bare offscreen root has no entity to notify. Within a view,
+        // queue the notification until the dispatch tree has been published
+        // so even a first-frame request invalidates every cached ancestor.
+        if (self.host == null and self.state.views.items.len == 0) return self.markDirty();
         const Notify = struct {
             view: EntityId,
             pub fn call(job: *@This(), _: *Window, cx: *App) !void {

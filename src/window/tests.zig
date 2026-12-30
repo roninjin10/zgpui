@@ -236,3 +236,56 @@ fn createAndDraw(a: std.mem.Allocator) !void {
 test "WindowSession frees every partially initialized component and drawing allocation" {
     try t.checkAllAllocationFailures(t.allocator, createAndDraw, .{});
 }
+
+test "WindowSession animation frames invalidate a cached ancestor but preserve sibling recordings" {
+    const app_api = @import("../app.zig");
+    const box = comptime s.StyleRefinement{ .size = .{ .width = .from(px(40)), .height = .from(px(20)) } };
+    const Tile = struct {
+        animated: bool,
+        renders: usize = 0,
+
+        pub fn render(self: *@This(), w: *Window, cx: *app_api.Context(@This())) !d.Div(Window) {
+            self.renders += 1;
+            if (self.animated and self.renders < 3) w.requestAnimationFrame();
+            return (try d.div(Window, cx.app.allocator)).w(px(10 * @as(f32, @floatFromInt(self.renders)))).h(px(10)).bg(c.red());
+        }
+    };
+    const Panel = struct {
+        tile: @import("../entity.zig").Entity(Tile),
+        renders: usize = 0,
+
+        pub fn deinit(self: *@This()) void {
+            self.tile.deinit();
+        }
+        pub fn render(self: *@This(), _: *Window, _: *app_api.Context(@This())) anyerror!Window.E.AnyElement {
+            self.renders += 1;
+            return Window.E.intoAnyElement(Window.Views.cached(try self.tile.clone(), box));
+        }
+    };
+    var app = try App.init(t.allocator, t.io);
+    defer app.deinit();
+    var fonts = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&fonts));
+    defer system.deinit();
+    const w = try Window.create(&app, &system, .{ .viewport = g.size(px(100), px(40)) });
+    defer w.destroy();
+    var animated = try app.create(Tile{ .animated = true });
+    defer animated.deinit();
+    var panel = try app.create(Panel{ .tile = try animated.clone() });
+    defer panel.deinit();
+    var sibling = try app.create(Tile{ .animated = false });
+    defer sibling.deinit();
+    for ([_]usize{ 1, 2, 3, 3, 3 }) |expected| {
+        const root = (try d.div(Window, t.allocator)).flex().flexRow()
+            .child(Window.Views.cached(try panel.clone(), box))
+            .child(Window.Views.cached(try sibling.clone(), box));
+        const scene = try w.draw(root);
+        try t.expectEqual(expected, animated.read(&app).renders);
+        try t.expectEqual(expected, panel.read(&app).renders);
+        try t.expectEqual(1, sibling.read(&app).renders);
+        try t.expectEqual(2, scene.quads.items.len);
+        try t.expectEqual(10 * @as(f32, @floatFromInt(expected)), scene.quads.items[0].bounds.size.width.value);
+        if (expected < 3) try t.expect(w.dirty);
+    }
+    try t.expect(!w.dirty);
+}
