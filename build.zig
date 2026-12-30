@@ -1,6 +1,6 @@
 const std = @import("std");
 
-fn configure(b: *std.Build, gpui: *std.Build.Module) void {
+fn configure(b: *std.Build, gpui: *std.Build.Module, manifest: ?std.Build.Module.RcSourceFile) void {
     const target = gpui.resolved_target.?;
     @import("build/svg.zig").add(b, gpui);
     @import("build/image_codec.zig").add(b, gpui);
@@ -39,6 +39,7 @@ fn configure(b: *std.Build, gpui: *std.Build.Module) void {
         }
     }
     if (target.result.os.tag == .windows) {
+        if (manifest) |rc| gpui.addWin32ResourceFile(rc);
         for ([_][]const u8{ "kernel32", "user32", "dwrite", "d3d11", "dxgi", "dcomp", "ole32", "shell32", "shlwapi", "windowscodecs", "propsys", "advapi32", "ntdll", "winmm", "dwmapi", "shcore", "gdi32", "imm32", "oleaut32", "uiautomationcore", "uxtheme", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0" }) |lib| {
             gpui.linkSystemLibrary(lib, .{});
         }
@@ -57,6 +58,13 @@ fn galleryModule(b: *std.Build, gpui: *std.Build.Module) *std.Build.Module {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // The executable owns RT_MANIFEST (ID 1). Attach it transitively so
+    // importers, test runners and tools receive the same activation context.
+    const embed_manifest = b.option(bool, "windows-manifest", "Embed GPUI's Windows application manifest") orelse true;
+    const manifest: ?std.Build.Module.RcSourceFile = if (target.result.os.tag == .windows and embed_manifest) .{
+        .file = b.path("build/windows/gpui.rc"),
+        .include_paths = &.{b.path("build/windows")},
+    } else null;
     const zafi_options = b.addOptions();
     zafi_options.addOption(bool, "serde", false);
     const zafi = b.createModule(.{
@@ -77,7 +85,7 @@ pub fn build(b: *std.Build) void {
         @import("build/svg.zig").add(b, gpui);
         @import("build/image_codec.zig").add(b, gpui);
         gpui.link_libc = true;
-    } else configure(b, gpui);
+    } else configure(b, gpui, manifest);
     const reference = b.addObject(.{ .name = "zgpui", .root_module = gpui });
     const docs = b.addInstallDirectory(.{
         .source_dir = reference.getEmittedDocs(),
@@ -93,7 +101,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
         });
-        configure(b, appkit);
+        configure(b, appkit, manifest);
         const native = b.addTest(.{ .root_module = appkit, .filters = &.{"AppKit native integration"} });
         b.step("appkit-test", "Check a hidden NSWindow through AppKit, accessibility and Metal").dependOn(&b.addRunArtifact(native).step);
     }
@@ -173,8 +181,8 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configure(b, visual);
-    @import("build/visual.zig").add(b, visual);
+    configure(b, visual, manifest);
+    @import("build/visual.zig").add(b, visual, manifest);
 
     const benchmarks = b.createModule(.{
         .root_source_file = b.path("src/bench_main.zig"),
@@ -182,7 +190,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    configure(b, benchmarks);
+    configure(b, benchmarks, manifest);
     const program = b.addExecutable(.{ .name = "zgpui-bench", .root_module = benchmarks });
     const profile = b.addRunArtifact(program);
     profile.addPassthruArgs();

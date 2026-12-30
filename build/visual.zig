@@ -1,7 +1,7 @@
 //! Offscreen captures use the same native libraries and codecs as the application.
 const std = @import("std");
 
-pub fn add(b: *std.Build, visual: *std.Build.Module) void {
+pub fn add(b: *std.Build, visual: *std.Build.Module, manifest: ?std.Build.Module.RcSourceFile) void {
     const install = b.step("install-visual", "Install the scene renderer and comparator");
     const tests = b.step("visual-test", "Test scenes, render invariants and image comparison");
     const suite = b.addTest(.{ .root_module = visual, .filters = &.{"visual"} });
@@ -16,7 +16,12 @@ pub fn add(b: *std.Build, visual: *std.Build.Module) void {
             .target = visual.resolved_target,
             .optimize = visual.optimize,
         });
-        if (comptime std.mem.eql(u8, name, "render_scenes")) mod.addImport("visual_tests", visual);
+        if (comptime std.mem.eql(u8, name, "render_scenes")) {
+            mod.addImport("visual_tests", visual);
+        } else if (manifest) |rc| {
+            // The standalone comparator does not import the visual module.
+            mod.addWin32ResourceFile(rc);
+        }
         const exe = b.addExecutable(.{ .name = name, .root_module = mod });
         install.dependOn(&b.addInstallArtifact(exe, .{}).step);
         const run = b.addRunArtifact(exe);

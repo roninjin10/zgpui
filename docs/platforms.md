@@ -64,6 +64,37 @@ The [capture path](../examples/hello_world.zig#L49-L78) writes a 1000 × 1000 PN
 
 Use a native Windows Zig installation and a driver that supports Direct3D 11. The [native window](../src/windows_window.zig) uses Win32, [DirectWrite](../src/windows_text.zig) provides text and [Direct3D 11](../src/d3d11.zig) renders the scene. The [Windows CI job](../.github/workflows/ci.yml) runs the native suite on x86-64.
 
+### Windows application manifest
+
+Importing the built module on Windows embeds the [pinned GPUI manifest](../build/windows/gpui.manifest.xml) as resource type 24, ID 1. It requests PerMonitorV2 DPI awareness with a legacy per-monitor fallback, Windows 10 compatibility, the segment heap, as-invoker execution and Common Controls v6. The [prompt implementation](../src/windows_services/dialog_native.zig) resolves `TaskDialogIndirect` from that version of Common Controls.
+
+An executable should have a single process manifest. When your application supplies one, turn off the dependency’s resource and include the required settings in your own `.manifest` file. With Zig 0.17.1, use this dependency declaration in place of the starter’s declaration.
+
+```zig
+const ui = b.dependency("zgpui", .{
+    .target = target,
+    .optimize = optimize,
+    .@"windows-manifest" = false,
+});
+```
+
+Keep the existing `exe.root_module.addImport("zgpui", ui.module("zgpui"))` call. If you use Zig’s executable manifest option, add the following field inside `b.addExecutable(.{ ... })`.
+
+```zig
+.win32_manifest = if (target.result.os.tag == .windows) b.path("application.manifest") else null,
+```
+
+For a custom resource script, embed your merged manifest in that script instead. For a checkout build, `-Dwindows-manifest=false` disables the packaged resource. If a host loads GPUI from a library, supply the manifest on the host executable. A missing v6 dependency can surface as `TaskDialogUnavailable` even if the headless startup check succeeds.
+
+On Windows, verify the default resource in the gallery and test the [standalone consumer’s override](../tools/package/consumer/build.zig) without showing a dialog.
+
+```powershell
+zig build install-gallery
+python tools/package/check.py --windows-executable zig-out/bin/gallery.exe
+```
+
+### Troubleshooting
+
 - **The headless run passes but a window fails to open.** Check the interactive desktop session and graphics initialization. An explicit headless launch can open virtual windows. A failed attempt to attach to a desktop can leave a [saved startup error](../src/windows_platform/platform.zig#L170-L186) that surfaces when opening a window.
 - **`ShaderCompilerUnavailable`.** The default renderer loads [`d3dcompiler_47.dll`](../src/d3d11/shaders.zig#L95-L103) from Windows. An SDK or `GPUI_FXC_PATH` setting applies to the [optional offline compiler](../src/d3d11/build_shaders.zig). The ordinary Zig example compiles embedded HLSL at runtime.
 

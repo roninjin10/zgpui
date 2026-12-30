@@ -17,6 +17,7 @@ ROOT = HERE.parents[1]
 REQUIRED = {
     "build.zig", "build.zig.zon", "LICENSE", "NOTICE", "README.md",
     "CHANGELOG.md", "docs/rust-api.md", "reference.json", "tools/reference.py",
+    "build/windows/gpui.rc", "build/windows/gpui.manifest.xml",
     "src/root.zig", "src/windows_platform/abi.zig", "src/macos_platform/native.zig",
     "src/linux_platform/native.zig", "src/ios/native.zig", "src/wgpu/abi.zig",
     "src/metal/shaders.metal", "src/d3d11/shaders.hlsl", "src/wgpu/shaders.wgsl",
@@ -62,12 +63,16 @@ def main():
                         help="trusted local .tar or .tar.gz with a single root, defaults to git archive HEAD")
     parser.add_argument("--target", action="append", default=[],
                         help="also cross-build the consumer for a Zig target, repeatable")
+    parser.add_argument("--windows-executable", type=Path, action="append", default=[],
+                        help="on native Windows also inspect this built PE's manifest, repeatable")
     args = parser.parse_args()
+    if args.windows_executable and os.name != "nt":
+        parser.error("--windows-executable requires a Windows host")
     with tempfile.TemporaryDirectory(prefix="zgpui-probe-") as temp:
         scratch = Path(temp).resolve()
         consumer = scratch / "consumer"
         consumer.mkdir()
-        for filename in ("build.zig", "build.zig.zon", "consumer.zig"):
+        for filename in ("build.zig", "build.zig.zon", "consumer.zig", "windows_manifest.zig", "application.manifest"):
             shutil.copyfile(HERE / "consumer" / filename, consumer / filename)
         if args.archive:
             if not args.archive.name.endswith((".tar", ".tar.gz")):
@@ -95,8 +100,24 @@ def main():
         verify_package(archive, package)
         archive.unlink()
         zig("build", "test", "-j2", "--summary", "all")
+
+        def manifests(target=None):
+            # Always link both variants. Run only programs built for this host.
+            options = ["-Dtarget=" + target] if target else []
+            for custom in (False, True):
+                zig("build", "install-manifest-check", "-j2", "--summary", "all", *options,
+                    "-Down-manifest=" + str(custom).lower())
+                if target is None:
+                    paths = [] if custom else [path.resolve(strict=True) for path in args.windows_executable]
+                    subprocess.run([consumer / "zig-out/bin/manifest-check.exe", *paths],
+                                   cwd=consumer, check=True, env=env)
+
+        if os.name == "nt":
+            manifests()
         for target in args.target:
             zig("build", "check", "-j2", "--summary", "all", "-Dtarget=" + target)
+            if "windows" in target.split("-"):
+                manifests(target)
 
 
 if __name__ == "__main__":

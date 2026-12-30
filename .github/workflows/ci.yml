@@ -75,6 +75,7 @@ jobs:
         if: runner.os == 'Linux'
       - run: zig build check test --summary all
       - name: Fetch the source package and run a separate consumer
+        if: runner.os != 'Windows'
         run: python3 tools/package/check.py
       - name: Exercise native AppKit window, accessibility and Metal
         if: runner.os == 'macOS'
@@ -92,6 +93,9 @@ jobs:
           python3 -B tools/benchmarks/test_compare.py
           zig build bench-test -j2 --summary all
       - run: zig build examples-test install-gallery --summary all -j2
+      - name: Check downstream and gallery Windows PE resources and resolve TaskDialogIndirect
+        if: runner.os == 'Windows'
+        run: python tools/package/check.py --windows-executable zig-out/bin/gallery.exe
       - run: python3 tools/examples.py
       - name: Exercise the static Linux musl build without desktop libraries
         if: runner.os == 'Linux'
@@ -142,6 +146,10 @@ jobs:
           path: upstream
           persist-credentials: false
       - run: python3 tools/reference.py --checkout upstream --require-mapping
+      - name: Verify the Windows resources against the pinned application manifest
+        run: |
+          cmp upstream/crates/gpui_platform_windows/resources/gpui.rc build/windows/gpui.rc
+          cmp upstream/crates/gpui_platform_windows/resources/gpui.manifest.xml build/windows/gpui.manifest.xml
       - name: Verify public method fixtures against the reference
         run: |
           python3 -B -m unittest discover -s tools/methods

@@ -19,3 +19,5 @@ python3 tools/package/check.py --target x86_64-windows
 ```
 
 Repeat `--target` as needed. Cross-building for Linux or FreeBSD requires the target's X11 and Wayland development libraries. The probe opens no windows and uses no network resources.
+
+On Windows the probe links and runs a separate executable twice. It verifies the embedded GPUI process manifest and then the application-owned replacement, using `windows-manifest = false` on the dependency for the second build. Each process checks resource type 24, ID 1 and looks up `TaskDialogIndirect` without showing a dialog. With `--windows-executable path/to/app.exe`, the first process also maps that file as resource data and checks its manifest against the package default. Cross-target Windows checks link both versions without running them.

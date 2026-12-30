@@ -3,7 +3,26 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const dep = b.dependency("zgpui", .{ .target = target, .optimize = optimize });
+    const custom = b.option(bool, "own-manifest", "Use the consuming application's Windows manifest") orelse false;
+    const dep = if (custom)
+        b.dependency("zgpui", .{ .target = target, .optimize = optimize, .@"windows-manifest" = false })
+    else
+        b.dependency("zgpui", .{ .target = target, .optimize = optimize });
+    if (target.result.os.tag == .windows) {
+        const manifest = if (custom) b.path("application.manifest") else dep.path("build/windows/gpui.manifest.xml");
+        const probe = b.addExecutable(.{
+            .name = "manifest-check",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("windows_manifest.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "zgpui", .module = dep.module("zgpui") }},
+            }),
+            .win32_manifest = if (custom) manifest else null,
+        });
+        probe.root_module.addAnonymousImport("expected_manifest", .{ .root_source_file = manifest });
+        b.step("install-manifest-check", "Link the Windows manifest probe").dependOn(&b.addInstallArtifact(probe, .{}).step);
+    }
     const consumer = b.createModule(.{
         .root_source_file = b.path("consumer.zig"),
         .target = target,

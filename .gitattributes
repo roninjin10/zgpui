@@ -16,3 +16,8 @@ vendor/zafi/src/** whitespace=-blank-at-eol
 src/linux_text/fixtures/**/*.txt whitespace=-blank-at-eol
 src/visual_tests/fonts/**/*.txt whitespace=-blank-at-eol
 examples/fonts/**/*.txt whitespace=-blank-at-eol
+
+# The Windows package verification compares linked resources with archive bytes.
+build/windows/gpui.rc text eol=lf
+build/windows/gpui.manifest.xml text eol=lf
+tools/package/consumer/application.manifest text eol=lf

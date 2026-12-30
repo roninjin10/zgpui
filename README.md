@@ -23,6 +23,8 @@ const ui = b.dependency("zgpui", .{ .target = target, .optimize = optimize });
 exe.root_module.addImport("zgpui", ui.module("zgpui"));
 ```
 
+Windows builds inherit [GPUI’s application manifest](build/windows/gpui.manifest.xml) for per-monitor DPI scaling and native prompt dialogs. If your application already embeds a manifest, [disable the packaged resource](docs/platforms.md#windows) and merge the required settings into yours.
+
 Use `@import("zgpui")` in your executable. In the new project, replace the generated `src/main.zig` with the packaged example. Run it once in a virtual window to check the first frame, then open the native window.
 
 ```sh
