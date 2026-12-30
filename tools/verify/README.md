@@ -52,7 +52,9 @@ The proof assumes monotonicity. It does not establish properties of floating-poi
 
 The caret theorem in [Reflow.lean](Reflow.lean) proves that checking a candidate partition against its neighbours and falling back to bisection finds the same cut as a linear scan. It covers arbitrary estimates, duplicate positions and the end sentinel under a monotone predicate. It makes no assumption about the accuracy of a row length or a floating-point estimate.
 
-The verifier also interprets all 15,370 suffixes as repeated byte offsets and as quarter-pixel advances. It checks the production byte lookup, rightmost hit and closest caret against the linear cut. The [row tests](../../src/line_layout/tests.zig) exercise both wrap affinities, tied positions, changing advances, mixed directions and non-finite queries. The theorem covers partition selection. The rendering and rounding checks are bounded comparisons.
+For a nonempty fragment, the bracket and nearest-stop proofs extend this result to contiguous clusters. For any nondecreasing integer positions through the terminal advance and a query at or before that advance, the two surrounding cluster boundaries include a closest legal stop. Comparing their distances and choosing the left one on a tie minimizes the distance over all legal stops. Index zero and the terminal advance are always legal.
+
+The verifier interprets all 15,370 suffixes as repeated byte offsets and as quarter-pixel advances. It checks the production byte lookup, rightmost hit and closest caret against the linear cut. A separate linear walk emits the expected stop for each complete row with repeated cluster labels, including empty rows and queries past the end. Zig compares both the byte position and the inside/outside result. Together with the two overflow cases these give 61,480 comparisons at the row level. The [row tests](../../src/line_layout/tests.zig) exercise both wrap affinities, tied positions, changing advances, mixed directions and non-finite queries. Rendering and floating-point rounding have bounded checks.
 
 ## Signed glyph placement
 

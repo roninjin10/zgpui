@@ -197,12 +197,135 @@ theorem caretCut_eq_walk (p : Check) (n start guess : Nat)
     · exact (a.probe mono guess h.1 (by omega)).mp (h.2.2.2.resolve_left last)
   · apply bisect_eq a mono <;> omega
 
+/-- Search back from the glyph before the cut, or from zero when
+the pointer precedes all glyphs. The first glyph always starts a cluster. -/
+def previousStart (begins : Check) (a : Nat) :=
+  a - walk (fun j => begins (a - j)) a a 0
+
+def Stop (begins : Check) (n i : Nat) : Prop :=
+  i = 0 ∨ i = n ∨ begins i = true
+
+/-- Even with arbitrary cluster sizes, the two walks leave no possible
+stop between them. The row end is a stop without indexing a glyph. -/
+theorem bracket (begins : Check) (n a : Nat) (valid : a < n) :
+    let l := previousStart begins a
+    let r := walk begins n n (a+1)
+    l ≤ a ∧ a < r ∧ r ≤ n ∧ Stop begins n l ∧ Stop begins n r ∧
+      ∀ i, Stop begins n i → i ≤ l ∨ r ≤ i := by
+  let rev := fun j => begins (a - j)
+  let d := walk rev a a 0
+  let r := walk begins n n (a+1)
+  have left : First rev 0 a d := walk_first rev a a 0 (by omega) (by omega)
+  have right : First begins (a+1) n r := walk_first begins n n (a+1) (by omega) (by omega)
+  have dl := left.upper
+  have rl := right.lower
+  have ru := right.upper
+  change a - d ≤ a ∧ a < r ∧ r ≤ n ∧ Stop begins n (a - d) ∧ Stop begins n r ∧ _
+  refine ⟨by omega, by omega, ru, ?_, ?_, ?_⟩
+  · by_cases h : d < a
+    · exact Or.inr (Or.inr (left.accept h))
+    · exact Or.inl (by omega)
+  · by_cases h : r < n
+    · exact Or.inr (Or.inr (right.accept h))
+    · exact Or.inr (Or.inl (by omega))
+  · intro i stop
+    change i ≤ a - d ∨ r ≤ i
+    by_cases gap : a - d < i ∧ i < r
+    · have start : begins i = true := by
+        rcases stop with h | h | h
+        · omega
+        · omega
+        · exact h
+      by_cases h : i ≤ a
+      · have no := left.reject (a - i) (by omega) (by omega)
+        simp [rev, show a - (a - i) = i by omega, start] at no
+      · have no := right.reject i (by omega) gap.2
+        simp [start] at no
+    · omega
+
+def distance (x q : Int) := max (x - q) (q - x)
+
+/-- In a nonempty ordered fragment with a terminal advance, comparing
+the two neighbors gives a nearest legal stop. Equal distances take the
+left neighbor. No assumption on the order of the byte labels is needed. -/
+theorem nearest (x : Nat → Int) (q : Int) (begins : Check) (n hint : Nat)
+    (valid : 0 < n) (mono : ∀ i j, i ≤ j → j ≤ n → x i ≤ x j) (edge : q ≤ x n) :
+    let cut := caretCut (fun i => decide (q ≤ x i)) n 0 hint
+    let a := cut - 1
+    let l := previousStart begins a
+    let r := walk begins n n (a+1)
+    let pick := if x r - q < q - x l then r else l
+    Stop begins n pick ∧ pick ≤ n ∧
+      ∀ i, i ≤ n → Stop begins n i → distance (x pick) q ≤ distance (x i) q := by
+  let past := fun i => decide (q ≤ x i)
+  let cut := caretCut past n 0 hint
+  have ordered : MonotoneOn past 0 n := by
+    intro i j _ le lt yes
+    exact decide_eq_true (Int.le_trans (of_decide_eq_true yes) (mono i j le (by omega)))
+  have f : First past 0 n cut := by
+    rw [show cut = walk past n n 0 from caretCut_eq_walk past n 0 hint ordered (by omega)]
+    exact walk_first past n n 0 (by omega) (by omega)
+  have last := f.upper
+  let a := cut - 1
+  let l := previousStart begins a
+  let r := walk begins n n (a+1)
+  obtain ⟨ll, ar, rn, ls, rs, sides⟩ := bracket begins n a (by omega)
+  change l ≤ a at ll
+  change a < r at ar
+  change r ≤ n at rn
+  have qr : q ≤ x r := by
+    by_cases h : r < n
+    · exact of_decide_eq_true ((f.probe ordered r (by omega) h).mpr (by unfold a at ar; omega))
+    · rw [show r = n by omega]
+      exact edge
+  have lq : x l < q ∨ l = 0 := by
+    by_cases h : l < cut
+    · have no := f.reject l (by omega) h
+      simp [past] at no
+      exact Or.inl no
+    · right
+      unfold a at ll
+      omega
+  let pick := if x r - q < q - x l then r else l
+  change Stop begins n pick ∧ pick ≤ n ∧ ∀ i, i ≤ n → Stop begins n i → distance (x pick) q ≤ distance (x i) q
+  refine ⟨?_, ?_, ?_⟩
+  · unfold pick; split
+    · exact rs
+    · exact ls
+  · unfold pick; split <;> omega
+  · intro i hi stop
+    have lr := mono l r (by omega) rn
+    have side : i ≤ l ∨ r ≤ i := sides i stop
+    rcases side with h | h
+    · have lower := mono i l h (by omega)
+      by_cases equal : i = l
+      · subst i; unfold pick distance; split <;> omega
+      · unfold pick distance; split <;> omega
+    · have upper := mono r i h hi
+      unfold pick distance; split <;> omega
+
 end Reflow
 
 open Reflow
 
 /- Both expected indices come from independent linear scans. The Zig
    verifier realizes the same threshold as a strict width comparison. -/
+/-- Linear stop walk, independent of the two searches. Only consecutive
+equal byte labels make one cluster. Work in integer eighth pixels and
+occasionally query a midpoint to exercise ties. -/
+private def linearStop (row n stride gate mask : Nat) : Nat := Id.run do
+  if n = 0 then return 0
+  let q := 2 * gate - row % 2
+  let mut previous := 0
+  for i in [1:n] do
+    if (mask / 2 ^ (i % 8)) % 2 = 0 then continue
+    let x := 2 * (i / stride)
+    if q ≤ x then
+      return if x - q < q - 2 * (previous / stride) then i else previous
+    previous := i
+  let edge := 2 * ((n - 1) / stride + 1)
+  return if q ≥ edge || edge - q < q - 2 * (previous / stride) then n else previous
+
 private def emit (row n start hint stride gate mask : Nat) : IO Unit := do
   let past := fun i : Nat => decide (gate ≤ i / stride)
   let begins := fun i : Nat => decide ((mask / 2 ^ (i % 8)) % 2 = 1)
@@ -212,7 +335,7 @@ private def emit (row n start hint stride gate mask : Nat) : IO Unit := do
   let fast := firstPast past n (max 1 n) start hint
   if fast != first || walk begins n n fast != cluster || caretCut past n start hint != first then
     throw (IO.userError s!"Inconsistent reflow search at row {row}")
-  IO.println s!"{row},{n},{start},{hint},{stride},{gate},{mask},{first},{cluster}"
+  IO.println s!"{row},{n},{start},{hint},{stride},{gate},{mask},{first},{cluster},{linearStop row n stride gate mask}"
 
 def main : IO Unit := do
   let mut row := 0

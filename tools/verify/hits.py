@@ -42,9 +42,11 @@ def check_reflow(rows):
         raise ValueError(f"Expected {REFLOW_CASES} reflow vectors, got {len(rows)}")
     small = small_reflow()
     for i, row in enumerate(rows):
-        index, n, start, hint, stride, gate, mask, first, cluster = map(int, row.split(","))
-        if index != i or not (0 <= start <= first <= cluster <= n):
+        index, n, start, hint, stride, gate, mask, first, cluster, nearest = map(int, row.split(","))
+        if index != i or not (0 <= start <= first <= cluster <= n and 0 <= nearest <= n):
             raise ValueError(f"Invalid reflow vector {i}")
+        if nearest not in (0, n) and not mask & (1 << (nearest % 8)):
+            raise ValueError(f"Nearest caret points to a continuation in row {i}")
         if i < SMALL_REFLOW:
             if (n, start, hint, stride, gate, mask) != next(small):
                 raise ValueError(f"Missing exhaustive reflow vector {i}")
@@ -101,7 +103,21 @@ def check(binary):
     reflow = vectors(HERE / "Reflow.lean")
     check_reflow(reflow.splitlines())
     subprocess.run([binary, "reflow"], input=reflow, text=True, timeout=60, check=True)
-    print(f"Lean 4.35.0 and Zig agree on {REFLOW_CASES} reflow searches in both coordinate modes and three caret queries per suffix")
+    # Corrupt one legal stop on a long row. Exercise the compiled nearest
+    # caret comparison itself, including its single-fragment shortcut.
+    for i, line in enumerate(reflow.splitlines()):
+        data = line.split(",")
+        if int(data[1]) >= 16 and int(data[9]) not in (0, int(data[1])):
+            data[9] = "0"
+            rows = reflow.splitlines()[:i] + [",".join(data)]
+            mutant = subprocess.run([binary, "reflow"], input="\n".join(rows) + "\n", text=True,
+                                    timeout=60, stderr=subprocess.PIPE)
+            if mutant.returncode <= 0 or "error: ClusterCaretMismatch" not in mutant.stderr:
+                raise ValueError("The compiled verifier failed to reject a changed caret")
+            break
+    else:
+        raise ValueError("Missing interior cluster caret on a long row")
+    print(f"Lean 4.35.0 and Zig agree on {REFLOW_CASES} reflow searches in both coordinate modes, three caret queries per suffix and the nearest cluster on each row")
     grid = vectors(HERE / "GlyphGrid.lean")
     check_grid(binary, grid)
     print("Lean 4.35.0 and Zig agree on 16385 signed glyph placements")

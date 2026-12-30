@@ -31,10 +31,10 @@ class TestReflow(unittest.TestCase):
         for n, start, hint, stride, gate, mask in small_reflow():
             first = max(start, gate)
             cluster = next((i for i in range(first, n) if mask & (1 << i)), n)
-            cls.rows.append(f"{len(cls.rows)},{n},{start},{hint},{stride},{gate},{mask},{first},{cluster}")
+            cls.rows.append(f"{len(cls.rows)},{n},{start},{hint},{stride},{gate},{mask},{first},{cluster},0")
         for i in range(4096):
             n = 6 + i % 252
-            cls.rows.append(f"{len(cls.rows)},{n},0,0,1,{n},0,{n},{n}")
+            cls.rows.append(f"{len(cls.rows)},{n},0,0,1,{n},0,{n},{n},{n}")
 
     def test_complete(self):
         check_reflow(self.rows)
@@ -42,6 +42,13 @@ class TestReflow(unittest.TestCase):
     def test_missing(self):
         with self.assertRaises(ValueError):
             check_reflow(self.rows[:-1])
+
+    def test_stop_on_continuation_or_past_end(self):
+        for stop in (1, 7):
+            mutant = self.rows.copy()
+            mutant[SMALL_REFLOW] = f"{SMALL_REFLOW},6,0,0,1,6,0,6,6,{stop}"
+            with self.subTest(stop=stop), self.assertRaises(ValueError):
+                check_reflow(mutant)
 
     def test_mutations(self):
         for i, field in ((1, 3), (SMALL_REFLOW - 1, 6), (SMALL_REFLOW, 1), (SMALL_REFLOW + 1, 0), (0, 8)):

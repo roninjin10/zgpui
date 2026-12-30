@@ -230,6 +230,28 @@ fn verifyCaret(glyphs: []@import("line_layout.zig").ShapedGlyph, start: usize, s
     } else if (cut != suffix.len) return error.MissingGlyphOffset;
 }
 
+/// A repeating cluster-start mask assigns one byte label to contiguous
+/// glyphs. Odd rows query a half step before the gate to exercise ties.
+/// The separate Lean walk visits every cluster in paint order.
+fn verifyClusterCaret(glyphs: []@import("line_layout.zig").ShapedGlyph, row: usize, stride: usize, gate: usize, mask: usize, expected: usize) !void {
+    const layout = @import("line_layout.zig");
+    var label: usize = 0;
+    for (glyphs, 0..) |*glyph, i| {
+        if (mask >> @intCast(i % 8) & 1 != 0) label = i;
+        glyph.* = .{ .index = label, .position = .init(g.px(@as(f32, @floatFromInt(i / stride)) * 0.25), g.px(0)) };
+    }
+    var runs = [_]layout.ShapedRun{.{ .font_id = .init(1), .glyphs = .fromVec(.fromOwnedSlice(glyphs)) }};
+    const width = if (glyphs.len == 0) 0 else glyphs[glyphs.len - 1].position.x.value + 0.25;
+    const line = layout.LineLayout{ .len = glyphs.len, .width = g.px(width), .runs = .fromOwnedSlice(&runs) };
+    const wrapped = layout.WrappedLineLayout{ .unwrapped_layout = &line };
+    const x = @as(f32, @floatFromInt(2 * gate -| (row % 2))) * 0.125;
+    const hit = wrapped.closestIndexForPosition(.init(g.px(x), g.px(0)), g.px(14));
+    if (hit.index() != expected or (hit == .outside) != (x >= width)) {
+        std.debug.print("Nearest cluster at row {d}, expected {d}, got {d}\n", .{ row, expected, hit.index() });
+        return error.ClusterCaretMismatch;
+    }
+}
+
 /// Compare the first overflow and the first overflowing cluster start
 /// independently. An all-start plan makes the second step an identity.
 fn verifyReflow(init: std.process.Init) !void {
@@ -242,15 +264,16 @@ fn verifyReflow(init: std.process.Init) !void {
     var rows: usize = 0;
     while (try input.interface.takeDelimiter('\n')) |line| : (rows += 1) {
         var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
-        var v: [9]usize = undefined;
+        var v: [10]usize = undefined;
         for (&v) |*value| value.* = try std.fmt.parseInt(usize, fields.next() orelse return error.ShortRow, 10);
-        const row, const n, const start, const hint, const stride, const gate, const mask, const first, const cluster = v;
+        const row, const n, const start, const hint, const stride, const gate, const mask, const first, const cluster, const nearest = v;
         if (fields.next() != null or row != rows or n > storage.len or start > n or hint > n + 1 or
-            stride == 0 or stride > 4 or gate > n + 1 or mask > 255 or first < start or cluster < first or cluster > n)
+            stride == 0 or stride > 4 or gate > n + 1 or mask > 255 or first < start or cluster < first or cluster > n or nearest > n)
             return error.InvalidReflowTrace;
         const glyphs = storage[0..n];
         const plan = choices[0..n];
         try verifyCaret(glyphs, start, stride, gate, first);
+        try verifyClusterCaret(glyphs, row, stride, gate, mask, nearest);
         for (0..2) |mode| {
             // In quarter pixels, (x - origin > width) iff i / stride >= gate.
             // The second realization detects reassociation. In f32, 0.3 - 0.1
