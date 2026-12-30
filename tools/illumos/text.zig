@@ -10,11 +10,14 @@ pub fn main(init: std.process.Init) !void {
         return error.UnexpectedDesktop;
     } else |err| if (err != error.NoAllowedDisplay) return err;
 
-    var session = try gpui.linuxPlatformWithOptions(a, init.io, .all(), .{
+    var session = gpui.linuxPlatformWithOptions(a, init.io, .all(), .{
         .illumos_text = true,
         .environment = .{ .x11_display = ":99" },
         .dispatcher = .{ .workers = 2 },
-    });
+    }) catch |err| {
+        if (std.c.dlerror()) |message| std.debug.print("Native text initialization failed ({s})\n", .{message});
+        return err;
+    };
     defer session.deinit();
     if (!std.mem.eql(u8, session.compositorName(), "headless")) return error.UnexpectedDisplay;
     const api = session.textSystem();

@@ -126,11 +126,14 @@ var app = try gpui.Application.init(a, io, platform);
 defer app.deinit();
 ```
 
-The [text check](../tools/illumos/text.zig) rejects a display-only configuration, opens a virtual session, shapes `Wi` in DejaVu Sans and verifies that the first glyph is wider than the second and produces ink. Link the second object from the same cross-build and set the library path for that process if needed.
+The [text check](../tools/illumos/text.zig) rejects a display-only configuration, opens a virtual session, shapes `Wi` in DejaVu Sans and verifies that the first glyph is wider than the second and produces ink. Link the second object from the same cross-build with the pkgsrc libraries. Use the runtime library directory from the installed version of `gcc-libs` if it differs.
 
 ```sh
-gcc -m64 -o native_text native_text.o -lsocket -lnsl -lm -lpthread -ldl
-LD_LIBRARY_PATH_64=/opt/local/lib ./native_text
+export LD_LIBRARY_PATH_64=/opt/local/lib:/opt/local/gcc13/x86_64-sun-solaris2.11/lib/amd64
+gcc -m64 -o native_text native_text.o -L/opt/local/lib -R/opt/local/lib \
+    -lfreetype -lharfbuzz -lfribidi -lfontconfig -lsocket -lnsl -lm -lpthread -ldl
+ldd -r ./native_text
+./native_text
 ```
 
 ## Browser and iOS

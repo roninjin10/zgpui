@@ -40,10 +40,13 @@ jobs:
             gcc -m64 -o hello_world zig-out/hello_world.o -lsocket -lnsl -lm -lpthread -ldl
             ./hello_world
             ./hello_world --headless
-            gcc -m64 -o native_text zig-out/native_text.o -lsocket -lnsl -lm -lpthread -ldl
             tar -zxpf bootstrap-trunk-x86_64-20261028.tar.gz -C /
             export PATH="/opt/local/sbin:/opt/local/bin:$PATH"
             pkgin -y update
             pkgin -y install freetype2 fontconfig fribidi harfbuzz dejavu-ttf
             fc-cache -f
-            LD_LIBRARY_PATH_64=/opt/local/lib ./native_text
+            export LD_LIBRARY_PATH_64=/opt/local/lib:/opt/local/gcc13/x86_64-sun-solaris2.11/lib/amd64
+            ldd -r /opt/local/lib/libharfbuzz.so.0
+            gcc -m64 -o native_text zig-out/native_text.o -L/opt/local/lib -R/opt/local/lib -lfreetype -lharfbuzz -lfribidi -lfontconfig -lsocket -lnsl -lm -lpthread -ldl
+            ldd -r ./native_text
+            ./native_text
