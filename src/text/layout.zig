@@ -27,12 +27,26 @@ const Measurement = struct {
     wrap_width: ?Pixels,
     truncate_width: ?Pixels,
     result: lay.LeafMeasurement,
+    embedded: bool = false,
+
+    // A retained measurement is stable and shared independently of its
+    // element. A line can therefore move here from the measurement stack.
+    const Single = struct {
+        measurement: Measurement,
+        line: [1]ts.WrappedLine,
+    };
 
     fn release(self: *Measurement) void {
         self.refs -= 1;
         if (self.refs != 0) return;
-        ts.WrappedLine.deinitMany(self.allocator, self.lines);
-        self.allocator.destroy(self);
+        if (self.embedded) {
+            const owner: *Single = @fieldParentPtr("measurement", self);
+            owner.line[0].deinit();
+            self.allocator.destroy(owner);
+        } else {
+            ts.WrappedLine.deinitMany(self.allocator, self.lines);
+            self.allocator.destroy(self);
+        }
     }
 };
 
@@ -739,13 +753,14 @@ pub const TextMeasure = struct {
         const runs = self.resolvedRuns(&single);
         var clipped = try self.truncated(system, hard_break, wrap_width, trunc_width, runs);
         defer clipped.deinit(system.text_system.allocator);
-        const shaped = system.shapeText(clipped.text, self.font_size, clipped.runs, wrap_width, s.line_clamp) catch |err| switch (err) {
+        var buffer: ts.MeasurementBuffer = .{};
+        const shaped = buffer.shape(system, clipped.text, self.font_size, clipped.runs, wrap_width, s.line_clamp) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // A backend that cannot shape the text contributes no size.
             else => @as([]ts.WrappedLine, &.{}),
         };
         var retained = false;
-        defer if (!retained) ts.WrappedLine.deinitMany(system.allocator, shaped);
+        defer if (!retained) buffer.release(system.allocator, shaped);
         var result: lay.LeafMeasurement = .{ .size = .{} };
         var length = shaped.len -| 1;
         for (shaped) |*line| {
@@ -757,10 +772,13 @@ pub const TextMeasure = struct {
         if (shaped.len > 0) result.first_baseline = shaped[0].layout.unwrapped_layout.baselineOffset(self.line_height);
         // A sizing probe must never replace the final lines used by paint.
         if (final or current == null) {
-            const m = try system.allocator.create(Measurement);
+            const embedded = if (buffer.contains(shaped)) try system.allocator.create(Measurement.Single) else null;
+            const m = if (embedded) |owner| &owner.measurement else try system.allocator.create(Measurement);
+            if (embedded) |owner| owner.line = buffer.one;
             m.* = .{
                 .allocator = system.allocator,
-                .lines = shaped,
+                .lines = if (embedded) |owner| &owner.line else shaped,
+                .embedded = embedded != null,
                 .len = length,
                 .line_height = self.line_height,
                 .wrap_width = wrap_width,
@@ -824,8 +842,9 @@ pub const TextMeasure = struct {
         }
         const limit = trunc_width.?;
         // Summed scalar advances can overestimate shaped width due to kerning.
-        if (system.shapeText(bytes, self.font_size, runs, null, null)) |unclipped| {
-            defer ts.WrappedLine.deinitMany(system.allocator, unclipped);
+        var buffer: ts.MeasurementBuffer = .{};
+        if (buffer.shape(system, bytes, self.font_size, runs, null, null)) |unclipped| {
+            defer buffer.release(system.allocator, unclipped);
             for (unclipped) |line| {
                 if (line.layout.size(self.line_height).width.value > limit.value) break;
             } else return original;
@@ -1585,4 +1604,55 @@ test "text submissions reuse measured lines across plain, highlighted and explic
     try t.expect(explicit.state.measured != plain.state.measured);
     try t.expectEqual(size.size, plain.bounds().?.size);
     try t.expectEqual(size, try cb.measure(&second, .{}, lay.AvailableSpace.maxSize(), true, {}));
+}
+
+test "single-line measurements retain one allocation, probe without allocating and unwind failed replacement" {
+    const t = std.testing;
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var counted = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+    const a = counted.allocator();
+    var window = ts.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+    var layout = try TextLayout.initLabel(t.allocator);
+    defer layout.deinit();
+    const text = SharedString.newStatic("Combining e\u{301} and repeated words");
+    const base = style.TextStyle{ .font_family = "UI", .color = f.Hsla.blue() };
+    var key = try TextMeasure.init(layout, &text, null, base, px(10), px(16), 1, window.fontGeneration());
+    defer key.deinit();
+    const wide = lay.AvailableSpace.maxSize();
+    const narrow = lay.Constraints{ .width = .fromPixels(px(24)), .height = .max_content };
+    // Prime both widths and reserve frame history independently of the
+    // result allocation. Public shapeText still returns an owned slice.
+    const start = window.layoutIndex();
+    for (0..6) |i| {
+        const width = if (i % 2 == 0) null else px(24);
+        const lines = try window.shapeText(text.asStr(), px(10), key.runs, width, null);
+        ts.WrappedLine.deinitMany(a, lines);
+    }
+    window.truncateLayouts(start);
+    const before = counted.allocations;
+    const natural = try key.measure(.{}, wide, true, &window);
+    try t.expectEqual(1, counted.allocations - before);
+    try t.expect(layout.state.measured.?.embedded);
+    try layout.prepaint(.{ .size = natural.size }, .left);
+    const old_lines = layout.lines();
+    const old_style = old_lines[0].shared_style.?;
+    const refs = old_style.refs.load(.acquire);
+    counted.fail_index = counted.alloc_index;
+    const probe = try key.measure(.{}, narrow, false, &window);
+    try t.expect(probe.size.height.value > natural.size.height.value);
+    try t.expect(!counted.has_induced_failure);
+    try t.expectEqual(refs, old_style.refs.load(.acquire));
+    try t.expectError(error.OutOfMemory, key.measure(.{}, narrow, true, &window));
+    try t.expectEqual(refs, old_style.refs.load(.acquire));
+    try t.expectEqual(old_lines.ptr, layout.lines().ptr);
+    try t.expectEqual(natural.size, layout.bounds().?.size);
+    counted.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(probe, try key.measure(.{}, narrow, true, &window));
+    try t.expect(!layout.isPlaced());
+    try t.expectEqual(1, layout.lines().len);
+    try t.expect(layout.lines()[0].layout.rowCount() > 1);
+    try t.expectEqualStrings(text.asStr(), layout.lines()[0].text);
 }

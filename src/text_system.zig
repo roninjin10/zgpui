@@ -481,6 +481,25 @@ fn takeSlice(list: anytype, allocator: Allocator) Allocator.Error!@TypeOf(list.i
     return list.toOwnedSlice(allocator);
 }
 
+/// Short-lived result storage for the text measurement pass. A single
+/// hard line can wrap onto any number of rows and still fit here. Call
+/// release unless ownership of the line or allocated slice was transferred.
+pub const MeasurementBuffer = struct {
+    one: [1]WrappedLine = undefined,
+
+    pub fn shape(self: *MeasurementBuffer, system: *WindowTextSystem, text: []const u8, size: Pixels, runs: []const f.TextRun, wrap_width: ?Pixels, line_clamp: ?usize) ![]WrappedLine {
+        return system.shapeInto(text, size, runs, wrap_width, line_clamp, &self.one);
+    }
+
+    pub fn contains(self: *const MeasurementBuffer, lines: []const WrappedLine) bool {
+        return lines.len == 1 and lines.ptr == self.one[0..].ptr;
+    }
+
+    pub fn release(self: *MeasurementBuffer, a: Allocator, lines: []WrappedLine) void {
+        if (self.contains(lines)) self.one[0].deinit() else WrappedLine.deinitMany(a, lines);
+    }
+};
+
 /// Cached measurements, shaping, and frame-local layout reuse for a single
 /// window. Use text_system for access to the underlying shared services.
 pub const WindowTextSystem = struct {
@@ -659,6 +678,10 @@ pub const WindowTextSystem = struct {
     /// The last row may overflow. Free with WrappedLine.deinitMany using the
     /// window allocator. Each line retains its own text and layout.
     pub fn shapeText(self: *WindowTextSystem, text: []const u8, size: Pixels, runs: []const f.TextRun, wrap_width: ?Pixels, line_clamp: ?usize) ![]WrappedLine {
+        return self.shapeInto(text, size, runs, wrap_width, line_clamp, null);
+    }
+
+    fn shapeInto(self: *WindowTextSystem, text: []const u8, size: Pixels, runs: []const f.TextRun, wrap_width: ?Pixels, line_clamp: ?usize, scratch: ?*[1]WrappedLine) ![]WrappedLine {
         if (line_clamp == 0) return &.{};
         const a = self.allocator;
         var lines: std.ArrayList(WrappedLine) = .empty;
@@ -674,8 +697,8 @@ pub const WindowTextSystem = struct {
             if (runs.len == 1 and line.len != 0 and line.len == text.len and runs[0].len >= line.len) {
                 const style = try DecorationRun.fromRun(runs[0].withLen(line.len));
                 const id = try self.resolveFont(runs[0].font);
-                const result = try a.alloc(WrappedLine, 1);
-                errdefer a.free(result);
+                const result: []WrappedLine = if (scratch) |one| one else try a.alloc(WrappedLine, 1);
+                errdefer if (scratch == null) a.free(result);
                 const shared = try self.uniformStyle(style);
                 const ref = try self.cache.layoutWrappedLine(line, size, &.{.{ .font_id = id, .len = line.len }}, wrap_width, line_clamp);
                 result[0] = .fromSharedStyle(ref, shared);
@@ -702,13 +725,20 @@ pub const WindowTextSystem = struct {
                 consumed += part.len;
                 left -= part.len;
             }
-            if (line.len == text.len or line_clamp == 1)
-                try lines.ensureTotalCapacityPrecise(a, 1)
-            else
+            const single = line.len == text.len or line_clamp == 1;
+            if (!single) {
                 try lines.ensureUnusedCapacity(a, 1);
+            } else if (scratch == null) {
+                try lines.ensureTotalCapacityPrecise(a, 1);
+            }
             const ref = try self.cache.layoutWrappedLine(line, size, self.font_runs.items, wrap_width, remaining);
             errdefer ref.release();
-            lines.appendAssumeCapacity(.fromRef(ref, try takeSlice(&styles, a)));
+            const wrapped = WrappedLine.fromRef(ref, try takeSlice(&styles, a));
+            if (single and scratch != null) {
+                scratch.?[0] = wrapped;
+                return scratch.?;
+            }
+            lines.appendAssumeCapacity(wrapped);
             if (remaining) |*rows| {
                 rows.* -= ref.layout.rowCount();
                 if (rows.* == 0) break;

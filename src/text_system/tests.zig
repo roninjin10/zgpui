@@ -764,3 +764,39 @@ test "fault injection for descriptors, shared files, layout handles, cursors, wr
 test {
     _ = @import("line_tests.zig");
 }
+
+test "measurement storage agrees with owned shaping for styled, clamped and incomplete hard lines" {
+    var backend = api.NoopTextSystem.init();
+    var system = try api.TextSystem.init(a, testing.io, .init(&backend));
+    defer system.deinit();
+    var window = api.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+    const Case = struct { bytes: []const u8, clamp: ?usize = null, split: usize, scratch: bool };
+    for ([_]Case{
+        .{ .bytes = "", .split = 0, .scratch = true },
+        .{ .bytes = "a通b", .split = 1, .scratch = true },
+        .{ .bytes = "a\nβ\n", .split = 2, .scratch = false },
+        .{ .bytes = "a\nβ\n", .split = 1, .clamp = 0, .scratch = false },
+        .{ .bytes = "αβγ\nd", .split = 2, .clamp = 1, .scratch = true },
+        .{ .bytes = "abcdefghi\nd", .split = 3, .clamp = 2, .scratch = false },
+    }) |case| {
+        const runs = [_]f.TextRun{
+            .{ .len = case.split, .background_color = .white() },
+            .{ .len = 0 },
+            .{ .len = (case.bytes.len - case.split) -| 1, .underline = .{} },
+        };
+        const expected = try window.shapeText(case.bytes, px(10), &runs, px(12), case.clamp);
+        defer api.WrappedLine.deinitMany(a, expected);
+        var buffer: api.MeasurementBuffer = .{};
+        const actual = try buffer.shape(&window, case.bytes, px(10), &runs, px(12), case.clamp);
+        defer buffer.release(a, actual);
+        try eq(case.scratch, buffer.contains(actual));
+        try eq(expected.len, actual.len);
+        for (expected, actual) |left, right| {
+            try strEq(left.text, right.text);
+            try testing.expectEqualSlices(api.DecorationRun, left.decoration_runs, right.decoration_runs);
+            try eq(left.layout.rowCount(), right.layout.rowCount());
+            try eq(left.layout.size(px(16)), right.layout.size(px(16)));
+        }
+    }
+}
