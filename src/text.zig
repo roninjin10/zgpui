@@ -335,15 +335,11 @@ pub const StyledText = struct {
 
 // Placement needs only the innermost explicit alignment. Style can change
 // after measurement, so look it up in the current prepaint scope.
-fn inheritedAlignment(window: anytype) f.TextAlign {
+pub fn inheritedAlignment(window: anytype) f.TextAlign {
     if (@TypeOf(window) != *@import("window.zig").Window) return window.textStyle().text_align;
     const stack = window.text_style_stack.items;
-    var i = stack.len;
-    while (i != 0) {
-        i -= 1;
-        if (stack[i].text_align) |alignment| return alignment;
-    }
-    return window.state.base_text.text_align;
+    if (stack.len == 0) return window.state.base_text.text_align;
+    return stack[stack.len - 1].text_align orelse window.state.base_text.text_align;
 }
 
 test "text: current alignment and clipped paint preserve layout checks and painter errors" {

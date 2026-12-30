@@ -177,7 +177,7 @@ pub fn InteractiveText(comptime W: type) type {
                         s.tooltip = null;
                     }
                 }
-                try self.element_ptr.styled.layout().prepaint(self.rect, window.textStyle().text_align);
+                try self.element_ptr.styled.layout().prepaint(self.rect, api.inheritedAlignment(window));
                 return window.pointer.insertHitbox(self.rect, .normal);
             }
         };

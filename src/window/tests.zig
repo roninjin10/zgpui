@@ -12,6 +12,36 @@ const s = @import("../style.zig");
 const f = @import("../focus.zig");
 const elem = @import("../element.zig");
 
+test "WindowSession clipped decorations preserve child paint, inheritance and the next visible frame" {
+    var fx: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fx.init(g.size(px(80), px(60)), 1.5);
+    defer fx.deinit();
+    const Probe = struct {
+        calls: usize = 0,
+        hidden: bool = false,
+        const Rect = g.Bounds(g.Pixels);
+        fn prepare(_: Rect, _: *Window, _: *App) void {}
+        pub fn call(self: *@This(), _: Rect, _: void, w: *Window, _: *App) !void {
+            self.calls += 1;
+            try t.expectEqual(self.hidden, w.contentMask().bounds.isEmpty());
+            try t.expectEqual(c.blue(), w.textStyle().color);
+        }
+    };
+    var probe: Probe = .{};
+    for ([_]bool{ false, true, false }, 1..) |hidden, frame| {
+        probe.hidden = hidden;
+        const canvas = (try @import("../canvas.zig").canvas(Window, t.allocator, Probe.prepare, &probe)).sizeFull();
+        const decorated = (try d.div(Window, t.allocator)).sizeFull().bg(c.red()).textColor(c.blue()).border1().borderColor(c.black());
+        const clip = (try d.div(Window, t.allocator)).absolute().top(px(if (hidden) 63.25 else 2.25)).size(px(30)).overflowHidden();
+        const root = (try d.div(Window, t.allocator)).sizeFull().overflowHidden();
+        const painted = try fx.window.draw(root.child(clip.child(decorated.child(canvas))));
+        try t.expectEqual(hidden, painted.quads.items.len == 0);
+        try t.expectEqual(frame, probe.calls);
+        try t.expectEqual(0, fx.window.text_style_stack.items.len);
+        try t.expect(!fx.window.contentMask().bounds.isEmpty());
+    }
+}
+
 test "WindowSession unifies frame, dispatch, layout, accessibility and device scale" {
     var app = try App.init(t.allocator, t.io);
     defer app.deinit();

@@ -375,3 +375,34 @@ test "deferred ten rounds paint, an eleventh unwinds and the next frame can draw
     try t.expectEqual(1, window.rendered_frame.deferred_draws.count);
     try t.expectEqual(1, window.pointer.recordedHitboxes().len);
 }
+
+test "deferred prepaint snapshots the effective text fields of all parents" {
+    var fixture: Fixture = undefined;
+    try fixture.init(g.size(px(180), px(90)), 1);
+    defer fixture.deinit();
+    const Probe = struct {
+        calls: usize = 0,
+
+        pub fn call(self: *@This(), _: Bounds, w: *Window, _: *App) !void {
+            self.calls += 1;
+            const text = w.textStyle();
+            try t.expectEqualStrings("Outer", text.font_family);
+            try t.expectEqual(.right, text.text_align);
+            try t.expectEqual(px(12), text.font_size.toPixels(w.remSize()));
+            try t.expectEqual(c.blue(), text.color);
+        }
+        fn paint(_: Bounds, _: void, _: *Window, _: *App) void {}
+    };
+    var probe = Probe{};
+    const leaf = (try canvas(Window, t.allocator, &probe, Probe.paint)).size(px(30));
+    const overlay = try deferred(Window, leaf);
+    const inner = (try div(Window, t.allocator)).textSize(px(12)).textColor(c.blue()).child(overlay);
+    const outer = (try div(Window, t.allocator)).sizeFull().fontFamily("Outer").textAlign(.right).textSize(px(20)).child(inner);
+    _ = try fixture.window.draw(outer);
+    try t.expectEqual(1, probe.calls);
+    try t.expectEqual(0, fixture.window.text_style_stack.items.len);
+    const frame = &fixture.window.rendered_frame;
+    const recorded = frame.deferred_draws.get(frame.active_deferred_draws.items[0]).?;
+    try t.expectEqual(1, recorded.text_style_stack.len);
+    try t.expectEqualStrings("Outer", recorded.text_style_stack[0].font_family.?);
+}

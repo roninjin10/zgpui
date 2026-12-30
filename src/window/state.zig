@@ -84,19 +84,51 @@ pub fn Methods(comptime W: type) type {
             return .init(pixelSnapPoint(self, bounds.origin), .init(pixelSnap(self, bounds.size.width), pixelSnap(self, bounds.size.height)));
         }
 
+        // Each slot is the cumulative sparse refinement for its scope.
+        // Resolve over the live base, including changes made inside a
+        // scope. No resolved TextStyle or font data is kept by the stack.
         pub fn textStyle(self: *const W) style.TextStyle {
-            var value = self.state.base_text;
-            for (self.text_style_stack.items) |patch| value.refine(patch);
-            return value;
+            const stack = self.text_style_stack.items;
+            if (stack.len == 0) return self.state.base_text;
+            var result = self.state.base_text;
+            result.refineBorrowed(&stack[stack.len - 1]);
+            return result;
         }
+
         pub fn lineHeight(self: *const W) P {
-            return textStyle(self).lineHeightInPixels(remSize(self));
+            const base = &self.state.base_text;
+            const stack = self.text_style_stack.items;
+            if (stack.len == 0) return base.lineHeightInPixels(remSize(self));
+            const top = &stack[stack.len - 1];
+            const height = top.line_height orelse base.line_height;
+            return height.toPixels(top.font_size orelse base.font_size, remSize(self)).round();
         }
+
+        // Keep the full-size temporary out of the recursive element
+        // traversal. A patch may itself point into the stack being grown.
+        noinline fn growTextStyle(self: *W, patch: ?*const style.TextStyleRefinement) !void {
+            const stack = &self.text_style_stack;
+            var next = stack.getLastOrNull() orelse style.TextStyleRefinement{};
+            if (patch) |p| next.refineBorrowed(p);
+            try stack.append(self.state.allocator, next);
+        }
+
         pub fn pushTextStyle(self: *W, patch: ?*const style.TextStyleRefinement) !void {
-            try self.text_style_stack.append(self.state.allocator, if (patch) |p| p.* else .{});
+            const stack = &self.text_style_stack;
+            const n = stack.items.len;
+            if (n == stack.capacity) return growTextStyle(self, patch);
+            const next = stack.addOneAssumeCapacity();
+            if (n == 0) {
+                next.* = if (patch) |p| p.* else .{};
+            } else {
+                next.* = stack.items[n - 1];
+                if (patch) |p| next.refineBorrowed(p);
+            }
         }
-        pub fn popTextStyle(self: *W) void {
-            _ = self.text_style_stack.pop().?;
+        pub inline fn popTextStyle(self: *W) void {
+            const n = self.text_style_stack.items.len;
+            std.debug.assert(n != 0);
+            self.text_style_stack.items.len = n - 1;
         }
 
         pub fn elementOffset(self: *const W) Point {
@@ -182,4 +214,106 @@ pub fn Methods(comptime W: type) type {
             try self.painter().paintQuad(drawing.quad(bounds, radii, bg, widths, color, s.border_style));
         }
     };
+}
+
+test "window text scopes match raw refinements through nested changes, pops and live base changes" {
+    const t = std.testing;
+    const f = @import("../font.zig");
+    const Patch = style.TextStyleRefinement;
+    const all = Patch{
+        .color = c.blue(),
+        .font_family = "Title",
+        .font_features = f.FontFeatures.disableLigatures(),
+        .font_fallbacks = .fromFonts(&.{ "Mono", "Emoji" }),
+        .font_size = .from(g.rems(1.5)),
+        .line_height = .from(g.relative(1.25)),
+        .font_weight = .BOLD,
+        .font_style = .italic,
+        .background_color = c.white(),
+        .underline = .{ .thickness = px(2), .wavy = true },
+        .strikethrough = .{ .thickness = px(1) },
+        .white_space = .nowrap,
+        .text_overflow = .{ .truncate_middle = "..." },
+        .text_align = .right,
+        .line_clamp = 3,
+    };
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(.init(px(160), px(70)), 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const fields = @typeInfo(Patch).@"struct".field_names;
+    inline for (fields) |name| {
+        var only: Patch = .{};
+        @field(only, name) = @field(all, name);
+        try t.expect(only.isSome());
+        try w.pushTextStyle(&only);
+        try t.expect(w.state.base_text.refined(only).eql(w.textStyle()));
+        w.popTextStyle();
+    }
+
+    var raw: std.ArrayList(Patch) = .empty;
+    defer raw.deinit(t.allocator);
+    var prng = std.Random.DefaultPrng.init(0x9f10_e8b5);
+    const rng = prng.random();
+    for (0..384) |i| {
+        if (raw.items.len != 0 and (i >= 256 or rng.uintLessThan(u8, 3) == 0)) {
+            w.popTextStyle();
+            _ = raw.pop();
+        } else {
+            var layer: Patch = .{};
+            inline for (fields) |name| {
+                if (rng.uintLessThan(u8, 8) == 0) @field(layer, name) = @field(all, name);
+            }
+            if (rng.boolean()) layer.color = c.red();
+            if (rng.boolean()) layer.font_size = .from(px(11));
+            if (rng.boolean()) layer.text_align = .left;
+            if (rng.boolean()) layer.font_fallbacks = .fromFonts(&.{});
+            try t.expectEqual(!layer.isEmpty(), layer.isSome());
+            const absent = i % 11 == 0;
+            try w.pushTextStyle(if (absent) null else &layer);
+            try raw.append(t.allocator, if (absent) .{} else layer);
+            layer = .{};
+        }
+        w.state.base_text.font_family = if (rng.boolean()) "Outer" else "Alternate";
+        w.state.base_text.text_align = if (rng.boolean()) .center else .right;
+        w.state.root_rem = if (rng.boolean()) px(12) else px(17);
+        var expected = w.state.base_text;
+        for (raw.items) |patch| expected.refine(patch);
+        try t.expect(expected.eql(w.textStyle()));
+        try t.expectEqual(expected.text_align, @import("../text.zig").inheritedAlignment(w));
+        try t.expectEqual(expected.lineHeightInPixels(w.remSize()), w.lineHeight());
+        try t.expectEqual(raw.items.len, w.text_style_stack.items.len);
+    }
+    while (raw.pop() != null) w.popTextStyle();
+    try t.expect(w.state.base_text.eql(w.textStyle()));
+}
+
+test "window text scope growth handles stack aliases and allocation failure" {
+    const t = std.testing;
+    const Host = struct {
+        state: State,
+        text_style_stack: std.ArrayList(style.TextStyleRefinement) = .empty,
+    };
+    const M = Methods(Host);
+    var failing = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+    const a = failing.allocator();
+    var host = Host{ .state = .{ .allocator = a, .viewport = .{}, .scale = 1 } };
+    defer host.text_style_stack.deinit(a);
+    try host.text_style_stack.ensureTotalCapacityPrecise(a, 2);
+    try M.pushTextStyle(&host, &.{ .text_align = .right });
+    try M.pushTextStyle(&host, &.{ .text_align = .left, .font_family = "Inner" });
+    const before = M.textStyle(&host);
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, M.pushTextStyle(&host, &host.text_style_stack.items[0]));
+    try t.expectEqual(2, host.text_style_stack.items.len);
+    try t.expect(before.eql(M.textStyle(&host)));
+    failing.fail_index = std.math.maxInt(usize);
+    try M.pushTextStyle(&host, &host.text_style_stack.items[0]);
+    try t.expectEqual(.right, M.textStyle(&host).text_align);
+    try t.expectEqualStrings("Inner", M.textStyle(&host).font_family);
+    M.popTextStyle(&host);
+    try t.expect(before.eql(M.textStyle(&host)));
+    M.popTextStyle(&host);
+    M.popTextStyle(&host);
+    try t.expect(host.state.base_text.eql(M.textStyle(&host)));
 }

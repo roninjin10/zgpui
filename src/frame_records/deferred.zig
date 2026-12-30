@@ -37,8 +37,15 @@ pub fn DeferredDraw(comptime P: type) type {
         pub fn init(a: Allocator, window: anytype, node: Node, body: P.Element, offset: g.Point(g.Pixels), priority: usize, mask: ?Mask) !Self {
             var arena = std.heap.ArenaAllocator.init(a);
             errdefer arena.deinit();
-            const styles = try arena.allocator().alloc(style.TextStyleRefinement, window.text_style_stack.items.len);
-            for (styles, window.text_style_stack.items) |*dest, src| dest.* = try replay.copyStyle(arena.allocator(), src);
+            // The built-in window has already folded inherited fields
+            // into the innermost layer. A custom host may keep raw patches.
+            const stack = window.text_style_stack.items;
+            const source = if (@TypeOf(window) == *@import("../window.zig").Window)
+                stack[stack.len -| 1..]
+            else
+                stack;
+            const styles = try arena.allocator().alloc(style.TextStyleRefinement, source.len);
+            for (styles, source) |*dest, src| dest.* = try replay.copyStyle(arena.allocator(), src);
             return .{
                 .arena = arena,
                 .current_view = window.currentView(),
@@ -130,7 +137,11 @@ pub fn Methods(comptime F: type) type {
             for (draw.element_id_stack.ids) |key| try w.element_id_stack.push(key);
             const previous_styles = w.text_style_stack.items.len;
             defer w.text_style_stack.items.len = previous_styles;
-            if (prepaint) try w.text_style_stack.appendSlice(frame.allocator, draw.text_style_stack);
+            if (prepaint) {
+                if (@TypeOf(w) == *@import("../window.zig").Window) {
+                    for (draw.text_style_stack) |*patch| try w.pushTextStyle(patch);
+                } else try w.text_style_stack.appendSlice(frame.allocator, draw.text_style_stack);
+            }
             try frame.dispatch_tree.setActiveNode(draw.parent_node);
             const start = w.layouts.layoutIndex();
             const record = if (prepaint) try frame.beginStandalonePrepaint() else draw.record orelse return error.MissingRecording;

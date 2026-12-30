@@ -384,6 +384,7 @@ pub const TextStyle = struct {
     pub const Refinement = TextStyleRefinement;
     const Ops = Updates(@This(), Refinement);
     pub const refine = Ops.refine;
+    pub const refineBorrowed = Ops.refineBorrowed;
     pub const refined = Ops.refined;
     pub const fromCascade = Ops.fromCascade;
     pub const eql = Ops.eql;
@@ -455,13 +456,22 @@ pub const TextStyleRefinement = struct {
     pub const Refinement = TextStyleRefinement;
     const Ops = Updates(@This(), Refinement);
     pub const refine = Ops.refine;
+    pub const refineBorrowed = Ops.refineBorrowed;
     pub const refined = Ops.refined;
     pub const fromCascade = Ops.fromCascade;
     pub const eql = Ops.eql;
     pub const isSupersetOf = Ops.isSupersetOf;
     pub const subtract = Ops.subtract;
     pub const isEmpty = Ops.isEmpty;
-    pub const isSome = Ops.isSome;
+    // Most elements have no text overrides. Test presence bits only,
+    // without comparing inactive payloads, padding or borrowed strings.
+    pub inline fn isSome(self: TextStyleRefinement) bool {
+        var present: u1 = 0;
+        inline for (@typeInfo(TextStyleRefinement).@"struct".field_names) |field| {
+            present |= @intFromBool(@field(self, field) != null);
+        }
+        return present != 0;
+    }
     pub const jsonParse = json.Record(@This(), true).parse;
     pub const jsonParseFromValue = json.Record(@This(), true).fromValue;
     pub const json_schema = json.patchSchema(@This());

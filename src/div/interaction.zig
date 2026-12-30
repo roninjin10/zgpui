@@ -657,9 +657,12 @@ pub fn Interactivity(comptime W: type) type {
         fn childrenOnly(self: *const Self, w: *W) bool {
             const base = &self.base_style;
             if (self.needsHandlers(false) or self.tab_group or self.debug_selector != null or
-                base.visibility == .hidden or base.opacity != null or base.background != null or
-                base.border_color != null or base.box_shadow != null or
+                base.visibility == .hidden or base.opacity != null or
                 (base.overflow.x orelse .visible) != .visible or (base.overflow.y orelse .visible) != .visible) return false;
+            // A fully clipped ancestor already rejects these decorations.
+            // Keep the child's inherited text and still run every callback.
+            if ((base.background != null or base.border_color != null or base.box_shadow != null) and
+                !w.contentMask().bounds.isEmpty()) return false;
             return @import("builtin").mode != .debug or
                 (base.debug != true and base.debug_below != true and !@import("../window.zig").DebugBelow.isActive(w));
         }
