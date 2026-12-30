@@ -8,6 +8,11 @@ sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 mkdir -p "$out"
 stage="$(mktemp -d "$out/build.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
+# Build the host-side screenshot check before starting the simulator.
+# A cold macOS SDK compile can stall when competing with the simulator.
+xcrun --sdk macosx clang -fobjc-arc -Wall -Wextra examples/ios/pixels.m \
+    -framework Foundation -framework ImageIO -framework CoreGraphics \
+    -o "$stage/pixels"
 bundle="$stage/ZGPUIIosExample.app"
 mkdir "$bundle"
 zig build ios-example -Dtarget=aarch64-ios.15.0-simulator -Doptimize=ReleaseSafe -j2 \
@@ -26,4 +31,5 @@ codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
 mv "$bundle" "$app"
+mv "$stage/pixels" "$out/pixels"
 printf 'Built simulator app %s\n' "$app"

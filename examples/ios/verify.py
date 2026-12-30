@@ -2,13 +2,13 @@
 import json
 from pathlib import Path
 import subprocess
-import tempfile
 import time
 from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "zig-out/ios/ZGPUIIosExample.app"
+PIXELS = APP.parent / "pixels"
 BUNDLE = "org.zgpui.ios-example"
 
 
@@ -79,21 +79,14 @@ def launch(udid, status, mode):
 def check_pixels(udid):
     # A frame callback proves the scene exists. Check independently that
     # the actual display contains the app background, button and text.
-    with tempfile.TemporaryDirectory() as tmp:
-        check = Path(tmp) / "pixels"
-        subprocess.run([
-            "xcrun", "--sdk", "macosx", "clang", "-fobjc-arc",
-            "-framework", "Foundation", "-framework", "ImageIO",
-            "-framework", "CoreGraphics", str(ROOT / "examples/ios/pixels.m"),
-            "-o", str(check),
-        ], check=True, timeout=60)
-        screenshot = APP.parent / "simulator.png"
-        simctl("io", udid, "screenshot", "--type=png", str(screenshot))
-        subprocess.run([str(check), str(screenshot)], check=True, timeout=30)
+    screenshot = APP.parent / "simulator.png"
+    screenshot.unlink(missing_ok=True)
+    simctl("io", udid, "screenshot", "--type=png", str(screenshot))
+    subprocess.run([str(PIXELS), str(screenshot)], check=True, timeout=30)
 
 
 def main():
-    if not APP.is_dir():
+    if not APP.is_dir() or not PIXELS.is_file():
         raise SystemExit("Run bash examples/ios/build-simulator.sh first.")
     runtime, kind = device_pair()
     print("Using", runtime, kind, flush=True)
