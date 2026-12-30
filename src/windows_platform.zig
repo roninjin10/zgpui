@@ -57,3 +57,8 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("windows_platform/credentials.zig");
 }
+
+test "windows.native hidden Application publishes a focusable UIA tree, receives Invoke and closes the HWND" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    try @import("windows_platform/runtime_tests.zig").run();
+}

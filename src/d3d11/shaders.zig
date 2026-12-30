@@ -98,7 +98,8 @@ pub const Library = struct {
         if (!n.windows) return error.UnsupportedPlatform;
         const dll = LoadLibraryExW(std.unicode.utf8ToUtf16LeStringLiteral("d3dcompiler_47.dll"), null, 0x800) orelse return error.ShaderCompilerUnavailable;
         defer _ = FreeLibrary(dll);
-        const compile_fn: D3DCompile = @ptrCast(GetProcAddress(dll, "D3DCompile") orelse return error.ShaderCompilerUnavailable);
+        const entry = GetProcAddress(dll, "D3DCompile") orelse return error.ShaderCompilerUnavailable;
+        const compile_fn: D3DCompile = @ptrCast(@alignCast(entry));
         var result = try empty(allocator);
         errdefer result.deinit();
         inline for (modules) |module| {
