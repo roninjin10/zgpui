@@ -74,6 +74,9 @@ def main(binary, browser=None, *, threads=None):
     for style in ["Regular", "Bold"]:
         font = HERE.parent / "src/apple_text/fixtures" / f"GpuiTestFallback-{style}.ttf"
         files["/font/" + style] = ("font/ttf", font.read_bytes())
+    fonts = HERE.parent / "src/visual_tests/fonts"
+    files["/font/Lilex"] = ("font/ttf", (fonts / "lilex/Lilex-Regular.ttf").read_bytes())
+    files["/font/Devanagari"] = ("font/ttf", (fonts / "noto/NotoSansDevanagari-Regular.ttf").read_bytes())
     done = threading.Event()
     results = []
 

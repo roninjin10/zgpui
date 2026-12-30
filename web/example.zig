@@ -253,6 +253,14 @@ export fn gpui_add_font(ptr: usize, n: usize) u32 {
     return 0;
 }
 
+export fn gpui_missing_glyph_probe(phase: u32) u32 {
+    const app = if (application) |*value| value else return 100;
+    return @import("font_checks.zig").check(app.runtime.appContext(), &backend.?.system, phase) catch |err| {
+        std.log.err("Missing glyph probe failed ({s})", .{@errorName(err)});
+        return 101;
+    };
+}
+
 // The installed regular fixture omits x, but the bold face includes it.
 // Verify the actual selected runs, feature descriptors and source metrics.
 export fn gpui_font_probe() u32 {

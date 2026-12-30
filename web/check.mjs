@@ -83,15 +83,27 @@ function checkShape(wasm){
     assert(emoji.length===3 && emoji[1].color && emoji[2].index===12,"ZWJ fallback grapheme");
 }
 async function checkFonts(wasm){
-    for(const style of ["Regular","Bold"]){
-        const bytes=new Uint8Array(await (await fetch("/font/"+style)).arrayBuffer());
+    async function install(style){
+        const response=await fetch("/font/"+style);
+        assert(response.ok,"font fixture unavailable "+style);
+        const bytes=new Uint8Array(await response.arrayBuffer());
         const ptr=wasm.gpui_allocate(bytes.length);
         try{
             new Uint8Array(wasm.memory.buffer,ptr,bytes.length).set(bytes);
             assert(wasm.gpui_add_font(ptr,bytes.length)===0,"font rejected "+style);
         }finally{wasm.gpui_release(ptr,bytes.length);}
+        await document.fonts.ready;
     }
-    await document.fonts.ready;
+    await install("Lilex");
+    const reports=()=>wasm.gpui_missing_glyph_probe(1);
+    assert(wasm.gpui_missing_glyph_probe(0)===0,"Lilex fallback selection");
+    await until(()=>reports()>=4,()=>"missing glyph callback stalled at "+reports());
+    assert(reports()===4,"wrong missing graphemes or spacing class");
+    await install("Devanagari");
+    assert(wasm.gpui_missing_glyph_probe(2)===0,"dynamic Devanagari fallback");
+    await until(()=>reports()>=5,()=>"no callback after font registration");
+    assert(reports()===5,"unexpected missing graphemes after loading a fallback");
+    for(const style of ["Regular","Bold"])await install(style);
     const entries=[...document.fonts].filter(face=>face.family==="GpuiTestFallback");
     await Promise.all(entries.map(face=>face.loaded));
     assert(entries.map(face=>face.weight).sort().join()==="400,700","missing browser font styles");

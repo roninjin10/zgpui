@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Report missing glyphs for browser-registered fonts and honor disabled, emoji and CJK fallback policies.
 - Connect browser Fetch to `App.setHttpClient` and `img`. Image loads can yield while waiting for headers or body chunks.
 - Match the pinned Core Text backend’s rounding for advances and glyph and font bounds.
 - Preserve HarfBuzz byte offsets for caret placement and hit testing inside Indic graphemes on Linux.

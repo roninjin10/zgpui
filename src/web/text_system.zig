@@ -12,6 +12,7 @@ const l = @import("../line_layout.zig");
 const ts = @import("../text_system.zig");
 const Host = @import("host.zig").Host;
 const GlyphCache = @import("glyph_cache.zig").GlyphCache;
+const CanvasGlyph = @import("glyph_cache.zig").CanvasGlyph;
 const classify = @import("canvas_fallback.zig");
 const canvas = @import("canvas_text.zig");
 const runs = @import("run_replacements.zig");
@@ -53,6 +54,23 @@ const FontFile = struct {
     metrics: ?f.FontMetrics,
     info: f.FontFaceInfo,
 
+    /// Browser font fallback is invisible to measureText. For an installed
+    /// face we can check its Unicode cmap, including nonspacing marks,
+    /// before the browser silently substitutes fonts from the OS.
+    fn covers(self: *const FontFile, cluster: Str) bool {
+        const cmap = self.cmap orelse return false;
+        var it = std.unicode.Utf8View.initUnchecked(cluster).iterator();
+        while (it.nextCodepoint()) |cp| switch (cp) {
+            // Control and default-ignorable scalars (including joiners,
+            // variation selectors and emoji tags) need no separate glyph.
+            0...0x1f, 0x7f...0x9f, 0xad, 0x34f, 0x61c, 0x115f...0x1160, 0x17b4...0x17b5 => continue,
+            0x180b...0x180f, 0x200b...0x200f, 0x2028...0x202e, 0x2060...0x206f => continue,
+            0x3164, 0xfe00...0xfe0f, 0xfeff, 0xffa0, 0xfff0...0xfff8, 0x1bca0...0x1bca3, 0x1d173...0x1d17a, 0xe0000...0xe0fff => continue,
+            else => if (cmap.glyph(cp) == null) return false,
+        };
+        return true;
+    }
+
     fn score(self: *const FontFile, desc: f.Font) f32 {
         // CSS style resolution precedes the directional weight search.
         const style: f32 = if (self.face.style == desc.style) 0 else if (self.face.style == .normal or desc.style == .normal) 4000 else 2000;
@@ -70,7 +88,7 @@ const FontFile = struct {
     }
 };
 const system_fallback = "IBM Plex Sans";
-pub const ClusterFace = struct { font: f.FontId, color: bool };
+pub const ClusterFace = struct { font: f.FontId, color: bool, missing: bool = false };
 
 const Key = struct { font: usize, glyph: u32, size: u32 };
 const T = WebTextSystem;
@@ -250,9 +268,10 @@ pub const WebTextSystem = struct {
         if (self.match(font.desc)) |file| return file.data.clone();
         return null;
     }
-    /// Prefer the explicit cascade and then installed faces in registration
-    /// order. Exclusion is by selected face, independent of feature variants.
-    fn findFallback(self: *T, desc: f.Font, character: u21, excluded: []const f.FontId) !?f.FontId {
+    /// Prefer the explicit cascade, then other faces of the same family,
+    /// then remaining families in registration order. Exclusion is by face,
+    /// independent of feature variants.
+    fn findFallback(self: *T, desc: f.Font, character: u21, tail: Str, excluded: []const f.FontId) !?f.FontId {
         const primary = self.match(desc);
         const chain: []const Str = if (desc.fallbacks) |list| list.fallbackList() else &.{};
         var chosen: ?*FontFile = null;
@@ -260,14 +279,14 @@ pub const WebTextSystem = struct {
         candidates: for (self.files.items) |*file| {
             if (file == primary) continue;
             const cmap = file.cmap orelse continue;
-            if (cmap.glyph(character) == null) continue;
+            if (cmap.glyph(character) == null or !file.covers(tail)) continue;
             for (excluded) |id| {
                 const other = self.record(id) catch continue;
                 if (self.match(other.desc) == file) continue :candidates;
             }
             const pos = for (chain, 0..) |name, i| {
                 if (std.ascii.eqlIgnoreCase(name, file.name)) break i;
-            } else chain.len;
+            } else if (primary != null and std.ascii.eqlIgnoreCase(primary.?.name, file.name)) chain.len else chain.len + 1;
             if (pos > rank) continue;
             if (pos == rank and (!std.ascii.eqlIgnoreCase(chosen.?.name, file.name) or chosen.?.score(desc) <= file.score(desc))) continue;
             chosen = file;
@@ -278,21 +297,41 @@ pub const WebTextSystem = struct {
     }
     pub fn fallbackFont(self: *T, id: f.FontId, character: u21, excluded: []const f.FontId) !?f.FontId {
         if (self.native) |native| return native.fallbackFont(base(id), character, excluded);
-        return self.findFallback((try self.record(id)).desc, character, excluded);
+        return self.findFallback((try self.record(id)).desc, character, "", excluded);
     }
     pub fn clusterFace(self: *T, font: f.FontId, cluster: Str, emoji: bool) !ClusterFace {
-        const desc = (try self.record(font)).desc;
-        var result = ClusterFace{ .font = font, .color = emoji };
-        var file = self.match(desc) orelse return result;
-        var it = std.unicode.Utf8View.initUnchecked(cluster).iterator();
+        var fallback = classify.classifyCanvasFallback(cluster);
+        if (fallback) |*choice| choice.emoji_presentation = emoji;
+        return self.resolveCluster(font, cluster, fallback);
+    }
+
+    pub fn resolveCluster(self: *T, font: f.FontId, cluster: Str, fallback: ?classify.CanvasFallback) !ClusterFace {
+        const primary = base(font);
+        const desc = (try self.record(primary)).desc;
+        const choice = if (fallback) |hint| (if (self.policy.allows(hint.is_emoji)) hint else null) else null;
+        const wants_color = if (choice) |hint| hint.emoji_presentation else false;
+        // CSS-only families expose no font bytes. Preserve browser selection
+        // for them instead of inferring missing glyphs from their width.
+        var file = self.match(desc) orelse return .{ .font = primary, .color = wants_color };
+        var result = ClusterFace{ .font = primary, .color = false };
+        var it = (try std.unicode.Utf8View.init(cluster)).iterator();
         const c = it.nextCodepoint() orelse return result;
-        if (file.cmap) |cmap| if (cmap.glyph(c) == null) {
-            result.font = try self.findFallback(desc, c, &.{}) orelse return result;
-            file = self.match((try self.record(result.font)).desc).?;
-        };
-        if (file.cmap) |cmap| if (cmap.glyph(c)) |id| {
-            if (file.info.isColorGlyph(id)) result.color = true;
-        };
+        if (!file.covers(cluster)) {
+            if (try self.findFallback(desc, c, cluster[it.i..], &.{})) |id| {
+                result.font = id;
+                file = self.match((try self.record(id)).desc).?;
+            } else result.missing = true;
+        }
+        if (!result.missing) {
+            if (file.cmap) |cmap| if (cmap.glyph(c)) |id| {
+                result.color = file.info.isColorGlyph(id);
+            };
+        }
+        if (choice != null and (result.missing or (wants_color and !result.color))) {
+            // Keep Canvas fallback IDs distinct from the requested face,
+            // including in the atlas and in retained layouts.
+            return .{ .font = .init(primary.value | bit), .color = wants_color };
+        }
         return result;
     }
     pub fn fontMetrics(self: *T, id: f.FontId) !f.FontMetrics {
@@ -323,7 +362,8 @@ pub const WebTextSystem = struct {
         var bytes: [4]u8 = undefined;
         const text = bytes[0..try std.unicode.utf8Encode(c, &bytes)];
         var color = if (classify.classifyCanvasFallback(text)) |choice| choice.emoji_presentation else false;
-        if (self.match((try self.record(id)).desc)) |file| if (file.cmap) |cmap| {
+        const record_desc = (try self.record(id)).desc;
+        if (id.value & bit == 0) if (self.match(record_desc)) |file| if (file.cmap) |cmap| {
             const gid = cmap.glyph(c) orelse return null;
             color = color or file.info.isColorGlyph(gid);
         };
@@ -335,7 +375,7 @@ pub const WebTextSystem = struct {
         var prefer_emoji = color;
         if (self.match(desc)) |file| {
             desc.family = file.name;
-            if (file.info.color_glyphs.len != 0) prefer_emoji = false;
+            if (id.value & bit == 0 and file.info.color_glyphs.len != 0) prefer_emoji = false;
         }
         const css_font = try canvas.cssFont(self.allocator, desc, font.mono, prefer_emoji, size);
         const features = desc.features.tagValueList();
@@ -352,10 +392,19 @@ pub const WebTextSystem = struct {
         }
         return out.toOwnedSlice(self.allocator);
     }
+    fn canvasGlyph(self: *T, id: f.FontId, glyph: f.GlyphId) !CanvasGlyph {
+        // Canvas has no direct .notdef API. Use the same replacement
+        // character as DOM layout, without assigning it a real glyph ID.
+        if (glyph.value == 0 and self.native == null) {
+            _ = try self.record(id);
+            return .{ .font_id = id, .text = @import("context.zig").replacement, .color = false };
+        }
+        return self.glyphs.glyph(id, glyph) orelse error.InvalidGlyph;
+    }
     pub fn measure(self: *T, id: f.FontId, glyph: f.GlyphId, size: f32) anyerror!canvas.Metrics {
         const key = Key{ .font = id.value, .glyph = glyph.value, .size = @bitCast(size) };
         if (self.cache.get(key)) |value| return value;
-        const entry = self.glyphs.glyph(id, glyph) orelse return error.InvalidGlyph;
+        const entry = try self.canvasGlyph(id, glyph);
         if (entry.word) |whole| return (try self.measure(id, whole, size)).slice(entry.crop);
         const family = try self.css(id, size, entry.color);
         defer self.allocator.free(family);
@@ -366,12 +415,12 @@ pub const WebTextSystem = struct {
     }
     pub fn glyphRasterBounds(self: *T, p: f.RenderGlyphParams) !g.Bounds(g.DevicePixels) {
         if (self.isNative(p.font_id)) return self.native.?.glyphRasterBounds(p);
-        const entry = self.glyphs.glyph(p.font_id, p.glyph_id) orelse return error.InvalidGlyph;
+        const entry = try self.canvasGlyph(p.font_id, p.glyph_id);
         return (try self.measure(p.font_id, p.glyph_id, p.font_size.value * p.scale_factor)).croppedBounds(p, entry.crop);
     }
     pub fn rasterizeGlyph(self: *T, a: A, p: f.RenderGlyphParams, bounds: g.Bounds(g.DevicePixels)) !ts.RasterizedGlyph {
         if (self.isNative(p.font_id)) return self.native.?.rasterizeGlyph(a, p, bounds);
-        const entry = self.glyphs.glyph(p.font_id, p.glyph_id) orelse return error.InvalidGlyph;
+        const entry = try self.canvasGlyph(p.font_id, p.glyph_id);
         const family = try self.css(p.font_id, p.font_size.value * p.scale_factor, entry.color);
         defer self.allocator.free(family);
         const shift = if (entry.word) |whole| (try self.measure(p.font_id, whole, p.font_size.value * p.scale_factor)).advance * entry.crop.first() else 0;
@@ -385,7 +434,12 @@ pub const WebTextSystem = struct {
     }
 
     pub fn layoutLine(self: *T, a: A, text: Str, size: g.Pixels, fonts: []const l.FontRun) !l.LineLayout {
-        const native = self.native orelse return @import("context.zig").layout(self, a, text, size, fonts);
+        const native = self.native orelse {
+            var line = try @import("context.zig").layout(self, a, text, size, fonts);
+            errdefer line.deinit(a);
+            try self.reportMissing(a, text, fonts, &line);
+            return line;
+        };
         var mapped: []const l.FontRun = fonts;
         var owned: []l.FontRun = &.{};
         defer a.free(owned);
@@ -419,6 +473,11 @@ pub const WebTextSystem = struct {
             std.mem.sortUnstable(runs.Replacement, replacements.items, {}, runs.Replacement.less);
             try runs.applyReplacements(a, &line, replacements.items);
         }
+        try self.reportMissing(a, text, mapped, &line);
+        return line;
+    }
+
+    fn reportMissing(self: *T, a: A, text: Str, mapped: []const l.FontRun, line: *const l.LineLayout) !void {
         if (self.sink) |sink| {
             var missing: std.ArrayList(usize) = .empty;
             defer missing.deinit(a);
@@ -429,7 +488,6 @@ pub const WebTextSystem = struct {
             };
             if (missing.items.len != 0) sink.report(a, try f.MissingGlyph.forTextIndices(a, text, mapped, missing.items, self));
         }
-        return line;
     }
 };
 

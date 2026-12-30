@@ -259,3 +259,147 @@ test "web: feature-bearing CSS separates escaped families from validated tags" {
     defer a.free(desc);
     try t.expectEqualStrings("normal 400 24px \"A B\", sans-serif\t\"kern\" 0, \"ss01\" 1", desc);
 }
+
+const Missing = struct {
+    reports: []f.MissingGlyph = &.{},
+    calls: usize = 0,
+
+    fn receive(raw: *anyopaque, a: A, batch: []f.MissingGlyph) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        f.MissingGlyph.deinitMany(a, self.reports);
+        self.reports = batch;
+        self.calls += 1;
+    }
+
+    fn sink(self: *@This()) f.MissingGlyphSink {
+        return .{ .context = self, .report_fn = receive };
+    }
+};
+
+const lilex = @embedFile("../visual_tests/fonts/lilex/Lilex-Regular.ttf");
+
+test "web: installed fonts observe Canvas policy and report whole missing graphemes in source order" {
+    const a = t.allocator;
+    var browser = Browser{ .rtl = true };
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    try web.addFonts(&.{lilex});
+    const id = try web.fontId(f.Font.init("Lilex"));
+    const text = "A界😀👨‍👩‍👧‍👦か\u{3099}";
+    const inputs = [_]l.FontRun{.{ .font_id = id, .len = text.len }};
+    var missing = Missing{};
+    defer f.MissingGlyph.deinitMany(a, missing.reports);
+    web.setMissingGlyphSink(missing.sink());
+    const all = [_]Str{ "界", "😀", "👨‍👩‍👧‍👦", "か\u{3099}" };
+    const cjk = [_]Str{ "界", "か\u{3099}" };
+    for ([_]@TypeOf(web.policy){ .disabled, .emoji, .emoji_and_cjk }, [_][]const Str{ &all, &cjk, &.{} }) |policy, expected| {
+        web.policy = policy;
+        const before = missing.calls;
+        var line = try web.layoutLine(a, text, px(24), &inputs);
+        defer line.deinit(a);
+        try t.expectEqual(before + @as(usize, @intFromBool(expected.len != 0)), missing.calls);
+        if (expected.len != 0) {
+            try t.expectEqual(expected.len, missing.reports.len);
+            for (missing.reports, expected) |report, cluster| {
+                try t.expectEqualStrings(cluster, report.grapheme);
+                try t.expectEqual(.monospace, report.font_class);
+            }
+        }
+        var count: usize = 0;
+        for (line.runs.items) |part| for (part.glyphs.items()) |glyph| {
+            if (glyph.index == 0) continue;
+            const emoji = glyph.index == 4 or glyph.index == 8;
+            const replaced = policy.allows(emoji);
+            try t.expectEqual(replaced, !part.font_id.eql(id));
+            try t.expectEqual(replaced, glyph.id.value != 0);
+            try t.expectEqual(replaced and emoji, glyph.is_emoji);
+            if (replaced) {
+                try t.expect((try web.fontData(part.font_id)) == null);
+            } else {
+                const params = f.RenderGlyphParams{ .font_id = id, .glyph_id = glyph.id, .font_size = px(24), .scale_factor = 1 };
+                var mask = try web.rasterizeGlyph(a, params, try web.glyphRasterBounds(params));
+                defer mask.deinit(a);
+                try t.expectEqualStrings("\u{fffd}", browser.last_text);
+            }
+            count += 1;
+        };
+        try t.expectEqual(4, count);
+    }
+    web.removeMissingGlyphSink(missing.sink());
+    web.policy = .disabled;
+    var detached = try web.layoutLine(a, text, px(24), &inputs);
+    defer detached.deinit(a);
+    try t.expectEqual(2, missing.calls);
+}
+
+test "web: repeated Canvas fallbacks preserve presentation and retain covered text on the primary face" {
+    const a = t.allocator;
+    var browser = Browser{};
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    try web.addFonts(&.{lilex});
+    const id = try web.fontId(f.Font.init("Lilex"));
+    const text = "🕸🕸️🕸︎🕸©";
+    var line = try web.layoutLine(a, text, px(24), &.{.{ .font_id = id, .len = text.len }});
+    defer line.deinit(a);
+    try t.expectEqual(2, line.runs.items.len);
+    const fallback = line.runs.items[0];
+    try t.expect(!id.eql(fallback.font_id));
+    const glyphs = fallback.glyphs.items();
+    try t.expectEqual(4, glyphs.len);
+    for (glyphs, [_]usize{ 0, 4, 11, 18 }, 0..) |glyph, index, i| {
+        try t.expectEqual(index, glyph.index);
+        try t.expectEqual(i == 1, glyph.is_emoji);
+    }
+    try t.expectEqual(glyphs[0].id, glyphs[3].id);
+    const bundled = line.runs.items[1];
+    try t.expectEqual(id, bundled.font_id);
+    try t.expect(!bundled.glyphs.items()[0].is_emoji);
+}
+
+test "web: missing marks require whole-cluster coverage and dynamic fonts resolve without stale reports" {
+    const a = t.allocator;
+    var browser = Browser{};
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    try web.addFonts(&.{lilex});
+    var missing = Missing{};
+    defer f.MissingGlyph.deinitMany(a, missing.reports);
+    web.setMissingGlyphSink(missing.sink());
+    const id = try web.fontId(f.Font.init("Lilex"));
+    const mark = "A\u{93e}";
+    const other = "हिन्दी";
+    const text = mark ++ other;
+    var before = try web.layoutLine(a, text, px(24), &.{.{ .font_id = id, .len = text.len }});
+    defer before.deinit(a);
+    try t.expectEqual(3, missing.reports.len);
+    try t.expectEqualStrings(mark, missing.reports[0].grapheme);
+    try web.addFonts(&.{@embedFile("../visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf")});
+    const installed = try web.fontId(f.Font.init("Noto Sans Devanagari"));
+    var after = try web.layoutLine(a, other, px(24), &.{.{ .font_id = id, .len = other.len }});
+    defer after.deinit(a);
+    try t.expectEqual(1, after.runs.items.len);
+    try t.expectEqual(installed, after.runs.items[0].font_id);
+    for (after.runs.items[0].glyphs.items()) |glyph| try t.expect(glyph.id.value != 0);
+    try t.expectEqual(1, missing.calls);
+}
+
+fn missingFailures(a: A) !void {
+    var browser = Browser{};
+    var web = Web{ .allocator = a, .host = browser.host() };
+    defer web.deinit();
+    try web.addFonts(&.{@embedFile("../apple_text/fixtures/GpuiTestFallback-Regular.ttf")});
+    const id = try web.fontId(f.Font.init("GpuiTestFallback"));
+    var missing = Missing{};
+    defer f.MissingGlyph.deinitMany(a, missing.reports);
+    web.setMissingGlyphSink(missing.sink());
+    const text = "y界😀";
+    var line = try web.layoutLine(a, text, px(24), &.{.{ .font_id = id, .len = text.len }});
+    defer line.deinit(a);
+    try t.expectEqual(1, missing.reports.len);
+    try t.expectEqualStrings("界", missing.reports[0].grapheme);
+}
+
+test "web: cleanup covers partial substitutions and every missing-glyph allocation" {
+    try t.checkAllAllocationFailures(t.allocator, missingFailures, .{});
+}

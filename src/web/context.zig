@@ -14,7 +14,8 @@ const px = g.px;
 /// returns the second half in CSS pixels, relative to the left of the line.
 pub const Cell = extern struct { end_utf16: u32, face: u32, left: f32 = 0, right: f32 = 0 };
 const Face = struct { font: f.FontId, color: bool };
-const Cluster = struct { start: usize, end: usize, isolate: bool, word: usize = 0 };
+pub const replacement = "\u{fffd}";
+const Cluster = struct { start: usize, end: usize, isolate: bool, missing: bool, word: usize = 0 };
 const Word = struct { start: usize, end: usize, left: f32, right: f32, rtl: bool };
 const max_word = 64;
 fn fraction(x: f32, word: Word) u16 {
@@ -90,13 +91,18 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
     defer clusters.deinit(a);
     var next: usize = 0;
     var end: usize = 0;
+    // Only allocate alternative DOM text when a registered face is
+    // missing a whole grapheme. The source offsets stay in the original
+    // UTF-8 text, even if its replacement takes fewer UTF-16 code units.
+    var display: std.ArrayList(u8) = .empty;
+    defer display.deinit(a);
     var utf16: u32 = 0;
     var it = try f.GraphemeIterator.init(text);
     while (it.next()) |cluster| {
         const start = it.offset() - cluster.len;
         while (end <= start) : (next += 1) end += fonts[next].len;
         const eligible = classify.classifyCanvasFallback(cluster);
-        const selected = try system.clusterFace(fonts[next - 1].font_id, cluster, if (eligible) |hint| hint.emoji_presentation else false);
+        const selected = try system.resolveCluster(fonts[next - 1].font_id, cluster, if (it.offset() <= end) eligible else null);
         const face = Face{ .font = selected.font, .color = selected.color };
         const slot = try faces.getOrPut(a, face);
         if (!slot.found_existing) {
@@ -108,13 +114,16 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
             line.ascent = line.ascent.max(metrics.ascentPx(size));
             line.descent = line.descent.max(px(-metrics.descentPx(size).value));
         }
-        utf16 = std.math.add(u32, utf16, @intCast(try std.unicode.calcUtf16LeLen(cluster))) catch return error.LineTooLong;
+        const shown = if (selected.missing) replacement else cluster;
+        if (selected.missing and display.items.len == 0) try display.appendSlice(a, text[0..start]);
+        if (selected.missing or display.items.len != 0) try display.appendSlice(a, shown);
+        utf16 = std.math.add(u32, utf16, @intCast(try std.unicode.calcUtf16LeLen(shown))) catch return error.LineTooLong;
         try cells.append(a, .{ .end_utf16 = utf16, .face = @intCast(slot.index) });
-        try clusters.append(a, .{ .start = start, .end = it.offset(), .isolate = face.color or eligible != null or cluster[0] <= 32 });
+        try clusters.append(a, .{ .start = start, .end = it.offset(), .missing = selected.missing, .isolate = selected.missing or face.color or eligible != null or cluster[0] <= 32 });
     }
     // Embedders with a Canvas-only host may have no DOM. In that case each
     // grapheme is still measured and rendered intact, including ZWJ sequences.
-    const shaped = cells.items.len > 1 and system.host.call(.shape, .{ .text = text, .data = css.items, .out = std.mem.sliceAsBytes(cells.items) }) > 0;
+    const shaped = cells.items.len > 1 and system.host.call(.shape, .{ .text = if (display.items.len != 0) display.items else text, .data = css.items, .out = std.mem.sliceAsBytes(cells.items) }) > 0;
     const order = try a.alloc(usize, cells.items.len);
     defer a.free(order);
     var visual = true;
@@ -122,7 +131,7 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
         if (cell.face >= faces.count()) return error.InvalidFontMetrics;
         const face = faces.keys()[cell.face];
         if (!shaped) {
-            const glyph = try system.glyphs.getOrInsert(system.allocator, face.font, text[cluster.start..cluster.end], face.color);
+            const glyph = if (cluster.missing) f.GlyphId.init(0) else try system.glyphs.getOrInsert(system.allocator, face.font, text[cluster.start..cluster.end], face.color);
             cell.left = line.width.value;
             cell.right = cell.left + (try system.measure(face.font, glyph, size.value)).advance;
             cluster.isolate = true;
@@ -141,7 +150,7 @@ pub fn layout(system: anytype, a: A, text: Str, size: g.Pixels, fonts: []const l
         const face = faces.keys()[cell.face];
         const word = words[cluster.word];
         if (line.runs.items.len == 0 or !line.runs.items[line.runs.items.len - 1].font_id.eql(face.font)) try line.runs.append(a, .{ .font_id = face.font });
-        const glyph = if ((word.start == cluster.start and word.end == cluster.end) or word.right <= word.left)
+        const glyph = if (cluster.missing) f.GlyphId.init(0) else if ((word.start == cluster.start and word.end == cluster.end) or word.right <= word.left)
             try system.glyphs.getOrInsert(system.allocator, face.font, text[cluster.start..cluster.end], face.color)
         else blk: {
             // DOM ranges for ligature components can overlap. Each pixel
