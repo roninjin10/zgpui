@@ -150,4 +150,6 @@ pub fn fromLegacyFrames(a: Allocator, frames: []const LegacyFrame) !RenderImage 
 
 test {
     _ = @import("image_codec/tests.zig");
+    _ = @import("image_codec/tiff.zig");
+    _ = @import("image_codec/exr.zig");
 }

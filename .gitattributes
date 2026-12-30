@@ -7,6 +7,8 @@
 *.svg text eol=lf
 *.txt text eol=lf
 *.ttf binary
+*.exr binary
+*.bgra binary
 
 # Preserve upstream Zafi blobs verbatim for source-tree verification.
 vendor/zafi/src/** whitespace=-blank-at-eol

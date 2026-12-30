@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Decode multipart and compressed OpenEXR files, Group 4 TIFFs and floating-point TIFF predictors. Preserve CMYK, alpha and planar samples in JPEG-compressed TIFFs.
 - Cancel deferred AppKit operations and Quick Look requests when their window closes, including before the main queue runs.
 
 - Add instructions for starting a desktop application and verify the packaged sources from an independent Zig project.

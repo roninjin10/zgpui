@@ -4,6 +4,7 @@ const std = @import("std");
 const assets = @import("../assets.zig");
 const t = @import("types.zig");
 const packing = @import("tiff_packing.zig");
+const fax = @import("tiff/fax.zig");
 const Allocator = std.mem.Allocator;
 const Reader = t.Reader;
 const Writer = std.Io.Writer;
@@ -95,51 +96,74 @@ pub fn decode(a: Allocator, bytes: []const u8, limits: t.Limits) !t.Bitmap {
     const compression = try dir.val(259, 1);
     const color = try dir.val(262, 1);
     const samples = try dir.val(277, 1);
+    const fill_order = try dir.val(266, 1);
     const planar = try dir.val(284, 1);
     const predictor = try dir.val(317, 1);
     const repr = try dir.val(339, 1);
     const orientation = try dir.val(274, 1);
-    if (orientation == 0 or orientation > 8 or planar < 1 or planar > 2 or samples < 1 or samples > 4) return error.InvalidImageData;
+    if (orientation == 0 or orientation > 8 or planar < 1 or planar > 2 or samples < 1 or samples > std.math.maxInt(u16)) return error.InvalidImageData;
+    if (fill_order != 1 and fill_order != 2) return error.InvalidImageData;
     for (0..samples) |k| {
         if (try dir.fields[258].at(k, 1) != depth or try dir.fields[339].at(k, 1) != repr) return error.UnsupportedImageFormat;
     }
     if (repr != 1 and !(repr == 3 and depth == 32)) return error.UnsupportedImageFormat;
     if (depth != 1 and depth != 2 and depth != 4 and depth != 8 and depth != 16 and depth != 32) return error.UnsupportedImageFormat;
-    if (predictor != 1 and predictor != 2) return error.UnsupportedImageFormat;
+    if (predictor != 1 and predictor != 2 and predictor != 3) return error.UnsupportedImageFormat;
+    if (predictor == 3 and repr != 3) return error.UnsupportedImageFormat;
+    if (compression == 4 and (depth != 1 or samples != 1 or color > 1 or predictor != 1)) return error.UnsupportedImageFormat;
+    const extra_tag = dir.fields[338];
+    const extra_count = extra_tag.bytes.len / extra_tag.width;
+    if (extra_count > samples) return error.InvalidImageData;
+    const photo_samples = samples - @as(u32, @intCast(extra_count));
+    const alpha = switch (try dir.val(338, 0)) {
+        1, 2 => true,
+        else => false,
+    };
     const jpeg = compression == 7;
-    switch (color) {
-        0, 1 => if (samples > 2) return error.UnsupportedImageFormat,
-        2 => if (samples < 3) return error.UnsupportedImageFormat,
-        3 => if (samples != 1 or depth > 16) return error.UnsupportedImageFormat,
-        5 => if (samples != 4) return error.UnsupportedImageFormat,
-        6 => if (!jpeg or samples != 3) return error.UnsupportedImageFormat,
+    // An unspecified ExtraSamples channel is not alpha. TIFF permits
+    // additional non-color bands after RGB(A) or CMYK. Keep their stride
+    // for predictors, but do not copy them into the BGRA output.
+    const keep: u32 = switch (color) {
+        0, 1 => if (samples <= 2) samples else return error.UnsupportedImageFormat,
+        2 => switch (photo_samples) {
+            3 => if (alpha) 4 else 3,
+            4 => 4,
+            else => return error.UnsupportedImageFormat,
+        },
+        3 => if (samples == 1 and depth <= 16) 1 else return error.UnsupportedImageFormat,
+        5 => if (photo_samples == 4 and !alpha) 4 else return error.UnsupportedImageFormat,
+        6 => if (jpeg and samples == 3) 3 else return error.UnsupportedImageFormat,
         else => return error.UnsupportedImageFormat,
-    }
-    if (jpeg and (planar == 2 or (color != 1 and color != 2 and color != 6))) return error.UnsupportedImageFormat;
-    const native: u8 = @intCast((samples * depth + 7) / 8);
+    };
+    if (jpeg and (depth != 8 or predictor != 1 or color == 3 or (color == 6 and planar == 2))) return error.UnsupportedImageFormat;
+    const native = (samples * depth + 7) / 8;
     _ = try limits.checkImage(w, h, (@as(u64, w) * h) *| native);
     const tiled = dir.fields[324].bytes.len != 0;
     const tw = if (tiled) try dir.val(322, 0) else w;
     const th = if (tiled) try dir.val(323, 0) else @min(h, try dir.val(278, h));
     if (tw == 0 or th == 0) return error.InvalidImageData;
+    if (jpeg and (tw > 65535 or th > 65535)) return error.InvalidImageData;
     const offsets = dir.fields[if (tiled) @as(usize, 324) else 273];
     const sizes = dir.fields[if (tiled) @as(usize, 325) else 279];
     const cols = (w - 1) / tw + 1;
     const rows = (h - 1) / th + 1;
     const planes = if (planar == 2) samples else 1;
     const channels = samples / planes;
-    const chunks = @as(u64, cols) * rows * planes;
+    if (jpeg and (channels > 4 or channels == 2)) return error.UnsupportedImageFormat;
+    const chunks = @as(u64, cols) * rows *| planes;
     if (chunks > offsets.bytes.len / offsets.width or chunks > sizes.bytes.len / sizes.width) return error.InvalidImageData;
     const stride = (@as(u64, tw) * channels * depth + 7) / 8;
     if (stride *| th > @min(limits.max_image_bytes, std.math.maxInt(usize))) return error.ImageTooLarge;
     // Edge tiles may extend past the display. Cap the aggregate work too.
     if ((stride *| th) *| chunks > limits.max_image_bytes *| 4) return error.ImageTooLarge;
+    if (compression == 4 and @as(u64, tw) * th *| chunks > limits.max_image_bytes *| 4) return error.ImageTooLarge;
     const swap = orientation >= 5;
-    var out = try t.alloc(a, if (swap) h else w, if (swap) w else h, native, limits);
+    var out = try t.alloc(a, if (swap) h else w, if (swap) w else h, 4, limits);
     errdefer out.deinit();
     const dst = t.pixels(&out);
     @memset(dst, .{ 0, 0, 0, 255 });
-    const buffer = try a.alloc(u8, if (jpeg) 0 else @intCast(stride * th));
+    const direct_cmyk = color == 5 and planar == 1 and (depth == 8 or depth == 16);
+    const buffer = try a.alloc(u8, if (color == 6) 0 else @intCast(stride * th));
     defer a.free(buffer);
     for (0..@intCast(chunks)) |index| {
         const start = try offsets.get(index);
@@ -151,25 +175,57 @@ pub fn decode(a: Allocator, bytes: []const u8, limits: t.Limits) !t.Bitmap {
         const plane = index / cols / rows;
         const width = @min(tw, w - x);
         const height = @min(th, h - y);
+        const chunk_height: u32 = if (tiled) th else @intCast(height);
+        const needed: usize = @intCast(stride * chunk_height);
         if (jpeg) {
-            var rgb = try jpegStrip(a, dir.fields[347].bytes, source, tw, if (tiled) th else @intCast(height));
-            defer rgb.deinit();
-            const pixels = std.mem.bytesAsSlice(t.Pixel, rgb.asBytes(0).?);
-            for (0..height) |sy| for (0..width) |sx| {
-                dst[t.orientedIndex(x + sx, y + sy, w, h, @intCast(orientation))] = pixels[sy * tw + sx];
-            };
-            continue;
+            const tables = dir.fields[347].bytes;
+            const data = try jpegData(a, tables, source, limits);
+            defer if (tables.len != 0) a.free(data);
+            if (color == 6) {
+                // For YCbCr keep the normal JPEG conversion and upsampling.
+                var rgb = try @import("backend.zig").decode(a, data, .jpeg, .{ .max_image_bytes = @as(u64, tw) * chunk_height *| 4 });
+                defer rgb.deinit();
+                const size = rgb.size(0);
+                if (size.width.value != tw or size.height.value != chunk_height) return error.InvalidImageData;
+                const pixels = std.mem.bytesAsSlice(t.Pixel, rgb.asBytes(0).?);
+                for (0..height) |sy| for (0..width) |sx| {
+                    dst[t.orientedIndex(x + sx, y + sy, w, h, @intCast(orientation))] = pixels[sy * tw + sx];
+                };
+                continue;
+            }
+            // The IFD determines the channel layout.
+            // In particular, CMYK stores ink coverage directly.
+            var input: std.Io.Reader = .fixed(data);
+            try @import("image_backend").jpeg.decodeComponents(a, &input, .{
+                .max_width = tw,
+                .max_height = chunk_height,
+                // Accommodate padding up to the largest supported JPEG MCU.
+                .max_pixels = (@as(u64, tw) + 31) *| (@as(u64, chunk_height) + 31),
+                .max_input_bytes = data.len,
+            }, tw, chunk_height, channels, buffer[0..needed]);
+        } else if (compression == 4) {
+            try fax.unpack(source, buffer[0..needed], tw, fill_order == 2);
+        } else {
+            try packing.unpack(a, compression, source, buffer[0..needed]);
+            if (compression == 1 and fill_order == 2 and depth < 8) {
+                for (buffer[0..needed]) |*byte| byte.* = @bitReverse(byte.*);
+            }
         }
-        const needed: usize = @intCast(stride * (if (tiled) @as(usize, th) else height));
-        try packing.unpack(a, compression, source, buffer[0..needed]);
         const rowlen: usize = @intCast(stride);
         for (0..height) |sy| {
             const row = buffer[sy * rowlen ..][0..rowlen];
-            if (predictor == 2) try packing.predict(row, channels, depth, dir.endian);
+            // Predictor 3 differences byte planes in one continuous row,
+            // including the bytes for padded pixels at a tile's right edge.
+            if (predictor == 2 or predictor == 3) try packing.predict(row, channels, if (predictor == 3) 8 else depth, dir.endian);
             for (0..width) |sx| {
                 const p = &dst[t.orientedIndex(x + sx, y + sy, w, h, @intCast(orientation))];
-                for (0..channels) |k| {
-                    const sample = readSample(row, sx * channels + k, depth, dir.endian);
+                if (direct_cmyk) {
+                    p.* = cmyk(row, sx * channels, depth, dir.endian);
+                    continue;
+                }
+                for (0..@min(channels, keep -| plane)) |k| {
+                    const i = sx * channels + k;
+                    const sample = if (predictor == 3) floatSample(row, i) else readSample(row, i, depth, dir.endian);
                     const value = toByte(sample, depth, repr);
                     switch (color) {
                         0, 1 => if (plane + k == 0) {
@@ -193,14 +249,16 @@ pub fn decode(a: Allocator, bytes: []const u8, limits: t.Limits) !t.Bitmap {
             }
         }
     }
-    if (color == 5) {
+    if (color == 5 and !direct_cmyk) {
         for (dst) |*p| {
             const black = 255 - @as(u16, p[3]);
             for (p[0..3]) |*v| v.* = @intCast(((255 - @as(u16, v.*)) * black + 127) / 255);
             std.mem.swap(u8, &p[0], &p[2]);
             p[3] = 255;
         }
-    } else if ((samples == 2 or samples == 4) and try dir.val(338, 0) == 1) {
+    } else if (color <= 1 and samples == 2 and try dir.val(338, 0) == 1) {
+        // Keep our grayscale-alpha extension. For RGB, image 0.25.10
+        // returns associated and unassociated channel values as stored.
         for (dst) |*p| {
             if (p[3] != 0) for (p[0..3]) |*v| {
                 v.* = @intCast(@min((@as(u16, v.*) * 255 + p[3] / 2) / p[3], 255));
@@ -210,19 +268,41 @@ pub fn decode(a: Allocator, bytes: []const u8, limits: t.Limits) !t.Bitmap {
     return out;
 }
 
-fn jpegStrip(a: Allocator, tables: []const u8, strip: []const u8, width: u32, height: u32) !assets.RenderImage {
-    var merged: std.ArrayList(u8) = .empty;
-    defer merged.deinit(a);
-    if (tables.len != 0) {
-        if (tables.len < 4 or strip.len < 4 or !std.mem.endsWith(u8, tables, "\xff\xd9") or !std.mem.startsWith(u8, strip, "\xff\xd8")) return error.InvalidImageData;
-        try merged.appendSlice(a, tables[0 .. tables.len - 2]);
-        try merged.appendSlice(a, strip[2..]);
+/// Borrow a complete strip or splice the shared JPEGTables before the
+/// strip scan. The caller frees the result only when the tables are present.
+fn jpegData(a: Allocator, tables: []const u8, strip: []const u8, limits: t.Limits) ![]const u8 {
+    if (tables.len == 0) return strip;
+    if (tables.len < 4 or strip.len < 4 or !std.mem.endsWith(u8, tables, "\xff\xd9") or !std.mem.startsWith(u8, strip, "\xff\xd8")) return error.InvalidImageData;
+    const prefix = tables[0 .. tables.len - 2];
+    const scan = strip[2..];
+    const len = std.math.add(usize, prefix.len, scan.len) catch return error.ImageTooLarge;
+    if (len > limits.max_image_bytes) return error.ImageTooLarge;
+    const merged = try a.alloc(u8, len);
+    @memcpy(merged[0..prefix.len], prefix);
+    @memcpy(merged[prefix.len..], scan);
+    return merged;
+}
+
+// TIFF Technical Note 3 orders these four byte planes by significance,
+// independently of the IFD's byte order. Read directly from the decoded
+// planes to avoid a second row-sized allocation.
+fn floatSample(row: []const u8, i: usize) u32 {
+    const n = row.len / 4;
+    return std.mem.readInt(u32, &.{ row[i], row[n + i], row[2 * n + i], row[3 * n + i] }, .big);
+}
+
+// Match image 0.25.10: multiply at source precision, truncate each channel,
+// then perform the 16-bit to 8-bit conversion.
+fn cmyk(row: []const u8, i: usize, depth: u32, endian: Endian) t.Pixel {
+    const max: f32 = if (depth == 8) 255 else 65535;
+    const k: f32 = @floatFromInt(readSample(row, i + 3, depth, endian));
+    const light = 1 - k / max;
+    var p = t.Pixel{ 0, 0, 0, 255 };
+    for (0..3) |channel| {
+        const ink: f32 = @floatFromInt(readSample(row, i + channel, depth, endian));
+        p[2 - channel] = toByte(@intFromFloat((max - ink) * light), depth, 1);
     }
-    var image = try @import("backend.zig").decode(a, if (tables.len == 0) strip else merged.items, .jpeg, .{ .max_image_bytes = @as(u64, width) * height *| 4 });
-    errdefer image.deinit();
-    const size = image.size(0);
-    if (size.width.value != width or size.height.value != height) return error.InvalidImageData;
-    return image;
+    return p;
 }
 
 fn readSample(row: []const u8, index: usize, depth: u32, endian: Endian) u32 {
@@ -285,4 +365,8 @@ fn page(w: *Writer, src: t.Source, offset: u32, last: bool) !u32 {
     try w.writeAll(&.{ 8, 0, 8, 0, 8, 0, 8, 0 });
     for (src.pixels) |p| try w.writeAll(&.{ p[2], p[1], p[0], p[3] });
     return next;
+}
+
+test {
+    _ = @import("tiff/tests.zig");
 }

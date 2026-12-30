@@ -251,6 +251,8 @@ test "ImageCodec ZIP EXR horizontal predictor, reversed byte shuffle and chunk b
     try testing.expectEqualSlices(u8, image.asBytes(0).?, result.asBytes(0).?);
     try testing.expectError(error.InvalidImageData, codec.decode(bytes[0 .. offset + zip.len - 1], null, .{}));
     bytes[pos] = 8;
+    try testing.expectError(error.InvalidImageData, codec.decode(bytes, null, .{}));
+    bytes[pos] = 10;
     try testing.expectError(error.UnsupportedImageFormat, codec.decode(bytes, null, .{}));
 }
 

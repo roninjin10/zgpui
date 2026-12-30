@@ -3,6 +3,9 @@
 
 //! JFIF/JPEG.
 //!
+//! Local zgpui change: decodeComponents exposes unconverted sample rows
+//! for containers that supply their own color interpretation, such as TIFF.
+//!
 //! The third format here and much the largest, because it is the only one that
 //! is genuinely a *compression* format rather than a container around pixels.
 //! BMP stores samples. PNG predicts a sample from its neighbours and deflates
@@ -1026,11 +1029,12 @@ fn buildTaps(gpa: Allocator, out_len: u32, sampling: u32, max: u32, plane_len: u
     return taps;
 }
 
-/// Writes the reconstructed planes into the surface, upsampling the
-/// under-sampled ones and converting to colour.
-fn emit(state: *State, sfc: *z2d.Surface, gpa: Allocator) DecodeError!void {
+/// Upsample the reconstructed planes. Color conversion applies only to
+/// surface output. A component buffer keeps the frame's sample order.
+fn emit(state: *State, output: union(enum) { surface: *z2d.Surface, components: []u8 }, gpa: Allocator) DecodeError!void {
     const f = &state.frame.?;
-    const row = try gpa.alloc(Rgba8, f.width);
+    const row = try gpa.alloc(Rgba8, if (output == .surface) f.width else 0);
+    var cursor: usize = 0;
     defer gpa.free(row);
 
     // The taps are the same for every row and every column, so they are built
@@ -1059,9 +1063,15 @@ fn emit(state: *State, sfc: *z2d.Surface, gpa: Allocator) DecodeError!void {
             for (f.components[0..f.n], 0..) |c, i| {
                 s[i] = sampleAt(c, x_taps[i][x], y_taps[i][y]);
             }
-            row[x] = convert(state.colour, s);
+            switch (output) {
+                .surface => row[x] = convert(state.colour, s),
+                .components => |dest| {
+                    @memcpy(dest[cursor..][0..f.n], s[0..f.n]);
+                    cursor += f.n;
+                },
+            }
         }
-        pixels.writeRow(sfc, @intCast(y), row);
+        if (output == .surface) pixels.writeRow(output.surface, @intCast(y), row);
     }
 }
 
@@ -1150,10 +1160,9 @@ fn clampShift(v: i32) u8 {
 
 // -- the entry points --------------------------------------------------------
 
-/// Reads a whole JPEG from `r`, producing a surface the caller owns.
-pub fn decode(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions) DecodeError!z2d.Surface {
+fn decodeState(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions) DecodeError!State {
     var state: State = .{ .gpa = gpa };
-    defer state.deinit();
+    errdefer state.deinit();
 
     var scanner: Scanner = .{ .r = r };
     try scanner.expectSoi();
@@ -1236,15 +1245,33 @@ pub fn decode(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions) DecodeError!z2
         }
     }
 
-    const frame = &(state.frame orelse return error.InvalidData);
-    if (scans == 0) return error.InvalidData;
+    if (state.frame == null or scans == 0) return error.InvalidData;
 
     // Every marker has been seen, so a profile is either complete or is not
     // one and is thrown away.
     if (opts.icc) |out| assembler.finish(out);
 
     try reconstruct(&state);
+    return state;
+}
 
+/// Write upsampled components in frame order without color conversion.
+/// A container may use the fourth sample for alpha or a non-inverted ink.
+/// Dimensions and the exact byte count must agree with the frame header.
+pub fn decodeComponents(gpa: Allocator, r: *Io.Reader, limits: Limits, width: u32, height: u32, channels: u32, dest: []u8) DecodeError!void {
+    var state = try decodeState(gpa, r, .{ .limits = limits });
+    defer state.deinit();
+    const frame = &state.frame.?;
+    if (frame.width != width or frame.height != height or frame.n != channels or
+        @as(u64, width) * height *| channels != dest.len) return error.InvalidData;
+    try emit(&state, .{ .components = dest }, gpa);
+}
+
+/// Reads a whole JPEG from `r`, producing a surface the caller owns.
+pub fn decode(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions) DecodeError!z2d.Surface {
+    var state = try decodeState(gpa, r, opts);
+    defer state.deinit();
+    const frame = &state.frame.?;
     const surface_type = opts.surface_type orelse pixels.naturalSurfaceType(false);
     var sfc: z2d.Surface = z2d.Surface.init(
         surface_type,
@@ -1257,7 +1284,7 @@ pub fn decode(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions) DecodeError!z2
     };
     errdefer sfc.deinit(gpa);
 
-    try emit(&state, &sfc, gpa);
+    try emit(&state, .{ .surface = &sfc }, gpa);
     return sfc;
 }
 

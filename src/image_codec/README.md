@@ -64,7 +64,7 @@ JPEG, PNG, WebP and TIFF images when orientation is available.
 | TGA | Declared true-color, indexed and grayscale, raw and RLE | Top-down uncompressed BGRA32 |
 | PNM | P1–P7, ASCII and binary, packed bits and 8/16-bit samples | RGBA PAM |
 | farbfeld | RGBA16 big endian | RGBA16 big endian |
-| OpenEXR | Flat RGB or RGBA, UINT, HALF and FLOAT, scanlines or full-resolution tiles, NONE, RLE, ZIPS and ZIP | Uncompressed RGBA FLOAT scanlines |
+| OpenEXR | First flat RGB or RGBA part, UINT, HALF and FLOAT, scanlines or full-resolution tiles, NONE, RLE, ZIPS, ZIP, PIZ, PXR24, B44, B44A, DWAA and DWAB | Uncompressed RGBA FLOAT scanlines |
 | QOI | RGB and RGBA | RGBA |
 | DDS | First surface, first mip, DXT1/3/5 or DX10 BC1/2/3 | Read only |
 | Radiance HDR | RGBE scanlines with legacy or planar RLE | RGBE, with opaque output |
@@ -91,16 +91,23 @@ from decoded pixels and omits source metadata, profiles and filenames.
   recoverable boundary ends playback and retains earlier valid frames.
 - The TIFF reader handles unsigned 1/2/4/8/16/32-bit and floating
   32-bit samples, grayscale, palette, RGB(A) and CMYK. It supports
-  uncompressed, PackBits, LZW and Deflate strips or tiles, integer
-  horizontal differencing, and common JPEG-compressed grayscale and
-  color strips. Fax compression, floating predictors, arbitrary
-  multispectral samples, and raw subsampled YCbCr are unsupported.
-- EXR requires a single flat part with unit sampling and up to 64
-  channels including R, G and B. Deep and multipart files, PIZ,
-  PXR24, B44/B44A, DWAA and DWAB are unsupported. The display window
-  determines the output bounds. Input values outside the normalized
-  interval are clipped for 8-bit display. Radiance expects Y followed
-  by X in the resolution line.
+  uncompressed data, PackBits, LZW, Deflate, bilevel CCITT Group 4
+  and 8-bit JPEG strips or tiles. Horizontal and floating-point
+  predictors work with planar and interleaved samples. RGB alpha
+  channels retain their stored values, including associated alpha.
+  Non-color bands following RGB(A) or CMYK are ignored. Group 3,
+  optional Group 4 extension mode, raw subsampled YCbCr and arbitrary
+  multispectral interpretation are unsupported. The [CCITT code
+  tables](tiff/fax_codes.zig) include the MIT notice for fax 0.2.7.
+- EXR accepts flat single-part and multipart files with unit sampling.
+  It selects the first part containing exact channel names R, G and B.
+  A is optional. Other channels contribute to the storage limit. The
+  decoder reads the highest resolution, crops the data window to the
+  display window and clips sample values to the normalized interval for
+  8-bit display. Deep data, subsampled channels, luminance-only images
+  and HTJ2K compression are unsupported. See the [EXR notices and
+  fixtures](exr/NOTICE.md). Radiance expects Y followed by X in the
+  resolution line.
 - Lossy JPEG and VP8 results may vary by rounding or interpolation.
   JPEG arithmetic, lossless, hierarchical and 12-bit files are
   unsupported. The lossless WebP writer uses literal codes, which

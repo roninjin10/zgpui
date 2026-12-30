@@ -24,6 +24,11 @@ Trailing whitespace in license files has been normalized.
 
 ## Local changes
 
+* `z2dimg/src/jpeg.zig` adds `decodeComponents` for TIFF. It writes
+  upsampled, interleaved JPEG samples to a caller-sized buffer before
+  color conversion. Ordinary JPEG and SVG decoding still produce surfaces
+  with the original color conversion. The change uses the same MIT license.
+
 * The `uri` module root exports just the data URL parser. The `vp8`
   root, frame and header sources omit trailing test blocks and their
   generated picture fixtures. The VP8 chroma clamps in `rgb.zig` use
