@@ -61,11 +61,14 @@ pub const SpriteRuns = struct {
     next_index: usize,
     end: usize,
 
-    pub fn next(self: *SpriteRuns, atlas: anytype, sprites: anytype) ?Range {
+    pub inline fn next(self: *SpriteRuns, atlas: anytype, sprites: anytype) ?Range {
         while (self.next_index < self.end and !atlas.isTileLive(sprites[self.next_index].tile)) self.next_index += 1;
         if (self.next_index == self.end) return null;
         const start = self.next_index;
         self.next_index += 1;
+        if (comptime @hasDecl(@TypeOf(atlas.*), "acceptsFour")) {
+            while (self.end - self.next_index >= 4 and atlas.acceptsFour(sprites[self.next_index..][0..4])) self.next_index += 4;
+        }
         while (self.next_index < self.end and atlas.isTileLive(sprites[self.next_index].tile)) self.next_index += 1;
         return .{ .start = start, .end = self.next_index };
     }
@@ -267,16 +270,8 @@ pub const Pass = struct {
             send(void, state.encoder, "setFragmentTexture:atIndex:", .{ page.handle, 4 });
             state.fragment_tex4 = page.handle;
         }
-        const layout = &page.layout;
-        var i = r.start;
-        while (i < r.end) {
-            while (i < r.end and !layout.accepts(items[i].tile)) i += 1;
-            if (i == r.end) break;
-            const run_start = i;
-            i += 1;
-            while (i < r.end and layout.accepts(items[i].tile)) i += 1;
-            strip(state.encoder, .{ .start = run_start, .end = i });
-        }
+        var runs = SpriteRuns{ .next_index = r.start, .end = r.end };
+        while (runs.next(&page.layout, items)) |run| strip(state.encoder, run);
     }
 
     fn surface(self: Pass, encoder: Id, image: Id, index: usize) !void {

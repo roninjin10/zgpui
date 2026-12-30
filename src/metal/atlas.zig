@@ -173,6 +173,30 @@ pub const Layout = struct {
         return self.rectangles.lookup(id);
     }
 
+    // The pass has already selected one page for this batch. Check four
+    // exact rectangles together. A gap, crop or retirement sends the
+    // group back to accepts, including all the preceding valid lanes.
+    pub inline fn acceptsFour(self: *const Layout, sprites: anytype) bool {
+        const Lanes = @Vector(4, u32);
+        const records = self.rectangles.dense.items;
+        var different: Lanes = @splat(0);
+        inline for (0..4) |i| {
+            const tile = &sprites[i].tile;
+            const offset = tile.tile_id.value -% self.rectangles.dense_first;
+            if (offset >= records.len) return false;
+            const record = &records[offset];
+            if (record.state != .live) return false;
+            const rect = record.bounds;
+            const expected: @Vector(4, i32) = .{ rect.origin.x.value, rect.origin.y.value, rect.size.width.value, rect.size.height.value };
+            const bounds = tile.bounds;
+            const actual: @Vector(4, i32) = .{ bounds.origin.x.value, bounds.origin.y.value, bounds.size.width.value, bounds.size.height.value };
+            different |= @bitCast(expected ^ actual);
+        }
+        return @reduce(.Or, different) == 0;
+    }
+
+    pub const isTileLive = accepts;
+
     pub inline fn accepts(self: *const Layout, tile: Tile) bool {
         const rect = self.lookup(tile.tile_id) orelse return false;
         const b = tile.bounds;
@@ -838,6 +862,57 @@ test "Metal layout direct-index lookup matches hash map across interleaved gaps,
     layout.remove(a1.id, null);
     layout.remove(a3.id, null);
     try testing.expect(!layout.accepts(t1) and layout.accepts(t2) and !layout.accepts(t3));
+}
+
+test "Metal sprite batches keep the exact base instances across dense, sparse and invalid tiles" {
+    const SpriteRuns = @import("pass.zig").SpriteRuns;
+    const Sprite = struct { tile: Tile };
+    var layout = try Layout.init(testing.allocator, dims(128, 128));
+    defer layout.deinit();
+    var sprites: [23]Sprite = undefined;
+    for (&sprites, 0..) |*s, i| {
+        const last: u32 = @intCast(100 + i + @as(usize, if (i >= 16) 8 else 0));
+        const slot = (try layout.allocate(dims(8, 8), last)).?;
+        s.tile = .{ .texture_id = .{ .kind = .monochrome, .index = 0 }, .tile_id = slot.id, .bounds = .fromGeometry(slot.rectangle) };
+    }
+    try testing.expectEqual(16, layout.rectangles.dense.items.len);
+    const original = sprites;
+    try testing.expect(layout.acceptsFour(sprites[1..5]));
+    try testing.expect(!layout.acceptsFour(sprites[14..18]));
+    layout.remove(sprites[12].tile.tile_id, 1);
+    layout.remove(sprites[18].tile.tile_id, null);
+
+    for (0..4) |lane| {
+        for (0..7) |mutation| {
+            sprites = original;
+            const tile = &sprites[1 + lane].tile;
+            switch (mutation) {
+                0 => tile.tile_id = .deserialize(99),
+                1 => tile.tile_id = .deserialize(std.math.maxInt(u32)),
+                2 => tile.bounds.origin.x.value += 1,
+                3 => tile.bounds.origin.y.value -= 1,
+                4 => tile.bounds.size.width.value = 0,
+                5 => tile.bounds.size.height.value -= 1, // valid crop
+                6 => tile.* = sprites[12].tile, // retired, still in flight
+                else => unreachable,
+            }
+            try testing.expect(!layout.acceptsFour(sprites[1..5]));
+            for (0..sprites.len) |start| {
+                for (start..sprites.len + 1) |end| {
+                    var runs = SpriteRuns{ .next_index = start, .end = end };
+                    var cursor = start;
+                    while (runs.next(&layout, &sprites)) |run| {
+                        while (cursor < end and !layout.accepts(sprites[cursor].tile)) cursor += 1;
+                        try testing.expectEqual(cursor, run.start);
+                        try testing.expect(run.end > run.start);
+                        while (cursor < end and layout.accepts(sprites[cursor].tile)) cursor += 1;
+                        try testing.expectEqual(cursor, run.end);
+                    }
+                    for (sprites[cursor..end]) |item| try testing.expect(!layout.accepts(item.tile));
+                }
+            }
+        }
+    }
 }
 
 test "Metal mapped row copies agree with the bytewise oracle at every short width and alignment" {
