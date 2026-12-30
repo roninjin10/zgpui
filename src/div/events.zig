@@ -46,6 +46,20 @@ pub const ElementClickedState = struct {
         return self.group or self.element;
     }
 };
+// Permit on then off during scrolling, but stop a hover rule that moves
+// its own hitbox from triggering layout forever under a resting pointer.
+const HoverBudget = struct {
+    round: usize = 0,
+    changes: u8 = 0,
+
+    fn allow(self: *HoverBudget, round: usize) bool {
+        if (self.round != round) self.* = .{ .round = round };
+        if (self.changes == 2) return false;
+        self.changes += 1;
+        return true;
+    }
+};
+
 pub const ElementHoverState = struct { group: bool = false, element: bool = false };
 
 /// Kept across redraws when an identified element participates in events.
@@ -54,6 +68,8 @@ pub const Persistent = struct {
     refs: usize = 1,
     clicked: ElementClickedState = .{},
     hover: ElementHoverState = .{},
+    element_round: HoverBudget = .{},
+    group_round: HoverBudget = .{},
     was_hovered: bool = false,
     clicks: p.ClickState = .{},
 
@@ -213,6 +229,7 @@ pub fn Bindings(comptime W: type) type {
         hover_group: ?context.GroupHitbox = null,
         active_group: ?context.GroupHitbox = null,
         style_hover: ElementHoverState = .{},
+        layout_hover: ElementHoverState = .{},
         hover_style: bool = false,
         cursor: ?styles.CursorStyle = null,
         active: ?*Persistent = null,
@@ -542,34 +559,41 @@ pub fn Bindings(comptime W: type) type {
             try self.cx.deferCallback(update);
         }
 
-        // Layout remembers the most recent pointer event. A later layout
-        // can move a sibling underneath a stationary pointer, so paint may
-        // have observed a different hit. Track that observation on the
-        // frame's listener, including for elements without persistent state.
-        fn updateStyleHover(self: *Self, hovered: bool, pointer: *Pointer) void {
-            const group_hovered = if (self.hover_group) |group| group.isHovered(pointer) else false;
-            var changed = (self.hover_style and self.style_hover.element != hovered) or
-                (self.hover_group != null and self.style_hover.group != group_hovered);
-            self.style_hover = .{ .element = hovered, .group = group_hovered };
-            if (self.active) |state| {
-                if (self.hover_style and state.hover.element != hovered) {
-                    state.hover.element = hovered;
-                    changed = true;
-                }
-                if (self.hover_group != null and state.hover.group != group_hovered) {
-                    state.hover.group = group_hovered;
-                    changed = true;
+        fn reconcileStyle(raw: ?*anyopaque, box: ?p.Hitbox, pointer: *Pointer) bool {
+            const self = cast(raw);
+            const enabled = !pointer.hasActiveDrag() and !pointer.lastInputWasTouch();
+            const hovered = enabled and self.hover_style and box != null and box.?.isHovered(pointer);
+            const group = enabled and self.hover_group != null and self.hover_group.?.isHovered(pointer);
+            var changed = false;
+            var settled = true;
+            inline for (.{ "element", "group" }) |part| {
+                const element = comptime std.mem.eql(u8, part, "element");
+                const present = if (element) self.hover_style else self.hover_group != null;
+                const current = if (element) hovered else group;
+                const stale = @field(self.style_hover, part) != current;
+                changed = changed or stale;
+                @field(self.style_hover, part) = current;
+                if (self.active) |state| {
+                    const layout = &@field(state.hover, part);
+                    if (present and layout.* != current) {
+                        const budget = if (element) &state.element_round else &state.group_round;
+                        if (!stale and !@field(self.layout_hover, part)) {
+                            layout.* = current;
+                        } else if (budget.allow(pointer.hover_round)) {
+                            layout.* = current;
+                            changed = true;
+                        } else settled = false;
+                    }
                 }
             }
             if (changed) self.cx.notify(self.current_view);
+            return settled and !changed;
         }
 
         fn mouseEvent(raw: ?*anyopaque, event: input.MouseEvent, phase: Phase, box: ?p.Hitbox, pointer: *Pointer) void {
             const self = cast(raw);
             const count = self.mouse.items.len;
             const hovered = if (box) |hit| hit.isHovered(pointer) else false;
-            if (phase == .capture and event == .mouse_move and (self.hover_style or self.hover_group != null))
-                self.updateStyleHover(hovered, pointer);
             const hit = box orelse return;
             if (phase == .bubble and event == .scroll and hit.shouldHandleScroll(pointer)) {
                 if (self.scroll_handle) |handle| {
@@ -679,11 +703,12 @@ pub fn Bindings(comptime W: type) type {
             self.hitbox = hitbox;
             const pointer = &window.pointer;
             self.focused = if (self.focus_handle) |handle| window.focusedId() == handle.id else false;
+            const enabled = !pointer.hasActiveDrag() and !pointer.lastInputWasTouch();
             self.style_hover = .{
-                .element = self.hover_style and hitbox != null and hitbox.?.isHovered(pointer),
-                .group = if (self.hover_group) |group| group.isHovered(pointer) else false,
+                .element = enabled and self.hover_style and hitbox != null and hitbox.?.isHovered(pointer),
+                .group = if (self.hover_group) |group| enabled and group.isHovered(pointer) else false,
             };
-            const mouse_listener = p.MouseListener{ .context = self, .call = mouseEvent, .release = releaseCallback };
+            const mouse_listener = p.MouseListener{ .context = self, .call = mouseEvent, .reconcile = if (self.hover_style or self.hover_group != null) reconcileStyle else null, .release = releaseCallback };
             if (hitbox) |box| {
                 try self.hoverAtPaint(box);
                 try pointer.onElementMouseEvent(box, mouse_listener);

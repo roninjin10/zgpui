@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-REVISION = "8033604e6b36262fd4548998ff5d0091d824ff37"
+REVISION = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
 
 
 def run(args, directory, destination):

@@ -81,6 +81,7 @@ pub const TestAppBuilder = struct {
     }
     /// The caller keeps the runtime alive. A new foreground session is
     /// created even when this scheduler already drives another app.
+    pub const withDriver = withScheduler;
     pub fn withScheduler(self: TestAppBuilder, ts: *testlib.TestScheduler) TestAppBuilder {
         var next = self;
         const retained = ts.clone();
@@ -148,6 +149,7 @@ pub const TestAppContext = struct {
     pub const deinit = M.deinit;
     pub const applicationHandle = M.applicationHandle;
     pub const platform = M.platform;
+    pub const driver = M.scheduler;
     pub const scheduler = M.scheduler;
     pub const backgroundExecutor = M.backgroundExecutor;
     pub const foregroundExecutor = M.foregroundExecutor;

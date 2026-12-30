@@ -132,6 +132,7 @@ pub const WindowPointer = struct {
     keyboard: ?*keyboard_module.WindowKeyboard = null,
     pointer: Pointer,
     hovered: bool,
+    hover_round: usize = 1,
     active: bool,
     modifiers: Modifiers = .{},
     last_input_modality: keyboard_module.InputModality = .mouse,
@@ -302,6 +303,7 @@ pub const WindowPointer = struct {
 
     pub fn finishFrame(self: *WindowPointer) !void {
         try self.pointerHitTest();
+        self.frame.reconcileHover(self);
         self.resetCursorStyle();
     }
 
@@ -494,6 +496,10 @@ pub const WindowPointer = struct {
     /// input, including touch and file drags, before gesture synthesis.
     pub fn dispatchEvent(self: *WindowPointer, input: *const PlatformInput) !DispatchEventResult {
         const ctx = self.hooks.context;
+        defer {
+            self.hover_round +%= 1;
+            self.frame.reconcileHover(self);
+        }
         const before = if (self.hooks.update_count) |count| count(ctx) else 0;
         defer if (self.hooks.update_count) |count| {
             if (count(ctx) > before) {

@@ -695,6 +695,27 @@ const HoverCase = struct {
     }
 };
 
+test "div hover relayout follows a stationary pointer for identified styles only" {
+    for ([_]bool{ true, false }) |keyed| for ([_]bool{ false, true }) |grouped| {
+        var cx = try App.init(allocator, t.io);
+        defer cx.deinit();
+        var w: Window = undefined;
+        try w.init(&cx);
+        defer w.deinit();
+        const case = HoverCase{ .keyed = keyed, .grouped = grouped };
+        try HoverCase.move(&w, 60, false);
+        try case.render(&w, 40, false);
+        try case.render(&w, 80, true);
+        try t.expectEqual(keyed, cx.notifications.contains(w.currentView()));
+        try cx.flush();
+        try case.render(&w, 80, true);
+        try t.expect(!cx.notifications.contains(w.currentView()));
+        try case.render(&w, 40, false);
+        try t.expectEqual(keyed, cx.notifications.contains(w.currentView()));
+        try cx.flush();
+    };
+}
+
 test "div hover style compares pointer moves to the last painted hit after a resize" {
     for ([_]bool{ true, false }) |keyed| for ([_]bool{ false, true }) |grouped| {
         const case = HoverCase{ .keyed = keyed, .grouped = grouped };

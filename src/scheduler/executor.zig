@@ -228,6 +228,12 @@ pub const LocalExecutor = struct {
     pub fn timer(self: LocalExecutor, duration: Duration) !Timer {
         return self.backend.timer(duration);
     }
+    pub fn background(self: LocalExecutor) BackgroundExecutor {
+        return .init(self.backend);
+    }
+    pub fn utcNow(self: LocalExecutor) c.SystemTime {
+        return self.backend.clock().utcNow();
+    }
     pub fn now(self: LocalExecutor) c.Instant {
         return self.backend.clock().now();
     }

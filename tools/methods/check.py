@@ -90,6 +90,8 @@ OPTIONS = {
 }
 # Plain data and callbacks, accounted for separately from fn declarations.
 FIELDS = {
+    "RunnableMeta.spawned": ("g.RunnableMeta", "spawned", "g.SpawnTime"),
+    "RunnableMeta.location": ("g.RunnableMeta", "location", "?std.lang.SourceLocation"),
     **{f"randomized_element_tree.RandomizedElementTreeConfig.{name}":
        ("g.randomized_element_tree.RandomizedElementTreeConfig", name, expected)
        for name, expected in (
@@ -139,7 +141,6 @@ NAMES = {
     "Menu.disabled": "withDisabled",
     "PromptButton.ok": "initOk",
     "PromptButton.cancel": "initCancel",
-    "RunnableMeta.new_with_callers_location": "init",
     **{f"FontMetrics.{k}": camel_case(k) + "Px"
        for k in ("ascent", "descent", "line_gap", "underline_position", "underline_thickness",
                  "cap_height", "x_height", "bounding_box")},

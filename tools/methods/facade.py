@@ -215,7 +215,7 @@ class Facade:
             raise ValueError("Review NoAction macro")
         if "pub struct Unbind(pub gpui::SharedString);" not in action:
             raise ValueError("Review Unbind payload")
-        if not re.search(r"pub use web_time::\{[^}]*\bInstant\b", files["gpui_scheduler/src/clock.rs"]):
+        if not re.search(r"pub use web_time::\{[^}]*\bInstant\b", files["gpui_scheduler/src/gpui_scheduler.rs"]):
             raise ValueError("Review scheduler clock provider")
         self.classified.update({
             "CursorStyleIter": "EnumIter derive on CursorStyle",
@@ -240,7 +240,7 @@ class Facade:
         # A few doc-hidden profiler helpers also have a public root re-export.
         definitions = defaultdict(set)
         for path, source in self.sources.items():
-            if not path.startswith("gpui/src/"):
+            if path != "gpui_scheduler/src/seeds.rs" and not path.startswith("gpui/src/"):
                 continue
             for item in FUNCTION.finditer(source):
                 definitions[item[1]].add(hidden(source, item.start()))

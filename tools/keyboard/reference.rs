@@ -1,4 +1,4 @@
-//! Test-only harness for zed-industries/gpui 8033604e6b36. Run check.py.
+//! Test-only harness for zed-industries/gpui 941d56ef9da5. Run check.py.
 //! The script supplies host.rs and keyboard.rs from the pinned revision.
 #![allow(dead_code)]
 mod host;

@@ -1825,3 +1825,53 @@ test "a completed join releases the waiter after consuming the task" {
     try expect(join == .immediate);
     try eq(55, join.poll(.noop).ready);
 }
+
+test "local sessions distinguish idle deadlines and coalesce notifications" {
+    const Listener = struct {
+        count: usize = 0,
+        fn wake(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.count += 1;
+        }
+        fn notify(ptr: *anyopaque, _: s.LocalDispatch) void {
+            @This().wake(ptr);
+        }
+    };
+    var rt = try TestRuntime.init(a, io, .{});
+    defer rt.deinit();
+    var listener = Listener{};
+    const backend = rt.scheduler().scheduler();
+    const session = try s.LocalSession.init(backend, .{ .context = &listener, .notify = Listener.notify });
+    defer session.deinit();
+    const local = session.executor();
+    defer local.deinit();
+    var idle = try local.spawnWhenIdle(null, Value{});
+    defer idle.deinit();
+    var expired = try local.spawnWhenIdle(.zero, Value{});
+    defer expired.deinit();
+    var normal = try local.spawn(Value{});
+    defer normal.deinit();
+    try eq(3, listener.count);
+    try eq(2, session.pendingIdleTurns());
+    try expect(session.nextIdleTurn() == .deadline);
+    try expect(session.turnKind(.idle) and expired.isReady() and !idle.isReady());
+    try expect(session.turnKind(.normal) and normal.isReady());
+    session.close();
+    try expect(idle.poll(.noop) == .cancelled);
+    listener.count = 0;
+    const merged = try s.LocalSession.withWake(backend, .{ .context = &listener, .wake = Listener.wake });
+    defer merged.deinit();
+    const fg = merged.executor();
+    defer fg.deinit();
+    var one = try fg.spawn(Value{});
+    defer one.deinit();
+    var two = try fg.spawn(Value{});
+    defer two.deinit();
+    try eq(1, listener.count);
+    try expect(merged.turn());
+    try eq(s.WakeStatus.more_work, merged.rearmWake());
+    merged.rearmOrWake();
+    try eq(2, listener.count);
+    try expect(merged.turn());
+    try eq(s.WakeStatus.rearmed, merged.rearmWake());
+}

@@ -1,4 +1,4 @@
-//! Reference-only public client for GPUI 8033604e6b36.
+//! Reference-only public client for GPUI 941d56ef9da5.
 //! The Zig library and its applications never link this executable.
 use gpui::{AppContext as _, EventEmitter, TestAppContext, Window, point, px, size};
 

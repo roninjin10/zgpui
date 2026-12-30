@@ -201,29 +201,12 @@ pub const PlatformScheduler = struct {
 
     // Completion and cancellation both close the one-shot. No separate
     // background poll is required, even when the receiver was dropped first.
-    const Fire = struct {
-        sender: s.Timer.Sender,
-        pub const Output = void;
-        pub fn poll(_: *Fire, _: s.Waker) s.Poll(void) {
-            return .{ .ready = {} };
-        }
-        pub fn deinit(self: *Fire) void {
-            self.sender.deinit();
-        }
-    };
     fn timer(ctx: *anyopaque, duration: Duration) anyerror!s.Timer {
-        const self = from(ctx);
-        const d = self.dispatcher;
-        var pair = try s.Timer.init(d.allocator, d.io);
+        const d = from(ctx).dispatcher;
+        var pair = try s.Timer.runnable(d.allocator, d.io, @src());
         errdefer pair.timer.deinit();
-        const builder = s.RunnableBuilder.init(d.allocator, d.io);
-        var job = builder.spawn(Fire{ .sender = pair.sender }, self.scheduler().schedule(.{})) catch |err| {
-            pair.sender.deinit();
-            return err;
-        };
-        job.task.detach();
-        errdefer job.runnable.deinit();
-        try d.dispatchAfter(duration, job.runnable);
+        errdefer pair.runnable.deinit();
+        try d.dispatchAfter(duration, pair.runnable);
         return pair.timer;
     }
     fn startDedicated(ctx: *anyopaque, options: s.DedicatedOptions) anyerror!s.DedicatedExecutor {

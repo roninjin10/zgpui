@@ -209,6 +209,7 @@ pub const TooltipRequest = struct {
 /// prevent defaults, capture pointers and request redraw through the window.
 pub const MouseListener = struct {
     context: ?*anyopaque = null,
+    reconcile: ?*const fn (?*anyopaque, ?Hitbox, *WindowPointer) bool = null,
     call: *const fn (?*anyopaque, input.MouseEvent, Phase, ?Hitbox, *WindowPointer) void,
     release: ?*const fn (?*anyopaque) void = null,
 };
@@ -438,6 +439,20 @@ pub const PointerRecord = struct {
 
     pub fn pushListener(self: *PointerRecord, a: Allocator, hitbox: ?Hitbox, listener: MouseListener) !void {
         return self.listeners.push(a, .{ .hitbox = hitbox, .listener = listener });
+    }
+
+    // Style reconciliation is independent of event propagation. Replayed
+    // listeners use the same hitboxes as the retained frame.
+    pub fn reconcileHover(self: *const PointerRecord, pointer: *WindowPointer) void {
+        var snapshot = self.listeners.snapshot();
+        defer snapshot.deinit();
+        var settled = true;
+        for (snapshot.items()) |entry| {
+            const listener = entry.value.listener;
+            const reconcile = listener.reconcile orelse continue;
+            if (!reconcile(listener.context, entry.value.hitbox, pointer)) settled = false;
+        }
+        if (settled) pointer.hover_round +%= 1;
     }
 
     pub fn dispatch(self: *const PointerRecord, event: input.MouseEvent, phase: Phase, window: *WindowPointer) void {

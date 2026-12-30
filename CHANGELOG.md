@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Advance the Rust comparison target to [941d56ef](https://github.com/zed-industries/gpui/commit/941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f). Hosts can drive local tasks with `ForegroundSession` or `scheduler.LocalSession`. See [session ownership](docs/runtime.md#driving-local-tasks) for notification and shutdown rules.
+- Reconcile hover styles after input and drawing, including cached listeners and identified elements that move beneath a resting pointer.
+
 - Apply simulated resize and bounds requests on the next foreground turn. In tests, drive the scheduler before reading back geometry. Use `simulateSystemAppearanceChange` to test system changes under an application override.
 - Cancel queued and parked foreground tasks when their test app closes, even with a shared scheduler. Dropping an entity guard during an app borrow now runs it after the outermost borrow ends.
 - Isolate repeated cached views with the new `ElementId.view_copy` variant. Preserve UTF-16 input offsets across carriage returns in the browser. Cap timer delays and blocking timeouts at 30 years.

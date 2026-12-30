@@ -749,6 +749,15 @@ pub fn Interactivity(comptime W: type) type {
             }
         };
 
+        fn affectsLayout(patch: *const Patch) bool {
+            var other = patch.*;
+            other.background = null;
+            other.border_color = null;
+            other.box_shadow = null;
+            other.mouse_cursor = null;
+            return !other.eql(.{});
+        }
+
         fn needsHandlers(self: *const Self, stateful: bool) bool {
             return self.bindings != null or stateful or self.hover_style != null or self.tracked_focus_handle != null or
                 self.tracked_scroll_handle != null or self.group_hover_style != null;
@@ -787,6 +796,8 @@ pub fn Interactivity(comptime W: type) type {
                 handlers.cursor = self.base_style.mouse_cursor;
                 handlers.hover_mode = self.hover_listener_mode;
                 handlers.hover_style = self.hover_style != null;
+                if (self.hover_style) |*patch| handlers.layout_hover.element = affectsLayout(patch.get());
+                if (self.group_hover_style) |*group| handlers.layout_hover.group = affectsLayout(group.patch.get());
                 if (self.tracked_focus_handle) |handle| handlers.focus_handle = handle.clone();
                 if (self.group_hover_style) |group| {
                     if (try w.interactions.groupHitbox(group.name, w)) |bound| handlers.hover_group = bound.clone();

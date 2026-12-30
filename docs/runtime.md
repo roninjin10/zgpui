@@ -67,3 +67,12 @@ Use [`TestAppContext.single`](../examples/testing.zig#L230-L243) for a model. Dr
 For [repeatable tests](../src/property_test.zig#L16-L35), `gpui.gpuiTest` accepts `SEED` and `ITERATIONS`. Use `gpui.propertyTest` to generate and shrink inputs. Replay a failing case with the printed `GPUI_PROPTEST_REPLAY` token.
 
 To catch new entities that outlive a test, take a [`leakDetectorSnapshot`](../src/test_context/entities_tests.zig#L40-L57), close the view, release any clones, flush effects and call `assertNoNewLeaks` with the snapshot. [Release the snapshot](../src/entity.zig#L118-L142) with `deinit()`. A [weak handle](../src/entity.zig#L1028-L1056) can already fail to upgrade while final cleanup is pending. Call `assertReleased` only after that cleanup.
+
+## Driving local tasks
+
+Use the app's foreground executor for normal UI work. For a host with its own event loop, create a `gpui.ForegroundSession` on the thread that runs the UI. Its `executor()` returns an owned foreground executor. The lower-level `gpui.scheduler.LocalSession` accepts a scheduler and returns a local executor. Release each executor with `deinit()`.
+
+- Use `init(dispatcher, .{ .context = ptr, .notify = notify })` for one notification per turn. Post the supplied dispatch policy to the event loop. Run `turnKind(.normal)` for normal work and `turnKind(.idle)` for idle work. `nextIdleTurn()` reports the earliest timeout.
+- Use `withWake(dispatcher, .{ .context = ptr, .wake = wake })` to combine notifications. On wake, call `turn()` until the queue is empty or the host reaches its frame budget. Call `rearmOrWake()` to request another wake if work remains.
+
+Callbacks can run on producer threads. Keep the callback context alive until all producers have stopped. Run turns and call `close()` on the owner thread. Closing cancels pending work. Call `deinit()` once to close and release the session. In tests, `cx.driver()` and `withDriver` share the existing deterministic scheduler. The previous Zig scheduler accessors remain available.

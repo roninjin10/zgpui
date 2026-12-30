@@ -66,9 +66,16 @@ pub const DedicatedOptions = struct {
 
 pub const SpawnTime = struct { instant: Instant };
 pub const RunnableMeta = struct {
+    task_id: usize = 0,
     location: ?std.lang.SourceLocation = null,
     return_address: usize = 0,
     spawned: SpawnTime,
+
+    var next_id: Atomic(usize) = .init(1);
+
+    pub fn id(self: RunnableMeta) usize {
+        return self.task_id;
+    }
 
     pub fn init(io: Io, location: std.lang.SourceLocation) RunnableMeta {
         return .{ .location = location, .spawned = .{ .instant = .now(io, .awake) } };
@@ -327,6 +334,7 @@ pub const Header = struct {
     queue_node: List.Node = .{},
     parked_node: List.Node = .{},
     parked: bool = false,
+    idle_deadline: ?Instant = null,
     candidate: bool = false,
     info: ScheduleInfo = .{},
 
@@ -660,6 +668,9 @@ pub fn FallibleTask(comptime T: type) type {
             try writer.writeAll("FallibleTask::");
             try self.task.writeState(writer);
         }
+        pub fn isReady(self: *const Self) bool {
+            return self.task.isReady();
+        }
         pub fn poll(self: *Self, w: Waker) Poll(?T) {
             return switch (self.task.poll(w)) {
                 .pending => .pending,
@@ -740,6 +751,7 @@ pub const RunnableBuilder = struct {
             .destination = destination.clone(),
             .vtable = &.{ .poll = Cell.poll, .drop = Cell.drop, .drop_output = Cell.dropOutput, .destroy = Cell.destroy },
         } };
+        c.header.meta.task_id = RunnableMeta.next_id.fetchAdd(1, .monotonic);
         return .{ .runnable = .{ .header = &c.header }, .task = .{ .spawned = &c.header } };
     }
 };
@@ -780,6 +792,31 @@ pub const Timer = struct {
         }
     };
     pub const Pair = struct { timer: Timer, sender: Sender };
+    pub const Delayed = struct { timer: Timer, runnable: Runnable };
+
+    /// Run or discard the returned runnable exactly once to signal the timer.
+    pub fn runnable(a: Allocator, io: Io, comptime location: std.lang.SourceLocation) !Delayed {
+        const Fire = struct {
+            sender: Sender,
+            pub const Output = void;
+            pub fn poll(_: *@This(), _: Waker) Poll(void) {
+                return .{ .ready = {} };
+            }
+            pub fn deinit(self: *@This()) void {
+                self.sender.deinit();
+            }
+            fn enqueue(_: *anyopaque, r: Runnable, _: ScheduleInfo) void {
+                r.run();
+            }
+        };
+        var pair = try init(a, io);
+        errdefer pair.timer.deinit();
+        errdefer pair.sender.deinit();
+        const builder = RunnableBuilder.init(a, io).metadata(.init(io, location));
+        var job = try builder.spawn(Fire{ .sender = pair.sender }, .{ .context = pair.sender.state, .enqueue = Fire.enqueue });
+        job.task.detach();
+        return .{ .timer = pair.timer, .runnable = job.runnable };
+    }
 
     pub fn init(allocator: Allocator, io: Io) !Pair {
         const s = try allocator.create(State);

@@ -371,7 +371,7 @@ pub fn Views(comptime W: type) type {
                         var draw = self.callback();
                         // The frame adapter updates the request slot in place.
                         // Leave it owned by Drawable if the pass aborts.
-                        if (@hasField(W, "rendered_frame") and self.cached_style != null and global_id != null) {
+                        if (@hasField(W, "rendered_frame") and @hasDecl(@FieldType(W, "rendered_frame"), "mountView") and self.cached_style != null and global_id != null) {
                             self.copy_index = try window.rendered_frame.mountView(global_id.?.*);
                         }
                         if (self.copy_index != 0) {

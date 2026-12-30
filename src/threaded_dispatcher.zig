@@ -121,6 +121,18 @@ pub const ThreadedDispatcher = struct {
     }
 
     /// Borrowed dispatch interface. PlatformScheduler retains it automatically.
+    pub fn backgroundExecutor(self: *ThreadedDispatcher) !@import("executor.zig").BackgroundExecutor {
+        const ps = try platform.PlatformScheduler.init(self.dispatcher());
+        defer ps.deinit();
+        return .fromScheduler(ps.background());
+    }
+    fn wakeSession(ptr: *anyopaque) void {
+        from(ptr).notify();
+    }
+    pub fn foregroundSession(self: *ThreadedDispatcher) !*s.ForegroundSession {
+        self.assertOwner();
+        return s.ForegroundSession.withWake(self.dispatcher(), .{ .context = self, .wake = wakeSession });
+    }
     pub fn dispatcher(self: *ThreadedDispatcher) PlatformDispatcher {
         return .{
             .allocator = self.allocator,
