@@ -103,6 +103,9 @@ test "AppKit native integration renders Metal, handles accessibility actions and
     try t.expect(!n.yes(win, "isVisible"));
     var wake = try w.host.?.native.frameWaker();
     defer if (wake) |*value| value.deinit();
+    // The display notification schedules main-queue work. Close without
+    // pumping the run loop. No app-owned callback may survive shutdown.
+    n.send(void, win, "windowDidChangeScreen:", .{n.nil});
     w.removeWindow();
     try t.expect(!handle.isOpen(cx));
     try t.expectError(error.WindowClosed, handle.read(cx));

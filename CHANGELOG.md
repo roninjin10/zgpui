@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cancel deferred AppKit operations and Quick Look requests when their window closes, including before the main queue runs.
+
 - Add instructions for starting a desktop application and verify the packaged sources from an independent Zig project.
 - Add opt-in browser workers with shared WebAssembly memory, priority scheduling, dedicated tasks, Fetch streaming and cooperative shutdown.
 - Align GPU atlas placement with GPUI and check tile origins across 131,072 operations.

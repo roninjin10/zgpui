@@ -33,6 +33,7 @@ pub const Operation = union(enum) {
     double_click: struct { resizable: bool, minimizable: bool },
     drag: @import("pointer.zig").Synthetic,
     alert: *Alert,
+    preview: Preview,
 
     pub fn run(self: Operation, w: *W) void {
         if (w.closed) return;
@@ -91,6 +92,10 @@ pub const Operation = union(enum) {
                 }
             },
             .drag => |drag| drag.run(w),
+            .preview => |preview| {
+                const ql = w.quick_look orelse return;
+                ql.show(w.allocator, w.view, preview.url, preview.keys_owned) catch |err| w.report(err);
+            },
             .alert => |alert| {
                 const completion = AlertBlock{ .context = alert };
                 send(void, alert.alert, "beginSheetModalForWindow:completionHandler:", .{ obj, &completion });
@@ -99,27 +104,91 @@ pub const Operation = union(enum) {
     }
 };
 
+// All access is confined to AppKit's main thread. Dispatch can still call
+// us after window teardown (or never run again). Give it a serial number,
+// never a pointer into the window allocator. Immediate jobs normally hit
+// the head of the list, delayed jobs can be delivered out of order.
+var pending: std.DoublyLinkedList = .{};
+var serial: usize = 0;
+
 const Job = struct {
+    link: std.DoublyLinkedList.Node = .{},
+    ticket: usize,
     allocator: Allocator,
-    view: Id,
+    owner: *W,
     op: Operation,
+
+    fn register(w: *W, op: Operation) !usize {
+        if (w.closed) return error.WindowClosed;
+        const next = std.math.add(usize, serial, 1) catch return error.TooManyWindowOperations;
+        const job = try w.allocator.create(Job);
+        job.* = .{ .allocator = w.allocator, .owner = w, .ticket = next, .op = op };
+        serial = next;
+        pending.append(&job.link);
+        return next;
+    }
+
+    fn destroy(job: *Job) void {
+        const op = job.op;
+        const a = job.allocator;
+        a.destroy(job);
+        switch (op) {
+            .alert => |alert| alert.release(),
+            .preview => |preview| {
+                n.release(preview.url);
+                for (preview.keys_owned) |*key| key.deinit(a);
+                a.free(preview.keys_owned);
+            },
+            else => {},
+        }
+    }
+
     fn execute(ctx: ?Id) callconv(.c) void {
-        const job: *Job = @ptrCast(@alignCast(ctx.?));
-        const pool = n.pool.init();
-        defer pool.deinit();
-        defer job.allocator.destroy(job);
-        defer n.release(job.view);
-        defer if (job.op == .alert) job.op.alert.release();
-        const w = W.acquire(job.view) orelse return;
-        defer w.release();
-        job.op.run(w);
+        deliver(@intFromPtr(ctx));
+    }
+
+    fn deliver(ticket: usize) void {
+        var node = pending.first;
+        while (node) |entry| : (node = entry.next) {
+            const job: *Job = @fieldParentPtr("link", entry);
+            if (job.ticket != ticket) continue;
+            pending.remove(entry);
+            const pool = n.pool.init();
+            defer pool.deinit();
+            const w = job.owner;
+            w.retain();
+            defer w.release();
+            defer job.destroy();
+            job.op.run(w);
+            return;
+        }
     }
 };
+
+/// Detach the entire batch before dropping any prompts. A cancellation
+/// handler can run a nested loop or synchronously close another window.
+pub fn cancel(w: *W) void {
+    var cancelled: std.DoublyLinkedList = .{};
+    var node = pending.first;
+    while (node) |entry| {
+        node = entry.next;
+        const job: *Job = @fieldParentPtr("link", entry);
+        if (job.owner == w) {
+            pending.remove(entry);
+            cancelled.append(entry);
+        }
+    }
+    while (cancelled.popFirst()) |entry| {
+        const job: *Job = @fieldParentPtr("link", entry);
+        job.destroy();
+    }
+}
+
 pub fn schedule(w: *W, op: Operation, delay: std.Io.Duration) !void {
-    const job = try w.allocator.create(Job);
-    job.* = .{ .allocator = w.allocator, .view = n.retain(w.view), .op = op };
+    const ticket = try Job.register(w, op);
     const q = dispatch.get_main_queue();
-    if (delay.nanoseconds > 0) dispatch.after_f(dispatch.time(.NOW, @intCast(delay.nanoseconds)), q, job, Job.execute) else dispatch.async_f(q, job, Job.execute);
+    const ctx: Id = @ptrFromInt(ticket);
+    if (delay.nanoseconds > 0) dispatch.after_f(dispatch.time(.NOW, @intCast(delay.nanoseconds)), q, ctx, Job.execute) else dispatch.async_f(q, ctx, Job.execute);
 }
 
 /// Takes ownership of the closure on successful scheduling. Null means
@@ -197,35 +266,31 @@ pub const QuickLook = struct {
     }
 };
 const Preview = struct {
-    allocator: Allocator,
-    refs: usize = 1,
-    view: Id,
     url: Id,
     keys_owned: []keys.KeybindingKeystroke,
-    ran: bool = false,
-    pub fn retain(self: *Preview) void {
-        self.refs += 1;
-    }
-    pub fn release(self: *Preview) void {
-        self.refs -= 1;
-        if (self.refs != 0) return;
-        n.release(self.view);
-        n.release(self.url);
-        for (self.keys_owned) |*key| key.deinit(self.allocator);
-        self.allocator.free(self.keys_owned);
-        self.allocator.destroy(self);
+};
+
+// This stack block captures a single integer by value. It needs neither
+// copy nor dispose helpers when NSRunLoop copies it to the heap.
+extern var _NSConcreteStackBlock: [32]?Id;
+const PreviewBlock = extern struct {
+    const Descriptor = extern struct {
+        reserved: usize = 0,
+        size: usize = @sizeOf(PreviewBlock),
+        signature: [*:0]const u8 = "v8@?0",
+    };
+    const descriptor: Descriptor = .{};
+    isa: *const anyopaque = &_NSConcreteStackBlock,
+    flags: u32 = 1 << 30,
+    reserved: u32 = 0,
+    invoke: *const fn (*const PreviewBlock) callconv(.c) void = showPreview,
+    desc: *const Descriptor = &descriptor,
+    ticket: usize,
+
+    fn showPreview(block: *const PreviewBlock) callconv(.c) void {
+        Job.deliver(block.ticket);
     }
 };
-const PreviewBlock = Block(Preview, "v8@?0", &showPreview);
-fn showPreview(block: *const anyopaque) callconv(.c) void {
-    const preview = PreviewBlock.get(block);
-    if (preview.ran) return;
-    preview.ran = true;
-    const w = W.acquire(preview.view) orelse return;
-    defer w.release();
-    const ql = w.quick_look orelse return;
-    ql.show(w.allocator, w.view, preview.url, preview.keys_owned) catch |err| w.report(err);
-}
 /// Quick Look runs a nested loop, so schedule in common run-loop modes
 /// instead of blocking a foreground executor task.
 pub fn previewFile(w: *W, path: []const u8, dismiss: []const keys.KeybindingKeystroke) !void {
@@ -242,8 +307,6 @@ pub fn previewFile(w: *W, path: []const u8, dismiss: []const keys.KeybindingKeys
         n.boolean(false),
         n.nil,
     }) orelse return;
-    const preview = try a.create(Preview);
-    errdefer a.destroy(preview);
     const bindings = try a.alloc(keys.KeybindingKeystroke, dismiss.len);
     errdefer a.free(bindings);
     var count: usize = 0;
@@ -252,9 +315,10 @@ pub fn previewFile(w: *W, path: []const u8, dismiss: []const keys.KeybindingKeys
         dest.* = try source.clone(a);
         count += 1;
     }
-    preview.* = .{ .allocator = a, .view = n.retain(w.view), .url = n.retain(url), .keys_owned = bindings };
-    defer preview.release();
-    const block = PreviewBlock{ .context = preview };
+    const owned_url = n.retain(url);
+    errdefer n.release(owned_url);
+    const ticket = try Job.register(w, .{ .preview = .{ .url = owned_url, .keys_owned = bindings } });
+    const block = PreviewBlock{ .ticket = ticket };
     send(void, n.get(n.class("NSRunLoop"), "mainRunLoop").?, "performInModes:block:", .{ n.arrayOf(n.NSRunLoopCommonModes), &block });
 }
 
@@ -299,4 +363,60 @@ test "macwindow native block copies own alert completion through cancellation an
         try t.expectEqual(1, sink.calls);
         try t.expectEqual(if (respond) @as(?usize, 3) else null, sink.answer);
     }
+}
+
+test "macwindow cancelled queue tickets cannot consume new work at a reused address" {
+    const t = std.testing;
+    const pool = n.pool.init();
+    defer pool.deinit();
+    const Probe = struct {
+        calls: usize = 0,
+        fn changed(ctx: ?Id) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+        }
+        fn init(self: *@This(), w: *W) void {
+            // Only the display operation is called. Its target has no
+            // renderer or associated NSWindow.
+            w.* = .{
+                .allocator = t.allocator,
+                .io = t.io,
+                .handle = undefined,
+                .view = undefined,
+                .window = undefined,
+                .renderer = undefined,
+                .cursor_visible = undefined,
+                .callbacks = .{ .context = self, .display_changed = changed },
+            };
+        }
+    };
+    var first: Probe = .{};
+    var second: Probe = .{};
+    var a: W = undefined;
+    var b: W = undefined;
+    first.init(&a);
+    second.init(&b);
+    defer cancel(&a);
+    defer cancel(&b);
+
+    const stale = try Job.register(&a, .display);
+    const other = try Job.register(&b, .display);
+    const old_block = PreviewBlock{ .ticket = try Job.register(&a, .display) };
+    const copy = _Block_copy(&old_block);
+    defer _Block_release(copy);
+    cancel(&a);
+
+    const current = try Job.register(&a, .display);
+    Job.execute(@ptrFromInt(stale));
+    const block: *const PreviewBlock = @ptrCast(@alignCast(copy));
+    block.invoke(block);
+    try t.expectEqual(0, first.calls);
+    Job.deliver(current);
+    Job.deliver(current);
+    try t.expectEqual(1, first.calls);
+    try t.expectEqual(0, second.calls);
+    Job.deliver(other);
+    try t.expectEqual(1, second.calls);
+    try t.expectEqual(1, a.refs);
+    try t.expectEqual(1, b.refs);
 }

@@ -233,6 +233,7 @@ pub const MacWindow = struct {
         self.retain();
         defer self.release();
         self.closed = true;
+        tasks.cancel(self);
         self.loop.stop();
         self.chrome.endSimple();
         if (self.quick_look) |ql| ql.close(self.view);
@@ -642,4 +643,5 @@ test {
     std.testing.refAllDecls(MacWindow);
     std.testing.refAllDecls(@This());
     _ = @import("macos_window/tests.zig");
+    _ = @import("macos_window/tasks.zig");
 }

@@ -165,6 +165,8 @@ pub fn open(a: Allocator, handle: root.WindowId, params: *const p.WindowParams, 
         send(void, obj, "setDelegate:", .{n.nil});
         n.slot(W, obj).* = null;
         n.slot(W, view).* = null;
+        w.closed = true;
+        @import("tasks.zig").cancel(w);
     }
     send(void, obj, "setDelegate:", .{obj});
     if (params.titlebar) |*titlebar| if (titlebar.title) |*title| try w.setTitle(title.asStr());
