@@ -159,7 +159,7 @@ fn Backend(comptime Store: type) type {
                 }
             }
             const extent = if (dedicated) size else dims(a.default_atlas_size, a.default_atlas_size);
-            var rectangles = try a.AtlasAllocator.init(self.allocator, extent);
+            var rectangles = try a.AtlasAllocator.initGpu(self.allocator, extent);
             errdefer rectangles.deinit();
             rectangles.last_id = self.last_id;
             const region = try rectangles.allocate(size) orelse return error.InvalidAtlasSize;

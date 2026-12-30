@@ -118,7 +118,7 @@ const Layout = struct {
     live: usize = 0,
 
     fn init(allocator: Allocator, size: Size) !Layout {
-        return .{ .rectangles = try .init(allocator, size) };
+        return .{ .rectangles = try .initGpu(allocator, size) };
     }
 
     fn deinit(self: *Layout) void {
@@ -471,7 +471,8 @@ test "Metal native atlas row layout, dedicated pages, eviction, stale tiles and 
         const tile = try b.insert(kind, true, dims(3, 2), &pixels);
         try testing.expectEqual(header.texture_id, tile.texture_id);
         try testing.expectEqual(2, tile.bounds.origin.x.value);
-        try testing.expectEqual(3, tile.bounds.origin.y.value);
+        // A 3-pixel glyph uses an 8-pixel etagere shelf.
+        try testing.expectEqual(8, tile.bounds.origin.y.value);
         const handle = atlas.metalTexture(tile.texture_id).?;
         var out: [24]u8 = undefined;
         const stride = kind.bytesPerPixel() * 3;

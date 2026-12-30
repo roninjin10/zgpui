@@ -1,7 +1,7 @@
 //! Zig rewrite under Apache-2.0 of the allocator-facing parts of
 //! crates/gpui/src/{atlas,platform}.rs at zed-industries/gpui
-//! 8033604e6b36262fd4548998ff5d0091d824ff37. Native shelf packing replaces
-//! etagere. A sorted row of free spans supports arbitrary deallocation, and
+//! 8033604e6b36262fd4548998ff5d0091d824ff37. GPU shelf selection and splitting
+//! follow etagere 0.3.1 (Nicolas Silva, Apache-2.0). A sorted row of free spans supports arbitrary deallocation, and
 //! vertically adjacent vacant shelves merge back into one rectangle.
 
 const std = @import("std");
@@ -98,6 +98,8 @@ pub fn AtlasTextureList(comptime T: type) type {
 const Span = struct {
     left: i32,
     right: i32,
+    // Free-list position, independent of the x order used for coalescing.
+    recency: u32 = 0,
 
     fn width(self: Span) i32 {
         return self.right - self.left;
@@ -109,6 +111,7 @@ const Shelf = struct {
     height: i32,
     live: usize = 0,
     max_gap: i32 = 0,
+    releases: u32 = 0,
     gaps: std.ArrayList(Span) = .empty,
 
     fn updateMax(self: *Shelf) void {
@@ -116,21 +119,28 @@ const Shelf = struct {
         for (self.gaps.items) |gap| self.max_gap = @max(self.max_gap, gap.width());
     }
 
-    fn take(self: *Shelf, width: i32) i32 {
+    fn take(self: *Shelf, width: i32, gpu: bool) Span {
         var best: ?usize = null;
         for (self.gaps.items, 0..) |span, i| {
             if (span.width() < width) continue;
-            if (best == null or span.width() < self.gaps.items[best.?].width()) best = i;
-            if (span.width() == width) break;
+            if (gpu) {
+                if (best == null or span.recency > self.gaps.items[best.?].recency) best = i;
+            } else {
+                if (best == null or span.width() < self.gaps.items[best.?].width()) best = i;
+                if (span.width() == width) break;
+            }
         }
         const gap = &self.gaps.items[best.?];
         const x = gap.left;
         const largest = gap.width() == self.max_gap;
-        gap.left += width;
+        // GPUI uploads the requested texels only. Keep any unusably small
+        // remainder reserved until the corresponding allocation is freed.
+        const reserved = if (gpu and gap.width() - width <= 8) gap.width() else width;
+        gap.left += reserved;
         if (gap.left == gap.right) _ = self.gaps.orderedRemove(best.?);
         if (largest) self.updateMax();
         self.live += 1;
-        return x;
+        return .{ .left = x, .right = x + reserved };
     }
 
     fn release(self: *Shelf, span: Span) void {
@@ -144,7 +154,11 @@ const Shelf = struct {
         if (index > 0 and self.gaps.items[index - 1].right == merged.left) {
             self.gaps.items[index - 1].right = merged.right;
             merged.left = self.gaps.items[index - 1].left;
-        } else self.gaps.insertAssumeCapacity(index, merged);
+        } else {
+            self.releases +%= 1;
+            merged.recency = self.releases;
+            self.gaps.insertAssumeCapacity(index, merged);
+        }
         self.max_gap = @max(self.max_gap, merged.width());
     }
 };
@@ -165,7 +179,49 @@ pub const AtlasAllocator = struct {
     allocated_area: u64 = 0,
     last_id: u32 = 0,
 
-    const Record = struct { bounds: Bounds, retired: bool = false };
+    gpu: bool = false,
+
+    const Record = struct { bounds: Bounds, reserved_right: i32, retired: bool = false };
+
+    /// GPU pages use the same tile origins as GPUI's single-column atlas.
+    /// Regular init keeps the tight packing used by CPU buffers.
+    pub fn initGpu(allocator: Allocator, size: Size) !AtlasAllocator {
+        var result = try init(allocator, size);
+        result.gpu = true;
+        return result;
+    }
+
+    fn shelfHeight(self: *const AtlasAllocator, height: i32) i32 {
+        if (!self.gpu) return height;
+        const quantum: i64 = switch (height) {
+            0...31 => 8,
+            32...127 => 16,
+            128...511 => 32,
+            else => 64,
+        };
+        const rounded = @divTrunc(@as(i64, height) + quantum - 1, quantum) * quantum;
+        return if (rounded > self.size.height.value) height else @intCast(rounded);
+    }
+
+    fn selectGpu(self: *const AtlasAllocator, width: i32, height: i32) ?usize {
+        var chosen: ?usize = null;
+        var limit: i64 = std.math.maxInt(i64);
+        const max_used_height = height +| @divTrunc(height, 2);
+        for (self.shelves.items, 0..) |row, i| {
+            if (row.height < height or row.height >= limit) continue;
+            if (row.live != 0 and row.max_gap < width) continue;
+            // Remember the first oversized occupied row only as a last
+            // resort. An empty row can be split to fit a shorter glyph.
+            if (row.live != 0 and row.height > max_used_height) {
+                if (chosen == null) chosen = i;
+                continue;
+            }
+            chosen = i;
+            limit = row.height;
+            if (limit == height) break;
+        }
+        return chosen;
+    }
 
     pub fn init(allocator: Allocator, size: Size) !AtlasAllocator {
         if (size.width.value <= 0 or size.height.value <= 0) return error.InvalidAtlasSize;
@@ -226,14 +282,15 @@ pub const AtlasAllocator = struct {
 
     pub fn allocate(self: *AtlasAllocator, size: Size) !?Allocation {
         const w = size.width.value;
-        const h = size.height.value;
-        if (w <= 0 or h <= 0 or w > self.size.width.value or h > self.size.height.value) return null;
+        const h = self.shelfHeight(size.height.value);
+        if (w <= 0 or size.height.value <= 0 or w > self.size.width.value or h > self.size.height.value) return null;
         if (self.shelves.items.len == 0) try self.shelves.append(self.allocator, .{ .top = 0, .height = self.size.height.value });
-        const index = self.select(w, h) orelse return null;
+        const index = (if (self.gpu) self.selectGpu(w, h) else self.select(w, h)) orelse return null;
         if (self.last_id == std.math.maxInt(u32)) return error.AtlasIdExhausted;
 
         try self.allocations.ensureUnusedCapacity(self.allocator, 1);
-        const split = self.shelves.items[index].live == 0 and self.shelves.items[index].height > h;
+        const threshold: i32 = if (self.gpu) 8 else 0;
+        const split = self.shelves.items[index].live == 0 and self.shelves.items[index].height - h > threshold;
         if (split) try self.shelves.ensureUnusedCapacity(self.allocator, 1);
         const shelf = &self.shelves.items[index];
         // With n live allocations there are at most n + 1 free spans.
@@ -248,11 +305,11 @@ pub const AtlasAllocator = struct {
             shelf.gaps.appendAssumeCapacity(.{ .left = 0, .right = self.size.width.value });
             shelf.max_gap = self.size.width.value;
         }
-        const left = shelf.take(w);
-        const bounds = Bounds.init(.init(.init(left), .init(shelf.top)), size);
+        const span = shelf.take(w, self.gpu);
+        const bounds = Bounds.init(.init(.init(span.left), .init(shelf.top)), size);
         self.last_id += 1;
         const id = Id.deserialize(self.last_id);
-        self.allocations.putAssumeCapacityNoClobber(id, .{ .bounds = bounds });
+        self.allocations.putAssumeCapacityNoClobber(id, .{ .bounds = bounds, .reserved_right = span.right });
         self.allocated_area += area(size);
         return .{ .id = id, .rectangle = bounds };
     }
@@ -274,7 +331,7 @@ pub const AtlasAllocator = struct {
         }
         const shelf = &self.shelves.items[lo];
         std.debug.assert(shelf.top == bounds.top().value);
-        shelf.release(.{ .left = bounds.left().value, .right = bounds.right().value });
+        shelf.release(.{ .left = bounds.left().value, .right = record.reserved_right });
         if (shelf.live != 0) return true;
         if (lo + 1 < self.shelves.items.len and self.shelves.items[lo + 1].live == 0) {
             var below = self.shelves.orderedRemove(lo + 1);
@@ -369,4 +426,49 @@ test "randomized allocations agree with an independent occupancy bitmap" {
     }
     for (live.items) |block| try testing.expect(packer.deallocate(block.id));
     try testing.expect(try packer.allocate(packer.size) != null);
+}
+
+test "GPU shelf selection, split tails and hole reuse match the pinned etagere trace" {
+    // Generated independently by tools/atlas/reference.rs. Each hash covers
+    // every tile origin, allocation failure and deallocation in the trace.
+    const Stream = struct {
+        state: u32 = 0x9e3779b9,
+        fn next(self: *@This()) u32 {
+            self.state = self.state *% 1664525 +% 1013904223;
+            return self.state;
+        }
+    };
+    var random: Stream = .{};
+    const sizes = [_]i32{ 64, 513, 1024, 2048 };
+    const totals = [_]usize{ 1, 104, 417, 1653 };
+    const digests = [_]u64{ 0x04d71affb2e742bf, 0xbfbc332d5f1a4971, 0xe98655889ba0e29e, 0xc0d498015f4266c1 };
+    for (sizes, totals, digests) |side, total, expected| {
+        var atlas = try AtlasAllocator.initGpu(testing.allocator, dims(side, side));
+        defer atlas.deinit();
+        var live: std.ArrayList(Id) = .empty;
+        defer live.deinit(testing.allocator);
+        var hash: u64 = 0xcbf29ce484222325;
+        for (0..32768) |_| {
+            const choice = random.next();
+            const code: u32 = if (live.items.len != 0 and choice >> 24 < 105) blk: {
+                const index = random.next() % live.items.len;
+                try testing.expect(atlas.deallocate(live.swapRemove(index)));
+                break :blk 0xffffffff;
+            } else blk: {
+                const width: i32 = @intCast(1 + random.next() % 73);
+                const height: i32 = @intCast(1 + random.next() % 137);
+                const item = try atlas.allocate(dims(width, height)) orelse break :blk 0xfffffffe;
+                try live.append(testing.allocator, item.id);
+                try testing.expectEqual(dims(width, height), item.rectangle.size);
+                const pos = item.rectangle.origin;
+                break :blk (@as(u32, @intCast(pos.x.value)) << 16) | @as(u32, @intCast(pos.y.value));
+            };
+            hash = (hash ^ code) *% 0x100000001b3;
+        }
+        try testing.expectEqual(expected, hash);
+        try testing.expectEqual(total, live.items.len);
+        for (live.items) |id| try testing.expect(atlas.deallocate(id));
+        try testing.expectEqual(0, atlas.allocated_area);
+        try testing.expect(try atlas.allocate(dims(side, side)) != null);
+    }
 }

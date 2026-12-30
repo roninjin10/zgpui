@@ -103,7 +103,7 @@ const Backend = struct {
         const format = if (kind == .monochrome) @as(u32, c.WGPUTextureFormat_R8Unorm) else self.ctx.color_texture_format;
         var texture = try Texture.init(self.ctx, "gpui atlas", @intCast(extent.width.value), @intCast(extent.height.value), format, c.WGPUTextureUsage_TextureBinding | c.WGPUTextureUsage_CopyDst);
         errdefer texture.deinit(self.ctx);
-        var p = Page{ .id = .{ .kind = kind, .index = 0 }, .generation = self.next_generation, .texture = texture, .dedicated = dedicated, .is_image = is_image, .rectangles = try .init(self.allocator, extent) };
+        var p = Page{ .id = .{ .kind = kind, .index = 0 }, .generation = self.next_generation, .texture = texture, .dedicated = dedicated, .is_image = is_image, .rectangles = try .initGpu(self.allocator, extent) };
         errdefer p.rectangles.deinit();
         var result = (try p.allocate(size, self.last_id)) orelse return error.InvalidAtlasSize;
         result.texture_id.index = try list.insert(self.allocator, p);
