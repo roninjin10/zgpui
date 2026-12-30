@@ -188,6 +188,9 @@ pub fn Bindings(comptime W: type) type {
         mouse: std.ArrayList(Mouse) = .empty,
         keys: std.ArrayList(Keyboard) = .empty,
         actions: std.ArrayList(Action) = .empty,
+        // Bindings live at a stable address across repaints. Store the
+        // usual single click listener here until more listeners are added.
+        first_click: [1]Click = undefined,
         clicks: std.ArrayList(Click) = .empty,
         aux_clicks: std.ArrayList(Click) = .empty,
         drops: std.ArrayList(Drop) = .empty,
@@ -228,7 +231,9 @@ pub fn Bindings(comptime W: type) type {
             self.refs -= 1;
             if (self.refs != 0) return;
             const a = self.allocator;
-            inline for (.{ "mouse", "keys", "actions", "clicks", "aux_clicks", "drops", "drag_styles" }) |name| cb.clear(a, &@field(self, name));
+            inline for (.{ "mouse", "keys", "actions" }) |name| cb.clear(a, &@field(self, name));
+            if (self.clicks.items.ptr == &self.first_click) self.first_click[0].deinit() else cb.clear(a, &self.clicks);
+            inline for (.{ "aux_clicks", "drops", "drag_styles" }) |name| cb.clear(a, &@field(self, name));
             inline for (.{ "drag", "can_drop", "hover", "key_context", "focus_handle", "hover_group", "active_group", "scroll_handle" }) |name| common.drop(a, &@field(self, name));
             if (self.active) |state| state.release();
             a.destroy(self);
@@ -314,7 +319,19 @@ pub fn Bindings(comptime W: type) type {
         }
 
         pub fn addClick(self: *Self, aux: bool, listener: anytype) !void {
-            try cb.append(self.allocator, if (aux) &self.aux_clicks else &self.clicks, try Click.init(self.allocator, listener));
+            if (aux) return cb.append(self.allocator, &self.aux_clicks, try Click.init(self.allocator, listener));
+            var owned = try Click.init(self.allocator, listener);
+            errdefer owned.deinit();
+            if (self.clicks.capacity == 0) {
+                self.clicks = .initBuffer(&self.first_click);
+                self.clicks.appendAssumeCapacity(owned);
+            } else if (self.clicks.items.ptr == &self.first_click) {
+                // Reserve both slots before transferring the first listener.
+                var list = try std.ArrayList(Click).initCapacity(self.allocator, 2);
+                list.appendAssumeCapacity(self.first_click[0]);
+                list.appendAssumeCapacity(owned);
+                self.clicks = list;
+            } else try self.clicks.append(self.allocator, owned);
         }
         pub fn setHover(self: *Self, listener: anytype) !void {
             cb.replace(self.allocator, &self.hover, try Hover.init(self.allocator, listener));

@@ -131,7 +131,28 @@ pub const ElementId = union(enum) {
         };
     }
 
-    // The allocator is a snapshot arena, reclaimed as one unit on failure.
+    // Reserve the trailing string bytes and parents before taking a
+    // snapshot. Nested parents precede their own strings, so only the
+    // outermost parent needs any extra alignment padding.
+    fn snapshotBytes(self: *const ElementId) usize {
+        var extra: usize = 0;
+        var current = self;
+        while (true) {
+            switch (current.*) {
+                .name, .path => |str| return extra +| str.len,
+                .named_integer => |pair| return extra +| pair.name.len,
+                .code_location => |loc| return extra +| loc.file.len,
+                .named_child => |child| {
+                    if (extra == 0) extra = @alignOf(ElementId) - 1;
+                    extra +|= @sizeOf(ElementId);
+                    extra +|= child.name.len;
+                    current = child.parent;
+                },
+                else => return extra,
+            }
+        }
+    }
+
     fn copy(self: ElementId, arena: Allocator) Allocator.Error!ElementId {
         var result = self;
         switch (result) {
@@ -300,7 +321,7 @@ fn sameIds(left: []const ElementId, right: []const ElementId) bool {
 }
 
 /// Immutable path snapshot. clone() takes another reference, deinit() drops
-/// one. Empty paths have no allocation. The path arena holds its own header.
+/// one. A nonempty snapshot stores its header, IDs and strings in one allocation.
 pub const GlobalElementId = struct {
     ids: []const ElementId = &.{},
     path_hash: PathHash = .EMPTY,
@@ -308,8 +329,11 @@ pub const GlobalElementId = struct {
 
     const Storage = struct {
         refs: usize = 1,
-        arena: std.heap.ArenaAllocator,
+        allocator: Allocator,
+        byte_len: usize,
     };
+    const alignment = @max(@alignOf(Storage), @alignOf(ElementId));
+    const offset = std.mem.alignForward(usize, @sizeOf(Storage), @alignOf(ElementId));
 
     pub fn init(a: Allocator, ids: []const ElementId) !GlobalElementId {
         return withHash(a, ids, PathHash.fromPath(ids));
@@ -318,12 +342,17 @@ pub const GlobalElementId = struct {
     pub fn withHash(a: Allocator, ids: []const ElementId, path_hash: PathHash) !GlobalElementId {
         std.debug.assert(path_hash.value == PathHash.fromPath(ids).value);
         if (ids.len == 0) return .{};
-        var arena = std.heap.ArenaAllocator.init(a);
-        errdefer arena.deinit();
-        const storage = try arena.allocator().create(Storage);
-        const owned = try arena.allocator().alloc(ElementId, ids.len);
-        for (ids, owned) |id, *dst| dst.* = try id.copy(arena.allocator());
-        storage.* = .{ .arena = arena };
+        var total = offset +| (ids.len *| @sizeOf(ElementId));
+        for (ids) |*id| total +|= id.snapshotBytes();
+        if (total == std.math.maxInt(usize)) return error.OutOfMemory;
+        const block = try a.alignedAlloc(u8, .fromByteUnits(alignment), total);
+        errdefer a.free(block);
+        const storage: *Storage = @ptrCast(block.ptr);
+        storage.* = .{ .allocator = a, .byte_len = block.len };
+        var buffer = std.heap.FixedBufferAllocator.init(block[offset..]);
+        const arena = buffer.allocator();
+        const owned = try arena.alloc(ElementId, ids.len);
+        for (ids, owned) |id, *dst| dst.* = try id.copy(arena);
         return .{ .ids = owned, .path_hash = path_hash, .storage = storage };
     }
 
@@ -339,8 +368,8 @@ pub const GlobalElementId = struct {
         if (self.storage) |s| {
             s.refs -= 1;
             if (s.refs == 0) {
-                var arena = s.arena;
-                arena.deinit();
+                const block: [*]align(alignment) u8 = @ptrCast(@alignCast(s));
+                s.allocator.free(block[0..s.byte_len]);
             }
         }
         self.* = .{};
@@ -541,4 +570,31 @@ fn checkSnapshot(a: Allocator) !void {
 
 test "element snapshots retain borrowed bytes and named ancestors across failures" {
     try testing.checkAllAllocationFailures(testing.allocator, checkSnapshot, .{});
+}
+
+test "global element paths keep every borrowed byte and parent in one allocation" {
+    var counted = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+    var name = "prefix".*;
+    const parent = ElementId.from(.{ &name, 10 });
+    const child = ElementId.from(.{ &parent, "x" });
+    const path = [_]ElementId{
+        .from("a"),
+        .from(.{ &child, "grandchild" }),
+        .{ .path = &name },
+        .from(.{ &parent, &name }),
+        .{ .code_location = .{ .file = &name, .line = 2, .column = 4 } },
+        .from(&name),
+    };
+    var snapshot = try GlobalElementId.init(counted.allocator(), &path);
+    var retained = snapshot.clone();
+    defer retained.deinit();
+    snapshot.deinit();
+    @memset(&name, '?');
+    try testing.expectEqual(1, counted.allocations);
+    try testing.expectEqualStrings("prefix", retained.ids[1].named_child.parent.named_child.parent.named_integer.name);
+    try testing.expectEqualStrings("prefix", retained.ids[2].path);
+    try testing.expectEqualStrings("prefix", retained.ids[3].named_child.name);
+    try testing.expectEqualStrings("prefix", retained.ids[4].code_location.file);
+    try testing.expectEqualStrings("prefix", retained.ids[5].name);
+    try testing.expectEqual(PathHash.fromPath(retained.ids), retained.path_hash);
 }

@@ -1275,3 +1275,46 @@ test "stateless Div prepaint preserves hit testing and unwinds text and opacity 
         }
     }
 }
+
+test "div inline click listener survives spill failure and preserves delivery order" {
+    const Probe = struct {
+        index: usize,
+        next: *usize,
+        released: *usize,
+
+        pub fn call(self: *const @This(), _: *const input.ClickEvent, _: *Window, _: *App) !void {
+            try t.expectEqual(self.next.*, self.index);
+            self.next.* += 1;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.released.* += 1;
+        }
+
+        fn exercise(gpa: std.mem.Allocator) !void {
+            var app = try App.init(allocator, t.io);
+            defer app.deinit();
+            var w: Window = undefined;
+            try w.init(&app);
+            defer w.deinit();
+            var created: usize = 0;
+            var released: usize = 0;
+            var next: usize = 0;
+            defer std.debug.assert(released == created);
+            var item = d.Interactivity(Window).init(gpa);
+            defer item.deinit();
+            const listeners = try item.listeners();
+            for (0..4) |i| {
+                created += 1;
+                listeners.addClick(false, @This(){ .index = i, .next = &next, .released = &released }) catch |err| {
+                    try t.expectEqual(i, listeners.clicks.items.len);
+                    for (listeners.clicks.items) |listener| try listener.call(.{ &input.ClickEvent.default, &w, &app });
+                    try t.expectEqual(i, next);
+                    return err;
+                };
+            }
+            for (listeners.clicks.items) |listener| try listener.call(.{ &input.ClickEvent.default, &w, &app });
+            try t.expectEqual(4, next);
+        }
+    };
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
+}

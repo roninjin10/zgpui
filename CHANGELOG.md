@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Store each global element ID in one allocation and keep the first click listener inside its binding bundle.
 - Expose item selection and inherited list metadata through UI Automation. Correct macOS label and value reporting and AT-SPI roles, states and image geometry.
 - Use fractional font weights for primary face selection on Linux and match Core Text trait weights to the pinned font-kit version.
 - Embed GPUI’s PerMonitorV2 DPI and Common Controls v6 manifest on Windows. Set the `windows-manifest` dependency option to `false` if the application supplies its own.
