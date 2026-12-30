@@ -106,6 +106,7 @@ pub fn main(init: std.process.Init) !void {
         try cx.update(Counter.Batch{ .value = &value, .n = 2 });
     }
     try cx.update(tick);
+    try accessibility(&cx);
     var visual = try cx.addEmptyWindow();
     defer visual.deinit();
     var listener = try cx.update(subscribe);
@@ -195,4 +196,81 @@ fn shortcuts(allocator: std.mem.Allocator) !void {
             }
         }
     }
+}
+
+const Controls = struct {
+    value: u32 = 0,
+    const Cx = ui.Context(Controls);
+
+    fn build(_: *Window, _: *Cx) Controls {
+        return .{};
+    }
+
+    fn advance(self: *Controls, _: *const ui.ClickEvent, _: *Window, cx: *Cx) void {
+        self.value += 1;
+        cx.notify();
+    }
+
+    fn increment(_: ?*const ui.a11y.ActionData, _: *Window, _: *App) void {}
+
+    pub fn render(self: *Controls, _: *Window, cx: *Cx) !ui.Div(Window) {
+        const a = cx.app.allocator;
+        var root = (try ui.div(Window, a)).id("panel").role(.application).ariaLabel("Panel").flex().flexCol().sizeFull();
+        errdefer root.deinit();
+        root = root.child((try ui.div(Window, a)).id("advance").role(.button).ariaLabel("Advance").focusable().tabStop(true)
+            .w(ui.px(80)).h(ui.px(30)).onClick(cx.listener(advance)));
+        root = root.child((try ui.div(Window, a)).id("count").role(.spin_button).ariaLabel("Count").ariaNumericValue(@floatFromInt(self.value))
+            .ariaMinNumericValue(0).onA11yAction(.increment, increment).w(ui.px(120)).h(ui.px(28)));
+        return root.child((try ui.div(Window, a)).id("odd").role(.@"switch").ariaLabel("Odd")
+            .ariaToggled(if (self.value % 2 == 1) .true else .false).w(ui.px(62)).h(ui.px(24)));
+    }
+
+    fn inspect(w: *Window, _: *App) ![4]ui.a11y.NodeId {
+        const tree = w.a11y.lastA11yTreeUpdate() orelse return error.NoTree;
+        var ids: [4]ui.a11y.NodeId = undefined;
+        var count: usize = 0;
+        for (tree.nodes) |entry| {
+            const node = entry.node;
+            const label = node.label orelse continue;
+            const role: []const u8 = switch (node.role) {
+                .application => "Application",
+                .button => "Button",
+                .spin_button => "SpinButton",
+                .@"switch" => "Switch",
+                else => continue,
+            };
+            if (count >= ids.len) return error.DuplicateControl;
+            ids[count] = entry.id;
+            count += 1;
+            const rect = node.bounds orelse return error.MissingBounds;
+            trace("control {s} {s} {d} {d} {d} {d} {d} {d} {d} {d} {d}", .{
+                label,                                     role,                                      rect.x0,                                       rect.y0,                      rect.x1,                                                                  rect.y1,
+                @intFromBool(node.supportsAction(.click)), @intFromBool(node.supportsAction(.focus)), @intFromBool(node.supportsAction(.increment)), node.numeric_value orelse -1, if (node.toggled) |t| @as(i8, @intFromBool(t == .true)) else @as(i8, -1),
+            });
+        }
+        if (count != ids.len) return error.MissingControl;
+        return ids;
+    }
+};
+
+fn accessibility(cx: *ui.TestAppContext) !void {
+    var win = try cx.addWindowView(Controls.build);
+    defer win.deinit();
+    try win.cx.simulateAccessibilityActivation();
+    var original: ?[4]ui.a11y.NodeId = null;
+    for (0..8) |step| {
+        try win.cx.simulateResize(.init(ui.px(320 + @as(f32, @floatFromInt(step))), ui.px(240)));
+        try win.cx.simulateScaleFactorChange(if (step % 2 == 0) 1 else 2);
+        try win.cx.runUntilParkedWithFrame();
+        if (step != 0) {
+            try win.cx.simulateClick(.init(ui.px(17), ui.px(11)), .{});
+            try win.cx.runUntilParkedWithFrame();
+        }
+        const ids = try win.cx.update(Controls.inspect);
+        if (original) |first| {
+            if (!std.mem.eql(ui.a11y.NodeId, &ids, &first)) return error.UnstableControl;
+        } else original = ids;
+    }
+    trace("controls close {d}", .{@intFromBool(try win.cx.simulateClose())});
+    try cx.runUntilParked();
 }

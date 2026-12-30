@@ -48,6 +48,12 @@ def compare(checkout, output):
             or sum(line.startswith(b"shortcut ") for line in rust) != 1920
             or sum(line.startswith(b"visible ") for line in rust) != 192 or rust[-1]):
         raise SystemExit("Incomplete runtime trace")
+    controls = [line.split() for line in rust if line.startswith(b"control ")]
+    counts = [int(row[-2]) for row in controls if row[2] == b"SpinButton"]
+    switches = [int(row[-1]) for row in controls if row[2] == b"Switch"]
+    if (len(controls) != 32 or counts != list(range(8)) or switches != [0, 1] * 4
+            or sum(line.startswith(b"controls close ") for line in rust) != 1):
+        raise SystemExit("Incomplete accessibility or pointer dispatch trace")
     print(f"{len(rust)-1} public runtime observations matched GPUI {REVISION[:12]}")
 
 

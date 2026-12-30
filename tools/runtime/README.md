@@ -13,4 +13,6 @@ Both clients start by constructing 32 keymaps with 36 bindings each. An identica
 
 Each client performs 129 batches of zero to eight writes. Each write queues duplicate notifications around a typed event. The trace records delivery order, the state observed from each callback, deferred work, a final batch after cancelling the event subscription and the state at release. Twelve input sequences exercise resizing, display scale changes, mouse motion, Unicode scalar input, whitespace in shortcut sequences, modified Tab, click delivery, keyboard modality, hover and a close request.
 
+An accessibility session exposes a panel, a button, a numeric control and a switch. It resizes the window and alternates display scales across eight frames, clicking the button seven times. Both consumers check node identity across frames. They compare role, label, order, device bounds, advertised click, focus and increment actions, numeric values and toggle state. The comparison also requires the expected counter and toggle sequences, so two inactive controls cannot pass by agreeing with one another.
+
 The script compares all output bytes, checks for missing sections and retains both traces in `target/runtime`. Whitespace typed into a window is significant. The Linux visual job uploads the traces with the desktop captures.

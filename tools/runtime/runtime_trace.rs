@@ -58,6 +58,7 @@ fn main() {
         batch(2);
     }
     cx.update(|_| ());
+    accessibility(&mut cx);
     let mut visual = cx.add_empty_window();
     let _listener = cx.update(|app| {
         app.observe_keystrokes(|event, _, _| {
@@ -169,4 +170,106 @@ fn shortcuts() {
             }
         }
     }
+}
+
+struct Controls(u32);
+
+impl gpui::Render for Controls {
+    fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{AccessibleAction, Role, Toggled, div, prelude::*};
+        div()
+            .id("panel")
+            .role(Role::Application)
+            .aria_label("Panel")
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .id("advance")
+                    .role(Role::Button)
+                    .aria_label("Advance")
+                    .focusable()
+                    .tab_stop(true)
+                    .w(px(80.))
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.0 += 1;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("count")
+                    .role(Role::SpinButton)
+                    .aria_label("Count")
+                    .aria_numeric_value(f64::from(self.0))
+                    .aria_min_numeric_value(0.)
+                    .on_a11y_action(AccessibleAction::Increment, |_, _, _| {})
+                    .w(px(120.))
+                    .h(px(28.)),
+            )
+            .child(
+                div()
+                    .id("odd")
+                    .role(Role::Switch)
+                    .aria_label("Odd")
+                    .aria_toggled(if self.0 % 2 == 1 {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .w(px(62.))
+                    .h(px(24.)),
+            )
+    }
+}
+
+fn accessibility(cx: &mut TestAppContext) {
+    use gpui::{AccessibleAction, Role, Toggled};
+    let (_controls, mut win) = cx.add_window_view(|_, _| Controls(0));
+    win.simulate_accessibility_activation();
+    let mut original = None;
+    for step in 0..8 {
+        win.simulate_resize(size(px(320. + step as f32), px(240.)));
+        win.simulate_scale_factor_change(if step % 2 == 0 { 1. } else { 2. });
+        win.run_until_parked_with_frame();
+        if step != 0 {
+            win.simulate_click(point(px(17.), px(11.)), Default::default());
+            win.run_until_parked_with_frame();
+        }
+        let ids = win.update(|window, _| {
+            let tree = window.last_a11y_tree_update().unwrap();
+            let mut ids = Vec::new();
+            for (id, node) in &tree.nodes {
+                let Some(label) = node.label() else { continue };
+                let role = node.role();
+                if !matches!(
+                    role,
+                    Role::Application | Role::Button | Role::SpinButton | Role::Switch
+                ) {
+                    continue;
+                }
+                ids.push(*id);
+                let rect = node.bounds().unwrap();
+                println!(
+                    "control {label} {role:?} {} {} {} {} {} {} {} {} {}",
+                    rect.x0,
+                    rect.y0,
+                    rect.x1,
+                    rect.y1,
+                    u8::from(node.supports_action(AccessibleAction::Click)),
+                    u8::from(node.supports_action(AccessibleAction::Focus)),
+                    u8::from(node.supports_action(AccessibleAction::Increment)),
+                    node.numeric_value().unwrap_or(-1.),
+                    node.toggled().map_or(-1, |v| i8::from(v == Toggled::True)),
+                );
+            }
+            ids
+        });
+        assert_eq!(ids.len(), 4);
+        assert_eq!(*original.get_or_insert_with(|| ids.clone()), ids);
+    }
+    println!("controls close {}", u8::from(win.simulate_close()));
+    cx.run_until_parked();
 }
