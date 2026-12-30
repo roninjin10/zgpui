@@ -75,12 +75,22 @@ pub fn Draw(comptime Builder: type) type {
             return .{ .origin = origin, .space = if (@TypeOf(space) == Space) space else Window.AvailableSpace.fromSize(space), .builder = builder };
         }
         pub fn call(self: *Self, w: *Window, _: *App) !D.Painted {
-            const host = w.host orelse return error.WindowClosed;
-            host.input_backend.beginFrame(w);
+            if (w.phase != .idle) return error.FrameInProgress;
+            // A direct caller need not already hold a hosted window lease.
+            // Keep it alive until editor publication and callback restoration.
+            var lease = @import("../window/public/dispatch.zig").Update.init(w);
+            defer lease.deinit();
+            if (w.host) |host| {
+                if (host.closing) return error.WindowClosed;
+                host.input_backend.beginFrame(w);
+            }
+            // Isolated drawing never consumes a batch of frame callbacks.
+            const previous = w.host_delivered_callbacks;
             w.host_delivered_callbacks = true;
+            defer w.host_delivered_callbacks = previous;
             errdefer if (self.result) |*result| result.deinit();
             _ = try w.render(&Build{ .job = self });
-            host.input_backend.publish(&host.editor);
+            if (w.host) |host| host.input_backend.publish(&host.editor);
             return self.result.?;
         }
     };

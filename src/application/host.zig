@@ -341,17 +341,27 @@ pub const Host = struct {
             self.scheduleFrame();
         }
     }
+    /// Re-read both native values in the same order as a resize event.
+    /// The caller holds a window update lease across observer callbacks.
+    pub fn boundsChanged(self: *Host) void {
+        self.resized(self.native.contentSize(), self.native.scaleFactor());
+    }
     fn resized(self: *Host, size: p.Size, scale: f32) void {
         if (self.window.phase != .idle) {
             self.pending_resize = .{ .size = size, .scale = scale };
             self.refresh();
             return;
         }
+        // An idle update supersedes a queued notification from inside a
+        // previous draw. Even an unchanged size may reflect a new origin.
+        self.pending_resize = null;
+        const unchanged = self.window.scaleFactor() == scale and std.meta.eql(self.window.viewportSize(), size);
         self.window.resize(size, scale) catch |err| {
             self.window.app.recordEffectError(err);
             return;
         };
         self.window.pointer.boundsChanged(size, self.native.mousePosition());
+        if (unchanged) self.window.refresh();
         self.native.a11yUpdateWindowBounds();
         self.entity_observers.send(.bounds);
     }

@@ -143,6 +143,15 @@ pub const Window = struct {
     pub const toAsync = services.toAsync;
     pub const recordDebugBounds = @import("test_context/rendering.zig").recordDebugBounds;
     pub const windowContext = @import("window_context.zig").toAsync;
+    const lifecycle = @import("window/public/lifecycle.zig");
+    pub const spawn = lifecycle.spawn;
+    pub const spawnWithPriority = lifecycle.spawnWithPriority;
+    pub const presentIfNeeded = lifecycle.presentIfNeeded;
+    pub const paintedQuads = lifecycle.paintedQuads;
+    pub const paintedUnderlines = lifecycle.paintedUnderlines;
+    pub const lastA11yTreeUpdate = lifecycle.lastA11yTreeUpdate;
+    pub const debugBounds = lifecycle.debugBounds;
+    pub const drawElementForTest = lifecycle.drawElementForTest;
     pub const focusView = @import("window_context.zig").focusView;
     pub const replaceRoot = @import("window_context.zig").replaceRoot;
     pub const bounds = services.bounds;
@@ -473,6 +482,30 @@ pub const Window = struct {
         for ([_]P{ size.width, size.height }) |length|
             if (length.value < 0 or !std.math.isFinite(length.value * scale)) return error.InvalidViewport;
     }
+    /// Ask the platform to resize only the content, preserving the origin.
+    /// The window manager owns the resulting geometry. The normal resize
+    /// callback publishes it when available. Offscreen windows apply it now.
+    pub fn requestResize(self: *Window, size: Size) !void {
+        const host = self.host orelse return self.resize(size, self.scaleFactor());
+        if (host.closing) return error.WindowClosed;
+        try validateSize(size, self.scaleFactor());
+        var lease = public.Update.init(self);
+        defer lease.deinit();
+        try host.native.resize(size);
+    }
+
+    /// Reconcile the platform size, scale and pointer, notifying observers
+    /// through the same path as a native bounds notification.
+    pub fn boundsChanged(self: *Window) !void {
+        const host = self.host orelse return error.NoPlatformWindow;
+        if (host.closing) return error.WindowClosed;
+        var lease = public.Update.init(self);
+        defer lease.deinit();
+        host.boundsChanged();
+    }
+
+    /// Apply an already-known viewport and scale to local rendering state.
+    /// Use requestResize to initiate a platform resize.
     pub fn resize(self: *Window, size: Size, scale: f32) !void {
         if (self.phase != .idle) return error.FrameInProgress;
         try validateSize(size, scale);
@@ -633,6 +666,17 @@ pub const Window = struct {
         ptr.* = callback;
         self.next_frame.appendAssumeCapacity(.{ .ptr = @ptrCast(ptr), .invoke = Owned.invoke, .drop = Owned.drop });
         self.requestCallbackFrame();
+    }
+
+    /// Drain a snapshot without drawing or presenting. New callbacks stay
+    /// queued for the next batch. Keep the host alive through every drop.
+    pub fn runNextFrameCallbacks(self: *Window) !usize {
+        if (self.phase != .idle) return error.FrameInProgress;
+        var lease = public.Update.init(self);
+        defer lease.deinit();
+        const count = self.next_frame.items.len;
+        try self.runCallbacks();
+        return count;
     }
 
     pub fn runHostedCallbacks(self: *Window) !void {
@@ -1279,6 +1323,7 @@ test {
     _ = paint;
     _ = public;
     _ = @import("window/public/scopes.zig");
+    _ = @import("window/public/lifecycle.zig");
     _ = prompts;
     _ = inspection;
     _ = overlay;

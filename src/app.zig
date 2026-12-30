@@ -980,6 +980,14 @@ pub const App = struct {
         return lifecycle.listen(self, .quit, callback);
     }
 
+    /// Run the application's shutdown observers and bounded cleanup once.
+    /// Call between updates. A running update or leased window must finish
+    /// before its resources can be torn down.
+    pub fn shutdown(self: *App) !void {
+        const rt = self.runtime orelse return error.NoApplication;
+        if (!rt.events.shutdown(rt)) return error.Borrowed;
+        try self.checkEffects();
+    }
     pub fn quit(self: *App) void {
         if (self.runtime) |runtime| runtime.platform.quit();
     }

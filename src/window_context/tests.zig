@@ -969,3 +969,136 @@ test "Context.focusView checks both app ownership and the focusable entity" {
     const second = try other.open();
     try t.expectError(error.WrongContext, context.focusView(&recipient, other.application.runtime.lookup(second.id).?.window));
 }
+
+test "Window.spawn forwards the associated window and releases the submitted context" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const first = try f.open();
+    const second = try f.open();
+    const w = f.application.runtime.lookup(first.id).?.window;
+    const other = f.application.runtime.lookup(second.id).?.window;
+    const Job = struct {
+        fn run(context: *wc.WindowContext) !Id {
+            return context.update(windowId);
+        }
+        fn closed(context: *wc.WindowContext) !bool {
+            try t.expectError(error.WindowClosed, context.update(windowId));
+            return true;
+        }
+    };
+    var active = try w.spawnWithPriority(.high, Job.run);
+    defer active.deinit();
+    var closed = try other.spawn(Job.closed);
+    defer closed.deinit();
+    other.removeWindow();
+    try f.clock.scheduler().run();
+    try t.expectEqual(first.id, active.poll(.noop).ready);
+    try t.expect(closed.poll(.noop).ready);
+}
+
+test "Window presentation keeps deferred demand and does not consume frame callbacks" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    const host = f.application.runtime.lookup(handle.id).?;
+    var native = f.platform.expectWindow(handle.id);
+    defer native.deinit();
+    const w = host.window;
+    const Batch = struct {
+        count: usize = 0,
+        pub fn call(self: *@This(), win: *Window, _: *App) !void {
+            self.count += 1;
+            if (self.count == 1) try win.onNextFrame(self);
+        }
+    };
+    var batch: Batch = .{};
+    try w.onNextFrame(&batch);
+    const generation = w.generation;
+    const draws = native.drawCount();
+    native.setNextDrawOutcome(.deferred);
+    try w.presentIfNeeded();
+    try t.expect(host.pacer.needs_present);
+    try w.presentIfNeeded();
+    try t.expect(!host.pacer.needs_present);
+    try w.presentIfNeeded();
+    try t.expectEqual(draws + 2, native.drawCount());
+    try t.expectEqual(0, batch.count);
+    try t.expectEqual(1, try w.runNextFrameCallbacks());
+    try t.expectEqual(1, batch.count);
+    try t.expectEqual(1, try w.runNextFrameCallbacks());
+    try t.expectEqual(2, batch.count);
+    try t.expectEqual(0, try w.runNextFrameCallbacks());
+    try t.expectEqual(generation, w.generation);
+    try t.expectEqual(draws + 2, native.drawCount());
+}
+
+test "Window callback batch may close the host without invalidating a later callback" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    const w = f.application.runtime.lookup(handle.id).?.window;
+    const Batch = struct {
+        observed: bool = false,
+        fn close(win: *Window, _: *App) void {
+            win.removeWindow();
+        }
+        pub fn call(self: *@This(), win: *Window, _: *App) void {
+            self.observed = win.host.?.closing;
+        }
+    };
+    var batch: Batch = .{};
+    try w.onNextFrame(Batch.close);
+    try w.onNextFrame(&batch);
+    try t.expectEqual(2, try w.runNextFrameCallbacks());
+    try t.expect(batch.observed);
+    try t.expect(f.application.runtime.lookup(handle.id) == null);
+}
+
+test "Window.requestResize sends native geometry and boundsChanged supersedes a queued resize" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    const host = f.application.runtime.lookup(handle.id).?;
+    const w = host.window;
+    var native = f.platform.expectWindow(handle.id);
+    defer native.deinit();
+    const g = @import("../geometry.zig");
+    const requested = g.size(g.px(143), g.px(78));
+    const origin = native.bounds().origin;
+    try w.requestResize(requested);
+    try t.expectEqual(requested, native.contentSize());
+    try t.expectEqual(origin, native.bounds().origin);
+    try f.clock.scheduler().run();
+    try t.expectEqual(requested, w.viewportSize());
+    // A bounds event during a draw cannot overwrite current layout. A
+    // newer idle notification must supersede it even before the next tick.
+    w.phase = .paint;
+    native.simulateResize(.init(g.px(91), g.px(57)));
+    w.phase = .idle;
+    try t.expect(host.pending_resize != null);
+    try t.expectEqual(requested, w.viewportSize());
+    try w.requestResize(requested);
+    try w.boundsChanged();
+    try t.expect(host.pending_resize == null);
+    try t.expectEqual(requested, w.viewportSize());
+    try t.expectEqual(requested, w.pointer.viewport_size);
+    native.forceFrame();
+    try t.expectEqual(requested, w.viewportSize());
+    try f.clock.scheduler().run();
+}
+
+test "App.shutdown refuses live updates and closes each registered window once" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    {
+        f.cx.startUpdate();
+        defer f.cx.finishUpdate();
+        try t.expectError(error.Borrowed, f.cx.shutdown());
+        try t.expect(f.application.runtime.lookup(handle.id) != null);
+    }
+    try f.cx.shutdown();
+    try t.expect(f.application.runtime.lookup(handle.id) == null);
+    try f.cx.shutdown();
+    try t.expectError(error.Quitting, f.open());
+}
