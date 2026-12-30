@@ -60,6 +60,28 @@ pub const ElementArenaScope = struct {
     }
 };
 
+// Keep the allocation metadata with the original heap payload. A
+// projection only needs the owner and a pointer to the selected field.
+// A draw can reserve the same two words for its arena validity and data.
+const HeapOwner = struct {
+    allocator: Allocator,
+    destroy: *const fn (*HeapOwner) void,
+};
+
+fn HeapValue(comptime T: type) type {
+    return struct {
+        owner: HeapOwner,
+        value: T,
+
+        fn destroy(owner: *HeapOwner) void {
+            const self: *@This() = @alignCast(@fieldParentPtr("owner", owner));
+            const a = owner.allocator;
+            common.drop(a, &self.value);
+            a.destroy(self);
+        }
+    };
+}
+
 /// Move-only storage for out-of-line element data. The arena owns values
 /// created in a draw that fit in one chunk. Otherwise the box owns the value.
 pub fn ElementBox(comptime T: type) type {
@@ -67,17 +89,9 @@ pub fn ElementBox(comptime T: type) type {
         const Self = @This();
         arena: ArenaBox(T),
         heap: struct {
-            allocator: Allocator,
+            owner: *HeapOwner,
             ptr: *T,
-            root: *anyopaque,
-            destroy: *const fn (*anyopaque, Allocator) void,
         },
-
-        fn destroy(raw: *anyopaque, a: Allocator) void {
-            const value: *T = @ptrCast(@alignCast(raw));
-            common.drop(a, value);
-            a.destroy(value);
-        }
 
         /// Takes ownership on success. heap_allocator is only used on fallback.
         pub fn init(heap_allocator: Allocator, value: T) !Self {
@@ -94,16 +108,17 @@ pub fn ElementBox(comptime T: type) type {
             if (current) |arena| {
                 if (arena.fitsInChunk(T)) return .{ .arena = try arena.allocWith(T, context, initialize) };
             }
-            const ptr = try heap_allocator.create(T);
-            errdefer heap_allocator.destroy(ptr);
-            ptr.* = try common.unwrap(initialize(context));
-            return .{ .heap = .{ .allocator = heap_allocator, .ptr = ptr, .root = ptr, .destroy = destroy } };
+            const storage = try heap_allocator.create(HeapValue(T));
+            errdefer heap_allocator.destroy(storage);
+            storage.owner = .{ .allocator = heap_allocator, .destroy = HeapValue(T).destroy };
+            storage.value = try common.unwrap(initialize(context));
+            return .{ .heap = .{ .owner = &storage.owner, .ptr = &storage.value } };
         }
 
         pub fn deinit(self: *Self) void {
             switch (self.*) {
                 .arena => |*box| box.deinit(),
-                .heap => |box| box.destroy(box.root, box.allocator),
+                .heap => |box| box.owner.destroy(box.owner),
             }
             self.* = undefined;
         }
@@ -114,10 +129,8 @@ pub fn ElementBox(comptime T: type) type {
             const result: ElementBox(U) = switch (self.*) {
                 .arena => |*box| .{ .arena = box.map(U, project) },
                 .heap => |box| .{ .heap = .{
-                    .allocator = box.allocator,
+                    .owner = box.owner,
                     .ptr = project(box.ptr),
-                    .root = box.root,
-                    .destroy = box.destroy,
                 } },
             };
             self.* = undefined;
@@ -235,4 +248,40 @@ test "element projected boxes keep the original allocation and destructor on bot
         try t.expectEqual(drawing, projected == .arena);
     }
     try t.expectEqual(2, drops);
+}
+
+test "heap element views preserve alignment and ownership through repeated projection" {
+    const t = std.testing;
+    const Object = struct {
+        bytes: [64]u8 align(64),
+        drops: *usize,
+
+        fn toBytes(self: *@This()) *[64]u8 {
+            return &self.bytes;
+        }
+
+        fn erase(data: *[64]u8) *anyopaque {
+            return &data[25];
+        }
+
+        pub fn deinit(self: *@This(), _: Allocator) void {
+            std.debug.assert(self.bytes[25] == 3);
+            self.drops.* += 1;
+        }
+
+        fn exercise(allocator: Allocator) !void {
+            var count: usize = 0;
+            var owned = try ElementBox(@This()).init(allocator, .{ .bytes = @splat(0), .drops = &count });
+            try t.expectEqual(0, @intFromPtr(owned.get()) % 64);
+            var bytes = owned.map([64]u8, toBytes);
+            var erased = bytes.map(anyopaque, erase);
+            const byte: *u8 = @ptrCast(erased.getMut());
+            byte.* = 3;
+            erased.deinit();
+            try t.expectEqual(1, count);
+            var empty = try ElementBox(void).init(allocator, {});
+            empty.deinit();
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Object.exercise, .{});
 }

@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Embed GPUI’s PerMonitorV2 DPI and Common Controls v6 manifest on Windows. Set the `windows-manifest` dependency option to `false` if the application supplies its own.
-- Reduce the size of conditional style and ARIA fields on `Interactivity`. The field types retain frame validity and allocator ownership but no longer expose `ElementBox.map`. Builders and `Interactivity.boxed` are unchanged.
+- Shrink `ElementBox`, including the style and ARIA fields on `Interactivity`. Heap values now store the allocator and destructor in an owner shared by projections. The `map` API is unchanged. Use the box accessors for the underlying value.
 - Keep text editors valid through nested repaints and prevent Wayland composition from moving to a different window. Backends use typed handler slots internally.
 - Report missing glyphs for browser-registered fonts and honor disabled, emoji and CJK fallback policies.
 - Connect browser Fetch to `App.setHttpClient` and `img`. Image loads can yield while waiting for headers or body chunks.

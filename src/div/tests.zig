@@ -1228,3 +1228,50 @@ test "div retains the child array allocator separately from the interaction allo
     }
     try t.expectEqual(2, released);
 }
+
+test "stateless Div prepaint preserves hit testing and unwinds text and opacity on error" {
+    const Probe = struct {
+        clipped: bool,
+        hit: bool,
+        fail: bool,
+        pub fn call(self: *const @This(), display: styles.Display, offset: Point, box: ?p.Hitbox, window: *Window, _: *App) !?p.Hitbox {
+            try t.expectEqual(styles.Display.grid, display);
+            try t.expect(offset.isZero());
+            try t.expectEqual(self.hit, box != null);
+            try t.expectEqual(1, window.text_depth);
+            try t.expectEqual(1, window.opacity_depth);
+            try t.expectEqual(@intFromBool(self.clipped), window.mask_depth);
+            if (self.fail) return error.ChildPrepaint;
+            return box;
+        }
+    };
+    var app = try App.init(allocator, t.io);
+    defer app.deinit();
+    var w: Window = undefined;
+    try w.init(&app);
+    defer w.deinit();
+    var scope = try w.begin();
+    defer scope.deinit();
+    defer w.element_states.endFrame() catch unreachable;
+    var item = d.Interactivity(Window).init(allocator);
+    defer item.deinit();
+    const rect = Bounds.init(.{}, viewport);
+    for ([_]bool{ false, true }) |clipped| {
+        for ([_]bool{ false, true }) |hit| {
+            item.base_style = .{
+                .display = .grid,
+                .text = .{ .font_family = "UI" },
+                .opacity = 0.6,
+                .mouse_cursor = if (hit) .pointing_hand else null,
+                .overflow = .{ .y = if (clipped) .hidden else .visible },
+            };
+            var probe = Probe{ .clipped = clipped, .hit = hit, .fail = true };
+            try t.expectError(error.ChildPrepaint, item.prepaintDisplay(null, null, rect, viewport, &w, &app, &probe));
+            try t.expectEqual(0, w.text_depth + w.opacity_depth + w.mask_depth);
+            probe.fail = false;
+            const box = try item.prepaintDisplay(null, null, rect, viewport, &w, &app, &probe);
+            try t.expectEqual(hit, box != null);
+            try t.expectEqual(0, w.text_depth + w.opacity_depth + w.mask_depth);
+        }
+    }
+}
