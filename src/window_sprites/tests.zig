@@ -395,6 +395,46 @@ test "fractional ink allowance applies before first upload and exact extents gov
     try eq(4, fx.backend.raster_calls);
 }
 
+test "recent glyph slots check the entire key across collisions, growth and invalidation" {
+    var fx: Fixture = .{};
+    try fx.init(t.allocator);
+    defer fx.deinit();
+    const cache = &fx.painter.glyph_cache;
+    const clip = rect(0, 0, 100, 100);
+    const origin = rect(10, 20, 1, 1).origin;
+    const base = f.RenderGlyphParams{ .font_id = .init(1), .glyph_id = .init(42), .font_size = px(16), .scale_factor = 1 };
+    var params: [10]f.RenderGlyphParams = @splat(base);
+    params[1].font_size = px(12);
+    params[2].scale_factor = 2;
+    params[3].is_emoji = true;
+    params[4].subpixel_rendering = true;
+    params[5].subpixel_variant.y = 1;
+    params[6].subpixel_variant.x = 1;
+    params[7].font_id.value += 1024;
+    params[8].glyph_id.value += 1024;
+    params[9].dilation = 1;
+    var tiles: [params.len]atlas.AtlasTile = undefined;
+    for (0..4) |round| {
+        for (params, 0..) |key, i| {
+            const tile = (try cache.resolveGlyph(key, origin, clip, &fx.window, fx.headless.platform())).?.tile;
+            if (round == 0) {
+                for (tiles[0..i]) |prev| try expect(!prev.eql(tile));
+                tiles[i] = tile;
+            } else try eq(tiles[i], tile);
+        }
+        try eq(params.len, fx.backend.raster_calls);
+        if (round == 1) cache.clear();
+        // Grow the table without visiting any other visible glyph.
+        if (round == 0) {
+            for (100..800) |i| {
+                var outside = base;
+                outside.glyph_id.value = @intCast(i);
+                try expect(try cache.resolveGlyph(outside, origin, rect(200, 200, 1, 1), &fx.window, fx.headless.platform()) == null);
+            }
+        }
+    }
+}
+
 test "cache retains a full table on hits and clears on the next distinct key" {
     var fx: Fixture = .{};
     try fx.init(t.allocator);

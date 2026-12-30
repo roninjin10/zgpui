@@ -85,11 +85,44 @@ const Raster = struct {
     }
 };
 
+/// Canonicalize floats once at lookup. Keep every bit of the glyph, face
+/// and rasterization parameters, including the vertical subpixel variant.
+const GlyphKey = struct {
+    face: usize,
+    glyph: u64,
+    size_scale: u64,
+
+    fn init(params: Params) GlyphKey {
+        const flags: u32 = @bitCast([4]u8{
+            params.subpixel_variant.x,
+            params.subpixel_variant.y,
+            params.dilation,
+            @as(u8, @intFromBool(params.is_emoji)) | (@as(u8, @intFromBool(params.subpixel_rendering)) << 1),
+        });
+        return .{
+            .face = params.font_id.value,
+            .glyph = params.glyph_id.value | (@as(u64, flags) << 32),
+            .size_scale = params.font_size.bits() | (@as(u64, g.canonicalFloatBits(params.scale_factor)) << 32),
+        };
+    }
+
+    inline fn eql(self: GlyphKey, other: GlyphKey) bool {
+        return ((self.face ^ other.face) | (self.glyph ^ other.glyph) | (self.size_scale ^ other.size_scale)) == 0;
+    }
+};
+
 /// Foreground-only cache. Bind it to a single window atlas and consume
 /// invalidations once before painting each frame, never once per glyph.
 pub const WindowGlyphCache = struct {
+    const recent_count = 1024;
+    const empty = std.math.maxInt(u16);
+
     allocator: Allocator,
-    entries: std.HashMapUnmanaged(Params, CachedGlyph, text.GlyphCacheContext, 80) = .empty,
+    entries: std.AutoArrayHashMapUnmanaged(GlyphKey, CachedGlyph) = .empty,
+    // Text spans usually repeat a small working set. Bypass the hash table
+    // on exact hits. Keep indices, not pointers, so growth cannot invalidate
+    // them. Entries are append-only until the entire cache is cleared.
+    recent: [recent_count]u16 = @splat(empty),
 
     pub fn init(allocator: Allocator) WindowGlyphCache {
         return .{ .allocator = allocator };
@@ -102,6 +135,27 @@ pub const WindowGlyphCache = struct {
 
     pub fn clear(self: *WindowGlyphCache) void {
         self.entries.clearRetainingCapacity();
+        @memset(&self.recent, empty);
+    }
+
+    inline fn lookup(self: *WindowGlyphCache, params: Params, system: *text.TextSystem) !*CachedGlyph {
+        const key = GlyphKey.init(params);
+        const slot = (params.glyph_id.value +% key.face *% 131 +% @as(usize, params.subpixel_variant.x) *% 257 +% @as(usize, params.dilation) *% 73) & (recent_count - 1);
+        const index = self.recent[slot];
+        if (index != empty and key.eql(self.entries.keys()[index])) return &self.entries.values()[index];
+        return self.lookupSlow(slot, key, params, system);
+    }
+
+    fn lookupSlow(self: *WindowGlyphCache, slot: usize, key: GlyphKey, params: Params, system: *text.TextSystem) !*CachedGlyph {
+        const index = self.entries.getIndex(key) orelse blk: {
+            if (self.entries.count() >= MAX_GLYPH_CACHE_ENTRIES) self.clear();
+            const bounds = try system.rasterBounds(params);
+            const next = self.entries.count();
+            try self.entries.putNoClobber(self.allocator, key, .{ .raster_bounds = bounds });
+            break :blk next;
+        };
+        self.recent[slot] = @intCast(index);
+        return &self.entries.values()[index];
     }
 
     /// Cache empty ink and offscreen metrics. A rejected upload leaves the
@@ -115,13 +169,7 @@ pub const WindowGlyphCache = struct {
         atlas: a.PlatformAtlas,
     ) !?ResolvedGlyph {
         const system = window_text.text_system;
-        const entry = self.entries.getPtr(params) orelse blk: {
-            if (self.entries.count() >= MAX_GLYPH_CACHE_ENTRIES) self.clear();
-            const bounds = try system.rasterBounds(params);
-            const slot = try self.entries.getOrPut(self.allocator, params);
-            slot.value_ptr.* = .{ .raster_bounds = bounds };
-            break :blk slot.value_ptr;
-        };
+        const entry = try self.lookup(params, system);
         const raster = entry.raster_bounds;
         const origin = baseline.add(raster.origin.map(g.ScaledPixels.from));
         if (entry.tile) |tile| {
