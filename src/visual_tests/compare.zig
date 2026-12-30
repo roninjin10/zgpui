@@ -222,6 +222,7 @@ const Context = struct {
     root: Dir,
     out: Str,
     thresholds: Thresholds,
+    exact_images: ?usize = null,
     findings: std.ArrayList(Finding) = .empty,
     fn add(self: *Context, f: Finding) !void {
         try self.findings.append(self.a, f);
@@ -249,12 +250,16 @@ const Context = struct {
             const parsed = try m.Manifest.read(self.a, self.io, sub);
             // Nested parsed storage is part of the report arena.
             const data = parsed.value;
+            if (self.exact_images) |expected| {
+                if (data.images.len != expected) return error.UnexpectedImageCount;
+            }
             const os = data.platform.os;
             if (!validComponent(os)) return error.InvalidPlatform;
             if (result.contains(os)) return error.DuplicatePlatform;
             var set = Set{ .directory = try std.fs.path.join(self.a, &.{ path, entry.name }), .summary = .{ .platform = data.platform, .commit = data.commit, .runner = data.runner }, .sorted = undefined };
             for (data.images) |entry_image| {
                 if (!validComponent(entry_image.file)) return error.InvalidImageName;
+                if (self.exact_images != null and set.files.contains(entry_image.file)) return error.DuplicateImage;
                 try set.files.put(self.a, entry_image.file, {});
             }
             set.sorted = try names(self.a, set.files);
@@ -337,12 +342,34 @@ const Context = struct {
 /// Compare manifest-bearing subdirectories in lexical platform and file order.
 /// Missing roots are empty sets. The CLI additionally requires a current directory.
 pub fn compareRenderSets(gpa: Allocator, io: std.Io, root: Dir, baseline: Str, current: Str, out: Str, thresholds: Thresholds) !Report {
+    return compareSets(gpa, io, root, baseline, current, out, thresholds, null);
+}
+
+/// Check an entire pinned catalog. Inventory errors are fatal even when
+/// the caller only wants to collect pixel differences for inspection.
+pub fn compareExactRenderSets(gpa: Allocator, io: std.Io, root: Dir, baseline: Str, current: Str, out: Str, count: usize) !Report {
+    if (count == 0) return error.EmptyCatalog;
+    return compareSets(gpa, io, root, baseline, current, out, .{ .same_platform = 0 }, count);
+}
+
+fn compareSets(gpa: Allocator, io: std.Io, root: Dir, baseline: Str, current: Str, out: Str, thresholds: Thresholds, exact_images: ?usize) !Report {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
     var ctx = Context{ .a = a, .gpa = gpa, .io = io, .root = root, .out = out, .thresholds = thresholds };
+    ctx.exact_images = exact_images;
     const b = try ctx.sets(baseline);
     const c = try ctx.sets(current);
+    if (exact_images != null) {
+        if (b.count() == 0 or c.count() != b.count()) return error.IncompletePlatformSet;
+        var sets = b.iterator();
+        while (sets.next()) |entry| {
+            const actual = c.get(entry.key_ptr.*) orelse return error.IncompletePlatformSet;
+            for (entry.value_ptr.sorted) |file| {
+                if (!actual.files.contains(file)) return error.IncompleteImageSet;
+            }
+        }
+    }
     var left: Map(SetSummary) = .{};
     var right: Map(SetSummary) = .{};
     for (try names(a, b)) |os| {
@@ -382,6 +409,43 @@ fn writeSet(root: Dir, sub: Str, os: Str, samples: []const Sample) !void {
 }
 fn run(dir: Dir) !Report {
     return compareRenderSets(t.allocator, t.io, dir, "baseline", "current", "out", .{});
+}
+
+test "visual exact comparison requires the complete catalog and detects a single channel step" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const check = struct {
+        fn exact(d: Dir, count: usize) !Report {
+            return compareExactRenderSets(t.allocator, t.io, d, "baseline", "current", "out", count);
+        }
+    }.exact;
+    try t.expectError(error.EmptyCatalog, check(dir, 0));
+    try t.expectError(error.IncompletePlatformSet, check(dir, 1));
+    const a = Sample{ .name = "a.png", .side = 1 };
+    const b = Sample{ .name = "b.png", .side = 1 };
+    try writeSet(dir, "baseline/p", "linux", &.{ a, b });
+    try writeSet(dir, "current/p", "linux", &.{a});
+    try t.expectError(error.UnexpectedImageCount, check(dir, 2));
+    try writeSet(dir, "current/p", "linux", &.{ a, a });
+    try t.expectError(error.DuplicateImage, check(dir, 2));
+    try writeSet(dir, "current/p", "linux", &.{ a, .{ .name = "other.png" } });
+    try t.expectError(error.IncompleteImageSet, check(dir, 2));
+    try writeSet(dir, "current/p", "linux", &.{ b, a });
+    var identical = try check(dir, 2);
+    defer identical.deinit();
+    try t.expect(!identical.failed());
+    var image = try Image.init(t.allocator, 1, 1);
+    defer image.deinit();
+    image.pixels[0] = .{ 255, 254, 255, 255 };
+    try image.save(t.io, dir, "current/p/a.png");
+    var normal = try run(dir);
+    defer normal.deinit();
+    try t.expect(!normal.failed());
+    var exact = try check(dir, 2);
+    defer exact.deinit();
+    try t.expect(exact.failed());
+    try t.expectEqual(1, exact.findings[0].image_changed.max_channel_difference);
 }
 
 test "visual compare strict channel tolerance including alpha, grayscale and empty images" {

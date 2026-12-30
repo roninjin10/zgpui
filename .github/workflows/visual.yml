@@ -73,7 +73,7 @@ jobs:
           REPORT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.report_only }}
         run: |
           status=0
-          zig-out/bin/compare_scenes --baseline target/reference --current target/current --out target/report || status=$?
+          zig-out/bin/compare_scenes --baseline target/reference --current target/current --out target/report --exact-images 148 || status=$?
           test "$status" -le 1 || exit "$status"
           cat target/report/report.md >> "$GITHUB_STEP_SUMMARY"
           if test "$status" -ne 0; then

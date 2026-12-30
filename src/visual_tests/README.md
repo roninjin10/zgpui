@@ -40,7 +40,7 @@ platform. Use captures made on the same machine for a language comparison.
 ```sh
 zig build render_scenes -- --out target/current/macos
 zig build render_scenes -- --scene states --scale 1.5x --backdrop light --out target/sample/macos
-zig build compare_scenes -- --baseline target/baseline --current target/current --out target/report
+zig build compare_scenes -- --baseline target/baseline --current target/current --out target/report --exact-images 148
 ```
 
 For a direct comparison with the pinned checkout, run the following in its
@@ -54,8 +54,11 @@ cargo run --locked -p gpui_visual_tests --features test-support --bin render_sce
 
 The [visual workflow](../../.github/workflows/visual.yml) runs both renderers
 in each desktop job and saves captures, metadata, diffs and invariant failures.
-Pushes to `main`, `ci/visual-*` and `ci/full-*` fail on images outside
-the comparator tolerances. Manual runs use the same checks by default.
+Pushes to `main`, `ci/visual-*` and `ci/full-*` require 148 distinct
+images per platform, matching filenames and identical decoded RGBA values
+for every pixel. Omit `--exact-images` for the default upstream comparison,
+which tolerates a same-platform channel delta of two and reports added or
+removed images as notices. Manual runs use the exact checks by default.
 For investigation, select `report_only` on a manual run. It records image
 differences and keeps build, rendering and invariant errors fatal.
 
