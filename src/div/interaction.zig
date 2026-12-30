@@ -363,7 +363,7 @@ pub fn Interactivity(comptime W: type) type {
             if (self.scroll_anchor) |anchor| anchor.update(origin, window);
         }
 
-        fn needsHitbox(self: *const Self, has_cursor: bool, window: *W, cx: *App) bool {
+        inline fn needsHitbox(self: *const Self, has_cursor: bool, window: *W, cx: *App) bool {
             return self.hitbox_behavior != .normal or self.window_control != null or has_cursor or self.group_name != null or
                 self.tracked_scroll_handle != null or self.tracked_focus_handle != null or self.hover_style != null or self.group_hover_style != null or
                 self.active_style != null or self.group_active_style != null or self.group_drag_styles.items.len != 0 or self.tooltip_builder != null or
@@ -515,10 +515,21 @@ pub fn Interactivity(comptime W: type) type {
         /// As requestLayout, but pass the resolved style as *const Style.
         /// The reference is valid for the duration of the callback only.
         pub fn requestLayoutRef(self: *Self, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+            // With no state, inspector target, focus handle or hitbox the
+            // complete layout style is just the base resolved over defaults.
+            // Keep the same builder-error precedence as the general path.
+            if (W == @import("../window.zig").Window and global_id == null and inspector_id == null and
+                self.tracked_focus_handle == null and window.element_states.phase == .drawing)
+            {
+                try self.check();
+                var style: Style = undefined;
+                self.base_style.resolveInto(&style);
+                return entity.invoke(callback, .{ &style, window, cx });
+            }
             return self.requestLayoutImpl(true, global_id, inspector_id, window, cx, callback);
         }
 
-        fn requestLayoutImpl(self: *Self, comptime borrow: bool, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
+        noinline fn requestLayoutImpl(self: *Self, comptime borrow: bool, global_id: Id, inspector_id: Inspector, window: *W, cx: *App, callback: anytype) anyerror!W.LayoutId {
             try self.check();
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
                 // An anonymous built-in inspector lookup has no target. Don't
@@ -552,10 +563,39 @@ pub fn Interactivity(comptime W: type) type {
 
         /// Div's child pass receives only the resolved display mode.
         pub fn prepaintDisplay(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!?p.Hitbox {
+            // No accessibility focus target or state checkout is possible
+            // here. Preserve cursor, mouse, occlusion and inspector picking
+            // hitboxes even when the element has no identity. Snapshot the
+            // scope flags before invoking a child that can edit this Div.
+            const base = &self.base_style;
+            if (W == @import("../window.zig").Window and global_id == null and inspector_id == null and
+                self.tracked_focus_handle == null and self.tracked_scroll_handle == null and self.group_name == null and
+                visibleOverflow(base) and window.element_states.phase == .drawing)
+            {
+                const display = base.display orelse .block;
+                const opacity = base.opacity;
+                const has_cursor = base.mouse_cursor != null;
+                const text = base.text.isSome();
+                if (text) try window.pushTextStyle(&base.text);
+                defer if (text) window.popTextStyle();
+                const box: ?p.Hitbox = if (self.needsHitbox(has_cursor, window, cx))
+                    try window.pointer.insertHitbox(bounds, self.hitbox_behavior)
+                else
+                    null;
+                if (opacity != null) try window.pushElementOpacity(opacity);
+                defer if (opacity != null) window.popElementOpacity();
+                return entity.invoke(callback, .{ display, Point{}, box, window, cx });
+            }
             return self.prepaintImpl(?p.Hitbox, true, global_id, inspector_id, bounds, content_size, window, cx, callback);
         }
 
-        fn prepaintImpl(self: *Self, comptime R: type, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!R {
+        inline fn visibleOverflow(base: *const Patch) bool {
+            return (base.overflow.x orelse .visible) == .visible and (base.overflow.y orelse .visible) == .visible;
+        }
+
+        // Keep the projected Style and state callback off the recursive
+        // stack of anonymous containers in both display passes.
+        noinline fn prepaintImpl(self: *Self, comptime R: type, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, content_size: Size, window: *W, cx: *App, callback: anytype) anyerror!R {
             if (comptime std.meta.hasFn(W, "divInspectorState")) {
                 if (try window.divInspectorState(inspector_id, null)) |state| {
                     state.bounds = bounds;
@@ -580,8 +620,7 @@ pub fn Interactivity(comptime W: type) type {
                     // only the values used by the child pass. A clipping
                     // container still needs the resolved border widths.
                     const base = &item.base_style;
-                    const direct = display_only and state == null and item.tracked_focus_handle == null and
-                        (base.overflow.x orelse .visible) == .visible and (base.overflow.y orelse .visible) == .visible;
+                    const direct = display_only and state == null and item.tracked_focus_handle == null and visibleOverflow(base);
                     var style: Style = undefined;
                     if (!direct) try item.resolve(if (display_only) .prepaint else .full, state, null, w, context.app, &style);
                     const display = if (direct) base.display orelse .block else style.display;
@@ -657,8 +696,7 @@ pub fn Interactivity(comptime W: type) type {
         fn childrenOnly(self: *const Self, w: *W) bool {
             const base = &self.base_style;
             if (self.needsHandlers(false) or self.tab_group or self.debug_selector != null or
-                base.visibility == .hidden or base.opacity != null or
-                (base.overflow.x orelse .visible) != .visible or (base.overflow.y orelse .visible) != .visible) return false;
+                base.visibility == .hidden or !visibleOverflow(base)) return false;
             // A fully clipped ancestor already rejects these decorations.
             // Keep the child's inherited text and still run every callback.
             if ((base.background != null or base.border_color != null or base.box_shadow != null) and
@@ -720,10 +758,23 @@ pub fn Interactivity(comptime W: type) type {
         /// A custom host may inspect layout fields in paintStyle or
         /// finishStyle. Only the built-in painter can skip them.
         pub fn paintDisplay(self: *Self, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+            if (W == @import("../window.zig").Window and global_id == null and hitbox == null and
+                window.element_states.phase == .drawing and self.childrenOnly(window))
+            {
+                self.hovered = null;
+                const base = &self.base_style;
+                const opacity = base.opacity;
+                if (opacity != null) try window.pushElementOpacity(opacity);
+                defer if (opacity != null) window.popElementOpacity();
+                const text = base.text.isSome();
+                if (text) try window.pushTextStyle(&base.text);
+                defer if (text) window.popTextStyle();
+                return unwrap(entity.invoke(callback, .{ base.display orelse .block, window, cx }));
+            }
             return self.paintImpl(true, global_id, inspector_id, bounds, hitbox, window, cx, callback);
         }
 
-        fn paintImpl(self: *Self, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
+        noinline fn paintImpl(self: *Self, comptime display_only: bool, global_id: Id, inspector_id: Inspector, bounds: Bounds, hitbox: ?p.Hitbox, window: *W, cx: *App, callback: anytype) anyerror!void {
             self.hovered = if (hitbox) |hit| hit.isHovered(&window.pointer) else null;
             const F = @TypeOf(callback);
             const function = @typeInfo(F) == .@"fn";
@@ -738,13 +789,6 @@ pub fn Interactivity(comptime W: type) type {
                 pub fn call(context: *@This(), state: ?*State, w: *W) anyerror!void {
                     const item = context.item;
                     const built_in = display_only and W == @import("../window.zig").Window;
-                    if (built_in and state == null and context.box == null and item.childrenOnly(w)) {
-                        const base = &item.base_style;
-                        const text = base.text.isSome();
-                        if (text) try w.pushTextStyle(&base.text);
-                        defer if (text) w.popTextStyle();
-                        return unwrap(entity.invoke(if (function) callback else context.body, .{ base.display orelse .block, w, context.app }));
-                    }
                     var style: Style = undefined;
                     try item.resolve(if (built_in) .paint else .full, state, context.box, w, context.app, &style);
                     if (comptime std.meta.hasFn(W, "recordDebugBounds")) {

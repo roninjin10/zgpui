@@ -1397,3 +1397,173 @@ test "div inline click listener survives spill failure and preserves delivery or
     };
     try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
 }
+
+test "built-in Div preserves frame checks, a borrowed layout and live child scopes" {
+    const W = @import("../window.zig").Window;
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(viewport, 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const cx = &fixture.app;
+    const rect = Bounds.init(.{}, viewport);
+    var item = d.Interactivity(W).init(allocator);
+    defer item.deinit();
+    item.base_style = .{
+        .display = .grid,
+        .flex_shrink = 0.5,
+        .padding = .{ .bottom = .from(px(2)) },
+        .size = .{ .width = .from(px(88)) },
+        .text = .{ .font_family = "Before" },
+        .opacity = 0.5,
+    };
+    const Layout = struct {
+        expected: styles.Style,
+        pub fn call(self: *const @This(), actual: *const styles.Style, _: *W, _: *App) !W.LayoutId {
+            try t.expect(self.expected.eql(actual.*));
+            return error.LayoutObserved;
+        }
+    };
+    const Prepare = struct {
+        item: *d.Interactivity(W),
+        pub fn call(self: *@This(), mode: styles.Display, offset: Point, box: ?p.Hitbox, win: *W, _: *App) !?p.Hitbox {
+            try t.expectEqual(styles.Display.grid, mode);
+            try t.expect(offset.isZero() and box == null);
+            try t.expectEqualStrings("Before", win.textStyle().font_family);
+            try t.expectEqual(@as(f32, 0.25), win.elementOpacity());
+            self.item.base_style = .{};
+            return error.PrepaintObserved;
+        }
+    };
+    const Paint = struct {
+        fn call(mode: styles.Display, win: *W, _: *App) !void {
+            try t.expectEqual(styles.Display.flex, mode);
+            try t.expectEqualStrings("After", win.textStyle().font_family);
+            try t.expectEqual(@as(f32, 0.125), win.elementOpacity());
+            return error.PaintObserved;
+        }
+    };
+    const layout_probe = Layout{ .expected = item.base_style.resolve() };
+    var probe = Prepare{ .item = &item };
+    try t.expectError(error.NoFrame, item.requestLayoutRef(null, null, w, cx, &layout_probe));
+    try t.expectError(error.NoFrame, item.prepaintDisplay(null, null, rect, viewport, w, cx, &probe));
+    try t.expectError(error.NoFrame, item.paintDisplay(null, null, rect, null, w, cx, Paint.call));
+    try w.element_states.beginFrame();
+    defer w.element_states.endFrame() catch unreachable;
+    item.fail(error.BuilderRejected);
+    try t.expectError(error.BuilderRejected, item.requestLayoutRef(null, null, w, cx, &layout_probe));
+    item.builder_error = null;
+    try t.expectError(error.LayoutObserved, item.requestLayoutRef(null, null, w, cx, &layout_probe));
+    try w.pushElementOpacity(0.5);
+    defer w.popElementOpacity();
+    try w.pushTextStyle(&.{ .font_family = "Inherited" });
+    defer w.popTextStyle();
+    try t.expectError(error.PrepaintObserved, item.prepaintDisplay(null, null, rect, viewport, w, cx, &probe));
+    try t.expectEqualStrings("Inherited", w.textStyle().font_family);
+    try t.expectEqual(@as(f32, 0.5), w.elementOpacity());
+    item.hovered = true;
+    item.base_style = .{ .display = .flex, .text = .{ .font_family = "After" }, .opacity = 0.25 };
+    try t.expectError(error.PaintObserved, item.paintDisplay(null, null, rect, null, w, cx, Paint.call));
+    try t.expect(item.hovered == null);
+    try t.expectEqualStrings("Inherited", w.textStyle().font_family);
+    try t.expectEqual(@as(f32, 0.5), w.elementOpacity());
+}
+
+test "built-in Div with an ID and no handlers still holds state for every child pass" {
+    const W = @import("../window.zig").Window;
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(viewport, 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const cx = &fixture.app;
+    try w.element_states.beginFrame();
+    defer w.element_states.endFrame() catch unreachable;
+    var id = try e.GlobalElementId.init(allocator, &.{.from("stateful")});
+    defer id.deinit();
+    var item = d.Interactivity(W).init(allocator);
+    defer item.deinit();
+    const Probe = struct {
+        const Context = @This();
+        item: *d.Interactivity(W),
+        id: *const e.GlobalElementId,
+        calls: usize = 0,
+
+        fn observe(self: *@This(), win: *W, app: *App) !void {
+            try t.expectError(error.StateInUse, self.item.computeStyle(self.id, null, win, app));
+            self.calls += 1;
+        }
+        const Layout = struct {
+            probe: *Context,
+            pub fn call(self: *@This(), _: *const styles.Style, win: *W, app: *App) !W.LayoutId {
+                try self.probe.observe(win, app);
+                return error.LayoutObserved;
+            }
+        };
+        const Prepare = struct {
+            probe: *Context,
+            pub fn call(self: *@This(), _: styles.Display, _: Point, box: ?p.Hitbox, win: *W, app: *App) !?p.Hitbox {
+                try self.probe.observe(win, app);
+                return box;
+            }
+        };
+        pub fn call(self: *@This(), _: styles.Display, win: *W, app: *App) !void {
+            try self.observe(win, app);
+        }
+    };
+    var probe = Probe{ .item = &item, .id = &id };
+    var request = Probe.Layout{ .probe = &probe };
+    var before = Probe.Prepare{ .probe = &probe };
+    try t.expectError(error.LayoutObserved, item.requestLayoutRef(&id, null, w, cx, &request));
+    const rect = Bounds.init(.{}, viewport);
+    const box = try item.prepaintDisplay(&id, null, rect, viewport, w, cx, &before);
+    try t.expect(box == null and item.active == false);
+    const previous_phase = w.phase;
+    w.phase = .paint;
+    defer w.phase = previous_phase;
+    try item.paintDisplay(&id, null, rect, box, w, cx, &probe);
+    try t.expectEqual(3, probe.calls);
+    _ = try item.computeStyle(&id, null, w, cx);
+}
+
+test "anonymous built-in Div keeps child observers, debug bounds and mouse listeners" {
+    const W = @import("../window.zig").Window;
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(viewport, 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const Observe = struct {
+        calls: usize = 0,
+        pub fn call(self: *@This(), children: []const Bounds, win: *W, _: *App) !void {
+            try t.expectEqual(1, children.len);
+            try t.expectEqual(px(48), children[0].size.width);
+            try t.expectEqualStrings("Section", win.textStyle().font_family);
+            try t.expectEqual(@as(f32, 0.5), win.elementOpacity());
+            self.calls += 1;
+        }
+    };
+    const Count = struct {
+        presses: usize = 0,
+        pub fn call(self: *@This(), _: *const input.MouseDownEvent, _: *W, _: *App) void {
+            self.presses += 1;
+        }
+    };
+    var observed = Observe{};
+    var count = Count{};
+    const control = (try d.div(W, allocator)).size(px(28)).onMouseDown(.left, &count);
+    const group = (try d.div(W, allocator)).size(px(48)).debugSelector("observer").child(control);
+    const parent = (try d.div(W, allocator)).sizeFull().fontFamily("Section").opacity(0.5).onChildrenPrepainted(&observed);
+    _ = try w.draw(parent.child(group));
+    try t.expectEqual(1, observed.calls);
+    try t.expectEqual(px(48), w.debugBounds("observer").?.size.width);
+    try t.expectEqual(1, w.pointer.recordedHitboxes().len);
+    _ = try w.dispatchEvent(&.{ .mouse_down = .{ .position = .init(px(6), px(7)) } });
+    try t.expectEqual(1, count.presses);
+    if (@import("builtin").mode == .debug) {
+        const parent_only = try w.draw((try d.div(W, allocator)).sizeFull().debugBelow());
+        const quads = parent_only.quads.items.len;
+        const nested = (try d.div(W, allocator)).sizeFull().debugBelow().child((try d.div(W, allocator)).size(px(64)));
+        const both = try w.draw(nested);
+        try t.expect(quads != 0 and both.quads.items.len > quads);
+        try t.expect(!@import("../window.zig").DebugBelow.isActive(w));
+        try t.expectEqual(0, w.interactions.debug_depth);
+    }
+}
