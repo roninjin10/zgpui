@@ -1,0 +1,35 @@
+name: FreeBSD native
+on:
+  push:
+    branches: [main, ci/freebsd-01a2c372]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    name: FreeBSD 15.2 amd64 headless
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install QEMU and enable KVM for the runner user
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -c /dev/kvm ]]; then
+            echo '::error::This Ubuntu runner does not expose /dev/kvm'
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends acl genisoimage qemu-system-x86 qemu-utils seabios xz-utils
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
+      - name: Run native Zig and GPUI inside FreeBSD
+        run: bash tools/freebsd/run.sh

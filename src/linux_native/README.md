@@ -94,10 +94,48 @@ zig build check-unix -j2 -Dtarget=x86_64-freebsd
 zig build check-unix -j2 -Dtarget=aarch64-freebsd
 ```
 
-On FreeBSD itself, run `zig build check -j2` and
-`GPUI_HEADLESS=1 zig build test -j2`. The tests exercise the native
-event loop, virtual window lifetime, thread wakeups, nonblocking transfer
-pipes, descriptor passing over a private socket pair and text shaping.
+On a FreeBSD amd64 host with Zig 0.17.1 and the ports listed in the
+[guest provisioning script](../../tools/freebsd/bootstrap.sh), run the
+following as an unprivileged user from the repository root.
+
+```sh
+export GPUI_HEADLESS=1
+zig build hello_world -j2 --summary all -- --headless
+zig build check test -j2 --summary all
+```
+
+The first command launches the native application, opens a virtual window
+and checks its scene on the next frame. The tests exercise the event loop,
+virtual window lifetime, thread wakeups, nonblocking transfer pipes,
+descriptor passing over a private socket pair and text shaping.
+
+### FreeBSD native CI
+
+The [FreeBSD native workflow](../../.github/workflows/freebsd.yml) runs
+on pushes to `main` and `ci/freebsd-01a2c372` and on manual dispatch.
+It uses a disposable Ubuntu x86-64 worker with KVM. A new push cancels
+the previous run on the same ref. The guest gets two CPUs, 8 GiB of RAM
+and up to 35 minutes within the 45-minute job.
+
+[The host script](../../tools/freebsd/run.sh) checks the SHA-256 pins for
+the [FreeBSD 15.2 amd64 BASIC-CLOUDINIT UFS image](https://download.freebsd.org/releases/VM-IMAGES/15.2-RELEASE/amd64/Latest/CHECKSUM.SHA256)
+and [Zig 0.17.1 for x86_64-freebsd](https://ziglang.org/download/index.json)
+before use. Review both the URLs and published digests when updating
+those pins. The image boots in QEMU with a read-only NoCloud ISO carrying
+a Git archive of the tested commit and the verified compiler. FreeBSD's
+[nuageinit](https://github.com/freebsd/freebsd-src/blob/releng/15.2/libexec/nuageinit/nuageinit.7)
+runs provisioning on first boot. The ports come from the guest's signed
+package repositories and their versions can change between runs.
+
+Provisioning takes the network interface down before starting the
+[build and test commands](../../tools/freebsd/test.sh) as a separate user.
+The serial log must contain exactly one `ZGPUI_FREEBSD_RESULT=0` and QEMU
+must exit successfully. Missing KVM, a failed boot, a timeout or a failing
+test fails the job. These checks cover amd64 headless operation. Real
+display sessions, GPU presentation and arm64 execution remain separate.
+
+### Compositor checks
+
 The isolated compositor fixture below also accepts FreeBSD when
 `xvfb-run`, Weston with the X11 backend and kiosk shell, and Mesa's
 lavapipe ICD are available. It requires a native shared library and
