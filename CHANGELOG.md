@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reduce the size of the frame journal. A retained animation now allocates one payload and the journal owns it until removal. Code inspecting `FrameRecord.paint_operations.items` directly should use `item.clone()` to obtain an independent `PaintOperation` and call `deinit()` on that clone. The public `PaintOperation` type is unchanged.
+
 - Reuse empty Metal heaps for packed glyph and color pages on Apple Silicon Macs. The atlas can hold one purgeable backing allocation per format while idle, about 5 MiB total before driver alignment. A retained buffer or texture keeps its own live allocation. Reset releases both cached heaps.
 
 - Preserve accessibility text passed to interactive builders through layout, including labels formatted in temporary buffers. Short labels use the existing element box.

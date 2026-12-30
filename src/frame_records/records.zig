@@ -15,8 +15,48 @@ const Node = dispatch.DispatchNodeId;
 // One ID can be mounted more than once in a frame, appending more operations
 // to the same record. A root paint already sees only that prefix.
 const ChildPaint = struct { id: Id, op_count: usize };
-const Op = scene.PaintOperation(ChildPaint);
 const Allocator = std.mem.Allocator;
+const PublicOp = scene.PaintOperation(ChildPaint);
+
+// Keep the retained journal dense. An animation's clocks and two poses
+// would otherwise determine the stride of every glyph and layer marker.
+// Only the uncommon animated paint needs an allocation. The journal owns
+// it, replay borrows it, and a clone is a standalone public operation.
+const RecordedAnimation = struct {
+    allocator: Allocator,
+    sprite: scene.MonochromeSprite,
+    animation: scene.SpriteAnimation,
+};
+
+const Op = union(enum) {
+    primitive: scene.Primitive,
+    animated_sprite: *RecordedAnimation,
+    start_layer,
+    flat_layer: scene.FlatLayerHeader,
+    end_layer,
+    child: ChildPaint,
+
+    pub fn clone(self: *const Op) PublicOp {
+        return switch (self.*) {
+            .primitive => |*p| .{ .primitive = p.clone() },
+            .animated_sprite => |item| .{ .animated_sprite = .{ .sprite = item.sprite, .animation = item.animation } },
+            .start_layer => .start_layer,
+            .flat_layer => |header| .{ .flat_layer = header },
+            .end_layer => .end_layer,
+            .child => |link| .{ .child = link },
+        };
+    }
+
+    pub fn deinit(self: *Op) void {
+        switch (self.*) {
+            .primitive => |*p| p.deinit(),
+            .animated_sprite => |item| item.allocator.destroy(item),
+            else => {},
+        }
+        self.* = undefined;
+    }
+};
+
 const Checkpoint = t.FrameRecordsCheckpoint;
 const Freed = t.FreedRecords;
 const Group = @import("../shared_string.zig").SharedString;
@@ -427,7 +467,12 @@ pub fn FrameRecords(comptime P: type) type {
             self.glyphWriter().write(glyph, bounds);
         }
         pub fn insertAnimatedSprite(self: *Self, sprite: scene.MonochromeSprite, animation: scene.SpriteAnimation) !void {
-            try self.current().paint_operations.append(self.allocator, .{ .animated_sprite = .{ .sprite = sprite, .animation = animation } });
+            // Snapshot before append can relocate a borrowed sprite. Neither
+            // allocation failure changes the active layer or its operation count.
+            const item = try self.allocator.create(RecordedAnimation);
+            errdefer self.allocator.destroy(item);
+            item.* = .{ .allocator = self.allocator, .sprite = sprite, .animation = animation };
+            try self.current().paint_operations.append(self.allocator, .{ .animated_sprite = item });
             self.invalidateLayer();
         }
         pub fn flattenRecord(self: *const Self, id: Id, target: *scene.Scene) anyerror!void {

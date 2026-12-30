@@ -857,7 +857,9 @@ pub const Scene = struct {
             index += 1;
             switch (op.*) {
                 .primitive => |*primitive| try self.replayPrimitive(primitive),
-                .animated_sprite => |*a| try self.insertAnimatedSprite(a.sprite, a.animation),
+                // Public operations carry the pair by value. Frame records
+                // borrow it here from their smaller, owning operation.
+                .animated_sprite => |a| try self.insertAnimatedSprite(a.sprite, a.animation),
                 .start_layer => try self.pushLayer(),
                 .end_layer => try self.popLayer(),
                 .child => |child| {

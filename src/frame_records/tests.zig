@@ -1138,6 +1138,125 @@ test "frame records animated sprite invalidates flat layer and receives a new sc
     try testing.expectEqual(50_000_000, output.animationFrameInterval().?.nanoseconds);
 }
 
+fn recordedSprite(i: u32) scene.MonochromeSprite {
+    const q = quad(@floatFromInt(i % 19));
+    return .{
+        .bounds = q.bounds,
+        .content_mask = q.content_mask,
+        .tile = .{
+            .texture_id = .{ .kind = .monochrome, .index = i % 3 },
+            .tile_id = .deserialize(i),
+            .bounds = .{},
+        },
+    };
+}
+
+fn recordedAnimation() scene.SpriteAnimation {
+    const timed = @import("../transformation.zig").TimedTransformation.init(std.Io.Duration.fromSeconds(3)).withMaxFps(25);
+    return .init(timed, .{}, 2);
+}
+
+test "frame records compact journal and standalone clones survive record teardown" {
+    var r = try Records.init(a);
+    defer r.deinit();
+    const id = try r.beginPrepaint();
+    r.endRecord();
+    try r.beginPaint(id);
+    try r.pushLayer();
+    for (0..193) |i| try r.insertPrimitive(recordedSprite(@intCast(i)));
+    try r.popLayer();
+    try r.pushLayer();
+    try r.insertAnimatedSprite(recordedSprite(913), recordedAnimation());
+    try r.popLayer();
+    r.endRecord();
+
+    const ops = r.get(id).?.paint_operations.items;
+    const Public = @TypeOf(ops[0].clone());
+    try testing.expect(@sizeOf(@TypeOf(ops[0])) < @sizeOf(Public));
+    const snapshot = try a.alloc(Public, ops.len);
+    for (ops, snapshot) |*op, *out| out.* = op.clone();
+    defer {
+        for (snapshot) |*op| op.deinit();
+        a.free(snapshot);
+    }
+    var actual = scene.Scene.init(a);
+    defer actual.deinit();
+    try r.flattenRecord(id, &actual);
+    r.restartFrame();
+    try actual.finish();
+    var expected = scene.Scene.init(a);
+    defer expected.deinit();
+    try expected.replayOperations(snapshot, {}, struct {
+        fn noChild(_: void, _: *scene.Scene, _: anytype) void {
+            unreachable;
+        }
+    }.noChild);
+    try expected.finish();
+    try testing.expectEqual(194, actual.monochrome_sprites.items.len);
+    try testing.expectEqual(1, actual.animations.items.len);
+    try testing.expectEqualSlices(scene.MonochromeSprite, expected.monochrome_sprites.items, actual.monochrome_sprites.items);
+    try testing.expectEqualDeep(expected.animations.items, actual.animations.items);
+}
+
+test "frame records animation and journal growth failures both leave the open layer flat" {
+    for (0..2) |fail_after| {
+        var failure = testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+        var r = try Records.init(failure.allocator());
+        defer r.deinit();
+        try r.pushLayer();
+        const ops = &r.current().paint_operations;
+        try ops.ensureUnusedCapacity(r.allocator, 3);
+        while (ops.items.len < ops.capacity) try r.insertPrimitive(recordedSprite(@intCast(ops.items.len)));
+        const len = ops.items.len;
+        failure.fail_index = failure.alloc_index + fail_after;
+        try testing.expectError(error.OutOfMemory, r.insertAnimatedSprite(ops.items[1].primitive.monochrome_sprite, recordedAnimation()));
+        try testing.expectEqual(len, ops.items.len);
+        failure.fail_index = std.math.maxInt(usize);
+        try r.popLayer();
+        try testing.expectEqual(len - 1, ops.items[0].flat_layer.len);
+        try r.pushLayer();
+        try r.insertAnimatedSprite(ops.items[1].primitive.monochrome_sprite, recordedAnimation());
+        try r.popLayer();
+        try testing.expect(ops.items[len + 1] == .start_layer);
+        try testing.expectEqualDeep(recordedSprite(1), ops.items[len + 2].animated_sprite.sprite);
+    }
+}
+
+test "frame records repeated nested links see only their recorded prefix and flat replay validates each body" {
+    var r = try Records.init(a);
+    defer r.deinit();
+    const parent = try r.beginPrepaint();
+    const child = try r.beginPrepaint();
+    r.endRecord();
+    r.endRecord();
+    try r.beginPaint(parent);
+    try r.pushLayer();
+    try r.beginPaint(child);
+    try r.pushLayer();
+    for (0..23) |i| try r.insertPrimitive(recordedSprite(@intCast(i)));
+    try r.popLayer();
+    r.endRecord();
+    try r.beginPaint(child);
+    try r.insertAnimatedSprite(recordedSprite(41), recordedAnimation());
+    r.endRecord();
+    try r.popLayer();
+    r.endRecord();
+    try testing.expect(r.get(parent).?.paint_operations.items[0] == .start_layer);
+
+    var output = scene.Scene.init(a);
+    defer output.deinit();
+    try r.flattenRecord(parent, &output);
+    try output.finish();
+    try testing.expectEqual(47, output.monochrome_sprites.items.len);
+    try testing.expectEqual(1, output.animations.items.len);
+    output.clear();
+    const ops = r.get(child).?.paint_operations.items;
+    ops[7] = .start_layer;
+    try testing.expectError(error.InvalidFlatLayer, r.flattenRecord(child, &output));
+    try testing.expectEqual(6, output.monochrome_sprites.items.len);
+    try testing.expectEqual(0, output.animations.items.len);
+}
+
 test "frame records failed dispatch publication retains the previous root for retry" {
     var cx = try App.init(a, testing.io);
     defer cx.deinit();
