@@ -98,7 +98,7 @@ Rust’s `Entity<T>` becomes `gpui.Entity(T)`. A view supplies a `pub fn render`
 
 [`Counter.schedule`](../examples/testing.zig#L57-L90) calls `cx.app.spawn(work)`. Its foreground job stores an `AsyncApp` and a `WeakEntity(Counter)`. The job updates the counter on a later scheduler turn. It treats a released entity or a shutting-down app as normal completion and propagates other errors.
 
-Keep a [task handle](../src/scheduler/core.zig#L604-L638) when you need its result or want to cancel it. Calling `deinit()` requests cancellation of unfinished work. The buttons call `detach()` to let work continue after the handler returns. For slow computation or blocking I/O, use the background executor. The [two-peer test](../examples/testing.zig#L358-L445) queues data in the background and applies it in a foreground entity update.
+Keep a [task handle](../src/scheduler/core.zig#L609-L646) when you need its result or want to cancel it. Calling `deinit()` requests cancellation of unfinished work. The buttons call `detach()` to let work continue after the handler returns. For slow computation or blocking I/O, use the background executor. The [two-peer test](../examples/testing.zig#L358-L445) queues data in the background and applies it in a foreground entity update.
 
 ## Go beyond buttons
 

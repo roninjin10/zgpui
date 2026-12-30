@@ -77,7 +77,7 @@ An [app-level `onAction`](../examples/set_menus.zig#L69-L76) can handle a comman
 
 ## Keep text editing and selection in sync
 
-The [editor](../examples/input.zig#L315-L349) installs `ElementInputHandler(TextInput)` during paint with its bounds and an owned entity clone. If boxing fails, it releases the adapter. [`w.handleInput`](../src/window.zig#L910-L927) takes ownership and releases unfocused registrations.
+The [editor](../examples/input.zig#L315-L349) installs `ElementInputHandler(TextInput)` during paint with its bounds and an owned entity clone. If boxing fails, it releases the adapter. [`w.handleInput`](../src/window.zig#L913-L930) takes ownership and releases unfocused registrations.
 
 The platform counts UTF-16 units. The editor stores UTF-8 byte ranges and [moves by grapheme](../examples/input.zig#L27-L59). In `e🙂漢` the emoji spans units 1–3 and bytes 1–5, with exclusive ends. [Composition](../examples/input.zig#L232-L247) replaces the explicit range, otherwise the marked text, otherwise the selection. The new selection is relative to the inserted text.
 
