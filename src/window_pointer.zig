@@ -722,6 +722,7 @@ pub const WindowPointer = struct {
 };
 
 test {
+    _ = frame_module;
     _ = @import("window_pointer/tests.zig");
 }
 

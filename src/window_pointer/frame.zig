@@ -34,7 +34,14 @@ pub const Hitbox = struct {
     /// Keep the association on the immutable record for cached replay.
     native_id: ?scene.NativeViewId = null,
 
-    pub fn contains(self: Hitbox, position: Point) bool {
+    pub inline fn contains(self: Hitbox, position: Point) bool {
+        // Reject points strictly left or above either rectangle before forming
+        // the intersection. NaNs fail '<' and still fall through identically.
+        const x = position.x.value;
+        const y = position.y.value;
+        if (x < self.bounds.origin.x.value or y < self.bounds.origin.y.value or
+            x < self.content_mask.bounds.origin.x.value or y < self.content_mask.bounds.origin.y.value)
+            return false;
         return self.bounds.intersect(self.content_mask.bounds).contains(position);
     }
 
@@ -218,13 +225,29 @@ const Registration = struct {
 /// Lists and individual callbacks have independent lifetimes. Retaining a
 /// dispatch snapshot is constant time. Only edits during a callback need
 /// to copy the list, and replay shares callback captures across frames.
+/// Entries are bump-allocated from 64-slot refcounted slabs so steady-state
+/// frames avoid per-listener heap allocations while running value.drop()
+/// deterministically when an individual entry's last reference drops.
 fn Callbacks(comptime T: type) type {
     return struct {
         const Self = @This();
+        const block_capacity = 64;
+        const Block = struct {
+            allocator: Allocator,
+            /// Counts live entries in this slab plus 1 while attached as a List's current write slab.
+            refs: usize = 1,
+            used: u32 = 0,
+            entries: [block_capacity]Entry = undefined,
+
+            fn releaseBlock(self: *Block) void {
+                self.refs -= 1;
+                if (self.refs == 0) self.allocator.destroy(self);
+            }
+        };
         const Entry = struct {
+            block: *Block,
             refs: usize = 1,
             running: bool = false,
-            allocator: Allocator,
             value: T,
             pub fn retain(self: *Entry) *Entry {
                 self.refs += 1;
@@ -233,14 +256,16 @@ fn Callbacks(comptime T: type) type {
             pub fn release(self: *Entry) void {
                 self.refs -= 1;
                 if (self.refs == 0) {
+                    const block = self.block;
                     self.value.drop();
-                    self.allocator.destroy(self);
+                    block.releaseBlock();
                 }
             }
         };
         const List = struct {
             refs: usize = 1,
             allocator: Allocator,
+            current_block: ?*Block = null,
             items: std.ArrayList(*Entry) = .empty,
         };
         data: ?*List = null,
@@ -259,6 +284,10 @@ fn Callbacks(comptime T: type) type {
             self.data = null;
             list.refs -= 1;
             if (list.refs != 0) return;
+            if (list.current_block) |block| {
+                list.current_block = null;
+                block.releaseBlock();
+            }
             for (list.items.items) |entry| entry.release();
             list.items.deinit(list.allocator);
             list.allocator.destroy(list);
@@ -269,6 +298,14 @@ fn Callbacks(comptime T: type) type {
             if (list.refs != 1) return self.deinit();
             for (list.items.items) |entry| entry.release();
             list.items.clearRetainingCapacity();
+            if (list.current_block) |block| {
+                if (block.refs == 1) {
+                    block.used = 0;
+                } else {
+                    list.current_block = null;
+                    block.releaseBlock();
+                }
+            }
         }
 
         fn reserve(self: *Self, a: Allocator, n: usize) !void {
@@ -287,9 +324,25 @@ fn Callbacks(comptime T: type) type {
 
         fn push(self: *Self, a: Allocator, value: T) !void {
             try self.reserve(a, 1);
-            const entry = try a.create(Entry);
-            entry.* = .{ .value = value, .allocator = a };
-            self.data.?.items.appendAssumeCapacity(entry);
+            const list = self.data.?;
+            const block = if (list.current_block) |b| blk: {
+                if (b.used < block_capacity) break :blk b;
+                const fresh = try a.create(Block);
+                fresh.* = .{ .allocator = a };
+                b.releaseBlock();
+                list.current_block = fresh;
+                break :blk fresh;
+            } else blk: {
+                const fresh = try a.create(Block);
+                fresh.* = .{ .allocator = a };
+                list.current_block = fresh;
+                break :blk fresh;
+            };
+            const entry = &block.entries[block.used];
+            block.used += 1;
+            block.refs += 1;
+            entry.* = .{ .block = block, .value = value };
+            list.items.appendAssumeCapacity(entry);
         }
 
         fn appendReserved(self: *Self, source: Self, start: usize) void {
@@ -468,3 +521,103 @@ pub const PointerRecord = struct {
         return changed;
     }
 };
+
+const testing = std.testing;
+
+test "callbacks slab allocator reuses unshared write slab, spans multiple slabs and isolates retained slices" {
+    const Counter = struct {
+        drops: usize = 0,
+        fn call(_: ?*anyopaque, _: input.MouseEvent, _: Phase, _: ?Hitbox, _: *WindowPointer) void {}
+        fn release(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.drops += 1;
+        }
+        fn listener(self: *@This()) MouseListener {
+            return .{ .context = self, .call = call, .release = release };
+        }
+    };
+    const a = testing.allocator;
+    var counter = Counter{};
+    var frame: PointerRecord = .{};
+    defer frame.deinit(a);
+
+    // Steady-state clear with no external retainers reuses the same slab.
+    for (0..10) |_| try frame.pushListener(a, null, counter.listener());
+    const first_block = frame.listeners.data.?.current_block.?;
+    frame.clear();
+    try testing.expectEqual(10, counter.drops);
+    try testing.expectEqual(first_block, frame.listeners.data.?.current_block.?);
+    try testing.expectEqual(0, first_block.used);
+
+    // Multi-slab growth (> 2 slabs) with cross-slab recordSince and replay.
+    for (0..50) |_| try frame.pushListener(a, null, counter.listener());
+    const mark = frame.mark();
+    for (0..80) |_| try frame.pushListener(a, null, counter.listener());
+    var saved = try frame.recordSince(a, mark);
+    defer saved.deinit(a);
+    for (0..10) |_| try frame.pushListener(a, null, counter.listener());
+    const shared_block = frame.listeners.data.?.current_block.?;
+    frame.clear();
+    // 50 before mark + 10 after saved slice drop immediately; 80 retained survive.
+    try testing.expectEqual(70, counter.drops);
+    // The write slab had retained entries from saved, so clear must detach it.
+    try testing.expect(frame.listeners.data.?.current_block == null);
+    try testing.expect(shared_block.refs >= 1);
+
+    // Pushing into the cleared frame allocates a new slab and does not disturb saved.
+    var replayed: PointerRecord = .{};
+    defer replayed.deinit(a);
+    try replayed.replayPaint(a, &saved, .{});
+    try testing.expectEqual(80, replayed.listeners.items().len);
+    for (0..20) |_| try frame.pushListener(a, null, counter.listener());
+    frame.clear();
+    try testing.expectEqual(90, counter.drops);
+
+    saved.clear();
+    try testing.expectEqual(90, counter.drops);
+    replayed.clear();
+    try testing.expectEqual(170, counter.drops);
+
+    // OOM rollback across multi-slab allocation and replay.
+    const Oom = struct {
+        fn run(allocator: Allocator) !void {
+            var drops_local = Counter{};
+            var src: PointerRecord = .{};
+            defer src.deinit(allocator);
+            for (0..70) |_| try src.pushListener(allocator, null, drops_local.listener());
+            var copy = try src.recordSince(allocator, .{ .listeners = 60 });
+            defer copy.deinit(allocator);
+            var dst: PointerRecord = .{};
+            defer dst.deinit(allocator);
+            try dst.replayPaint(allocator, &copy, .{});
+        }
+    };
+    try testing.checkAllAllocationFailures(a, Oom.run, .{});
+}
+
+test "hitbox contains fast reject matches exact bounds intersection across edges and NaNs" {
+    const nan = std.math.nan(f32);
+    const rects = [_]Rect{
+        .init(.init(g.px(10), g.px(20)), .init(g.px(30), g.px(40))),
+        .init(.init(g.px(0), g.px(0)), .init(g.px(25), g.px(35))),
+        .init(.init(g.px(50), g.px(50)), .init(g.px(10), g.px(10))),
+        .init(.init(g.px(10), g.px(20)), .init(g.px(0), g.px(40))),
+        .init(.init(g.px(-10), g.px(-5)), .init(g.px(25), g.px(30))),
+    };
+    const coords = [_]f32{ -15, -10, 0, 9.5, 10, 15, 25, 40, 50, 60, nan };
+    for (rects) |bounds| {
+        for (rects) |mask| {
+            const box: Hitbox = .{
+                .id = .{ .value = 1 },
+                .bounds = bounds,
+                .content_mask = .{ .bounds = mask },
+            };
+            for (coords) |x| {
+                for (coords) |y| {
+                    const pt: Point = .init(g.px(x), g.px(y));
+                    try testing.expectEqual(bounds.intersect(mask).contains(pt), box.contains(pt));
+                }
+            }
+        }
+    }
+}
