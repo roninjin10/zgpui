@@ -10,6 +10,23 @@ const zero = R.caret(0);
 fn units(s: Str) usize {
     return std.unicode.calcUtf16LeLen(s) catch 0;
 }
+// A textarea folds CRLF into LF. Substitute only in the owned mirror
+// so every document UTF-16 offset still addresses the same character.
+fn mirrorText(text: []u8) void {
+    for (text) |*byte| {
+        if (byte.* == '\r') byte.* = ' ';
+    }
+}
+
+test "textarea edits preserve document offsets after CRLF and bare CR" {
+    var text = "😀\r\na\rb".*;
+    mirrorText(&text);
+    try std.testing.expectEqualStrings("😀 \na b", &text);
+    const edit = diff(&text, "😀 \na 日b", .caret(6), 7, .caret(16));
+    try std.testing.expectEqual(R.caret(16), edit.range);
+    try std.testing.expectEqualStrings("日", edit.text);
+}
+
 pub const Edit = struct { range: R, text: Str };
 pub fn diff(old: Str, new: Str, before: R, after: usize, live: R) Edit {
     var right = units(old) -| before.end;
@@ -104,12 +121,13 @@ pub const ImeMirror = struct {
         adjusted = null;
         const fresh = try handler.textForRange(a, .init(start, end), &adjusted) orelse return false;
         defer a.free(fresh);
+        mirrorText(fresh);
         if (!std.mem.eql(u8, fresh, self.text)) return false;
         self.window_start = start;
         return true;
     }
-    /// The browser may clamp a requested selection, for example after
-    /// normalizing CRLF. Keep the actual DOM offsets for the next import.
+    /// The browser may clamp a requested selection, for example during
+    /// an input method update. Keep the actual DOM offsets for the next import.
     fn write(host: h.Host, text: ?Str, selection: R) R {
         var actual = [2]u32{ @intCast(selection.start), @intCast(selection.end) };
         host.send(.mirror, .{ .flags = @intFromBool(text == null), .text = text orelse "", .x = @floatFromInt(selection.start), .y = @floatFromInt(selection.end), .out = std.mem.asBytes(&actual) });
@@ -133,6 +151,7 @@ pub const ImeMirror = struct {
         {
             if (try handler.textForRange(a, .init(start, @min(editable.end, end +| 1)), &adjusted)) |fresh| {
                 defer a.free(fresh);
+                mirrorText(fresh);
                 const fresh_len = units(fresh);
                 if (std.mem.startsWith(u8, fresh, self.text) and fresh_len <= length +| 1 and
                     (end - target.end >= 64 or fresh_len == length or end == editable.end))
@@ -151,6 +170,7 @@ pub const ImeMirror = struct {
         adjusted = null;
         const content = try handler.textForRange(a, range, &adjusted) orelse return self.clear(a, host);
         a.free(self.text);
+        mirrorText(content);
         self.text = content;
         self.window_start = (adjusted orelse range).start;
         const size = units(content);

@@ -37,7 +37,7 @@ pub const TestBackgroundExecutorExt = struct {
             std.testing.environ.getPosix("GPUI_RUN_UNTIL_PARKED_LOG") orelse ""
         else
             "";
-        if (std.mem.eql(u8, log, "1")) std.log.warn("GPUI test executor enabled parking", .{});
+        if (@import("../env_flag.zig").enabled(log)) std.log.warn("GPUI test executor enabled parking", .{});
     }
     pub fn forbidParking(self: TestBackgroundExecutorExt) void {
         self.scheduler.forbidParking();

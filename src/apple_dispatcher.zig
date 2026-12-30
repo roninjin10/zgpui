@@ -72,10 +72,9 @@ fn globalQueue(p: s.Priority) gcd.queue_t {
     return gcd.get_global_queue(identifier, 0);
 }
 
-// Rust's Duration::as_nanos() as i64 narrows to the low 64 bits. Zig can
-// additionally represent negative durations, which are immediately due.
+// Clamp direct dispatcher calls too. Wrapping a large delay can fire it immediately.
 fn delayNanoseconds(duration: Duration) i64 {
-    return if (duration.nanoseconds <= 0) 0 else @truncate(duration.nanoseconds);
+    return @intCast(std.math.clamp(duration.nanoseconds, 0, 30 * 365 * 24 * 60 * 60 * std.time.ns_per_s));
 }
 
 fn location(meta: *const s.RunnableMeta) profiler.SerializedLocation {
@@ -556,8 +555,9 @@ test "Apple GCD timers fire without main pumping, resolve abandoned receivers an
     try testing.expectEqual(2, probe.queued.load(.acquire));
     try testing.expectEqual(5, probe.ended.load(.acquire));
     try testing.expectEqual(0, delayNanoseconds(.fromNanoseconds(-100)));
-    try testing.expectEqual(std.math.minInt(i64), delayNanoseconds(.fromNanoseconds(1 << 63)));
-    try testing.expectEqual(7, delayNanoseconds(.fromNanoseconds((1 << 64) + 7)));
+    const maximum: i64 = 30 * 365 * 24 * 60 * 60 * std.time.ns_per_s;
+    try testing.expectEqual(maximum, delayNanoseconds(.fromNanoseconds(1 << 63)));
+    try testing.expectEqual(maximum, delayNanoseconds(.fromNanoseconds((1 << 64) + 7)));
 }
 
 test "Apple dedicated sessions set requested pthread QoS and name before the factory and keep one native thread" {

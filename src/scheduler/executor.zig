@@ -17,6 +17,12 @@ const Waker = c.Waker;
 const DedicatedOptions = c.DedicatedOptions;
 const Builder = c.RunnableBuilder;
 
+// Keep "never" representable in native clocks, including signed GCD delays.
+fn boundedDelay(duration: Duration) Duration {
+    const limit = Duration.fromSeconds(30 * 365 * 24 * 60 * 60);
+    return if (duration.nanoseconds > limit.nanoseconds) limit else duration;
+}
+
 /// A borrowed, pinned future used only for the duration of block.
 pub const BlockingFuture = struct {
     context: *anyopaque,
@@ -96,13 +102,13 @@ pub const Scheduler = struct {
     }
     pub fn timer(self: Scheduler, duration: Duration) !Timer {
         if (duration.nanoseconds <= 0) return .{};
-        return self.vtable.timer(self.context, duration);
+        return self.vtable.timer(self.context, boundedDelay(duration));
     }
     pub fn startDedicatedSession(self: Scheduler, options: DedicatedOptions) !DedicatedExecutor {
         return self.vtable.start_dedicated(self.context, options);
     }
     pub fn block(self: Scheduler, session: ?SessionId, future: BlockingFuture, timeout: ?Duration) anyerror!bool {
-        return self.vtable.block(self.context, session, future, timeout);
+        return self.vtable.block(self.context, session, future, if (timeout) |d| boundedDelay(d) else null);
     }
 
     /// Returns null at timeout. The caller retains the pinned future and can

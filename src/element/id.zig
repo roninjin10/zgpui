@@ -63,6 +63,7 @@ pub const ElementId = union(enum) {
     code_location: struct { file: []const u8, line: u32, column: u32 },
     named_child: struct { parent: *const ElementId, name: []const u8 },
     opaque_id: [20]u8,
+    view_copy: usize,
 
     /// Equivalent to GPUI's text! call-site ID. The text itself is deliberately
     /// excluded, so editing the label updates an existing accessibility node.
@@ -129,6 +130,7 @@ pub const ElementId = union(enum) {
         if (std.meta.activeTag(self) != std.meta.activeTag(other)) return false;
         return switch (self) {
             .view => |id| id.eql(other.view),
+            .view_copy => |n| n == other.view_copy,
             .integer => |n| n == other.integer,
             .name => |name| std.mem.eql(u8, name, other.name),
             .uuid => |id| std.mem.eql(u8, &id, &other.uuid),
@@ -182,6 +184,7 @@ pub const ElementId = union(enum) {
 
     pub fn format(self: ElementId, writer: *Writer) Writer.Error!void {
         switch (self) {
+            .view_copy => |n| try writer.print("view-copy-{d}", .{n}),
             .view => |id| try writer.print("view-{f}", .{id}),
             .integer => |n| try writer.print("{d}", .{n}),
             .name, .path => |name| try writer.writeAll(name),
@@ -285,6 +288,7 @@ const Fx = struct {
         self.word(@backingInt(std.meta.activeTag(id)));
         switch (id) {
             .view => |v| self.word(v.asU64()),
+            .view_copy => |n| self.word(n),
             .integer => |i| self.word(i),
             .name => |s| self.string(s),
             .uuid => |uuid| self.foldBytes(&uuid),

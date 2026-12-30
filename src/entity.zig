@@ -33,7 +33,7 @@
 //!   startUpdate(), notify(id), finishUpdate(). Deinit the returned guard.
 //! * Tests enable leak detection. In applications use initWithOptions and
 //!   pass Options.fromEnviron(process_init.minimal.environ) or set the flags directly.
-//!   GPUI_LEAK_DETECTION=1 tracks handles and nonempty LEAK_BACKTRACE captures
+//!   GPUI_LEAK_DETECTION=1 tracks handles and LEAK_BACKTRACE=1 captures
 //!   allocation stacks. This module has no dependency on the rest of GPUI.
 
 const std = @import("std");
@@ -115,6 +115,13 @@ pub const TypeId = struct {
 pub const EntitySet = std.AutoHashMapUnmanaged(EntityId, void);
 pub const HandleId = struct { id: u64 = 0 };
 
+fn leakBacktrace(environ: std.process.Environ) bool {
+    const a = std.heap.page_allocator;
+    const value = environ.getAlloc(a, "LEAK_BACKTRACE") catch return false;
+    defer a.free(value);
+    return @import("env_flag.zig").enabled(value);
+}
+
 pub const Options = struct {
     leak_detection: bool = builtin.is_test,
     leak_backtrace: ?bool = null,
@@ -124,7 +131,7 @@ pub const Options = struct {
     pub fn fromEnviron(environ: std.process.Environ) Options {
         return .{
             .leak_detection = builtin.is_test or environ.containsUnemptyConstant("GPUI_LEAK_DETECTION"),
-            .leak_backtrace = environ.containsUnemptyConstant("LEAK_BACKTRACE"),
+            .leak_backtrace = leakBacktrace(environ),
         };
     }
 };
@@ -687,7 +694,7 @@ pub const EntityMap = struct {
             .io = io,
             .detector = if (options.leak_detection) .{
                 .capture_traces = options.leak_backtrace orelse
-                    (builtin.is_test and testing.environ.containsUnemptyConstant("LEAK_BACKTRACE")),
+                    (builtin.is_test and leakBacktrace(testing.environ)),
                 .full_backtraces = options.full_backtraces,
             } else null,
         };

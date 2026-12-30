@@ -184,7 +184,7 @@ pub fn TestWindowFor(comptime Handler: type) type {
             const name = if (params.titlebar) |bar| if (bar.title) |label| try a.dupe(u8, label.asStr()) else null else null;
             errdefer if (name) |text| a.free(text);
             const fallback = if (renderer == null) try atlas.HeadlessAtlas.init(a) else null;
-            state.* = .{ .allocator = a, .owner = platform.state.retainWeak(), .id = handle, .screen = screen, .frame = params.window_bounds.getBounds(), .maximized = params.window_bounds == .maximized, .fullscreen = params.window_bounds == .fullscreen, .title = name, .renderer = renderer, .fallback = fallback };
+            state.* = .{ .allocator = a, .owner = platform.state.retainWeak(), .id = handle, .screen = screen, .appearance = platform.windowAppearance(), .frame = params.window_bounds.getBounds(), .maximized = params.window_bounds == .maximized, .fullscreen = params.window_bounds == .fullscreen, .title = name, .renderer = renderer, .fallback = fallback };
             return .{ .state = state, .registered = true };
         }
         pub fn clone(self: Self) Self {
@@ -421,18 +421,28 @@ pub fn TestWindowFor(comptime Handler: type) type {
         const Change = struct {
             pub const Output = void;
             weak: *State,
-            screen: bool = false,
+            bounds: ?p.Bounds = null,
+            resize_to: ?p.Size = null,
+            display_id: ?t.DisplayId = null,
             size: bool = false,
-            moved: bool = false,
+
             hold: bool = false,
             pub fn poll(self: *Change, _: scheduler.Waker) scheduler.Poll(void) {
                 var target = self.weak.upgrade() orelse return .{ .ready = {} };
                 defer target.deinit();
-                const cb = &target.state.callbacks;
-                if (self.screen) _ = cb.display.invoke(.{});
+                if (self.resize_to) |size| {
+                    target.changeBounds(.init(target.bounds().origin, size), null);
+                } else if (self.bounds) |frame| {
+                    if (target.isFullscreen() or target.isMaximized()) return .{ .ready = {} };
+                    if (self.display_id) |screen_id| {
+                        var owner = target.state.owner.upgrade() orelse return .{ .ready = {} };
+                        defer owner.deinit();
+                        target.changeBounds(frame, owner.findDisplay(screen_id) orelse return .{ .ready = {} });
+                    } else target.changeBounds(frame, null);
+                }
                 if (self.size) {
                     target.simulateResize(target.contentSize());
-                } else if (self.moved) _ = cb.moved.invoke(.{});
+                }
                 return .{ .ready = {} };
             }
             pub fn deinit(self: *Change) void {
@@ -448,31 +458,28 @@ pub fn TestWindowFor(comptime Handler: type) type {
             var task = try owner.state.foreground.spawn(update);
             task.detach();
         }
-        fn changeBounds(self: Self, frame: p.Bounds, selected: ?p.PlatformDisplay) !void {
+        fn changeBounds(self: Self, frame: p.Bounds, selected: ?p.PlatformDisplay) void {
             const prev = self.bounds();
             const screen_changed = if (selected) |screen| self.state.screen.id() != screen.id() else false;
             const size_changed = !frame.size.eql(prev.size);
             const moved = !frame.origin.eql(prev.origin);
-            if (screen_changed or size_changed or moved) {
-                try self.report(.{ .weak = self.state, .screen = screen_changed, .size = size_changed, .moved = moved });
-            }
             self.state.frame = frame;
             if (selected) |screen| {
                 const next = screen.clone();
                 self.state.screen.deinit();
                 self.state.screen = next;
             }
+            const cb = &self.state.callbacks;
+            if (screen_changed) _ = cb.display.invoke(.{});
+            if (size_changed) {
+                _ = cb.resize.invoke(.{ frame.size, self.scaleFactor() });
+            } else if (moved) _ = cb.moved.invoke(.{});
         }
         pub fn resize(self: Self, size: p.Size) !void {
-            try self.changeBounds(.init(self.bounds().origin, size), null);
+            try self.report(.{ .weak = self.state, .resize_to = size });
         }
         pub fn setBounds(self: Self, frame: p.Bounds, display_id: ?t.DisplayId) !void {
-            if (self.isFullscreen() or self.isMaximized()) return;
-            if (display_id) |screen_id| {
-                var owner = self.state.owner.upgrade() orelse return;
-                defer owner.deinit();
-                try self.changeBounds(frame, owner.findDisplay(screen_id) orelse return);
-            } else try self.changeBounds(frame, null);
+            try self.report(.{ .weak = self.state, .bounds = frame, .display_id = display_id });
         }
         pub fn zoom(self: Self) !void {
             if (self.isFullscreen()) return;
@@ -534,6 +541,7 @@ pub fn TestWindowFor(comptime Handler: type) type {
             _ = self.state.callbacks.appearance.invoke(.{});
         }
         pub fn simulateAppearanceChange(self: Self, value: t.WindowAppearance) void {
+            if (self.state.appearance == value) return;
             self.state.appearance = value;
             _ = self.state.callbacks.appearance.invoke(.{});
         }

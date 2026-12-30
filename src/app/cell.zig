@@ -31,10 +31,32 @@ pub const Cell = struct {
     last_conflict: ?BorrowConflict = null,
     quitting: bool = false,
     pending_power: bool = false,
+    after_update: std.ArrayList(DeferredDrop) = .empty,
+    draining_drops: bool = false,
+
     // Set only when runEmbedded transfers the application's owner to
     // its caller. The hook consumes the last strong reference.
     finalize: ?*const fn (*App) void = null,
 
+    pub const DeferredDrop = struct {
+        ptr: *anyopaque,
+        run: *const fn (*anyopaque) void,
+    };
+
+    pub fn drainDrops(self: *Cell) void {
+        if (self.origin != null or self.app.depth != 0 or self.draining_drops or self.after_update.items.len == 0) return;
+        self.draining_drops = true;
+        self.strong += 1;
+        defer self.release();
+        defer self.draining_drops = false;
+        // Callbacks may enqueue more guards and reallocate the list.
+        var i: usize = 0;
+        while (i < self.after_update.items.len) : (i += 1) {
+            const job = self.after_update.items[i];
+            job.run(job.ptr);
+        }
+        self.after_update.clearRetainingCapacity();
+    }
     pub fn toAsync(self: *Cell) AsyncApp {
         self.weak += 1;
         return .{ .cell = self };
@@ -58,6 +80,7 @@ pub const Cell = struct {
         self.strong -= 1;
         if (self.strong != 0) return;
         std.debug.assert(self.origin == null);
+        self.after_update.deinit(self.allocator);
         self.app.deinit();
         self.releaseWeak();
     }
@@ -80,6 +103,7 @@ pub const Cell = struct {
         if (self.origin.?.kind == .shared) self.readers -= 1;
         if (self.readers == 0) {
             self.origin = null;
+            self.drainDrops();
             if (self.app.runtime) |rt| {
                 rt.glyphs.resumeAfterBorrow();
                 if (@import("../hot_reload.zig").enabled) {

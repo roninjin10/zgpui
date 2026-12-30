@@ -36,6 +36,7 @@ pub fn Frame(comptime P: type) type {
             records: t.FrameRecordsCheckpoint,
             states: element.ElementStates.Checkpoint,
             updates: usize,
+            mounts: usize,
             draws: usize,
             focus: ?FocusId,
             layout_index: Index,
@@ -50,6 +51,8 @@ pub fn Frame(comptime P: type) type {
         focus: ?FocusId = null,
         window_active: bool = false,
         dirty_views: entity.EntitySet = .empty,
+        copies: std.HashMapUnmanaged(element.GlobalElementId, usize, element.GlobalElementId.Context, 80) = .empty,
+        mounts: std.ArrayList(element.GlobalElementId) = .empty,
         freed: t.FreedRecords = .{},
         previous: ?Id = null,
         initial_states: element.ElementStates.Checkpoint = undefined,
@@ -80,6 +83,9 @@ pub fn Frame(comptime P: type) type {
             self.dispatch_tree.deinit();
             self.records.deinit();
             self.freed.deinit(a);
+            self.rewindMounts(0);
+            self.copies.deinit(a);
+            self.mounts.deinit(a);
             self.dirty_views.deinit(a);
             self.deferred_draws.deinit(a);
             self.active_deferred_draws.deinit(a);
@@ -95,7 +101,31 @@ pub fn Frame(comptime P: type) type {
             self.* = undefined;
         }
 
+        // Count by the entire parent path, including the enclosing copy.
+        // Keep the first occurrence on its original path. A failed prepaint
+        // must return the same ordinals when the transaction is retried.
+        pub fn mountView(self: *Self, path: element.GlobalElementId) !usize {
+            try self.mounts.ensureUnusedCapacity(self.allocator, 1);
+            const entry = try self.copies.getOrPut(self.allocator, path);
+            if (!entry.found_existing) entry.value_ptr.* = 0;
+            const ordinal = entry.value_ptr.*;
+            entry.value_ptr.* += 1;
+            self.mounts.appendAssumeCapacity(path.clone());
+            return ordinal;
+        }
+
+        fn rewindMounts(self: *Self, count: usize) void {
+            while (self.mounts.items.len > count) {
+                var path = self.mounts.pop().?;
+                const n = self.copies.getPtr(path).?;
+                n.* -= 1;
+                if (n.* == 0) _ = self.copies.remove(path);
+                path.deinit();
+            }
+        }
+
         pub fn beginFrame(self: *Self) !void {
+            self.rewindMounts(0);
             if (self.previous != null) return error.FrameInProgress;
             try self.records.records.reserve(self.allocator);
             try self.element_states.beginFrame();
@@ -122,6 +152,7 @@ pub fn Frame(comptime P: type) type {
             self.inspector.clear();
             self.scene.clear();
             self.tab_stops.clear();
+            self.rewindMounts(0);
             self.records.restartFrame();
             self.deferred_draws.discardExcept(self.allocator, null);
             self.active_deferred_draws.clearRetainingCapacity();
@@ -396,6 +427,7 @@ pub fn Frame(comptime P: type) type {
                 }
             }
             return .{
+                .mounts = self.mounts.items.len,
                 .records = self.records.checkpoint(),
                 .states = self.element_states.checkpoint(),
                 .focus = self.focus,
@@ -417,6 +449,7 @@ pub fn Frame(comptime P: type) type {
             const scopes = &self.records.records.getMut(point.records.record).?.layout_scopes;
             try scopes.ensureUnusedCapacity(self.allocator, freed.layout_scopes.items.len);
             try self.element_states.rollback(point.states);
+            self.rewindMounts(point.mounts);
             self.records.applyRollback(point.records);
             if (Pointer != void) {
                 if (self.pointer) |p| {

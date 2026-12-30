@@ -269,9 +269,10 @@ test "simulation.contract display identity, geometry callbacks and restoration f
     try owner.setBounds(frame, .init(90));
     try expect(!owner.bounds().eql(frame));
     try owner.setBounds(frame, .init(9));
-    try expect(owner.bounds().eql(frame));
+    try expect(!owner.bounds().eql(frame));
     try log.check("");
     try ts.run();
+    try expect(owner.bounds().eql(frame));
     try log.check("DR");
     try owner.setBounds(.init(.{}, frame.size), null);
     try ts.run();
@@ -285,6 +286,7 @@ test "simulation.contract display identity, geometry callbacks and restoration f
     try owner.zoom();
     try expect(owner.isMaximized());
     try owner.setBounds(.{}, null);
+    try ts.run();
     try expect(owner.contentSize().eql(frame.size));
     try owner.toggleFullscreen();
     try owner.zoom();
@@ -301,6 +303,12 @@ test "simulation.contract display identity, geometry callbacks and restoration f
     try eq(frame, owner.visualViewportBounds());
     handle.simulateVisibilityChange(.hidden);
     try eq(t.WindowVisibility.hidden, owner.visibility());
+    h.host.setWindowAppearance(.light);
+    h.host.simulateSystemAppearanceChange(.dark);
+    try eq(t.WindowAppearance.light, owner.appearance());
+    h.host.setWindowAppearance(null);
+    try eq(t.WindowAppearance.dark, owner.appearance());
+    h.host.simulateSystemAppearanceChange(.light);
     handle.simulateAppearanceChange(.dark);
     try eq(t.WindowAppearance.dark, owner.appearance());
     handle.simulateDecorationsChange(.{ .client = .{ .tiling = .tiled() } });

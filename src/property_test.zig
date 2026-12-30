@@ -80,7 +80,7 @@ pub fn observe(handle: anytype, cx: *const TestAppContext) !Observation(void) {
 pub fn gpuiTest(a: std.mem.Allocator, io: std.Io, name: []const u8, options: TestOptions, callback: anytype) !void {
     var job = Harness(@TypeOf(callback), false).init(a, io, name, callback, .{});
     var settings = options;
-    if (options.environment == null and runner.env("SCHEDULER_NONINTERACTIVE") != null) settings.log_seeds = false;
+    if (options.environment == null and @import("env_flag.zig").enabled(runner.env("SCHEDULER_NONINTERACTIVE"))) settings.log_seeds = false;
     testing.runTest(a, io, settings, &job) catch |err| {
         if (options.log_seeds) {
             if (job.seed) |seed| std.debug.print("GPUI {s} failed ({t}), replay with SEED={d} ITERATIONS=1\n", .{ name, err, seed });

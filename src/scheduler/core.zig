@@ -889,6 +889,14 @@ pub const Parked = struct {
             self.list.append(&r.header.parked_node);
         }
     }
+    pub fn cancelSession(self: *Parked, session: SessionId) void {
+        var cursor = self.list.first;
+        while (cursor) |node| {
+            cursor = node.next;
+            const h: *Header = @alignCast(@fieldParentPtr("parked_node", node));
+            if (h.info.session_id == session) h.notify(true);
+        }
+    }
     pub fn cancelAll(self: *Parked) void {
         var cursor = self.list.first;
         while (cursor) |node| {

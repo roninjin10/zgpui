@@ -95,6 +95,8 @@ pub fn TestPlatformFor(comptime Handler: type) type {
             wake: p.Slot(p.VoidCallback) = .{},
             displays_changed: p.Slot(p.VoidCallback) = .{},
             cursor: Cursor = .arrow,
+            system_appearance: t.WindowAppearance = .light,
+            appearance_override: ?t.WindowAppearance = null,
             visible: bool = true,
             clipboards: [clipboard_count]?clip.ClipboardItem = @splat(null),
             prompts: dialogs.Prompts = .{},
@@ -214,8 +216,27 @@ pub fn TestPlatformFor(comptime Handler: type) type {
         pub fn onKeyboardLayoutChange(_: Self, cb: p.VoidCallback) void {
             p.discard(cb);
         }
-        pub fn windowAppearance(_: Self) t.WindowAppearance {
-            return .light;
+        pub fn windowAppearance(self: Self) t.WindowAppearance {
+            return self.state.appearance_override orelse self.state.system_appearance;
+        }
+        pub fn setWindowAppearance(self: Self, value: ?t.WindowAppearance) void {
+            self.state.appearance_override = value;
+            self.updateAppearances();
+        }
+        pub fn simulateSystemAppearanceChange(self: Self, value: t.WindowAppearance) void {
+            self.state.system_appearance = value;
+            self.updateAppearances();
+        }
+        fn updateAppearances(self: Self) void {
+            var pin = self.clone();
+            defer pin.deinit();
+            const a = self.state.allocator;
+            const snapshot = self.windows(a) catch |err| return self.recordError(err);
+            defer a.free(snapshot);
+            for (snapshot) |*item| {
+                defer item.deinit();
+                item.simulateAppearanceChange(self.windowAppearance());
+            }
         }
 
         fn addDisplay(self: Self, screen: TestDisplay) !void {

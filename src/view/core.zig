@@ -299,6 +299,7 @@ pub fn Views(comptime W: type) type {
                 view: ?V,
                 entity_id: ?EntityId,
                 cached_style: ?StyleRefinement = null,
+                copy_index: usize = 0,
                 view_type_name: []const u8,
                 source: if (debug) Source else void,
 
@@ -370,7 +371,16 @@ pub fn Views(comptime W: type) type {
                         var draw = self.callback();
                         // The frame adapter updates the request slot in place.
                         // Leave it owned by Drawable if the pass aborts.
-                        try window.prepaintView(key, global_id, bounds, body, cx, &draw);
+                        if (@hasField(W, "rendered_frame") and self.cached_style != null and global_id != null) {
+                            self.copy_index = try window.rendered_frame.mountView(global_id.?.*);
+                        }
+                        if (self.copy_index != 0) {
+                            try window.element_id_stack.push(.{ .view_copy = self.copy_index });
+                            defer _ = window.element_id_stack.pop();
+                            var path = try window.element_id_stack.globalId();
+                            defer path.deinit();
+                            try window.prepaintView(key, &path, bounds, body, cx, &draw);
+                        } else try window.prepaintView(key, global_id, bounds, body, cx, &draw);
                         const result = body.*;
                         body.* = null;
                         return result;
@@ -390,6 +400,13 @@ pub fn Views(comptime W: type) type {
                     if (self.entity_id) |key| {
                         const start = try beginProfile(window);
                         defer endProfile(window, start, self.view_type_name, .paint);
+                        if (self.copy_index != 0) {
+                            try window.element_id_stack.push(.{ .view_copy = self.copy_index });
+                            defer _ = window.element_id_stack.pop();
+                            var path = try window.element_id_stack.globalId();
+                            defer path.deinit();
+                            return window.paintView(key, true, &path, body, cx);
+                        }
                         return window.paintView(key, self.cached_style != null, global_id, body, cx);
                     }
 

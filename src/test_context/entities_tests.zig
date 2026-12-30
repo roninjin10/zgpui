@@ -316,7 +316,7 @@ test "context port blocking work stays on owner unless explicitly enabled" {
     }
 }
 
-test "context port parked task can own an earlier app's last entity until its peer closes" {
+test "context port parked task releases its entity when its own app closes" {
     const Park = struct {
         pub const Output = void;
         handle: Entity,
@@ -343,9 +343,9 @@ test "context port parked task can own an earlier app's last entity until its pe
     task.detach();
     try peer.runUntilParked();
     cx.deinit();
-    try expect(!dropped);
+    try expect(dropped);
     try peer.runUntilParked();
-    try expect(!dropped);
+    try expect(dropped);
     peer.deinit();
     try expect(dropped);
 }

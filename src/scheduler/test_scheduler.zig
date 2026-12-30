@@ -15,6 +15,7 @@ const SessionId = c.SessionId;
 const Runnable = c.Runnable;
 const Waker = c.Waker;
 
+const enabledFlag = @import("../env_flag.zig").enabled;
 fn env(comptime key: [:0]const u8) ?[]const u8 {
     if (builtin.link_libc) return std.mem.span(std.c.getenv(key) orelse return null);
     if (builtin.is_test and std.process.Environ.Block == std.process.Environ.PosixBlock) return std.testing.environ.getPosix(key);
@@ -184,8 +185,8 @@ pub const TestRuntime = struct {
             .seed = config.seed,
             .generator = .init(config.seed),
             .time = .init(io),
-            .capture = config.capture_pending_traces orelse (std.mem.eql(u8, pending, "1") or std.mem.eql(u8, pending, "true")),
-            .debug = env("DEBUG_SCHEDULER") != null,
+            .capture = config.capture_pending_traces orelse enabledFlag(pending),
+            .debug = enabledFlag(env("DEBUG_SCHEDULER")),
             .allowed_once = config.allow_parking,
         };
         return .{ .inner = s };
@@ -305,6 +306,7 @@ pub const TestScheduler = struct {
     counts: Counts = .{},
     timers: c.TimerQueue = .{},
     parked: c.Parked = .{},
+    retired_sessions: std.StaticBitSet(65536) = .empty,
     blocked: ?*Blocked = null,
     phase: enum { running, closing, closed, finished } = .running,
     closing: bool = false,
@@ -346,7 +348,7 @@ pub const TestScheduler = struct {
     pub fn many(allocator: Allocator, io: Io, iterations: usize, comptime create: anytype) anyerror![]CaseFuture(create).Output {
         const count = if (env("ITERATIONS")) |v| try std.fmt.parseInt(usize, v, 10) else iterations;
         const seed = if (env("SEED")) |v| try std.fmt.parseInt(u64, v, 10) else 0;
-        const interactive = env("SCHEDULER_NONINTERACTIVE") == null;
+        const interactive = !enabledFlag(env("SCHEDULER_NONINTERACTIVE"));
         const results = try allocator.alloc(CaseFuture(create).Output, count);
         var filled: usize = 0;
         errdefer {
@@ -401,6 +403,21 @@ pub const TestScheduler = struct {
                 self.foreign_thread = c.currentThreadId();
                 self.foreign_trace.capture(@returnAddress());
             },
+        }
+    }
+    fn listPending(self: *TestScheduler) void {
+        self.lock();
+        defer self.unlock();
+        var cursor = self.queue.first;
+        while (cursor) |node| : (cursor = node.next) {
+            const h = Runnable.fromNode(node).header;
+            std.debug.print("  queued {s} task {*}, spawned at {any} (0x{x})\n", .{ if (h.info.session_id == null) "background" else "foreground", h, h.meta.location, h.meta.return_address });
+        }
+        cursor = self.parked.list.first;
+        while (cursor) |node| : (cursor = node.next) {
+            const h: *c.Header = @alignCast(@fieldParentPtr("parked_node", node));
+            if (!h.parked) continue;
+            std.debug.print("  pending {s} task {*}, spawned at {any} (0x{x})\n", .{ if (h.info.session_id == null) "background" else "foreground", h, h.meta.location, h.meta.return_address });
         }
     }
     pub fn dumpDiagnostics(self: *TestScheduler) void {
@@ -625,6 +642,26 @@ pub const TestScheduler = struct {
         self.signal();
         self.unlock();
     }
+    /// Drop only the departing app's jobs. Destructors may enqueue more
+    /// work, so take one at a time and release the queue lock before drop.
+    pub fn cancelSession(self: *TestScheduler, id: SessionId) void {
+        self.assertOwner();
+        self.parked.cancelSession(id);
+        self.lock();
+        self.retired_sessions.set(@backingInt(id));
+        while (true) {
+            var it = self.queue.first;
+            while (it) |node| : (it = node.next) {
+                if (Runnable.fromNode(node).header.info.session_id == id) break;
+            }
+            const r = self.take(it orelse break);
+            self.unlock();
+            self.parked.remove(r);
+            r.deinit();
+            self.lock();
+        }
+        self.unlock();
+    }
     fn isBlocked(self: *TestScheduler, session: SessionId) bool {
         var it = self.blocked;
         while (it) |b| : (it = b.prev) if (b.id == session) return true;
@@ -697,7 +734,8 @@ pub const TestScheduler = struct {
         const selected = self.select(background_only);
         self.unlock();
         const r = selected orelse return false;
-        if (self.closing) {
+        const session = r.header.info.session_id;
+        if (self.closing or (session != null and self.retired_sessions.isSet(@backingInt(session.?)))) {
             self.parked.remove(r);
             r.deinit();
             return true;
@@ -706,6 +744,8 @@ pub const TestScheduler = struct {
         self.main = r.header.info.session_id != null;
         defer self.main = previous;
         try self.parked.run(r, &self.closing);
+        // The poll itself may have dropped the last context.
+        if (session) |id| if (self.retired_sessions.isSet(@backingInt(id))) self.cancelSession(id);
         return true;
     }
     pub fn advanceClockToNextTimer(self: *TestScheduler) bool {
@@ -769,7 +809,10 @@ pub const TestScheduler = struct {
             self.unlock();
             if (self.advanceClockToNextTimer()) return true;
             if (end != null) return false;
-            if (self.capture) self.dumpDiagnostics();
+            const counts = self.pendingTaskCounts();
+            std.debug.print("Parking forbidden. Queued tasks: {d} foreground, {d} background.\n", .{ counts.foreground, counts.background });
+            self.listPending();
+            if (self.capture) self.dumpDiagnostics() else std.debug.print("Set PENDING_TRACES=1 for task backtraces.\n", .{});
             return error.ParkingForbidden;
         }
         defer self.unlock();

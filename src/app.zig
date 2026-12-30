@@ -1008,8 +1008,9 @@ pub const App = struct {
 
     pub fn finishUpdate(self: *App) void {
         std.debug.assert(self.depth != 0);
-        defer self.depth -= 1;
         if (self.depth == 1) self.flushEffects() catch |err| self.recordEffectError(err);
+        self.depth -= 1;
+        if (self.cell) |cell| cell.drainDrops();
     }
 
     pub fn update(self: *App, callback: anytype) @TypeOf(invoke(callback, .{self})) {

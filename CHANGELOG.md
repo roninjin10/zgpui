@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Apply simulated resize and bounds requests on the next foreground turn. In tests, drive the scheduler before reading back geometry. Use `simulateSystemAppearanceChange` to test system changes under an application override.
+- Cancel queued and parked foreground tasks when their test app closes, even with a shared scheduler. Dropping an entity guard during an app borrow now runs it after the outermost borrow ends.
+- Isolate repeated cached views with the new `ElementId.view_copy` variant. Preserve UTF-16 input offsets across carriage returns in the browser. Cap timer delays and blocking timeouts at 30 years.
+- Run randomized verification daily. Scheduler flags accept any nonempty value except `0` and `false`. Forbidden parking reports pending tasks and spawn locations.
+
 - Reuse space on the last GPU atlas shelf when both insertion and a later free fit in existing storage. Metal uploads now use the reserved page directly. Tile placement, retirement, and the fallback for fragmented shelves are unchanged.
 
 - Preserve typed and boxed actions during listener growth. A click, mouse or key callback can register more handlers without invalidating the remaining listeners in its dispatch phase.

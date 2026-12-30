@@ -280,6 +280,18 @@ test "app parity async factories, defaults and on-drop guards never pin the enti
     release.deinit();
     release.deinit();
     try t.expectEqual(6, item.read(cx).value);
+    const Drop = struct {
+        guard: *@TypeOf(release),
+        pub fn call(self: @This(), _: *const App) void {
+            self.guard.deinit();
+        }
+    };
+    var during_read = try async_app.onDrop(&weak, Data.add);
+    try async_app.tryRead(Drop{ .guard = &during_read });
+    try t.expectEqual(7, item.read(cx).value);
+    var during_update = try async_app.onDrop(&weak, Data.add);
+    try async_app.tryUpdate(Drop{ .guard = &during_update });
+    try t.expectEqual(8, item.read(cx).value);
     var job = try item.update(cx, Data.start);
     defer job.deinit();
     item.deinit();

@@ -409,6 +409,28 @@ pub fn FrameTests(comptime records: type) type {
             }
         };
 
+        test "view frame repeated cached parent keeps both nested copies" {
+            var cx = try App.init(a, t.io);
+            defer cx.deinit();
+            var w: W = undefined;
+            try w.init(&cx);
+            defer w.deinit();
+            var child = try cx.create(Counter{});
+            defer child.deinit();
+            var parent = try cx.create(Parent{ .child = try child.clone() });
+            defer parent.deinit();
+            const row: Row = .{ .left = &parent, .right = &parent };
+            for (0..3) |_| {
+                try w.draw(row, &cx);
+                try t.expectEqual(2, child.read(&cx).renders);
+                try t.expectEqual(4, w.element_states.count());
+                try t.expectEqual(2, w.rendered_frame.scene.quads.items.len);
+            }
+            try w.markViewDirty(child.entityId());
+            try w.draw(row, &cx);
+            try t.expectEqual(4, child.read(&cx).renders);
+        }
+
         test "view frame shared child caches are path-local and notify reaches both parent paths" {
             var cx = try App.init(a, t.io);
             defer cx.deinit();

@@ -141,6 +141,7 @@ pub fn Session(comptime Backend: type) type {
             const cx = self.application.runtime.appContext();
             var guard = cx.entities.refCountsDropHandle();
             defer guard.deinit();
+            self.ts.cancelSession(self.application.runtime.foreground.asRef().sessionId());
             if (self.owner) |o| o.releaseSession(cx);
             self.application.deinit();
             self.slots.deinit();

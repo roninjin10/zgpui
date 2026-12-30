@@ -426,3 +426,38 @@ test "context port shutdown flushes effects before polling cleanup and excludes 
     try expect(hook.flushed and hook.polled);
     try cx.read(Hook.Complete.read);
 }
+
+test "context port dropping an app cancels parked and queued tasks without polling its peer" {
+    var peer = try Test.single(a, t.io);
+    defer peer.deinit();
+    var cx = try peer.newApp();
+    const Job = struct {
+        pub const Output = void;
+        polls: *usize,
+        drops: *usize,
+        pub fn poll(self: *@This(), _: s.Waker) s.Poll(void) {
+            self.polls.* += 1;
+            return .pending;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    var polls: usize = 0;
+    var drops: usize = 0;
+    const job = Job{ .polls = &polls, .drops = &drops };
+    var parked = try cx.foregroundExecutor().spawn(job);
+    defer parked.deinit();
+    try cx.runUntilParked();
+    var queued = try cx.foregroundExecutor().spawn(job);
+    defer queued.deinit();
+    var other = try peer.foregroundExecutor().spawn(job);
+    defer other.deinit();
+    cx.deinit();
+    try eq(1, polls);
+    try eq(2, drops);
+    try expect(parked.poll(.noop) == .cancelled);
+    try expect(queued.poll(.noop) == .cancelled);
+    try peer.runUntilParked();
+    try eq(2, polls);
+}

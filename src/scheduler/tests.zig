@@ -337,6 +337,26 @@ const Timed = struct {
     }
 };
 
+test "unrepresentable timer and timeout stay in the future" {
+    var rt = try TestRuntime.init(a, io, .{});
+    defer rt.deinit();
+    const ts = rt.scheduler();
+    const fg = ts.foreground();
+    defer fg.deinit();
+    const huge = std.Io.Duration.fromNanoseconds(1 << 90);
+    var never = try fg.timer(huge);
+    defer never.deinit();
+    var soon = try fg.timer(.fromMilliseconds(1));
+    defer soon.deinit();
+    ts.forbidParking();
+    try ts.advanceClock(.fromMilliseconds(1));
+    try expect(try fg.blockWithTimeout(huge, &soon) != null);
+    try expect(never.poll(.noop) == .pending);
+    try expect(ts.advanceClockToNextTimer());
+    try ts.run();
+    try expect(never.poll(.noop) == .ready);
+}
+
 test "timer creation, zero and negative fast paths, stable batches, chained deadlines and UTC" {
     var rt = try TestRuntime.init(a, io, .{ .randomize_order = false });
     defer rt.deinit();

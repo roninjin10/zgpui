@@ -89,6 +89,15 @@ fn OnDrop(comptime T: type, comptime Cb: type) type {
         /// One-shot, including on callback failure or a released target.
         pub fn run(self: *@This()) anyerror!void {
             if (!self.active) return;
+            const cell = self.cx.cell.?;
+            if (cell.strong != 0 and !cell.quitting and (cell.origin != null or cell.app.depth != 0)) {
+                try cell.after_update.ensureUnusedCapacity(cell.allocator, 1);
+                const job = try cell.allocator.create(@This());
+                job.* = self.*;
+                self.active = false;
+                cell.after_update.appendAssumeCapacity(.{ .ptr = job, .run = resumeDrop });
+                return;
+            }
             self.active = false;
             defer self.cx.deinit();
             defer self.owner.deinit();
@@ -101,8 +110,21 @@ fn OnDrop(comptime T: type, comptime Cb: type) type {
             };
             try self.owner.update(&self.cx, Callback{ .f = &self.callback });
         }
+        fn resumeDrop(ptr: *anyopaque) void {
+            const job: *@This() = @ptrCast(@alignCast(ptr));
+            const allocator = job.cx.cell.?.allocator;
+            defer allocator.destroy(job);
+            job.deinit();
+        }
         pub fn deinit(self: *@This()) void {
-            self.run() catch {};
+            self.run() catch {
+                if (self.active) {
+                    self.active = false;
+                    self.callback.deinit(self.cx.cell.?.allocator);
+                    self.owner.deinit();
+                    self.cx.deinit();
+                }
+            };
         }
     };
 }
