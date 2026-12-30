@@ -77,54 +77,94 @@ pub const ActionListener = Listener(Action);
 fn Listeners(comptime T: type) type {
     return struct {
         const Self = @This();
+        // Nodes usually have no keyboard registrations. Keep only one
+        // nullable pointer per kind on the node. The first registration
+        // owns the tail list as well, so it needs just one allocation.
         const Entry = struct {
             refs: usize = 1,
             value: T,
-            fn drop(self: *Entry, a: Allocator) void {
+
+            fn release(self: *Entry) bool {
                 self.refs -= 1;
-                if (self.refs != 0) return;
+                if (self.refs != 0) return false;
                 const listener = if (T == DispatchActionListener) self.value.listener else self.value;
-                if (listener.release) |release| release(listener.context);
-                a.destroy(self);
+                if (listener.release) |destroy| destroy(listener.context);
+                return true;
+            }
+            fn drop(self: *Entry, a: Allocator) void {
+                if (self.release()) a.destroy(self);
+            }
+        };
+        const Head = struct {
+            first: Entry,
+            more: std.ArrayList(*Entry) = .empty,
+
+            fn drop(self: *Head, a: Allocator) void {
+                if (self.first.release()) a.destroy(self);
             }
         };
         const Snapshot = struct {
-            items: []*Entry,
+            head: ?*Head,
+            more: []*Entry,
             allocator: Allocator,
+
+            fn len(self: Snapshot) usize {
+                return if (self.head == null) 0 else self.more.len + 1;
+            }
+            fn get(self: Snapshot, i: usize) T {
+                return if (i == 0) self.head.?.first.value else self.more[i - 1].value;
+            }
             fn deinit(self: Snapshot) void {
-                for (self.items) |entry| entry.drop(self.allocator);
-                self.allocator.free(self.items);
+                if (self.head) |head| head.drop(self.allocator);
+                for (self.more) |entry| entry.drop(self.allocator);
+                self.allocator.free(self.more);
             }
         };
-        list: std.ArrayList(*Entry) = .empty,
+        head: ?*Head = null,
 
         fn append(self: *Self, a: Allocator, value: T) !void {
-            try self.list.ensureUnusedCapacity(a, 1);
+            const head = self.head orelse {
+                const first = try a.create(Head);
+                first.* = .{ .first = .{ .value = value } };
+                self.head = first;
+                return;
+            };
+            try head.more.ensureUnusedCapacity(a, 1);
             const entry = try a.create(Entry);
             entry.* = .{ .value = value };
-            self.list.appendAssumeCapacity(entry);
+            head.more.appendAssumeCapacity(entry);
         }
 
         pub fn len(self: *const Self) usize {
-            return self.list.items.len;
+            return if (self.head) |head| 1 + head.more.items.len else 0;
         }
         pub fn get(self: *const Self, i: usize) T {
-            return self.list.items[i].value;
+            const head = self.head.?;
+            return if (i == 0) head.first.value else head.more.items[i - 1].value;
         }
 
         fn snapshot(self: *const Self, a: Allocator) !Snapshot {
-            const items = try a.dupe(*Entry, self.list.items);
-            for (items) |entry| entry.refs += 1;
-            return .{ .items = items, .allocator = a };
+            const head = self.head orelse return .{ .head = null, .more = &.{}, .allocator = a };
+            // A callback may clear or replace the node. Retain the first
+            // entry and copy only the pointers to additional registrations.
+            const more = try a.dupe(*Entry, head.more.items);
+            head.first.refs += 1;
+            for (more) |entry| entry.refs += 1;
+            return .{ .head = head, .more = more, .allocator = a };
         }
 
         fn clear(self: *Self, a: Allocator) void {
-            while (self.list.pop()) |entry| entry.drop(a);
-        }
-
-        fn deinit(self: *Self, a: Allocator) void {
-            self.clear(a);
-            self.list.deinit(a);
+            // As with a vector pop, remove each registration before it
+            // runs user cleanup. Drop in reverse registration order.
+            while (self.head) |head| {
+                if (head.more.pop()) |entry| {
+                    entry.drop(a);
+                } else {
+                    self.head = null;
+                    head.more.deinit(a);
+                    head.drop(a);
+                }
+            }
         }
     };
 }
@@ -136,26 +176,33 @@ pub const DispatchNode = struct {
     context: ?KeyContext = null,
     focus_id: ?FocusId = null,
     view_id: ?EntityId = null,
-    parent: ?DispatchNodeId = null,
     published_focus: ?FocusId = null,
     published_view: ?EntityId = null,
-    free: bool = false,
+
+    // Keep the fields needed to allocate, activate and recycle an empty
+    // node together. A slot can stay empty through many generations.
+    parent: ?DispatchNodeId = null,
     next_free: ?DispatchNodeId = null,
     generation: usize = 0,
+    free: bool = false,
+    // Conservative until the entire slot is retired. Failed registrations
+    // and paint-only clearing may leave this set on an empty node.
+    touched: bool = true,
+
+    fn hasState(self: *const DispatchNode) bool {
+        std.debug.assert(self.touched or (self.key_listeners.head == null and self.action_listeners.head == null and
+            self.modifiers_changed_listeners.head == null and self.context == null and self.focus_id == null and
+            self.view_id == null and self.published_focus == null and self.published_view == null));
+        return self.touched;
+    }
 
     fn clearPaintState(self: *DispatchNode, a: Allocator) void {
+        if (!self.hasState()) return;
         self.key_listeners.clear(a);
         self.action_listeners.clear(a);
         self.modifiers_changed_listeners.clear(a);
         if (self.context) |*ctx| ctx.deinit(a);
         self.context = null;
-    }
-
-    fn deinit(self: *DispatchNode, a: Allocator) void {
-        self.key_listeners.deinit(a);
-        self.action_listeners.deinit(a);
-        self.modifiers_changed_listeners.deinit(a);
-        if (self.context) |*ctx| ctx.deinit(a);
     }
 };
 
@@ -272,6 +319,9 @@ pub const DispatchTree = struct {
     // A published reparent can change the ancestry of the current traversal.
     // Keep its borrowed contexts intact until the next activation.
     path_current: bool = true,
+    // Upper bound on the deepest active view or key context. No node in
+    // node_stack[scope_depth..] contributes to either sparse stack.
+    scope_depth: usize = 0,
     root_node: ?DispatchNodeId = null,
     free_head: ?DispatchNodeId = null,
     focusable_node_ids: Lookup(FocusId) = .{},
@@ -286,7 +336,7 @@ pub const DispatchTree = struct {
 
     pub fn deinit(self: *DispatchTree) void {
         const a = self.allocator;
-        for (self.nodes.items) |*item| item.deinit(a);
+        for (self.nodes.items) |*item| item.clearPaintState(a);
         self.nodes.deinit(a);
         self.node_stack.deinit(a);
         self.context_stack.deinit(a);
@@ -308,6 +358,7 @@ pub const DispatchTree = struct {
         self.context_stack.clearRetainingCapacity();
         self.view_stack.clearRetainingCapacity();
         self.path_current = true;
+        self.scope_depth = 0;
     }
 
     pub fn pendingUpdatesLen(self: *const DispatchTree) usize {
@@ -332,8 +383,12 @@ pub const DispatchTree = struct {
         return id.index() < self.nodes.items.len and !self.nodes.items[id.index()].free;
     }
 
-    fn activeNode(self: *DispatchTree) *DispatchNode {
-        return &self.nodes.items[self.activeNodeId().?.index()];
+    // All listener, context, focus and view registrations pass through
+    // this accessor. A reparent alone only changes the topology.
+    fn editActive(self: *DispatchTree) *DispatchNode {
+        const item = &self.nodes.items[self.activeNodeId().?.index()];
+        item.touched = true;
+        return item;
     }
 
     pub fn pushNode(self: *DispatchTree) !DispatchNodeId {
@@ -348,7 +403,7 @@ pub const DispatchTree = struct {
             slot.generation +%= 1;
             break :blk candidate;
         } else blk: {
-            try self.nodes.append(self.allocator, .{ .parent = parent });
+            try self.nodes.append(self.allocator, .{ .parent = parent, .touched = false });
             break :blk @as(DispatchNodeId, @fromBackingInt(self.nodes.items.len - 1));
         };
         self.node_stack.appendAssumeCapacity(id);
@@ -356,54 +411,66 @@ pub const DispatchTree = struct {
     }
 
     pub fn popNode(self: *DispatchTree) void {
-        const item = self.activeNode();
-        if (item.context != null) _ = self.context_stack.pop();
-        if (item.view_id != null) _ = self.view_stack.pop();
-        _ = self.node_stack.pop();
+        const keep = self.node_stack.items.len - 1;
+        if (keep < self.scope_depth) self.popScopes(keep);
+        self.node_stack.items.len = keep;
+    }
+
+    // Visit only the portion that might contain a context or view. A
+    // conservative bound is sufficient after removing the deepest scope.
+    noinline fn popScopes(self: *DispatchTree, keep: usize) void {
+        var depth = self.scope_depth;
+        while (depth > keep) {
+            depth -= 1;
+            const item = self.node(self.node_stack.items[depth]);
+            if (item.context != null) _ = self.context_stack.pop();
+            if (item.view_id != null) _ = self.view_stack.pop();
+        }
+        self.scope_depth = if (self.context_stack.items.len == 0 and self.view_stack.items.len == 0) 0 else keep;
     }
 
     /// Activate an existing node and restore its ancestor views and contexts.
     pub fn setActiveNode(self: *DispatchTree, id: DispatchNodeId) !void {
         if (!self.live(id)) return error.InvalidNode;
-        // Paint usually visits a child of the current node or a sibling
-        // under a still-active ancestor. Keep that prefix, including the
-        // sparse view and context stacks. Reserve before popping so a
-        // failed activation leaves all three paths unchanged.
         if (self.path_current) {
             const item = self.node(id);
             const active = self.node_stack.items;
-            // The two most frequent paint transitions need no path search.
-            // A sibling can replace the top slot only when neither node
-            // contributes to the sparse view and context stacks.
-            if (item.context == null and item.view_id == null and item.parent != null and active.len != 0) {
-                const top = &active[active.len - 1];
-                if (top.* == item.parent.?) {
-                    try self.node_stack.append(self.allocator, id);
+            const depth: ?usize = if (item.parent) |parent| blk: {
+                if (active.len != 0 and active[active.len - 1] == parent) break :blk active.len;
+                if (active.len > 1 and active[active.len - 2] == parent) break :blk active.len - 1;
+                if (std.mem.findScalarLast(DispatchNodeId, active, parent)) |i| break :blk i + 1;
+                break :blk null;
+            } else 0;
+            if (depth) |keep| {
+                // A whole suffix of unscoped ancestors can disappear at
+                // once. No need to load their dispatch nodes to pop them.
+                if (!item.hasState() and keep >= self.scope_depth) {
+                    if (keep == active.len) return self.node_stack.append(self.allocator, id);
+                    active[keep] = id;
+                    self.node_stack.items.len = keep + 1;
                     return;
                 }
-                if (active.len > 1 and active[active.len - 2] == item.parent.?) {
-                    const prior = self.node(top.*);
-                    if (prior.context == null and prior.view_id == null) {
-                        top.* = id;
-                        return;
-                    }
-                }
-            }
-            const depth: ?usize = if (item.parent) |parent|
-                if (std.mem.findScalarLast(DispatchNodeId, self.node_stack.items, parent)) |i| i + 1 else null
-            else
-                0;
-            if (depth) |keep| {
-                try self.node_stack.ensureTotalCapacity(self.allocator, keep + 1);
-                if (item.context != null) try self.context_stack.ensureUnusedCapacity(self.allocator, 1);
-                if (item.view_id != null) try self.view_stack.ensureUnusedCapacity(self.allocator, 1);
-                while (self.node_stack.items.len > keep) self.popNode();
-                self.node_stack.appendAssumeCapacity(id);
-                if (item.context) |ctx| self.context_stack.appendAssumeCapacity(ctx);
-                if (item.view_id) |view| self.view_stack.appendAssumeCapacity(view);
-                return;
+                return self.activateWithScopes(id, item, keep);
             }
         }
+        return self.restorePath(id);
+    }
+
+    noinline fn activateWithScopes(self: *DispatchTree, id: DispatchNodeId, item: *const DispatchNode, keep: usize) !void {
+        // Reserve before removing the old suffix so a failed activation
+        // leaves all three traversal stacks unchanged.
+        try self.node_stack.ensureTotalCapacity(self.allocator, keep + 1);
+        if (item.context != null) try self.context_stack.ensureUnusedCapacity(self.allocator, 1);
+        if (item.view_id != null) try self.view_stack.ensureUnusedCapacity(self.allocator, 1);
+        if (keep < self.scope_depth) self.popScopes(keep);
+        self.node_stack.items.len = keep;
+        self.node_stack.appendAssumeCapacity(id);
+        if (item.context) |ctx| self.context_stack.appendAssumeCapacity(ctx);
+        if (item.view_id) |view| self.view_stack.appendAssumeCapacity(view);
+        if (item.context != null or item.view_id != null) self.scope_depth = keep + 1;
+    }
+
+    noinline fn restorePath(self: *DispatchTree, id: DispatchNodeId) !void {
         const depth = try self.pathLength(id);
         try self.node_stack.ensureTotalCapacity(self.allocator, depth);
         try self.context_stack.ensureTotalCapacity(self.allocator, depth);
@@ -412,6 +479,8 @@ pub const DispatchTree = struct {
         var curr: ?DispatchNodeId = id;
         while (curr) |next| {
             const item = self.node(next);
+            if (self.scope_depth == 0 and (item.context != null or item.view_id != null))
+                self.scope_depth = depth - self.node_stack.items.len;
             self.node_stack.appendAssumeCapacity(next);
             if (item.context) |ctx| self.context_stack.appendAssumeCapacity(ctx);
             if (item.view_id) |view| self.view_stack.appendAssumeCapacity(view);
@@ -423,7 +492,7 @@ pub const DispatchTree = struct {
     }
 
     pub fn setKeyContext(self: *DispatchTree, ctx: KeyContext) !void {
-        const item = self.activeNode();
+        const item = self.editActive();
         try self.context_stack.ensureUnusedCapacity(self.allocator, 1);
         const copy = try ctx.clone(self.allocator);
         if (item.context) |*previous| {
@@ -432,6 +501,7 @@ pub const DispatchTree = struct {
         }
         item.context = copy;
         self.context_stack.appendAssumeCapacity(copy);
+        self.scope_depth = self.node_stack.items.len;
     }
 
     fn queue(self: *DispatchTree, id: DispatchNodeId, change: @FieldType(Update, "change")) !void {
@@ -440,16 +510,17 @@ pub const DispatchTree = struct {
 
     pub fn setFocusId(self: *DispatchTree, id: FocusId) !void {
         try self.queue(self.activeNodeId().?, .{ .focus = id });
-        self.activeNode().focus_id = id;
+        self.editActive().focus_id = id;
     }
     pub fn setViewId(self: *DispatchTree, id: EntityId) !void {
         if (self.view_stack.getLastOrNull()) |previous| if (previous.eql(id)) return;
         try self.view_stack.ensureUnusedCapacity(self.allocator, 1);
         try self.queue(self.activeNodeId().?, .{ .view = id });
-        const item = self.activeNode();
+        const item = self.editActive();
         if (item.view_id != null) _ = self.view_stack.pop();
         item.view_id = id;
         self.view_stack.appendAssumeCapacity(id);
+        self.scope_depth = self.node_stack.items.len;
     }
     pub fn setParent(self: *DispatchTree, id: DispatchNodeId, parent: ?DispatchNodeId) !void {
         try self.queue(id, .{ .reparent = .{ .parent = parent } });
@@ -530,9 +601,24 @@ pub const DispatchTree = struct {
     pub fn clearPaintState(self: *DispatchTree, ids: []const DispatchNodeId) void {
         for (ids) |id| if (self.live(id)) self.nodes.items[id.index()].clearPaintState(self.allocator);
         self.context_stack.clearRetainingCapacity();
-        for (self.node_stack.items) |id| {
-            if (self.node(id).context) |ctx| self.context_stack.appendAssumeCapacity(ctx);
+        self.scope_depth = 0;
+        for (self.node_stack.items, 1..) |id, depth| {
+            const item = self.node(id);
+            if (item.context) |ctx| self.context_stack.appendAssumeCapacity(ctx);
+            if (item.context != null or item.view_id != null) self.scope_depth = depth;
         }
+    }
+
+    noinline fn clearNode(self: *DispatchTree, item: *DispatchNode, id: DispatchNodeId) void {
+        if (item.published_focus) |key| self.focusable_node_ids.remove(self.allocator, key, id);
+        if (item.published_view) |key| self.view_node_ids.remove(self.allocator, key, id);
+        item.clearPaintState(self.allocator);
+        item.focus_id = null;
+        item.view_id = null;
+        item.published_focus = null;
+        item.published_view = null;
+        // A destructor can register a listener of a kind already cleared.
+        item.touched = item.key_listeners.head != null or item.action_listeners.head != null or item.modifiers_changed_listeners.head != null;
     }
 
     pub fn freeNodes(self: *DispatchTree, ids: []const DispatchNodeId) void {
@@ -540,13 +626,7 @@ pub const DispatchTree = struct {
             if (!self.live(id)) continue;
             if (std.mem.findScalar(DispatchNodeId, self.node_stack.items, id) != null) self.clearStacks();
             const item = &self.nodes.items[id.index()];
-            if (item.published_focus) |key| self.focusable_node_ids.remove(self.allocator, key, id);
-            if (item.published_view) |key| self.view_node_ids.remove(self.allocator, key, id);
-            item.clearPaintState(self.allocator);
-            item.focus_id = null;
-            item.view_id = null;
-            item.published_focus = null;
-            item.published_view = null;
+            if (item.hasState()) self.clearNode(item, id);
             item.parent = null;
             item.free = true;
             item.next_free = self.free_head;
@@ -556,13 +636,13 @@ pub const DispatchTree = struct {
     }
 
     pub fn onKeyEvent(self: *DispatchTree, listener: KeyListener) !void {
-        try self.activeNode().key_listeners.append(self.allocator, listener);
+        try self.editActive().key_listeners.append(self.allocator, listener);
     }
     pub fn onModifiersChanged(self: *DispatchTree, listener: ModifiersChangedListener) !void {
-        try self.activeNode().modifiers_changed_listeners.append(self.allocator, listener);
+        try self.editActive().modifiers_changed_listeners.append(self.allocator, listener);
     }
     pub fn onAction(self: *DispatchTree, action_type: *const Definition, listener: ActionListener) !void {
-        try self.activeNode().action_listeners.append(self.allocator, .{ .action_type = action_type, .listener = listener });
+        try self.editActive().action_listeners.append(self.allocator, .{ .action_type = action_type, .listener = listener });
     }
 
     pub fn focusableNodeId(self: *const DispatchTree, focus: FocusId) ?DispatchNodeId {
@@ -672,8 +752,8 @@ pub const DispatchTree = struct {
             if (remaining == 0 or !self.live(id)) return false;
             remaining -= 1;
             const item = self.node(id);
-            for (item.action_listeners.list.items) |entry| {
-                if (entry.value.action_type == action.definition) return true;
+            for (0..item.action_listeners.len()) |i| {
+                if (item.action_listeners.get(i).action_type == action.definition) return true;
             }
             curr = item.parent;
         }
@@ -691,8 +771,9 @@ pub const DispatchTree = struct {
         const path = try self.dispatchPath(a, target);
         defer a.free(path);
         for (path) |id| {
-            for (self.node(id).action_listeners.list.items) |entry| {
-                const token = entry.value.action_type;
+            const actions = self.node(id).action_listeners;
+            for (0..actions.len()) |index| {
+                const token = actions.get(index).action_type;
                 if (self.action_registry.lookup(token.name) != token) continue;
                 var i: usize = 0;
                 while (i < result.items.len and @intFromPtr(result.items[i].definition) < @intFromPtr(token)) i += 1;
@@ -722,10 +803,11 @@ pub const DispatchTree = struct {
                 if (!self.live(id)) continue;
                 const listeners = try self.node(id).action_listeners.snapshot(self.allocator);
                 defer listeners.deinit();
-                for (listeners.items) |entry| {
-                    if (entry.value.action_type != action.definition) continue;
+                for (0..listeners.len()) |index| {
+                    const entry = listeners.get(index);
+                    if (entry.action_type != action.definition) continue;
                     if (phase == .bubble) propagation.stop();
-                    const listener = entry.value.listener;
+                    const listener = entry.listener;
                     listener.call(listener.context, action, phase, &propagation);
                     if (!propagation.active) return false;
                 }
@@ -758,8 +840,8 @@ pub const DispatchTree = struct {
                 if (!self.live(id)) continue;
                 const listeners = try self.node(id).key_listeners.snapshot(self.allocator);
                 defer listeners.deinit();
-                for (listeners.items) |entry| {
-                    const listener = entry.value;
+                for (0..listeners.len()) |index| {
+                    const listener = listeners.get(index);
                     listener.call(listener.context, event, phase, propagation);
                     if (!propagation.active) return;
                 }
@@ -773,8 +855,8 @@ pub const DispatchTree = struct {
                 if (!self.live(id)) continue;
                 const listeners = try self.node(id).modifiers_changed_listeners.snapshot(self.allocator);
                 defer listeners.deinit();
-                for (listeners.items) |entry| {
-                    const listener = entry.value;
+                for (0..listeners.len()) |index| {
+                    const listener = listeners.get(index);
                     listener.call(listener.context, event.modifiers_changed, .bubble, propagation);
                     if (!propagation.active) return;
                 }
@@ -896,6 +978,167 @@ const alloc = testing.allocator;
 const FocusRegistry = @import("focus.zig").FocusRegistry;
 const alpha = Action.unit("test::Alpha");
 const beta = Action.unit("test::Beta");
+
+test "dispatch skips unscoped suffixes without changing traversal through clears and published moves" {
+    const Check = struct {
+        fn path(tree: *const DispatchTree, last: ?DispatchNodeId) !void {
+            const ids = try tree.dispatchPath(alloc, last);
+            defer alloc.free(ids);
+            try testing.expectEqualSlices(DispatchNodeId, ids, tree.node_stack.items);
+            var views: usize = 0;
+            var contexts: usize = 0;
+            var deepest: usize = 0;
+            for (ids, 1..) |id, depth| {
+                const node = tree.node(id);
+                if (node.view_id) |view| {
+                    try testing.expect(view.eql(tree.view_stack.items[views]));
+                    views += 1;
+                    deepest = depth;
+                }
+                if (node.context) |ctx| {
+                    try testing.expect(ctx.eql(tree.context_stack.items[contexts]));
+                    contexts += 1;
+                    deepest = depth;
+                }
+            }
+            try testing.expectEqual(views, tree.view_stack.items.len);
+            try testing.expectEqual(contexts, tree.context_stack.items.len);
+            try testing.expect(tree.scope_depth >= deepest and tree.scope_depth <= ids.len);
+        }
+    };
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var tree = DispatchTree.init(alloc, &map, &registry);
+    defer tree.deinit();
+    var ctx = try KeyContext.parse(alloc, "Editor");
+    defer ctx.deinit(alloc);
+    var chain: [80]DispatchNodeId = undefined;
+    for (&chain, 0..) |*id, i| {
+        id.* = try tree.pushNode();
+        if (i == 0 or i == 30) try tree.setViewId(.fromU64(i + 1));
+        if (i == 0 or i == 10 or i == 42) try tree.setKeyContext(ctx);
+    }
+    try tree.publish(chain[0]);
+    try Check.path(&tree, chain[79]);
+    for ([_]usize{ 53, 12, 1 }) |parent| {
+        try tree.setActiveNode(chain[parent]);
+        const child = try tree.pushNode();
+        try tree.setActiveNode(chain[79]);
+        try tree.setActiveNode(child);
+        try Check.path(&tree, child);
+    }
+    try tree.setActiveNode(chain[79]);
+    tree.clearPaintState(&.{ chain[0], chain[42] });
+    try Check.path(&tree, chain[79]);
+    try tree.setParent(chain[26], chain[4]);
+    try tree.publish(chain[0]);
+    try tree.setActiveNode(chain[79]);
+    try Check.path(&tree, chain[79]);
+    while (tree.activeNodeId()) |id| {
+        const parent = tree.node(id).parent;
+        tree.popNode();
+        try Check.path(&tree, parent);
+    }
+}
+
+test "dispatch key snapshots preserve capture order across slot recycling and see the replacement on bubble" {
+    const Log = struct {
+        tree: *DispatchTree,
+        id: DispatchNodeId,
+        calls: usize = 0,
+        drops: usize = 0,
+
+        fn from(raw: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw.?));
+        }
+        fn first(raw: ?*anyopaque, _: events.KeyEvent, phase: DispatchPhase, _: *Propagation) void {
+            const log = from(raw);
+            std.debug.assert(phase == .capture and log.calls == 0);
+            log.calls = 1;
+            log.tree.freeNodes(&.{log.id});
+            std.debug.assert(log.drops == 0);
+            const fresh = log.tree.pushNode() catch unreachable;
+            std.debug.assert(fresh == log.id);
+            log.tree.onKeyEvent(.{ .call = replacement, .release = drop, .context = log }) catch unreachable;
+            log.tree.publish(fresh) catch unreachable;
+        }
+        fn second(raw: ?*anyopaque, _: events.KeyEvent, phase: DispatchPhase, _: *Propagation) void {
+            const log = from(raw);
+            std.debug.assert(phase == .capture and log.calls == 1 and log.drops == 0);
+            log.calls = 12;
+        }
+        fn replacement(raw: ?*anyopaque, _: events.KeyEvent, phase: DispatchPhase, state: *Propagation) void {
+            const log = from(raw);
+            std.debug.assert(phase == .bubble and log.calls == 12 and log.drops == 2);
+            log.calls = 123;
+            state.stop();
+        }
+        fn drop(raw: ?*anyopaque) void {
+            from(raw).drops += 1;
+        }
+    };
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var tree = DispatchTree.init(alloc, &map, &registry);
+    defer tree.deinit();
+    const id = try tree.pushNode();
+    var log = Log{ .id = id, .tree = &tree };
+    try tree.onKeyEvent(.{ .context = &log, .call = Log.first, .release = Log.drop });
+    try tree.onKeyEvent(.{ .context = &log, .call = Log.second, .release = Log.drop });
+    try tree.publish(id);
+    try testing.expect(!try tree.dispatchKeyEvent(id, .{ .modifiers_changed = &.{} }));
+    try testing.expectEqual(123, log.calls);
+    try testing.expectEqual(2, log.drops);
+    tree.clearPaintState(&.{id});
+    try testing.expectEqual(3, log.drops);
+}
+
+test "dispatch listener heads, growth and snapshots survive all allocation failures" {
+    const Probe = struct {
+        fn call(_: ?*anyopaque, _: events.KeyEvent, _: DispatchPhase, _: *Propagation) void {}
+        fn release(raw: ?*anyopaque) void {
+            const drops: *usize = @ptrCast(@alignCast(raw.?));
+            drops.* += 1;
+        }
+        fn exercise(gpa: Allocator) !void {
+            var registered: usize = 0;
+            var drops: usize = 0;
+            defer std.debug.assert(drops == registered);
+            var list: Listeners(KeyListener) = .{};
+            defer list.clear(gpa);
+            const listener = KeyListener{ .context = &drops, .call = call, .release = release };
+            try list.append(gpa, listener);
+            registered += 1;
+            const first = try list.snapshot(gpa);
+            defer first.deinit();
+            for (1..12) |i| {
+                list.append(gpa, listener) catch |err| {
+                    try testing.expectEqual(i, list.len());
+                    try testing.expectEqual(0, drops);
+                    return err;
+                };
+                registered += 1;
+            }
+            const all = try list.snapshot(gpa);
+            defer all.deinit();
+            list.clear(gpa);
+            try testing.expectEqual(0, drops);
+            try testing.expectEqual(0, list.len());
+            try testing.expectEqual(1, first.len());
+            try testing.expectEqual(12, all.len());
+            try list.append(gpa, listener);
+            registered += 1;
+            list.clear(gpa);
+            try testing.expectEqual(1, drops);
+        }
+    };
+    try testing.expectEqual(@sizeOf(usize), @sizeOf(Listeners(KeyListener)));
+    try testing.checkAllAllocationFailures(alloc, Probe.exercise, .{});
+}
 
 test "activation preserves sparse contexts and views across branches and published moves" {
     var registry = try ActionRegistry.init(alloc);
