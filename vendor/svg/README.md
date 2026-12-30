@@ -26,9 +26,12 @@ Trailing whitespace in license files has been normalized.
 
 * `z2dimg/src/jpeg.zig` adds `decodeComponents` for TIFF. It writes
   upsampled, interleaved JPEG samples to a caller-sized buffer before
-  color conversion. Ordinary JPEG and SVG decoding still produce surfaces
-  with the original color conversion. The change uses the same MIT license.
-
+  color conversion. The private straight-alpha decoder in
+  `build/image_codec.zig` selects GPUI's reconstruction and sampling rules.
+  Its [integer IDCT and color conversion](z2dimg/src/jpeg/portable.zig)
+  adapt [zune-jpeg 0.5.15](https://crates.io/crates/zune-jpeg/0.5.15)
+  under the [MIT license](z2dimg/src/jpeg/LICENSE-zune-jpeg). SVG continues
+  to use the original transform, interpolation and color conversion.
 * The `uri` module root exports just the data URL parser. The `vp8`
   root, frame and header sources omit trailing test blocks and their
   generated picture fixtures. The VP8 chroma clamps in `rgb.zig` use

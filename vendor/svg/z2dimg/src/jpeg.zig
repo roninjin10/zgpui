@@ -5,6 +5,9 @@
 //!
 //! Local zgpui change: decodeComponents exposes unconverted sample rows
 //! for containers that supply their own color interpretation, such as TIFF.
+//! In GPUI's private straight-alpha module, jpeg/portable.zig supplies the
+//! IDCT and color arithmetic. This variant accepts horizontal sampling
+//! factors 1, 2 and 4 and vertical factors 1 through 4.
 //!
 //! The third format here and much the largest, because it is the only one that
 //! is genuinely a *compression* format rather than a container around pixels.
@@ -80,6 +83,8 @@ const Info = common.Info;
 const Limits = common.Limits;
 const pixels = @import("pixels.zig");
 const Rgba8 = pixels.Rgba8;
+const gpui_jpeg = @hasDecl(pixels, "gpui_jpeg") and pixels.gpui_jpeg;
+const portable = @import("jpeg/portable.zig");
 
 /// Huffman tables and the bit stream they are read from.
 pub const huffman = @import("jpeg/huffman.zig");
@@ -332,7 +337,12 @@ const Scanner = struct {
     fn readAdobe(self: *Scanner) DecodeError!?u8 {
         const len = try self.segmentLen();
         if (len < 12) {
-            try self.r.discardAll(len);
+            if (gpui_jpeg and len >= 5) {
+                var id: [5]u8 = undefined;
+                try self.r.readSliceAll(&id);
+                if (mem.eql(u8, &id, "Adobe")) return error.InvalidData;
+                try self.r.discardAll(len - 5);
+            } else try self.r.discardAll(len);
             return null;
         }
         var head: [11]u8 = undefined;
@@ -340,6 +350,7 @@ const Scanner = struct {
         const transform = try self.r.takeByte();
         try self.r.discardAll(len - 12);
         if (!mem.eql(u8, head[0..5], "Adobe")) return null;
+        if (gpui_jpeg and transform > 2) return error.InvalidData;
         return transform;
     }
 
@@ -436,6 +447,9 @@ const Scanner = struct {
             // The format allows one to four in each direction. Zero would mean
             // a plane with no samples in it.
             if (h < 1 or h > 4 or v < 1 or v > 4) return error.InvalidData;
+            // zune requires a power-of-two horizontal factor. Vertical
+            // factor three is accepted and uses sample replication.
+            if (gpui_jpeg and h == 3) return error.InvalidData;
             if (quant > 3) return error.InvalidData;
             for (frame.components[0..i]) |prev| {
                 if (prev.id == id) return error.InvalidData; // two of the same
@@ -480,11 +494,13 @@ fn colourSpaceFor(frame: Frame, adobe_transform: ?u8) ColourSpace {
             // Adobe's marker can say a three-component image is untransformed
             // RGB. Without it, the component identifiers are the only hint,
             // and 'R', 'G', 'B' is the convention.
-            if (adobe_transform) |t| break :blk if (t == 0) .rgb else .ycbcr;
-            if (frame.components[0].id == 'R' and
+            const rgb_ids = frame.components[0].id == 'R' and
                 frame.components[1].id == 'G' and
-                frame.components[2].id == 'B') break :blk .rgb;
-            break :blk .ycbcr;
+                frame.components[2].id == 'B';
+            // zune checks RGB component names last, overriding APP14.
+            if (gpui_jpeg and rgb_ids) break :blk .rgb;
+            if (adobe_transform) |t| break :blk if (t == 0) .rgb else .ycbcr;
+            break :blk if (rgb_ids) .rgb else .ycbcr;
         },
         4 => blk: {
             // Four components without the marker is ambiguous, and Adobe is
@@ -526,20 +542,20 @@ const State = struct {
     /// been read and checked.
     fn allocate(self: *State, limits: Limits) DecodeError!void {
         const f = &self.frame.?;
+        // GPUI bounds visible pixels in readFrameHeader. Account for
+        // the final partial MCU separately so a one-pixel image or a
+        // thin TIFF strip can use its exact output budget. Saturation
+        // also supports Limits.unlimited in either module.
+        const cap = if (gpui_jpeg) blk: {
+            const padded_width = @as(u64, f.mcus_x) * f.hmax * block_size;
+            const padded_height = @as(u64, f.mcus_y) * f.vmax * block_size;
+            const padding = padded_width * padded_height - @as(u64, f.width) * f.height;
+            break :blk limits.max_pixels +| padding;
+        } else limits.max_pixels *| 4;
         for (f.components[0..f.n]) |*c| {
             const blocks = @as(u64, c.blocks_w) * c.blocks_h;
             const samples = blocks * block_len;
-            // The padding a JPEG codes beyond the edge of the image is part of
-            // what has to be held, so the budget is checked against the padded
-            // size rather than the image's own.
-            //
-            // Saturating, because `Limits.unlimited` sets `max_pixels` to the
-            // largest `u64` there is and four times that is not a number. An
-            // ordinary multiply here panicked on every JPEG, valid ones
-            // included, for any caller who asked for no limits --- which is a
-            // crash in whatever opened the file, and the one thing a decoder
-            // must never do.
-            if (samples > limits.max_pixels *| 4) return error.ImageTooLarge;
+            if (samples > cap) return error.ImageTooLarge;
             const n = math.cast(usize, samples) orelse return error.ImageTooLarge;
             c.coeffs = try self.gpa.alloc(i16, n);
             @memset(c.coeffs, 0);
@@ -947,7 +963,7 @@ fn reconstruct(state: *State) DecodeError!void {
                 for (coeffs, q, &dequantised) |coeff, scale, *out| {
                     out.* = @as(i32, coeff) * @as(i32, scale);
                 }
-                idct.block(&dequantised, &samples);
+                if (gpui_jpeg) portable.idct(&dequantised, &samples) else idct.block(&dequantised, &samples);
 
                 // Into the plane, a row of eight at a time.
                 const stride = c.stride();
@@ -1001,10 +1017,15 @@ const Tap = struct {
 /// such an image, and there were none at all above that width. Matching the
 /// fallback would make those few images blockier to no purpose; nothing about
 /// chroma upsampling is normative, and this is the better answer for both.
-fn buildTaps(gpa: Allocator, out_len: u32, sampling: u32, max: u32, plane_len: u32) Allocator.Error![]Tap {
+fn buildTaps(gpa: Allocator, out_len: u32, sampling: u32, max: u32, plane_len: u32, nearest: bool) Allocator.Error![]Tap {
     const taps = try gpa.alloc(Tap, out_len);
     const den: i64 = 2 * @as(i64, max);
     for (taps, 0..) |*t, x| {
+        if (gpui_jpeg and nearest) {
+            const i: u32 = @intCast(x * sampling / max);
+            t.* = .{ .index = i, .frac = 0, .next = i };
+            continue;
+        }
         const num: i64 = (2 * @as(i64, @intCast(x)) + 1) * @as(i64, sampling) - @as(i64, max);
         const pos = @divFloor(num << 16, den);
         var i = pos >> 16;
@@ -1046,13 +1067,14 @@ fn emit(state: *State, output: union(enum) { surface: *z2d.Surface, components: 
         gpa.free(yt);
     };
     for (f.components[0..f.n], 0..) |c, i| {
-        // The part of the plane that holds image, rather than the padding that
-        // fills out the last MCU: interpolating into the padding would drag
-        // the edge of the image towards whatever the encoder put there.
-        const cw = (f.width * c.h + f.hmax - 1) / f.hmax;
-        const ch = (f.height * c.v + f.vmax - 1) / f.vmax;
-        x_taps[i] = try buildTaps(gpa, f.width, c.h, f.hmax, @max(1, cw));
-        y_taps[i] = try buildTaps(gpa, f.height, c.v, f.vmax, @max(1, ch));
+        // GPUI filters decoded MCU planes including edge padding, as in
+        // zune-jpeg. SVG clamps to the last sample inside the image.
+        const cw = if (gpui_jpeg) c.blocks_w * block_size else (f.width * c.h + f.hmax - 1) / f.hmax;
+        const ch = if (gpui_jpeg) c.blocks_h * block_size else (f.height * c.v + f.vmax - 1) / f.vmax;
+        // The generic zune upsampler replicates in both axes.
+        const nearest = gpui_jpeg and (f.hmax / c.h > 2 or f.vmax / c.v > 2);
+        x_taps[i] = try buildTaps(gpa, f.width, c.h, f.hmax, @max(1, cw), nearest);
+        y_taps[i] = try buildTaps(gpa, f.height, c.v, f.vmax, @max(1, ch), nearest);
     }
 
     var y: u32 = 0;
@@ -1090,6 +1112,12 @@ fn sampleAt(c: Component, tx: Tap, ty: Tap) u8 {
     const fy: u64 = ty.frac;
     const one: u64 = 1 << 16;
 
+    if (gpui_jpeg) {
+        // Round independently after the vertical and horizontal passes.
+        const left = (a * (one - fy) + cc * fy + (1 << 15)) >> 16;
+        const right = (b * (one - fy) + d * fy + (1 << 15)) >> 16;
+        return @intCast((left * (one - fx) + right * fx + (1 << 15)) >> 16);
+    }
     const upper = a * (one - fx) + b * fx;
     const lower = cc * (one - fx) + d * fx;
     const value = upper * (one - fy) + lower * fy;
@@ -1139,6 +1167,7 @@ fn scaleBy(v: u8, k: u8) u8 {
 /// the floating-point definition everywhere: the coefficients have four
 /// significant figures and the inputs are bytes.
 fn ycbcr(y: u8, cb: u8, cr: u8) Rgba8 {
+    if (gpui_jpeg) return portable.ycbcr(y, cb, cr);
     const yy: i32 = @as(i32, y) << 16;
     const b: i32 = @as(i32, cb) - 128;
     const r: i32 = @as(i32, cr) - 128;

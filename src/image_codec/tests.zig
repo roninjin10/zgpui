@@ -9,6 +9,10 @@ const codec = c.ImageCodec.init(a);
 const red = [_]u8{ 0, 0, 255, 255 };
 const blue = [_]u8{ 255, 0, 0, 255 };
 
+test {
+    _ = @import("jpeg/tests.zig");
+}
+
 test "ImageCodec decodes GPUI orientation and animated fixtures" {
     var decoder = try c.initImageDecoder(a);
     defer decoder.deinit();

@@ -4,6 +4,11 @@
 //! original premultiplied contract, including animation compositing.
 const original = @import("original").pixels;
 const Surface = @import("z2d").Surface;
+
+/// Select the pinned image decoder's JPEG arithmetic in this private
+/// module only. SVG's premultiplied z2dimg module keeps its own decoder.
+pub const gpui_jpeg = true;
+
 pub const Rgba8 = original.Rgba8;
 pub const naturalSurfaceType = original.naturalSurfaceType;
 

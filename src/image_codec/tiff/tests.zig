@@ -137,20 +137,10 @@ test "ImageCodec TIFF matches image 0.25.10 ExtraSamples including associated an
     try compare(t.allocator, &fixtures.extra, &fixtures.extra_bgra);
 }
 
-fn compareJpeg(a: std.mem.Allocator, data: []const u8, expected: []const u8) !void {
-    var image = try tiff.decode(a, data, .{});
-    defer image.deinit();
-    try t.expectEqual(expected.len, image.data.len);
-    for (image.data, expected) |actual, reference| {
-        // zune-jpeg and z2dimg can differ by one IDCT rounding level.
-        try t.expect(@abs(@as(i16, actual) - reference) <= 1);
-    }
-}
-
 test "ImageCodec TIFF JPEG samples keep straight ink and separate alpha channels" {
-    try compareJpeg(t.allocator, &fixtures.jpeg_cmyk, &fixtures.jpeg_cmyk_bgra);
-    try compareJpeg(t.allocator, &fixtures.jpeg_planes, &fixtures.jpeg_planes_bgra);
-    try t.checkAllAllocationFailures(t.allocator, compareJpeg, .{ @as([]const u8, &fixtures.jpeg_cmyk), @as([]const u8, &fixtures.jpeg_cmyk_bgra) });
+    try compare(t.allocator, &fixtures.jpeg_cmyk, &fixtures.jpeg_cmyk_bgra);
+    try compare(t.allocator, &fixtures.jpeg_planes, &fixtures.jpeg_planes_bgra);
+    try t.checkAllAllocationFailures(t.allocator, compare, .{ @as([]const u8, &fixtures.jpeg_cmyk), @as([]const u8, &fixtures.jpeg_cmyk_bgra) });
 }
 
 test "ImageCodec TIFF JPEG checks shared table boundaries and frame dimensions" {

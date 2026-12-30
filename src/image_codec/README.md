@@ -108,9 +108,15 @@ from decoded pixels and omits source metadata, profiles and filenames.
   and HTJ2K compression are unsupported. See the [EXR notices and
   fixtures](exr/NOTICE.md). Radiance expects Y followed by X in the
   resolution line.
-- Lossy JPEG and VP8 results may vary by rounding or interpolation.
-  JPEG arithmetic, lossless, hierarchical and 12-bit files are
-  unsupported. The lossless WebP writer uses literal codes, which
+- JPEG reconstruction targets zune-jpeg 0.5.15, including its two-pass
+  integer inverse DCT, rounding after each chroma filter and fixed-point
+  YCbCr conversion. It accepts horizontal sampling factors 1, 2 and 4
+  and vertical factors 1 through 4. Arithmetic, lossless, hierarchical
+  and 12-bit JPEG files are unsupported. JPEG output is checked byte for
+  byte on the fixtures below. Other decoders can use different rounding
+  and interpolation.
+- Lossy VP8 results may vary by rounding or interpolation.
+  The lossless WebP writer uses literal codes, which
   favors bounded working memory over file compression. The adapter
   preserves raw delays and pixels, without a color-management step.
 
@@ -118,3 +124,22 @@ The test suite uses GPUI reference fixtures, native size boundaries,
 malformed records, orientation mappings, transparent clipboard pixels,
 animated and static round trips, and exhaustive allocation failure
 injection on representative formats.
+
+## JPEG fixtures
+
+The [JPEG tests](jpeg/tests.zig) use original synthetic rasters encoded
+with libjpeg-turbo 3.2.0. Coordinates start at zero and channel values
+wrap modulo 256. The RGB pattern is `(81x+27y+43, 11xy+131, 17x²−59y+11)`.
+The CMYK pattern is `(7x+23, 73y, 31x+19y, 5x+3y+72)`.
+
+The file names give the sampling or color space, dimensions and mode.
+For RGB input, `cjpeg` used quality 83 for `base`, quality 92 with
+`-progressive` for `progress` and quality 5 with `-restart 3B` for
+`wide`. The latter exercises 16-bit quantization tables. The `mixed`
+sample factors are `2x2,1x1,1x2`, `3v` uses `1x3,1x1,1x1` and `410`
+uses `4x2,1x1,1x1`. The CMYK and YCCK encoders used quality 90.
+
+Each `.jpg.bgra` file is an independent reference decoded by Rust
+image 0.25.10 with zune-jpeg 0.5.15. The reference applies the
+decoder's orientation, converts to RGBA8 and swaps red and blue.
+The Zig tests read the checked-in inputs and expected bytes offline.
