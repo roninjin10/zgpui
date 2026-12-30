@@ -49,6 +49,7 @@ const Fixture = struct {
     closed: usize = 0,
     allow_close: bool = false,
     device_lost: bool = false,
+    dual_source: bool = true,
     fn get(ptr: *anyopaque) *Fixture {
         return @ptrCast(@alignCast(ptr));
     }
@@ -56,7 +57,7 @@ const Fixture = struct {
         const self = get(ptr.?);
         if (self.failed) return error.RendererFailed;
         self.size = surface.size;
-        return .{ .context = self, .destroy = destroy, .resize = resize, .transparency = transparency, .draw = draw, .atlas = sprites, .max_texture_size = 4096, .device_lost = lost, .recover = recover };
+        return .{ .context = self, .destroy = destroy, .resize = resize, .transparency = transparency, .draw = draw, .atlas = sprites, .max_texture_size = 4096, .dual_source_blending = true, .query_dual_source_blending = dualSource, .device_lost = lost, .recover = recover };
     }
     fn destroy(ptr: *anyopaque) void {
         get(ptr).destroyed += 1;
@@ -74,11 +75,15 @@ const Fixture = struct {
     fn sprites(ptr: *anyopaque) p.PlatformAtlas {
         return get(ptr).atlas.platform();
     }
+    fn dualSource(ptr: *anyopaque) bool {
+        return get(ptr).dual_source;
+    }
     fn lost(ptr: *anyopaque) bool {
         return get(ptr).device_lost;
     }
     fn recover(ptr: *anyopaque, _: x.Surface) !void {
         get(ptr).device_lost = false;
+        get(ptr).dual_source = false;
         get(ptr).recovered += 1;
     }
     fn frame(self: *Fixture, _: t.RequestFrameOptions) void {
@@ -164,8 +169,11 @@ test "Xvfb checked window setup, event pump, frame lifecycle and renderer recove
         try expect(fixture.size.eql(window.contentSize().toDevicePixels(window.scaleFactor())));
         var scene = p.Scene.init(a);
         defer scene.deinit();
+        try expect(window.isSubpixelRenderingSupported());
         fixture.device_lost = true;
-        try expect(window.draw(&scene) == .presented);
+        try expect(window.draw(&scene) == .deferred);
+        try expect(fixture.recovered == 1 and fixture.draws == 0);
+        try expect(!window.isSubpixelRenderingSupported());
         try expect(window.draw(&scene) == .presented);
         try expect(fixture.recovered == 1 and fixture.draws == 1);
         const key = extern struct {

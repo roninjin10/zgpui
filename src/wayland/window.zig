@@ -39,6 +39,8 @@ pub const Renderer = struct {
     atlas: p.PlatformAtlas,
     max_texture_size: i32,
     dual_source_blending: bool = false,
+    /// Re-query when the renderer can switch adapters after device loss.
+    query_dual_source_blending: ?*const fn (*anyopaque) bool = null,
     destroy: *const fn (*anyopaque) void,
     resize: *const fn (*anyopaque, p.DeviceSize) void,
     transparency: *const fn (*anyopaque, bool) void,
@@ -422,7 +424,7 @@ pub const WaylandWindow = struct {
         if (r.device_lost) |lost| if (lost(r.context)) {
             if (r.recover) |recover| recover(r.context, self.renderConfig()) catch |err| std.log.warn("Wayland GPU recovery failed ({t})", .{err});
             self.redraw();
-            return .presented;
+            return .deferred;
         };
         self.arm() catch |err| {
             self.client.report(err);
@@ -432,7 +434,7 @@ pub const WaylandWindow = struct {
         const success = r.draw(r.context, scene) catch false;
         const more = if (r.needs_redraw) |needs| needs(r.context) else false;
         self.frames.drawn(success, more or self.frames.redraw);
-        return .presented;
+        return if (success) .presented else .deferred;
     }
     fn effectiveInset(self: *Self) f32 {
         return if (self.decorations == .client) self.inset.value else 0;
@@ -790,7 +792,8 @@ pub const WaylandWindow = struct {
         return self.renderer.?.atlas;
     }
     pub fn isSubpixelRenderingSupported(self: *Self) bool {
-        return self.renderer.?.dual_source_blending;
+        const r = self.renderer.?;
+        return if (r.query_dual_source_blending) |query| query(r.context) else r.dual_source_blending;
     }
     pub fn gpuSpecs(self: *Self) !?p.GpuSpecs {
         const r = self.renderer.?;
@@ -886,3 +889,82 @@ pub const WaylandWindow = struct {
         if (self.access) |adapter| adapter.update(adapter.context, tree) else p.discard(tree);
     }
 };
+
+test "Wayland draw reports failed and lost frames as deferred and reads live GPU capabilities" {
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
+    const Probe = struct {
+        result: enum { failed, skipped, success } = .failed,
+        draws: usize = 0,
+        lost: bool = false,
+        dual_source: bool = true,
+
+        fn get(raw: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn query(raw: *anyopaque) bool {
+            return get(raw).dual_source;
+        }
+        fn deviceLost(raw: *anyopaque) bool {
+            return get(raw).lost;
+        }
+        fn draw(raw: *anyopaque, _: *const p.Scene) !bool {
+            const self = get(raw);
+            self.draws += 1;
+            return switch (self.result) {
+                .failed => error.FrameRejected,
+                .skipped => false,
+                .success => true,
+            };
+        }
+        fn destroy(_: *anyopaque) void {}
+        fn resize(_: *anyopaque, _: p.DeviceSize) void {}
+        fn setting(_: *anyopaque, _: bool) void {}
+    };
+    // A callback already armed by the compositor keeps these paths entirely
+    // local. No proxy operations or client access are required.
+    var probe = Probe{};
+    var window = WaylandWindow{
+        .client = undefined,
+        .surface = @ptrCast(&probe),
+        .frame_callback = @ptrCast(&probe),
+        .id = @fromBackingInt(1),
+        .current = .{},
+        .restore = .{},
+        .frames = .{ .state = .ticking },
+        .renderer = .{
+            .context = &probe,
+            .atlas = undefined,
+            .max_texture_size = 4096,
+            .dual_source_blending = true,
+            .query_dual_source_blending = Probe.query,
+            .device_lost = Probe.deviceLost,
+            .draw = Probe.draw,
+            .destroy = Probe.destroy,
+            .resize = Probe.resize,
+            .transparency = Probe.setting,
+            .subpixel_bgr = Probe.setting,
+        },
+    };
+    const check = std.testing;
+    var scene = p.Scene.init(check.allocator);
+    defer scene.deinit();
+    try scene.finish();
+    try check.expect(window.isSubpixelRenderingSupported());
+    try check.expectEqual(t.DrawOutcome.deferred, window.draw(&scene));
+    try check.expect(window.frames.required and !window.frames.presented);
+    probe.result = .skipped;
+    try check.expectEqual(t.DrawOutcome.deferred, window.draw(&scene));
+    probe.lost = true;
+    window.frames.state = .ticking;
+    try check.expectEqual(t.DrawOutcome.deferred, window.draw(&scene));
+    try check.expect(window.frames.redraw);
+    try check.expectEqual(2, probe.draws);
+    probe.lost = false;
+    probe.dual_source = false;
+    probe.result = .success;
+    try check.expect(!window.isSubpixelRenderingSupported());
+    try check.expectEqual(t.DrawOutcome.presented, window.draw(&scene));
+    try check.expect(!window.frames.required and window.frames.presented);
+    window.renderer.?.query_dual_source_blending = null;
+    try check.expect(window.isSubpixelRenderingSupported());
+}

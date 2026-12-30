@@ -42,6 +42,8 @@ pub const Renderer = struct {
     atlas: *const fn (*anyopaque) p.PlatformAtlas,
     max_texture_size: u32,
     dual_source_blending: bool = false,
+    /// Re-query when the renderer can switch adapters after device loss.
+    query_dual_source_blending: ?*const fn (*anyopaque) bool = null,
     needs_redraw: ?*const fn (*anyopaque) bool = null,
     device_lost: ?*const fn (*anyopaque) bool = null,
     recover: ?*const fn (*anyopaque, Surface) anyerror!void = null,
@@ -631,7 +633,9 @@ pub const X11Window = struct {
                 w.client.report(err);
                 return .deferred;
             };
-            return .presented;
+            // Recovery may only have started its backoff. Even when the
+            // device was replaced, the old scene's atlas entries are stale.
+            return .deferred;
         }
         const outcome = r.draw(r.context, scene);
         if (outcome == .deferred or (r.needs_redraw != null and r.needs_redraw.?(r.context))) w.redraw = true;
@@ -648,7 +652,8 @@ pub const X11Window = struct {
         return f(self.w.renderer.context, scene);
     }
     pub fn isSubpixelRenderingSupported(self: X11Window) bool {
-        return self.w.renderer.dual_source_blending;
+        const r = self.w.renderer;
+        return if (r.query_dual_source_blending) |query| query(r.context) else r.dual_source_blending;
     }
     pub fn gpuSpecs(self: X11Window) !?p.GpuSpecs {
         const f = self.w.renderer.gpu_specs orelse return null;

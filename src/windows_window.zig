@@ -808,8 +808,15 @@ const Backend = struct {
         if (win.destroyed) return .deferred;
         win.retain();
         defer win.release();
-        if (win.renderer) |r| r.draw(r.context, scene, win.background) catch |err| win.report(err);
-        win.requestFrame();
+        // A frame that did not reach Present must be retried. Keep the
+        // existing vsync wakeup even when the compositor rejects the frame.
+        defer if (!win.destroyed) win.requestFrame();
+        if (win.renderer) |r| {
+            r.draw(r.context, scene, win.background) catch |err| {
+                if (err != error.RecoveringDevice) win.report(err);
+                return .deferred;
+            };
+        }
         return .presented;
     }
     pub fn scheduleFrame(self: Backend) !void {
@@ -1125,6 +1132,8 @@ test "Windows hidden window routes mouse, DPI, presentation and device recovery 
         sizes: usize = 0,
         last_size: ?p.DeviceSize = null,
         draw_count: usize = 0,
+        draw_error: ?anyerror = null,
+        reported: ?anyerror = null,
         restores: usize = 0,
         destroyed: usize = 0,
         marks: usize = 0,
@@ -1156,7 +1165,12 @@ test "Windows hidden window routes mouse, DPI, presentation and device recovery 
             get(raw).last_size = size;
         }
         fn draw(raw: *anyopaque, _: *const p.Scene, _: Bg) !void {
-            get(raw).draw_count += 1;
+            const self = get(raw);
+            self.draw_count += 1;
+            if (self.draw_error) |err| return err;
+        }
+        fn report(raw: ?*anyopaque, err: anyerror) void {
+            get(raw.?).reported = err;
         }
         fn recover(raw: *anyopaque, session: *anyopaque) !void {
             if (session != raw) return error.WrongSession;
@@ -1196,6 +1210,8 @@ test "Windows hidden window routes mouse, DPI, presentation and device recovery 
     {
         var handle = try openWindow(a, @fromBackingInt(32), params, .{
             .registry = &registry,
+            .context = &probe,
+            .report_error = Probe.report,
             .graphics = .{ .context = &probe, .create = Probe.createRenderer, .direct_composition = false },
         });
         defer handle.deinit();
@@ -1221,6 +1237,18 @@ test "Windows hidden window routes mouse, DPI, presentation and device recovery 
         try std.testing.expectEqual(win.client.height(), probe.last_size.?.height.value);
         try std.testing.expectEqual(t.DrawOutcome.presented, handle.draw(&scene));
         try std.testing.expectEqual(1, probe.draw_count);
+        probe.draw_error = error.PresentFailed;
+        win.frames.requested.store(false, .release);
+        try std.testing.expectEqual(t.DrawOutcome.deferred, handle.draw(&scene));
+        try std.testing.expect(win.frames.requested.load(.acquire));
+        try std.testing.expectEqual(@as(?anyerror, error.PresentFailed), probe.reported);
+        probe.reported = null;
+        probe.draw_error = error.RecoveringDevice;
+        try std.testing.expectEqual(t.DrawOutcome.deferred, handle.draw(&scene));
+        try std.testing.expect(probe.reported == null);
+        probe.draw_error = null;
+        try std.testing.expectEqual(t.DrawOutcome.presented, handle.draw(&scene));
+        try std.testing.expectEqual(4, probe.draw_count);
         try std.testing.expectError(error.CaptureFailed, handle.renderToImage(&scene));
         try std.testing.expect(!registry.requestFrames(null, .native_callback));
         try std.testing.expect(win.frames.requested.load(.acquire));

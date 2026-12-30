@@ -195,6 +195,7 @@ const Target = struct {
             .atlas = &atlas,
             .max_texture_size = self.renderer.maxTextureSize(),
             .dual_source_blending = self.renderer.supportsDualSourceBlending(),
+            .query_dual_source_blending = &dualSourceBlending,
             .needs_redraw = &needsRedraw,
             .device_lost = &deviceLost,
             .recover = &recoverX11,
@@ -215,6 +216,7 @@ const Target = struct {
             .atlas = self.renderer.spriteAtlas(),
             .max_texture_size = @intCast(self.renderer.maxTextureSize()),
             .dual_source_blending = self.renderer.supportsDualSourceBlending(),
+            .query_dual_source_blending = &dualSourceBlending,
             .needs_redraw = &needsRedraw,
             .device_lost = &deviceLost,
             .recover = &recoverWayland,
@@ -291,6 +293,10 @@ const Target = struct {
         const retry = self.retry;
         self.retry = false;
         return self.renderer.needsRedraw() or retry;
+    }
+    fn dualSourceBlending(raw: *anyopaque) bool {
+        const renderer = get(raw).renderer;
+        return !renderer.deviceLost() and renderer.supportsDualSourceBlending();
     }
     fn deviceLost(raw: *anyopaque) bool {
         return get(raw).renderer.deviceLost();

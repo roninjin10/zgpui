@@ -24,6 +24,44 @@ pub fn joinPumpingSentMessages(thread: std.Thread) void {
     thread.join();
 }
 
+/// DeviceMonitor keeps a failed reset pending and applies its backoff before
+/// each new set of attempts. Keep servicing it through a driver restart.
+fn runUntilStopped(registry: anytype, graphics_value: anytype) void {
+    while (!registry.worker.isStopped()) {
+        registry.runVsync(graphics_value) catch |err| {
+            if (registry.worker.isStopped()) return;
+            std.log.warn("Direct3D recovery failed ({s}), retrying", .{@errorName(err)});
+            continue;
+        };
+        return;
+    }
+}
+
+test "Windows vsync retries a failed device reset and stops on shutdown" {
+    const Registry = struct {
+        worker: struct {
+            stopped: bool = false,
+            fn isStopped(self: *@This()) bool {
+                return self.stopped;
+            }
+        } = .{},
+        attempts: usize = 0,
+        fn runVsync(self: *@This(), cancel: bool) !void {
+            self.attempts += 1;
+            if (cancel) self.worker.stopped = true;
+            if (self.attempts == 1) return error.DeviceLost;
+        }
+    };
+    var retry = Registry{};
+    runUntilStopped(&retry, false);
+    try std.testing.expectEqual(2, retry.attempts);
+    var cancel = Registry{};
+    runUntilStopped(&cancel, true);
+    try std.testing.expectEqual(1, cancel.attempts);
+    runUntilStopped(&cancel, false);
+    try std.testing.expectEqual(1, cancel.attempts);
+}
+
 /// Each attachment has a distinct registry and worker. The UI thread retains
 /// stopped workers until they have finished sending recovery messages.
 pub fn Attachment(comptime W: type, comptime Text: type, comptime Gpu: type) type {
@@ -110,9 +148,7 @@ pub fn Attachment(comptime W: type, comptime Text: type, comptime Gpu: type) typ
                 _ = w.PostMessageW(self.hwnd, worker_stopped, self.token, 0);
             }
             @import("dispatcher.zig").setThreadDescription(w.wide("VSyncProvider"));
-            self.registry.runVsync(graphics_value) catch |err| {
-                if (!self.registry.worker.isStopped()) std.debug.panic("Device lost ({s})", .{@errorName(err)});
-            };
+            runUntilStopped(&self.registry, graphics_value);
         }
         fn checkDevice(raw: *anyopaque) !void {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -171,14 +207,29 @@ pub fn Attachment(comptime W: type, comptime Text: type, comptime Gpu: type) typ
                 self.allocator.destroy(self);
             }
             fn resize(raw: *anyopaque, size: p.DeviceSize) !void {
-                try from(raw).renderer.tryResize(size);
+                const renderer = &from(raw).renderer;
+                renderer.tryResize(size) catch |err| {
+                    // DXGI requires the old views to be released before
+                    // ResizeBuffers, so even a non-removal failure may have
+                    // left this renderer without a usable back buffer.
+                    if (err != error.InvalidTargetSize) renderer.session.invalidateDevices();
+                    return err;
+                };
             }
             fn draw(raw: *anyopaque, scene: *const p.Scene, background: Appearance) !void {
-                try from(raw).renderer.draw(scene, background);
+                const renderer = &from(raw).renderer;
+                if (renderer.skip_draws) return error.RecoveringDevice;
+                renderer.draw(scene, background) catch |err| {
+                    if (err == error.DeviceLost or err == error.MissingRenderTarget) renderer.session.invalidateDevices();
+                    return err;
+                };
             }
             fn recover(raw: *anyopaque, session: *anyopaque) !void {
                 const replacement: *const Session = @ptrCast(@alignCast(session));
-                try replacement.recoverRenderer(&from(raw).renderer);
+                replacement.recoverRenderer(&from(raw).renderer) catch |err| {
+                    if (err != error.DifferentSession) replacement.invalidateDevices();
+                    return err;
+                };
             }
             fn mark(raw: *anyopaque) void {
                 from(raw).renderer.markDrawable();
