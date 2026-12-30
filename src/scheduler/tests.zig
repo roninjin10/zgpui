@@ -1749,3 +1749,59 @@ test "test trace ownership follows clones and blocking timeout leaves a late wak
     try eq(null, ts.traces.first);
     try rt.finish();
 }
+
+test "task output teardown observes consumption and may replace its holder" {
+    const ValueWithDrop = struct {
+        owner: ?*Task(@This()) = null,
+        drops: *usize,
+        consumed: *bool,
+
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+            const slot = self.owner orelse return;
+            self.consumed.* = slot.* == .consumed;
+            slot.* = .ready(.{ .drops = self.drops, .consumed = self.consumed });
+        }
+    };
+    for (0..3) |how| {
+        var drops: usize = 0;
+        var consumed = false;
+        var task: Task(ValueWithDrop) = undefined;
+        task = .ready(.{ .owner = &task, .drops = &drops, .consumed = &consumed });
+        switch (how) {
+            0 => task.deinit(),
+            1 => task.detach(),
+            else => task.deinitOnOwner(),
+        }
+        try expect(consumed);
+        try expect(task == .immediate);
+        task.deinit();
+        try eq(2, drops);
+    }
+}
+
+test "a completed join releases the waiter after consuming the task" {
+    const Replace = struct {
+        fn copy(w: Waker) Waker {
+            return w;
+        }
+        fn ignore(_: Waker) void {}
+        fn drop(w: Waker) void {
+            const owner: *Task(usize) = @ptrCast(@alignCast(w.context));
+            owner.* = .ready(55);
+        }
+    };
+    var runtime = try TestRuntime.init(a, io, .{});
+    defer runtime.deinit();
+    const bg = runtime.scheduler().background();
+    defer bg.deinit();
+    var join = try bg.spawn(Value{});
+    defer join.deinit();
+    try expect(try runtime.scheduler().tickBackgroundOnly());
+    try eq(42, join.poll(.{
+        .context = &join,
+        .vtable = &.{ .clone = Replace.copy, .wake = Replace.ignore, .drop = Replace.drop },
+    }).ready);
+    try expect(join == .immediate);
+    try eq(55, join.poll(.noop).ready);
+}

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A task installed by an output destructor or join waiter now survives cleanup of the previous task.
 - Keep offscreen cached animations moving through their final frame and retain unaffected sibling views.
 - Copy runtime labels into menu snapshots. Decline commands aimed at a stale native window while keeping app commands available when no window is active.
 - Keep one application owner through observer delivery and default-global reads. Release detached callback captures when an entity constructor fails.

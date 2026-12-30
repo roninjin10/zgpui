@@ -590,17 +590,22 @@ pub fn Task(comptime T: type) type {
                     const result: Poll(T) = if (h.cancelled) .cancelled else if (h.failure) |err| .{ .failed = err } else .{ .ready = @as(*T, @ptrCast(@alignCast(h.output.?))).* };
                     h.attached = false;
                     h.unlock();
-                    new.deinit();
                     self.* = .consumed;
+                    new.deinit();
                     h.release();
                     return result;
                 },
             }
         }
-        pub fn fallible(self: *Self) FallibleTask(T) {
+        // Move the handle out before invoking any user cleanup. A future,
+        // output or waiter can replace the task in its former owner.
+        fn take(self: *Self) Self {
             const task = self.*;
             self.* = .consumed;
-            return .{ .task = task };
+            return task;
+        }
+        pub fn fallible(self: *Self) FallibleTask(T) {
+            return .{ .task = self.take() };
         }
         pub fn cancel(self: *Self) void {
             if (self.* == .spawned) self.spawned.notify(true);
@@ -611,9 +616,10 @@ pub fn Task(comptime T: type) type {
         /// Queued and running futures, and futures on a scheduler's parked
         /// list, still use ordinary cancellation through that scheduler.
         pub fn deinitOnOwner(self: *Self) void {
-            defer self.deinit();
-            if (self.* != .spawned) return;
-            const h = self.spawned;
+            var owned = self.take();
+            defer owned.release(true);
+            if (owned != .spawned) return;
+            const h = owned.spawned;
             if (h.bound_thread != currentThreadId()) return;
             h.lock();
             const idle = h.state == .sleeping and !h.parked;
@@ -625,10 +631,12 @@ pub fn Task(comptime T: type) type {
             if (idle) _ = h.run(true, null);
         }
         pub fn deinit(self: *Self) void {
-            self.release(true);
+            var owned = self.take();
+            owned.release(true);
         }
         pub fn detach(self: *Self) void {
-            self.release(false);
+            var owned = self.take();
+            owned.release(false);
         }
         fn release(self: *Self, cancel_task: bool) void {
             switch (self.*) {
@@ -636,7 +644,6 @@ pub fn Task(comptime T: type) type {
                 .spawned => |h| h.abandon(cancel_task),
                 .consumed => {},
             }
-            self.* = .consumed;
         }
     };
 }
