@@ -14,6 +14,24 @@ const P = struct {
 };
 const Records = f.FrameRecords(P);
 
+test "frame records keep a layout key per record across duplicate runs and rollback" {
+    var records = try Records.init(a);
+    defer records.deinit();
+    var freed: f.FreedRecords = .{};
+    defer freed.deinit(a);
+    const prev = try records.beginFrame();
+    for (0..3000) |_| try records.pushLayoutScope(.{ .value = 0 });
+    const checkpoint = records.checkpoint();
+    _ = try records.beginPrepaint();
+    for ([_]u64{ 0, 0, 7, 7, 0 }) |hash| try records.pushLayoutScope(.{ .value = hash });
+    records.endRecord();
+    var rolled = try records.rollbackCheckpoint(checkpoint);
+    defer rolled.deinit(a);
+    try testing.expectEqualSlices(u64, &.{ 0, 7, 0 }, rolled.layout_scopes.items);
+    try testing.expectEqualSlices(u64, &.{0}, records.current().layout_scopes.items);
+    try records.finishFrame(prev, &freed);
+}
+
 test "frame records rollback preserves reused child, retry and abandoned retry" {
     var records = try Records.init(a);
     defer records.deinit();

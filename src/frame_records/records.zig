@@ -295,7 +295,11 @@ pub fn FrameRecords(comptime P: type) type {
             try listeners.append(self.allocator, listener);
         }
         pub fn pushLayoutScope(self: *Self, scope: element.PathHash) !void {
-            try self.current().layout_scopes.append(self.allocator, scope.value);
+            // These are invalidation keys, not a log of layout requests.
+            // Anonymous descendants share a key, and clearDropping already
+            // ignores adjacent duplicates. Never coalesce across records.
+            const scopes = &self.current().layout_scopes;
+            if (scopes.getLastOrNull() != scope.value) try scopes.append(self.allocator, scope.value);
         }
         pub fn extendLayoutScopes(self: *Self, scopes: []const u64) !void {
             try self.current().layout_scopes.appendSlice(self.allocator, scopes);

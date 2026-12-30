@@ -101,7 +101,7 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             self.global_id = null;
         }
 
-        fn localId(self: *const Self) ?ElementId {
+        inline fn localId(self: *const Self) ?ElementId {
             // Interactive builders reserve id(value) for assigning an ID.
             if (comptime std.meta.hasFn(E, "elementId")) return self.element.elementId();
             return if (comptime std.meta.hasFn(E, "id")) self.element.id() else null;
@@ -122,13 +122,19 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
 
         // During mutable element callbacks only borrow local IDs from the
         // snapshot, even if the element replaces its own name or parent.
-        fn pushIdentity(self: *Self, window: *W, first: bool) !bool {
+        inline fn pushIdentity(self: *Self, window: *W, first: bool) !bool {
             const local = self.localId() orelse {
                 if (self.global_id != null) return error.ChangedElementId;
                 return false;
             };
+            return self.pushNamed(window, first, &local);
+        }
+
+        // Keep stack growth, snapshotting and comparison off the anonymous
+        // path. Always read the element's current ID before deciding.
+        noinline fn pushNamed(self: *Self, window: *W, first: bool, local: *const ElementId) !bool {
             const stack = &window.element_id_stack;
-            try stack.push(local);
+            try stack.push(local.*);
             errdefer _ = stack.pop();
             if (first) {
                 self.global_id = try stack.globalId();
@@ -241,8 +247,7 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             self.node_id = try unwrap(window.pushDispatchNode(self.layout_id));
             defer window.popDispatchNode();
             if (E == Family.AnyElement) {
-                var handle = try self.element.prepaint(window, cx);
-                if (handle) |*h| h.deinit();
+                try self.element.prepaintChild(window, cx);
                 return {};
             }
             return self.element.prepaint(self.idPtr(), self.inspectorPtr(), self.bounds, &self.request.?, window, cx);
@@ -297,6 +302,35 @@ pub fn Drawable(comptime Family: type, comptime E: type, comptime erased: bool) 
             return result;
         }
     };
+}
+
+test "element detects a Div gaining or losing its ID between erased passes" {
+    const t = std.testing;
+    const W = @import("../window.zig").Window;
+    const Div = @import("../div.zig").Div(W);
+    var fixture: @import("../element_primitives/testing.zig").Fixture = undefined;
+    try fixture.init(.init(g.px(200), g.px(100)), 1);
+    defer fixture.deinit();
+    const w = fixture.window;
+    const cx = &fixture.app;
+    try w.element_states.beginFrame();
+    defer w.element_states.endFrame() catch unreachable;
+    for ([_]bool{ false, true }) |named| {
+        var div = try Div.init(t.allocator);
+        if (named) div = div.id("row");
+        var erased = try div.intoAny();
+        defer erased.deinit();
+        _ = try erased.layoutAsRoot(@import("../layout.zig").AvailableSpace.maxSize(), w, cx);
+        const inner = (try erased.downcastMut(Div)).?;
+        inner.interactivity().element_id = if (named) null else .from("row");
+        try t.expectError(error.ChangedElementId, erased.prepaintChild(w, cx));
+        try t.expectEqual(0, w.element_id_stack.ids.items.len);
+        inner.interactivity().element_id = if (named) .from("row") else null;
+        try erased.prepaintChild(w, cx);
+        inner.interactivity().element_id = if (named) null else .from("row");
+        try t.expectError(error.ChangedElementId, erased.paint(w, cx));
+        try t.expectEqual(0, w.element_id_stack.ids.items.len);
+    }
 }
 
 test "element only omits private inspector storage for a disabled built-in host" {

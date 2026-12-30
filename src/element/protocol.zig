@@ -199,8 +199,7 @@ pub fn Elements(comptime W: type) type {
                 }
 
                 pub fn prepaint(_: *Self, _: ?*const GlobalElementId, _: ?*const InspectorElementId, _: Bounds, body: *AnyElement, window: *W, cx: *App) !void {
-                    var focused = try body.prepaint(window, cx);
-                    if (focused) |*handle| handle.deinit();
+                    try body.prepaintChild(window, cx);
                 }
 
                 pub fn paint(_: *Self, _: ?*const GlobalElementId, _: ?*const InspectorElementId, _: Bounds, body: *AnyElement, _: *void, window: *W, cx: *App) !void {
@@ -310,6 +309,16 @@ pub fn Elements(comptime W: type) type {
                 try self.vtable.prepaint(try self.box.tryGetMut(), window, cx);
                 if (tracks_focus and !had_focus) return window.focusedHandle();
                 return null;
+            }
+
+            /// A parent that discards the child's focus handle can skip
+            /// acquiring one. The outer prepaint still observes the focus
+            /// change. Preserve custom hosts' observable focus callbacks.
+            pub fn prepaintChild(self: *Self, window: *W, cx: *App) anyerror!void {
+                if (W == @import("../window.zig").Window)
+                    return self.vtable.prepaint(try self.box.tryGetMut(), window, cx);
+                var found = try self.prepaint(window, cx);
+                if (found) |*handle| handle.deinit();
             }
 
             pub fn prepaintAt(self: *Self, origin: Point, window: *W, cx: *App) anyerror!?FocusHandle {

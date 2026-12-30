@@ -114,8 +114,9 @@ pub fn Div(comptime W: type) type {
             interaction: Interactivity,
             children: ChildStorage = .{},
 
-            fn init(allocator: Allocator) Storage {
-                return .{ .interaction = .init(allocator) };
+            fn init(dst: *Storage, allocator: Allocator) void {
+                dst.interaction = .init(allocator);
+                dst.children = .{};
             }
 
             pub fn deinit(self: *Storage) void {
@@ -130,7 +131,7 @@ pub fn Div(comptime W: type) type {
         items: *ChildStorage,
 
         pub fn init(allocator: Allocator) !Self {
-            var box = try e.ElementBox(Storage).initWith(allocator, allocator, Storage.init);
+            var box = try e.ElementBox(Storage).initInPlace(allocator, allocator, Storage.init);
             return .{ .allocator = allocator, .interaction_box = box, .items = &box.getMut().children };
         }
         /// Use @src() to report the construction site to an inspector.
@@ -164,8 +165,9 @@ pub fn Div(comptime W: type) type {
         pub fn style(self: *Self) *styles.StyleRefinement {
             return &self.interactivity().base_style;
         }
-        pub fn elementId(self: *const Self) ?e.ElementId {
-            return self.interaction_box.get().interaction.element_id;
+        pub inline fn elementId(self: *const Self) ?e.ElementId {
+            const local = &self.interaction_box.get().interaction.element_id;
+            return if (local.*) |*value| value.* else null;
         }
         pub fn sourceLocation(self: *const Self) ?std.lang.SourceLocation {
             return self.interaction_box.get().interaction.sourceLocation();
@@ -297,10 +299,6 @@ pub fn Div(comptime W: type) type {
             return .{ .layout_id = try self.interactivity().requestLayoutRef(global_id, inspector_id, window, cx, &request), .state = .{ .child_layout_ids = ids, .owned = borrowed == null } };
         }
 
-        fn prepaintOne(item: *UI.AnyElement, window: *W, cx: *App) !void {
-            var found = try item.prepaint(window, cx);
-            if (found) |*handle| handle.deinit();
-        }
         fn prepaintChildren(self: *Self, window: *W, cx: *App) !void {
             const values = self.items.items;
             if (self.items.prepaint_order) |order| {
@@ -313,8 +311,8 @@ pub fn Div(comptime W: type) type {
                     if (index >= values.len or seen[index]) return error.InvalidPrepaintOrder;
                     seen[index] = true;
                 }
-                for (indices) |index| try prepaintOne(&values[index], window, cx);
-            } else for (values) |*item| try prepaintOne(item, window, cx);
+                for (indices) |index| try values[index].prepaintChild(window, cx);
+            } else for (values) |*item| try item.prepaintChild(window, cx);
         }
 
         pub fn prepaint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, request: *RequestLayoutState, window: *W, cx: *App) anyerror!PrepaintState {

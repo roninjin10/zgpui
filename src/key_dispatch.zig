@@ -371,6 +371,24 @@ pub const DispatchTree = struct {
         // failed activation leaves all three paths unchanged.
         if (self.path_current) {
             const item = self.node(id);
+            const active = self.node_stack.items;
+            // The two most frequent paint transitions need no path search.
+            // A sibling can replace the top slot only when neither node
+            // contributes to the sparse view and context stacks.
+            if (item.context == null and item.view_id == null and item.parent != null and active.len != 0) {
+                const top = &active[active.len - 1];
+                if (top.* == item.parent.?) {
+                    try self.node_stack.append(self.allocator, id);
+                    return;
+                }
+                if (active.len > 1 and active[active.len - 2] == item.parent.?) {
+                    const prior = self.node(top.*);
+                    if (prior.context == null and prior.view_id == null) {
+                        top.* = id;
+                        return;
+                    }
+                }
+            }
             const depth: ?usize = if (item.parent) |parent|
                 if (std.mem.findScalarLast(DispatchNodeId, self.node_stack.items, parent)) |i| i + 1 else null
             else
