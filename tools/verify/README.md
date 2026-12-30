@@ -57,6 +57,12 @@ The verifier also interprets all 15,370 suffixes as repeated byte offsets and as
 
 The verifier checks the production `Baseline.axisX` at all 16,385 sixteenth-pixel coordinates from −512 through 512. It rejects duplicate, missing and reordered rows. The proof is over integers. Separate Zig tests compare raw floating-point inputs, including signed zeros, infinities and NaNs, against the previous fractional calculation.
 
+## Atlas lookup hints
+
+[Atlas.lean](Atlas.lean) proves that a zero bucket count excludes any key in the bucket after arbitrary insertion, removal and reset sequences. Once a counter saturates it stays at 255 until reset. The model assumes that inserts and removals are recorded in the correct bucket, with removals restricted to present keys.
+
+The Zig verifier drives the production headless cache with 2,564 transitions from Lean. It uses 254, 255, 256 and 511 colliding keys, alternating removals from the two ends, repeated hits, duplicate removals, reuse of an empty bucket and device loss. After every step it compares the entire counter table, key count and live backend texture count with the expected state. The proof covers the counter invariant. Pixel upload and GPU lifetime are tested separately.
+
 ## Stateful list testing
 
 [scroll.zig](../../src/verification/scroll.zig) compares the production list and its persistent tree with an independent flat array using integer quarter-pixels. Operations edit, measure, invalidate, resize, navigate, scroll, drag, follow and reset state through shared handles. The checks include retained snapshots, invalid ranges, anchor offsets, scrollbar extent, bounds, visibility and end detection. The fixture supplies measurements. The [dashboard tests](../../src/bench_workloads/real/dashboard_table.zig) exercise public input, layout, hit testing and scene generation separately in a virtual window. Native GPU rendering is covered by the visual workflow.

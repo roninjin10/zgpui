@@ -269,6 +269,60 @@ fn campaign(seed: u64, traces: usize) !void {
     std.debug.print("scroll seed {d}, {d} traces, {d} transitions, all 16 opcodes\n", .{ seed, traces, traces * ((bytes.len - 1) / 4) });
 }
 
+/// Compare a single collision bucket with the Lean counter after every
+/// operation, including hits, duplicate removal and device reset.
+fn verifyAtlas(init: std.process.Init) !void {
+    const a = @import("atlas.zig");
+    var state = try a.HeadlessAtlas.init(init.gpa);
+    defer state.deinit();
+    const atlas = state.platform();
+    const pixel = a.AtlasData{ .size = a.deviceSize(1, 1), .bytes = &.{ 0, 0, 0, 255 } };
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var rows: usize = 0;
+    var resets: usize = 0;
+    var bucket: ?usize = null;
+    while (try input.interface.takeDelimiter('\n')) |line| : (rows += 1) {
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+        var v: [4]usize = undefined;
+        for (&v) |*value| value.* = try std.fmt.parseInt(usize, fields.next() orelse return error.ShortRow, 10);
+        const op, const id, const count, const hint = v;
+        if (fields.next() != null or id >= 511 or count > 511 or hint > 255) return error.InvalidAtlasTrace;
+        const key: a.AtlasKey = .{ .image = .{ .image_id = @fromBackingInt(@intCast(33 + id * state.population.len)) } };
+        switch (op) {
+            0 => {
+                state.handleDeviceLost();
+                if (!std.mem.allEqual(u8, &state.population, 0)) return error.IncompleteAtlasReset;
+                resets += 1;
+            },
+            1 => {
+                if (atlas.contains(key)) return error.DuplicateAtlasKey;
+                const tile = try atlas.getOrInsertWith(key, .borrowed(&pixel)) orelse return error.MissingAtlasTile;
+                const cached = try atlas.getOrInsertWith(key, .none) orelse return error.MissingCachedTile;
+                if (!tile.eql(cached)) return error.ChangedAtlasTile;
+                if (bucket == null) {
+                    for (state.population, 0..) |n, j| {
+                        if (n != 0) bucket = j;
+                    }
+                }
+            },
+            2 => {
+                if (!atlas.contains(key)) return error.MissingRemovalTarget;
+                atlas.remove(key);
+                atlas.remove(key);
+                if (atlas.contains(key)) return error.StaleAtlasTile;
+            },
+            else => return error.InvalidAtlasTrace,
+        }
+        if (state.tiles_by_key.count() != count or state.backend.texture_bytes.count() != count)
+            return error.AtlasCountMismatch;
+        for (state.population, 0..) |observed, j| {
+            if (observed != (if (bucket == j) hint else 0)) return error.AtlasBucketMismatch;
+        }
+    }
+    if (rows != 2564 or resets != 4) return error.IncompleteAtlasTrace;
+}
+
 fn verifyGrid(init: std.process.Init) !void {
     const Baseline = @import("window_sprites/glyph.zig").Baseline;
     var buffer: [4096]u8 = undefined;
@@ -296,6 +350,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 2 and std.mem.eql(u8, args[1], "fixed-latin")) return verifyFixedLatin(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "reflow")) return verifyReflow(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "grid")) return verifyGrid(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "atlas")) return verifyAtlas(init);
     if (args.len == 4 and std.mem.eql(u8, args[1], "campaign"))
         return campaign(try std.fmt.parseInt(u64, args[2], 0), try std.fmt.parseInt(usize, args[3], 0));
     if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
@@ -303,5 +358,5 @@ pub fn main(init: std.process.Init) !void {
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scroll.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
-    return error.ExpectedHitsOrdersFixedLatinReflowGridCampaignOrReplay;
+    return error.ExpectedHitsOrdersFixedLatinReflowGridAtlasCampaignOrReplay;
 }

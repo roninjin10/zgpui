@@ -105,6 +105,9 @@ def check(binary):
     grid = vectors(HERE / "GlyphGrid.lean")
     check_grid(binary, grid)
     print("Lean 4.35.0 and Zig agree on 16385 signed glyph placements")
+    atlas = vectors(HERE / "Atlas.lean")
+    subprocess.run([binary, "atlas"], input=atlas, text=True, timeout=60, check=True)
+    print("Lean 4.35.0 and Zig agree on 2564 atlas transitions across bucket saturation")
 
 
 if __name__ == "__main__":
