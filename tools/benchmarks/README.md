@@ -19,6 +19,10 @@ BENCH_MEASUREMENT=allocations zig-out/bin/zgpui-bench --suite real --filter Real
 
 The default mode reports wall time and available process and foreground counters. Select `wall-time` to disable counter sampling. Other choices include `allocations`, `foreground-allocations`, `cycles`, `foreground-cycles`, `instructions` and `foreground-instructions`. Availability depends on the host. Randomized inputs honor `SEED` and `ITERATIONS`. Frame reports also cover warmup and calibration. Compare measured samples separately. Use `--cpu` to omit GPU submission in core or tree workloads. Use `--require-gpu` when missing renderer support should fail the run. Smoke checks exercise short fixed iteration counts and skip calibration.
 
+### Isolated Linux text cases on macOS
+
+The core suite also runs the FreeType, HarfBuzz and FriBidi layout cases on Apple Silicon. For these cases and `zig build bench-test`, install the shared libraries with `brew install freetype harfbuzz fribidi` under `/opt/homebrew`. The macOS application uses Core Text independently of those benchmark dependencies.
+
 ## Comparing with GPUI
 
 Use a clean checkout at the pinned revision with Rust 1.100.0 and Python 3.9 or newer. The [paired workflow](../../.github/workflows/performance.yml) builds the two implementations on one macOS runner.

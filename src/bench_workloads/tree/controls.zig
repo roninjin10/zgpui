@@ -66,12 +66,14 @@ const Cycle = struct {
             if (self.owner.config.paint == .workspace) {
                 try c.Tree.workspaceUpdate(&self.mounted.tree, @intCast(step), w, cx);
             } else {
-                const before = w.focusedId();
+                // Mouse-down can already have focused the drag source.
+                // Preserve the idempotent focus step. Tab draws once to
+                // update keyboard modality and again after changing focus.
                 try c.Tree.controlUpdate(&self.mounted.tree, @intCast(step), w, cx);
-                // Mouse-down can already have focused the drag source. Zig's
-                // Window.focus then returns before its normal refresh. Keep
-                // the explicit focus frame in this fixed twelve-frame cycle.
-                if (step == 6 and before != null and before == w.focusedId()) w.refresh();
+                // The benchmark uses a real dispatcher. A delayed tooltip
+                // would add an unmeasured input and race the next step.
+                if (@import("builtin").is_test and step == 1 and w.interactions.nextTooltipDeadline() != null)
+                    return error.UnexpectedTooltipDeadline;
             }
             if (step + 1 == self.owner.steps()) self.owner.stop.store(true, .release);
         }

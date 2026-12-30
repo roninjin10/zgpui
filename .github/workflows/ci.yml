@@ -72,6 +72,8 @@ jobs:
       - name: Test benchmark fixtures and sampling
         if: runner.os == 'macOS'
         run: |
+          # The isolated Linux text workloads also run on Apple Silicon.
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install freetype harfbuzz fribidi
           python3 -B tools/benchmarks/test_compare.py
           zig build bench-test -j2 --summary all
       - run: zig build examples-test install-gallery --summary all -j2

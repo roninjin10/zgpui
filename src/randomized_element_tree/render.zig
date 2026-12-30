@@ -327,7 +327,12 @@ fn body(shared: *Shared, w: *W, index: usize) anyerror!Any {
             el = el.id(.{ "randomized-element", key });
             if (!controls and id % 3 == 0) el = el.overflowScroll().trackScroll(try shared.resources.scroll(shared.model.allocator, id));
             if (control and id % 5 == 1) {
-                if (@import("builtin").is_test) el = el.tooltip(preview);
+                // bench-test is also compiled in test mode, but runs on a
+                // wall clock. Only the fixture and the test scheduler advance
+                // deadlines deterministically between input steps.
+                if (@import("builtin").is_test and
+                    (w.app.runtime == null or w.app.runtime.?.foreground.asRef().isTest()))
+                    el = el.tooltip(preview);
                 el = el.onDrag(ControlDrag{}, drag);
             }
             if (node.features.click_handler) el = el.cursorPointer().onClick(clicked);
