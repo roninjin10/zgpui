@@ -1,0 +1,8 @@
+.{
+    .name = .zgpui_probe,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xa2a8d3909f0af4fd,
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "consumer.zig" },
+}

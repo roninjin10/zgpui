@@ -2,7 +2,36 @@
 
 A Zig rewrite of [GPUI](https://gpui.rs/), the GPU-accelerated UI framework from Zed Industries.
 
-**Under development.** The target is the whole framework. Offscreen windows render real element trees. Application hosting is available through the platform interface. Cross-platform integration and parity testing are in progress. There is no stable release. Each change includes checks for the behavior it implements. See [the changelog](CHANGELOG.md) for available modules.
+**Under development.** Build native applications on macOS, Windows, Linux and FreeBSD, or try the [browser](web/README.md) and [iOS](examples/ios/README.md) hosts. Cross-platform parity testing is in progress. There is no stable release. See [the changelog](CHANGELOG.md) for changes and [the migration guide](docs/rust-api.md) for the Rust interfaces.
+
+## Start a desktop application
+
+Install [Zig 0.17.1](https://ziglang.org/download/). On Linux and FreeBSD, also install the [development libraries](src/linux_native/README.md#build-requirements) and the [WebGPU runtime](src/wgpu/README.md). To try the [Hello World view](examples/hello_world.zig) from a checkout, run `zig build hello_world -- --window`.
+
+For a new project, start in an empty directory. These commands pin the source archive to the current commit on `main`. Keep the URL and content hash saved in `build.zig.zon`.
+
+```sh
+zig init
+revision=$(git ls-remote https://github.com/roninjin10/zgpui.git refs/heads/main | cut -f1)
+zig fetch --save=zgpui "https://github.com/roninjin10/zgpui/archive/$revision.tar.gz"
+```
+
+In the generated `build.zig`, add these lines immediately before `b.installArtifact(exe);`.
+
+```zig
+const ui = b.dependency("zgpui", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("zgpui", ui.module("zgpui"));
+```
+
+Use `@import("zgpui")` in your executable. In the new project, replace the generated `src/main.zig` with the packaged example. Run it once in a virtual window to check the first frame, then open the native window.
+
+```sh
+cp zig-pkg/zgpui-*/examples/hello_world.zig src/main.zig
+zig build run -- --headless
+zig build run -- --window
+```
+
+The view's `render` method builds the element tree on each update. Change `"World"` in `makeRoot` to update the greeting. The window owns the returned entity and releases it when closed. The [standalone consumer tests](tools/package/README.md) exercise the installed module with private caches.
 
 ## Run the checks
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add instructions for starting a desktop application and verify the packaged sources from an independent Zig project.
 - Add opt-in browser workers with shared WebAssembly memory, priority scheduling, dedicated tasks, Fetch streaming and cooperative shutdown.
 - Align GPU atlas placement with GPUI and check tile origins across 131,072 operations.
 - Compare runtime event traces to Rust. Verify hidden AppKit and Win32 application windows, accessibility actions and teardown. Revoke Win32 frame wakers during close.

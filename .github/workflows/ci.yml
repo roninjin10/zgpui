@@ -69,6 +69,8 @@ jobs:
       - run: zig build web --summary all
         if: runner.os == 'Linux'
       - run: zig build check test --summary all
+      - name: Fetch the source package and run a separate consumer
+        run: python3 tools/package/check.py
       - name: Exercise native AppKit window, accessibility and Metal
         if: runner.os == 'macOS'
         run: zig build appkit-test -j2 --summary all
