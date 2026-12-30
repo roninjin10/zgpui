@@ -964,3 +964,112 @@ test "ApplicationSession app propagation reaches window listeners and a direct s
     try t.expect(!handle.erase().isOpen(cx) and cx.active_propagation == null);
     try application.check();
 }
+
+test "ApplicationSession native menus own temporary labels throughout the snapshot" {
+    const menu = @import("../menu.zig");
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    const cx = application.runtime.appContext();
+
+    const label = "Localized menu label with enough bytes to require runtime storage";
+    var storage: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const scratch = fixed.allocator();
+    {
+        const name = try scratch.dupe(u8, label);
+        var top = try menu.Menu.init(scratch, name);
+        defer top.deinit(scratch);
+        var command = try menu.MenuItem.initAction(scratch, name, @import("../action.zig").Action.noAction());
+        defer command.deinit(scratch);
+        var system = try menu.MenuItem.osSubmenu(scratch, name, .services);
+        defer system.deinit(scratch);
+        var child = menu.MenuItem{ .submenu = try .init(scratch, name) };
+        defer child.deinit(scratch);
+        try child.submenu.setItems(scratch, &.{ command, system });
+        try top.setItems(scratch, &.{child});
+        try cx.setMenus(&.{top});
+    }
+
+    const installed = &cx.getMenus().?[0];
+    const sub = &installed.items[0].submenu;
+    const labels = [_][]const u8{ installed.name.asStr(), sub.name.asStr(), sub.items[0].action.name.asStr(), sub.items[1].system_menu.name.asStr() };
+    for (labels) |text| {
+        const address = @intFromPtr(text.ptr);
+        try t.expect(address < @intFromPtr(&storage) or address >= @intFromPtr(&storage) + storage.len);
+    }
+    fixed.reset();
+    @memset(&storage, 0xcd);
+    for (labels) |text| try t.expectEqualStrings(label, text);
+    try cx.setMenus(cx.getMenus().?);
+    try t.expectEqualStrings(label, cx.getMenus().?[0].items[0].submenu.items[1].system_menu.name.asStr());
+}
+
+test "ApplicationSession native menus decline a stale active window after close" {
+    const actions = @import("../action.zig");
+    const Command = actions.UnitAction("test::CloseMenu");
+    const command = comptime actions.Action.unit("test::CloseMenu");
+    const Log = struct {
+        hits: usize = 0,
+        pub fn call(self: *@This(), _: *const Command, _: *App) void {
+            self.hits += 1;
+        }
+    };
+    var timer = try scheduler.TestRuntime.init(a, t.io, .{});
+    defer timer.deinit();
+    const fg = executor.ForegroundExecutor.fromLocal(timer.scheduler().foreground());
+    defer fg.deinit();
+    var host = try sim.TestPlatform.init(a, fg);
+    defer host.deinit();
+    var application = try gp.Application.init(a, t.io, host.platform());
+    defer application.deinit();
+    application.setQuitMode(.explicit);
+    const cx = application.runtime.appContext();
+    var log = Log{};
+    try cx.onAction(Command, &log);
+    const handle = try cx.openWindow(.{}, Counter.make);
+    var native = host.expectWindow(handle.id);
+    defer native.deinit();
+    try host.setActiveWindow(handle.id);
+    try timer.scheduler().run();
+    native.simulateClose();
+    try t.expect(!handle.isOpen(cx));
+    try timer.scheduler().run();
+
+    // A native menu may run before the platform reports deactivation.
+    try host.setActiveWindow(handle.id);
+    var stale = try host.menuCommandState(a, &command);
+    defer if (stale) |*state| state.deinit(a);
+    host.simulateMenuAction(&command);
+    try t.expectEqual(0, log.hits);
+    try t.expect(stale == null);
+    // General availability checks still include global action listeners.
+    try t.expect(cx.isActionAvailable(command));
+
+    try host.setActiveWindow(null);
+    var global = (try host.menuCommandState(a, &command)).?;
+    defer global.deinit(a);
+    try t.expect(global.enabled);
+    host.simulateMenuAction(&command);
+    try t.expectEqual(1, log.hits);
+    try timer.scheduler().run();
+
+    // Also cover the interval before the leased host can be unregistered.
+    const closing = try cx.openWindow(.{}, Counter.make);
+    try host.setActiveWindow(closing.id);
+    try timer.scheduler().run();
+    try closing.update(cx, struct {
+        fn remove(_: *Counter, window: *Window, context: *app.Context(Counter)) void {
+            window.removeWindow();
+            context.app.dispatchAction(command);
+        }
+    }.remove);
+    try t.expect(!closing.isOpen(cx));
+    try t.expectEqual(1, log.hits);
+    try application.check();
+}

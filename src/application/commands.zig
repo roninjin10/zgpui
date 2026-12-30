@@ -60,15 +60,19 @@ const Validation = struct {
     pub fn call(self: *const Validation, cx: *const App) !?t.MenuCommandState {
         const rt = cx.runtime orelse return null;
         const a = self.allocator;
-        const active = rt.active();
-        if (active) |host| if (host.busy) return null;
-        const bindings = if (active) |host|
-            try host.window.keyboard.bindingsForAction(a, self.action)
-        else
-            try cx.keymap.bindingsForActionInContext(a, self.action, &.{});
+        if (rt.platform.activeWindow()) |id| {
+            const host = rt.lookup(id) orelse return null;
+            if (host.busy) return null;
+            const binding = try host.window.keyboard.highestPrecedenceBindingForAction(self.action);
+            return .{
+                .enabled = host.window.keyboard.isActionAvailable(self.action),
+                .binding = if (binding) |key| try key.clone(a) else null,
+            };
+        }
+        const bindings = try cx.keymap.bindingsForActionInContext(a, self.action, &.{});
         defer a.free(bindings);
         return .{
-            .enabled = cx.isActionAvailable(self.action),
+            .enabled = cx.hasGlobalActionListener(self.action),
             .binding = if (bindings.len != 0) try bindings[bindings.len - 1].clone(a) else null,
         };
     }

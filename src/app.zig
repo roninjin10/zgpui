@@ -1175,7 +1175,10 @@ pub const App = struct {
     pub fn dispatchAction(self: *App, command: Action) void {
         self.startUpdate();
         defer self.finishUpdate();
-        if (self.runtime) |rt| if (rt.active()) |host| {
+        if (self.runtime) |rt| if (rt.platform.activeWindow()) |id| {
+            // A closing or unregistered native target must not reroute a
+            // window command to a global handler during deactivation.
+            const host = rt.lookup(id) orelse return;
             // App actions target the active window through a fresh window
             // update. A handler already in that window uses Window.dispatchAction.
             if (host.busy) return;

@@ -25,6 +25,18 @@ pub const MenuCommandState = struct {
     }
 };
 
+// SharedString.from retains existing handles. Menus also accept labels
+// allocated in a temporary arena, so keep runtime text in the tree's allocator.
+fn copyLabel(allocator: Allocator, name: anytype) SharedString.Error!SharedString {
+    const T = @TypeOf(name);
+    if (T == SharedString) return name.cloneInto(allocator);
+    if (T == SharedString.ArcBytes or T == SharedString.CowBytes or T == @import("arc_cow.zig").ArcCowStr)
+        return SharedString.init(allocator, name.asRef());
+    if (@typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .one and @typeInfo(std.meta.Child(T)) != .array)
+        return copyLabel(allocator, name.*);
+    return SharedString.from(allocator, name);
+}
+
 /// A top-level menu or a submenu. A zero-length slice needs no allocation.
 pub const Menu = struct {
     name: SharedString,
@@ -32,7 +44,7 @@ pub const Menu = struct {
     disabled: bool = false,
 
     pub fn init(allocator: Allocator, name: anytype) SharedString.Error!Menu {
-        return .{ .name = try .from(allocator, name) };
+        return .{ .name = try copyLabel(allocator, name) };
     }
 
     /// Replace the current list with a deep copy. Even an overlapping
@@ -57,8 +69,9 @@ pub const Menu = struct {
     }
 
     pub fn clone(self: *const Menu, allocator: Allocator) Allocator.Error!Menu {
-        const items = try cloneItems(allocator, self.items);
-        return .{ .name = self.name.clone(), .items = items, .disabled = self.disabled };
+        var name = try self.name.cloneInto(allocator);
+        errdefer name.deinit();
+        return .{ .name = name, .items = try cloneItems(allocator, self.items), .disabled = self.disabled };
     }
 
     pub fn deinit(self: *Menu, allocator: Allocator) void {
@@ -80,6 +93,10 @@ pub const OsMenu = struct {
 
     pub fn clone(self: *const OsMenu) OsMenu {
         return .{ .name = self.name.clone(), .menu_type = self.menu_type };
+    }
+
+    pub fn cloneInto(self: *const OsMenu, allocator: Allocator) Allocator.Error!OsMenu {
+        return .{ .name = try self.name.cloneInto(allocator), .menu_type = self.menu_type };
     }
 
     pub fn deinit(self: *OsMenu) void {
@@ -111,12 +128,12 @@ pub const MenuItem = union(enum) {
     },
 
     pub fn osSubmenu(allocator: Allocator, name: anytype, menu_type: SystemMenuType) SharedString.Error!MenuItem {
-        return .{ .system_menu = .{ .name = try .from(allocator, name), .menu_type = menu_type } };
+        return .{ .system_menu = .{ .name = try copyLabel(allocator, name), .menu_type = menu_type } };
     }
 
     /// Accept either an erased Action or a concrete registered payload.
     pub fn initAction(allocator: Allocator, name: anytype, command: anytype) SharedString.Error!MenuItem {
-        var label = try SharedString.from(allocator, name);
+        var label = try copyLabel(allocator, name);
         errdefer label.deinit();
         return .{ .action = .{
             .name = label,
@@ -169,11 +186,13 @@ pub const MenuItem = union(enum) {
         return switch (self.*) {
             .separator => .separator,
             .submenu => |*menu| .{ .submenu = try menu.clone(allocator) },
-            .system_menu => |*menu| .{ .system_menu = menu.clone() },
+            .system_menu => |*menu| .{ .system_menu = try menu.cloneInto(allocator) },
             .action => |*item| blk: {
+                var name = try item.name.cloneInto(allocator);
+                errdefer name.deinit();
                 const command = try item.action.clone(allocator);
                 break :blk .{ .action = .{
-                    .name = item.name.clone(),
+                    .name = name,
                     .action = command,
                     .os_action = item.os_action,
                     .checked = item.checked,
@@ -318,7 +337,10 @@ fn exerciseMenuAllocations(a: Allocator) !void {
     defer item.deinit(a);
     var child = MenuItem{ .submenu = try .init(a, long) };
     defer child.deinit(a);
-    try child.submenu.setItems(a, &.{ item, .separator });
+    var system = try MenuItem.osSubmenu(a, &menu.name, .services);
+    defer system.deinit(a);
+    try testing.expect(system.system_menu.name.asStr().ptr != menu.name.asStr().ptr);
+    try child.submenu.setItems(a, &.{ item, .separator, system });
     try menu.setItems(a, &.{ item, child });
     var snapshot = try menu.clone(a);
     defer snapshot.deinit(a);
