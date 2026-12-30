@@ -60,6 +60,7 @@ fn main() {
     cx.update(|_| ());
     accessibility(&mut cx);
     scrolling(&mut cx);
+    clipped_button(&mut cx);
     let mut visual = cx.add_empty_window();
     let _listener = cx.update(|app| {
         app.observe_keystrokes(|event, _, _| {
@@ -316,5 +317,68 @@ fn scrolling(cx: &mut TestAppContext) {
         win.run_until_parked_with_frame();
     }
     println!("scroll close {}", u8::from(win.simulate_close()));
+    cx.run_until_parked();
+}
+
+struct ClippedButton;
+
+impl gpui::Render for ClippedButton {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ClickEvent, KeyboardButton, MouseButton, div, prelude::*};
+        div()
+            .w(px(50.))
+            .h(px(40.))
+            .overflow_hidden()
+            .on_key_up(|e, _, _| println!("activate parent {}", e.keystroke.key))
+            .child(
+                div()
+                    .id("button")
+                    .focusable()
+                    .w(px(100.))
+                    .h(px(40.))
+                    .on_mouse_down(MouseButton::Left, |e, _, _| {
+                        println!("clip down {}", f32::from(e.position.x));
+                    })
+                    .on_mouse_down_out(|e, _, _| {
+                        println!("clip down-out {}", f32::from(e.position.x));
+                    })
+                    .on_mouse_up_out(MouseButton::Left, |e, _, _| {
+                        println!("clip up-out {}", f32::from(e.position.x));
+                    })
+                    .on_click(|event, _, cx| {
+                        if let ClickEvent::Keyboard(click) = event {
+                            match click.button {
+                                KeyboardButton::Enter => {
+                                    println!("activate click enter");
+                                    cx.stop_propagation();
+                                }
+                                KeyboardButton::Space => println!("activate click space"),
+                            }
+                        }
+                    })
+                    .on_key_up(|e, _, _| println!("activate child {}", e.keystroke.key)),
+            )
+    }
+}
+
+fn clipped_button(cx: &mut TestAppContext) {
+    use gpui::{KeyDownEvent, KeyUpEvent, Keystroke};
+    let (_button, mut win) = cx.add_window_view(|_, _| ClippedButton);
+    win.simulate_resize(size(px(320.), px(240.)));
+    win.run_until_parked_with_frame();
+    for x in [125., 75., 25.] {
+        win.simulate_click(point(px(x), px(10.)), Default::default());
+        win.run_until_parked_with_frame();
+    }
+    for key in ["enter", "space"] {
+        let keystroke = Keystroke::parse(key).unwrap();
+        win.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        win.simulate_event(KeyUpEvent { keystroke });
+    }
+    println!("clip close {}", u8::from(win.simulate_close()));
     cx.run_until_parked();
 }

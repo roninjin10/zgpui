@@ -17,4 +17,6 @@ An accessibility session exposes a panel, a button, a numeric control and a swit
 
 A nested scroll view receives five precise wheel events. The child reports the new offset before the parent listener runs. It stops propagation on the second event. The fourth event tests bubbling at the scroll limit and the fifth reverses direction.
 
+A 100-pixel button sits inside a 50-pixel clipping container. Clicks land outside the button, in its clipped half and in its visible half. Outside mouse-down checks the full button bounds. Outside mouse-up follows the visible hit area. The last click focuses the button. Enter activation stops both key-up listeners, while Space reaches the button and then the parent.
+
 The script compares all output bytes, checks for missing sections and retains both traces in `target/runtime`. Whitespace typed into a window is significant. The Linux visual job uploads the traces with the desktop captures.

@@ -108,6 +108,7 @@ pub fn main(init: std.process.Init) !void {
     try cx.update(tick);
     try accessibility(&cx);
     try scrolling(&cx);
+    try clippedButton(&cx);
     var visual = try cx.addEmptyWindow();
     defer visual.deinit();
     var listener = try cx.update(subscribe);
@@ -320,5 +321,64 @@ fn scrolling(cx: *ui.TestAppContext) !void {
         try win.cx.runUntilParkedWithFrame();
     }
     trace("scroll close {d}", .{@intFromBool(try win.cx.simulateClose())});
+    try cx.runUntilParked();
+}
+
+const ClippedButton = struct {
+    const Cx = ui.Context(ClippedButton);
+
+    fn build(_: *Window, _: *Cx) ClippedButton {
+        return .{};
+    }
+
+    fn down(event: *const ui.MouseDownEvent, _: *Window, _: *App) void {
+        trace("clip down {d}", .{event.position.x.value});
+    }
+
+    fn downOut(event: *const ui.MouseDownEvent, _: *Window, _: *App) void {
+        trace("clip down-out {d}", .{event.position.x.value});
+    }
+
+    fn upOut(event: *const ui.MouseUpEvent, _: *Window, _: *App) void {
+        trace("clip up-out {d}", .{event.position.x.value});
+    }
+
+    fn activate(event: *const ui.ClickEvent, _: *Window, app: *App) void {
+        if (event.* != .keyboard) return;
+        trace("activate click {s}", .{@tagName(event.keyboard.button)});
+        if (event.keyboard.button == .enter) app.stopPropagation();
+    }
+
+    fn childUp(event: *const ui.KeyUpEvent, _: *Window, _: *App) void {
+        trace("activate child {s}", .{event.keystroke.key});
+    }
+
+    fn parentUp(event: *const ui.KeyUpEvent, _: *Window, _: *App) void {
+        trace("activate parent {s}", .{event.keystroke.key});
+    }
+
+    pub fn render(_: *ClippedButton, _: *Window, cx: *Cx) !ui.Div(Window) {
+        const a = cx.app.allocator;
+        var root = (try ui.div(Window, a)).w(ui.px(50)).h(ui.px(40)).overflowHidden().onKeyUp(parentUp);
+        errdefer root.deinit();
+        return root.child((try ui.div(Window, a)).id("button").focusable().w(ui.px(100)).h(ui.px(40))
+            .onMouseDown(.left, down).onMouseDownOut(downOut).onMouseUpOut(.left, upOut).onClick(activate).onKeyUp(childUp));
+    }
+};
+
+fn clippedButton(cx: *ui.TestAppContext) !void {
+    var win = try cx.addWindowView(ClippedButton.build);
+    defer win.deinit();
+    try win.cx.simulateResize(.init(ui.px(320), ui.px(240)));
+    try win.cx.runUntilParkedWithFrame();
+    for ([_]f32{ 125, 75, 25 }) |x| {
+        try win.cx.simulateClick(.init(ui.px(x), ui.px(10)), .{});
+        try win.cx.runUntilParkedWithFrame();
+    }
+    for ([_][]const u8{ "enter", "space" }) |key| {
+        try win.cx.simulateEvent(ui.KeyDownEvent{ .keystroke = .{ .key = key } });
+        try win.cx.simulateEvent(ui.KeyUpEvent{ .keystroke = .{ .key = key } });
+    }
+    trace("clip close {d}", .{@intFromBool(try win.cx.simulateClose())});
     try cx.runUntilParked();
 }

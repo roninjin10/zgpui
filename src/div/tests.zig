@@ -400,6 +400,27 @@ test "div active click state survives redraw, mouse filters exclude prompts and 
     try t.expectEqualStrings("O", w.trace[0..w.len]);
 }
 
+test "div mouse down outside uses layout bounds and mouse up outside respects clipping" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        const child = (try div()).w(px(100)).h(px(40)).onMouseDown(.left, bubble).onMouseDownOut(away)
+            .onMouseUp(.left, mark(input.MouseUpEvent, 'U')).onMouseUpOut(.left, mark(input.MouseUpEvent, 'X'));
+        try w.render((try div()).w(px(50)).h(px(40)).overflowHidden().child(child));
+    }
+    for ([_]f32{ 25, 75, 125 }) |x| {
+        const pos = Point.init(px(x), px(10));
+        try w.send(.{ .mouse_down = .{ .position = pos } });
+        try w.send(.{ .mouse_up = .{ .position = pos } });
+    }
+    try t.expectEqualStrings("BUXOX", w.trace[0..w.len]);
+}
+
 test "div public callbacks and custom host painters receive all layout and paint fields" {
     const Observe = struct {
         expected: styles.Style,
@@ -628,6 +649,37 @@ test "div key phases, typed and boxed actions and keyboard activation respect fo
     _ = try w.tree.dispatchAction(node, other);
     try w.interactions.checkCallbacks();
     try t.expectEqualStrings("AZX", w.trace[0..w.len]);
+}
+
+test "div keyboard click can stop the same element's key up listener" {
+    const Button = struct {
+        fn activate(event: *const input.ClickEvent, w: *Window, app: *App) void {
+            clicked(event, w, app);
+            if (event.keyboard.button == .enter) app.stopPropagation();
+        }
+    };
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    var handle = try cx.focusHandle();
+    defer handle.deinit();
+    w.focus_state.focus(handle);
+    {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).id("button").size(px(50)).trackFocus(&handle).onClick(Button.activate).onKeyUp(keyUp));
+    }
+    const node: dispatch.DispatchNodeId = @fromBackingInt(0);
+    for ([_][]const u8{ "enter", "space" }, [_]bool{ false, true }) |key, propagate| {
+        const down = input.KeyDownEvent{ .keystroke = .{ .key = key } };
+        const up = input.KeyUpEvent{ .keystroke = down.keystroke };
+        try t.expect(try w.tree.dispatchKeyEvent(node, .{ .key_down = &down }));
+        try t.expectEqual(propagate, try w.tree.dispatchKeyEvent(node, .{ .key_up = &up }));
+    }
+    try w.interactions.checkCallbacks();
+    try t.expectEqualStrings("KKU", w.trace[0..w.len]);
 }
 
 fn synthetic(builder: *a.A11ySubtreeBuilder) !void {

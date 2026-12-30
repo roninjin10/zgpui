@@ -62,6 +62,13 @@ def compare(checkout, output):
         b"scroll close 0",
     ]:
         raise SystemExit("Unexpected overflow scroll offsets or propagation order")
+    button = [line for line in rust if line.startswith((b"clip ", b"activate "))]
+    if button != [
+        b"clip down-out 125", b"clip up-out 125", b"clip up-out 75", b"clip down 25",
+        b"activate click enter", b"activate click space", b"activate child space",
+        b"activate parent space", b"clip close 0",
+    ]:
+        raise SystemExit("Unexpected clipped mouse bounds or keyboard click propagation")
     print(f"{len(rust)-1} public runtime observations matched GPUI {REVISION[:12]}")
 
 

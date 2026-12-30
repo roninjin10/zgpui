@@ -566,7 +566,9 @@ pub fn Bindings(comptime W: type) type {
                 }
                 const invoke_event = switch (item.filter) {
                     .inside => hovered,
-                    .outside => if (event == .mouse_down) !pointer.prompt_active and !hit.contains(pointer.mousePosition()) else !hovered,
+                    // Mouse-down-out checks layout bounds even where clipped.
+                    // Mouse-up-out uses the current hover chain.
+                    .outside => if (event == .mouse_down) !pointer.prompt_active and !hit.bounds.contains(pointer.mousePosition()) else !hovered,
                     .anywhere, .drag => true,
                     .scroll => hit.shouldHandleScroll(pointer),
                     .exit => event.file_drop.* == .exited and hit.id.isHoveredIgnoringLastInput(pointer),
@@ -601,6 +603,7 @@ pub fn Bindings(comptime W: type) type {
             defer propagation.active = pointer.propagating;
             if (phase == .bubble and self.focused and self.hasClicks() and !pointer.keyboard.?.default_prevented) {
                 if (self.active) |state| self.clickState(state).handleKeyEvent(event, pointer.keyboard.?.focus.focusGeneration(), self.hitbox.?, pointer);
+                if (!pointer.isPropagating()) return;
             }
             for (self.keys.items) |item| {
                 if (item.tag != std.meta.activeTag(event) or item.phase != phase) continue;
