@@ -856,6 +856,8 @@ fn compareComposition(api: p.PlatformTextSystem, system: *@import("../text_syste
     try t.expectEqual(original.runs.items.len, shaped.runs.items.len);
     for (original.runs.items, shaped.runs.items) |*expected, *actual| {
         try t.expectEqual(expected.font_id, actual.font_id);
+        try t.expectEqual(expected.glyphs.order, actual.glyphs.order);
+        try t.expectEqual(expected.glyphs.x_ordered, actual.glyphs.x_ordered);
         try t.expectEqualSlices(l.ShapedGlyph, expected.glyphs.items(), actual.glyphs.items());
     }
     for ([_]f32{ 7, 93.5, 377 }) |width| {
@@ -909,4 +911,80 @@ test "Apple combining marks sit above their base and raised accents have negativ
     try t.expect(glyphs[1].position.x.value < glyphs[2].position.x.value);
     try expectClose(0, glyphs[3].position.y.value);
     try t.expect(glyphs[4].position.y.value < 0);
+}
+
+test "Apple fixed Latin matches complete Core Text on varied cold paragraphs, mapping and line breaks" {
+    var backend = Apple.init(a, t.io);
+    defer backend.deinit();
+    const api = backend.platform();
+    var system = try @import("../text_system.zig").TextSystem.init(a, t.io, api);
+    defer system.deinit();
+    const mono = try api.fontId(font("Menlo"));
+    const other = try api.fontId(font("Helvetica"));
+    const custom = try api.fontId(.{ .family = "Menlo", .features = f.FontFeatures.disableLigatures() });
+    const cascade = try api.fontId(.{ .family = "Menlo", .fallbacks = .fromFonts(&.{"Helvetica"}) });
+    for ([_]f.FontId{ other, custom, cascade }) |id| try t.expect((try backend.state.get(id)).fixed_latin == null);
+    var rng = std.Random.DefaultPrng.init(0x7c4c_02ae);
+    const random = rng.random();
+    const words = [_][]const u8{
+        "Zircon ",
+        "n\u{303}andú ",
+        "Ye\u{301}ti ",
+        "a\u{308}pa ",
+        "To! ",
+        "C\u{327} ",
+        "A.V. ",
+        "  ",
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    for (0..4) |mode| {
+        bytes.clearRetainingCapacity();
+        for (0..640) |_| {
+            const word = words[random.uintLessThan(usize, words.len)];
+            switch (mode) {
+                0 => try bytes.append(a, random.intRangeAtMost(u8, 0x20, 0x7e)),
+                1 => try bytes.appendSlice(a, if (word[0] == 'n') "n\u{303}andu " else word),
+                2 => try bytes.appendSlice(a, if (word[0] == 'n') "ñandú " else "ÀÉîõÜç "),
+                else => try bytes.appendSlice(a, word),
+            }
+        }
+        for ([_]f32{ 12, 16, 17.25, 11.7 }) |size| {
+            try compareComposition(api, &system, bytes.items, &.{run(mono, bytes.items.len)}, size);
+        }
+    }
+    for ([_][]const u8{ "ffi fl", "A\u{301}\u{300}", "\t", "العربية", "🚀", "漢字" }) |suffix| {
+        const end = bytes.items.len;
+        try bytes.appendSlice(a, suffix);
+        try compareComposition(api, &system, bytes.items, &.{run(mono, bytes.items.len)}, 12);
+        bytes.shrinkRetainingCapacity(end);
+    }
+}
+
+test "Apple fixed Latin emission owns its output, unwinds allocation failures and declines unsupported input" {
+    var backend = Apple.init(a, t.io);
+    defer backend.deinit();
+    const api = backend.platform();
+    const id = try api.fontId(font("Menlo"));
+    const letters = (try backend.state.get(id)).fixed_latin orelse return error.SkipZigTest;
+    var warm = try layout(api, id, "R", 12);
+    defer warm.deinit(a);
+    const tab = backend.tabs.get(raster.Key.init(id, px(12))).?;
+    const Exercise = struct {
+        fn runOnce(allocator: std.mem.Allocator, guard: *const ot.Alphabet, font_id: f.FontId, native: cf.Ref, attrs: cf.Ref) !void {
+            var units: [512]u16 = @splat('R');
+            var out = l.LineLayout{ .font_size = px(12), .len = units.len };
+            defer out.deinit(allocator);
+            units[units.len - 1] = 0x200d;
+            try t.expect(!try guard.emit(allocator, native, attrs, font_id, &units, null, &out));
+            try t.expectEqual(0, out.runs.items.len);
+            units[units.len - 1] = 'R';
+            try t.expect(try guard.emit(allocator, native, attrs, font_id, &units, null, &out));
+            try t.expectEqual(1, out.runs.items.len);
+            const glyphs = out.runs.items[0].glyphs.items();
+            try t.expectEqual(units.len, glyphs.len);
+            try t.expectEqual(units.len - 1, glyphs[units.len - 1].index);
+        }
+    };
+    try t.checkAllAllocationFailures(a, Exercise.runOnce, .{ letters, id, tab.font, tab.attrs });
 }

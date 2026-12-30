@@ -83,6 +83,7 @@ pub const Loaded = struct {
     axis: ?ot.WeightAxis,
     metrics: f.FontMetrics,
     compose_latin: bool = false,
+    fixed_latin: ?*ot.Alphabet = null,
 
     fn init(a: Allocator, native: Ref, name: []const u8, properties: Properties, axis: ?ot.WeightAxis) !Loaded {
         const owned = try a.dupe(u8, name);
@@ -99,6 +100,7 @@ pub const Loaded = struct {
     }
 
     fn deinit(self: *Loaded, a: Allocator) void {
+        if (self.fixed_latin) |letters| a.destroy(letters);
         cf.CFRelease(self.native);
         a.free(self.name);
         self.info.deinit(a);
@@ -269,8 +271,10 @@ pub const State = struct {
             // uses 31. Only app fonts interpret CSS weights as axis values.
             const axis = if (added) try ot.WeightAxis.of(native) else null;
             var face = try Loaded.init(a, native, ps, properties, axis);
+            errdefer face.deinit(a);
             face.compose_latin = !added and key.features.tagValueList().len == 0 and key.fallbacks == null and
                 face.info.fallbackClass() == .monospace and face.info.color_glyphs.len == 0 and ot.supportsLatinComposition(native);
+            if (face.compose_latin) face.fixed_latin = try ot.fixedLatin(a, native);
             self.fonts.appendAssumeCapacity(face);
         }
         const family = Family{ .first = first, .count = self.fonts.items.len - first };

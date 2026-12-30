@@ -283,10 +283,16 @@ pub fn faceInfo(a: Allocator, native: Ref) !f.FontFaceInfo {
     return f.FontFaceInfo.fromTables(a, tables, .{ .colr = .layers_and_paint_graphs, .bitmaps = .drawn });
 }
 
+pub const Alphabet = @import("fixed_latin.zig").Alphabet;
+
 // AAT morx v2. Only accept default-on canonical composition ligatures.
-// Other enabled substitutions could depend on neighboring characters.
-// Read the chain headers, never interpret the state machines themselves.
+// Substituting the shorter Unicode string requires only the chain headers.
+// Independent positioning additionally checks every state machine.
 fn canonicalLigatures(bytes: []const u8) bool {
+    return inspectLigatures(bytes, null);
+}
+
+fn inspectLigatures(bytes: []const u8, alphabet: ?*Alphabet) bool {
     const ot = @import("../font/opentype.zig");
     if (bytes.len < 8 or ot.be32(bytes, 0) != 0x00020000) return false;
     var rest = bytes[8..];
@@ -315,13 +321,23 @@ fn canonicalLigatures(bytes: []const u8) bool {
             const size = ot.be32(tables, 0);
             if (size < 12 or size > tables.len) return false;
             const mask = ot.be32(tables, 8);
+            if (alphabet) |letters| {
+                // Forward horizontal type 2, optionally covering both axes.
+                const coverage = ot.be32(tables, 4);
+                if (coverage != 2 and coverage != 0x20000002) return false;
+                if (!letters.inspect(tables[12..size])) return false;
+            }
             if (mask & active != 0) {
                 if (mask & ~canonical != 0 or ot.be32(tables, 4) & 0xff != 2) return false;
                 found = true;
             }
             tables = tables[size..];
         }
-        if (tables.len != 0) return false;
+        // Some installed faces reserve zero-filled space after the last
+        // declared subtable (16 or 18 bytes in the system Menlo family).
+        // Honor the chain extent, without treating slack as an action.
+        if (tables.len != 0 and
+            (length % 4 != 0 or tables.len > 32 or !std.mem.allEqual(u8, tables, 0))) return false;
     }
     return found and rest.len == 0;
 }
@@ -349,12 +365,49 @@ pub fn supportsLatinComposition(native: Ref) bool {
     return cf.CTFontGetGlyphsForCharacters(native, &chars, &glyphs, chars.len);
 }
 
+/// Called only on an installed face that passed supportsLatinComposition.
+/// Exclude additional position and glyph-property tables before certifying
+/// independent placement. Store no data derived from an input string.
+pub fn fixedLatin(a: Allocator, native: Ref) !?*Alphabet {
+    const available = cf.CTFontCopyAvailableTables(native, 0) orelse return null;
+    defer cf.CFRelease(available);
+    for (0..cf.count(available)) |i| {
+        const value: u32 = @truncate(@intFromPtr(cf.CFArrayGetValueAtIndex(available, @intCast(i))));
+        switch (value) {
+            tag("BASE"), tag("GDEF"), tag("bsln"), tag("acnt"), tag("opbd"), tag("just"), tag("prop") => return null,
+            else => {},
+        }
+    }
+    const data = cf.CTFontCopyTable(native, tag("morx"), 0) orelse return null;
+    defer cf.CFRelease(data);
+    var letters = Alphabet.init(native) orelse return null;
+    if (!inspectLigatures(cf.dataBytes(data), &letters)) return null;
+    const result = try a.create(Alphabet);
+    result.* = letters;
+    return result;
+}
+
 test "Apple canonical composition gate rejects malformed and contextual morx chains" {
     const t = std.testing;
     var table: [48]u8 = undefined;
     const words = [_]u32{ 0x00020000, 1, 1, 40, 1, 1, 27 << 16, 1, 0xffffffff, 12, 2, 1 };
     for (words, 0..) |word, i| put32(table[i * 4 ..], word);
     try t.expect(canonicalLigatures(&table));
+    var padded: [84]u8 = @splat(0);
+    @memcpy(padded[0..table.len], &table);
+    for ([_]usize{ 16, 20, 32 }) |slack| {
+        put32(padded[12..], @intCast(40 + slack));
+        const chain = padded[0 .. 48 + slack];
+        try t.expect(canonicalLigatures(chain));
+        for (chain[48..]) |*byte| {
+            byte.* = 1;
+            try t.expect(!canonicalLigatures(chain));
+            byte.* = 0;
+        }
+        try t.expect(!canonicalLigatures(chain[0 .. chain.len - 1]));
+    }
+    put32(padded[12..], 76);
+    try t.expect(!canonicalLigatures(&padded));
     for (0..table.len) |n| try t.expect(!canonicalLigatures(table[0..n]));
     for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11 }) |i| {
         put32(table[i * 4 ..], 0xffffffff);

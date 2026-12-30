@@ -264,7 +264,7 @@ fn attributed(chars: []const u16) !Ref {
     return result;
 }
 
-// Keep Core Text responsible for both composition and full-line shaping.
+// Keep Core Text responsible for canonical composition.
 // Check each distinct pair against the actual sized face. A decomposed
 // sequence can produce multiple positioned glyphs, a fallback run, or
 // even a different source index from the precomposed character.
@@ -605,8 +605,12 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
             break :tab_blk try getOrInsertTab(backend, key, font);
         };
         // tab.font is retained by tab.attrs under backend.lock for the life of this call.
-        if (unit_count > stack_units.len and offsets != null and backend.sink == null and loaded.compose_latin)
-            unit_count = composeLatin(tab.font, units[0..unit_count], offsets.?);
+        if (unit_count > stack_units.len and backend.sink == null and loaded.compose_latin) {
+            if (offsets) |map| unit_count = composeLatin(tab.font, units[0..unit_count], map);
+            if (loaded.fixed_latin) |letters| {
+                if (try letters.emit(a, tab.font, tab.attrs, run.font_id, units[0..unit_count], offsets, &result)) return result;
+            }
+        }
         requested[0] = .{ .end = unit_count, .font = tab.font, .id = run.font_id };
         const cf_str = cf.CFStringCreateWithCharacters(null, units.ptr, @intCast(unit_count)) orelse return error.OutOfMemory;
         defer cf.CFRelease(cf_str);
