@@ -522,9 +522,9 @@ pub fn Bindings(comptime W: type) type {
                 if (self.scroll_handle) |handle| {
                     const now = std.Io.Timestamp{ .nanoseconds = pointer.hooks.now_ns(pointer.hooks.context) };
                     if (handle.applyScroll(event.scroll.*, self.settings, now)) {
+                        // GPUI updates the offset before dispatching user
+                        // listeners. Only a listener can consume the event.
                         self.cx.notify(self.current_view);
-                        pointer.stopPropagation();
-                        return;
                     }
                 }
             }

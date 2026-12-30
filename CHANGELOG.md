@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Let automatic overflow scrolling update its offset before the element and ancestor scroll listeners run. A user listener can still stop propagation.
 - Reject non-ASCII browser request headers before submission and send the last value of a repeated field. Native HTTP header collections keep their original ordering.
 - Apply browser titlebar options on startup and request fullscreen without assuming the browser grants it.
 - Probe both texture usages for native WebGPU color atlases. Prefer BGRA8, fall back to RGBA8 and skip devices that cannot use either format.

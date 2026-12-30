@@ -794,10 +794,13 @@ test "div rejects ambiguous or missing drag configurations before layout" {
     try t.expectError(error.DuplicateDrag, duplicate.check());
 }
 
-fn countScroll(_: *const input.ScrollEvent, w: *Window, _: *App) void {
-    w.callbacks += 1;
-}
-test "div wheel updates clamp immediately, parent receives boundary events, anchor compensates scroll" {
+test "div overflow scroll bubbles after movement and at the boundary unless a listener stops it" {
+    const Listener = struct {
+        fn stop(_: *const input.ScrollEvent, w: *Window, _: *App) void {
+            w.push('S');
+            w.pointer.stopPropagation();
+        }
+    };
     var cx = try App.init(allocator, t.io);
     defer cx.deinit();
     var w: Window = undefined;
@@ -807,15 +810,20 @@ test "div wheel updates clamp immediately, parent receives boundary events, anch
     defer handle.deinit();
     var anchor = try d.ScrollAnchor.forHandle(handle);
     defer anchor.deinit();
-    for (0..2) |_| {
+    for (0..3) |i| {
+        if (i == 2) handle.setOffset(.{});
+        w.len = 0;
         var scope = try w.begin();
         defer scope.deinit();
-        try w.render((try div()).size(px(60)).onScroll(countScroll).child((try div()).id("tracked").size(px(40)).overflowYScroll().trackScroll(handle)
-            .child((try div()).size(px(40))).child((try div()).size(px(40)).anchorScroll(anchor))));
+        const on_scroll = if (i == 2) &Listener.stop else mark(input.ScrollEvent, 'C');
+        try w.render((try div()).size(px(60)).onScroll(mark(input.ScrollEvent, 'P')).child(
+            (try div()).id("tracked").size(px(40)).overflowYScroll().trackScroll(handle).onScroll(on_scroll)
+                .child((try div()).size(px(40))).child((try div()).size(px(40)).anchorScroll(anchor)),
+        ));
         try w.send(.{ .scroll = .{ .position = inside, .delta = .{ .lines = .init(0, -10) } } });
         try t.expectEqual(px(-40), handle.offset().y);
+        try t.expectEqualStrings(if (i == 2) "S" else "CP", w.trace[0..w.len]);
     }
-    try t.expectEqual(1, w.callbacks);
     handle.setOffset(.{});
     try anchor.scrollTo(&w, &cx);
     try t.expectEqual(px(-40), handle.offset().y);
