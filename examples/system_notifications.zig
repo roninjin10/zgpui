@@ -72,13 +72,6 @@ const Example = struct {
         self.setStatus(.newStatic("Dismissed the notification"), cx);
     }
 
-    fn navigate(e: *const gpui.KeyDownEvent, w: *Window, _: *App) void {
-        const mods = e.keystroke.modifiers;
-        if (mods.control or mods.alt or mods.platform or mods.function or !std.mem.eql(u8, e.keystroke.key, "tab")) return;
-        if (mods.shift) w.focusPrev() else w.focusNext();
-        w.pointer.stopPropagation();
-    }
-
     fn button(a: std.mem.Allocator, comptime id: []const u8, comptime label: []const u8, comptime handler: anytype) !Div {
         const Click = struct {
             fn clicked(_: *const gpui.ClickEvent, w: *Window, cx: *App) !void {
@@ -103,7 +96,7 @@ const Example = struct {
 
     pub fn render(self: *Example, _: *Window, cx: *Context) !Div {
         const a = cx.app.allocator;
-        var root = (try gpui.div(Window, a)).onKeyDown(navigate).flex().flexCol().sizeFull().gap4().p8().bg(gpui.rgb(0x18181b)).textColor(gpui.rgb(0xf4f4f5));
+        var root = (try gpui.div(Window, a)).flex().flexCol().sizeFull().gap4().p8().bg(gpui.rgb(0x18181b)).textColor(gpui.rgb(0xf4f4f5));
         errdefer root.deinit();
         root = root.child((try gpui.div(Window, a)).text2xl().child(gpui.text(@src(), "GPUI system notifications")));
         root = root.child((try gpui.div(Window, a)).textSm().textColor(gpui.rgb(0xa1a1aa)).child(gpui.text(@src(), "Post repeatedly to replace the notification with the same tag. Click the notification body or an action button to send a response back to GPUI.")));
@@ -213,6 +206,13 @@ fn exercise(cx: *App, handle: gpui.WindowHandle(Example)) !void {
     defer entity.deinit();
     var sub = try cx.subscribe(&entity, Response, Receive.deliver);
     sub.detach();
+    const press = @import("tab_stop.zig").press;
+    try press(host.window, "tab");
+    try host.draw(true);
+    const first = host.window.focusedId() orelse return error.MissingNotificationFocus;
+    try press(host.window, "shift-tab");
+    try host.draw(true);
+    if (host.window.focusedId() == null or host.window.isFocused(first)) return error.NotificationTraversalFailed;
     try click(host.window, 0);
     const view = entity.read(cx);
     if (view.revision != 1 or view.posted == null or !view.posted.?.tag.eqlStr(tag)) return error.PostFailed;
@@ -230,6 +230,7 @@ fn exercise(cx: *App, handle: gpui.WindowHandle(Example)) !void {
 
 /// Use an actual native service only for an interactive desktop launch.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try @import("tab_stop.zig").enableTraversal(cx);
     if (!headless) cx.setAppIdentity("dev.zed.gpui.system-notifications", "GPUI Notifications");
     const builder = Build{ .headless = headless };
     const handle = try cx.openWindow(.{
@@ -240,4 +241,8 @@ pub fn launch(cx: *gpui.App, headless: bool) !void {
     if (headless) return exercise(cx, handle);
     var sub = try cx.onSystemNotificationResponse(Native{ .handle = handle });
     sub.detach();
+}
+
+test "notification controls support keyboard traversal and accessibility replacements" {
+    try @import("tab_stop.zig").testLaunch(launch);
 }

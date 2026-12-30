@@ -3,6 +3,7 @@
 //! drag with a separate translucent preview view centered on the pointer.
 const std = @import("std");
 const gpui = @import("zgpui");
+const tabs = @import("tab_stop.zig");
 const Window = gpui.Window;
 const Div = gpui.Div(Window);
 const Point = gpui.Point(gpui.Pixels);
@@ -88,6 +89,7 @@ const DragDrop = struct {
                 .ariaDescription("Drag to the drop target or press Enter to drop").focusable().tabStop(true)
                 .size32().flex().justifyCenter().itemsCenter()
                 .border2().borderColor(color).textColor(color).cursorMove()
+                .focusVisible(gpui.styled(gpui.StyleRefinement{}).border4().bg(color.opacity(0.2)).finish())
                 .hover(gpui.styled(gpui.StyleRefinement{}).bg(color.opacity(0.2)).finish()).child(label)
                 .onClick(Activate.init(cx, info)).onA11yAction(.click, Activate.init(cx, info))
                 .onDrag(info, DragInfo.preview);
@@ -112,6 +114,7 @@ const DragDrop = struct {
 
 /// Exercise the drag threshold, cancellation, preview, and all three drop colors.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try tabs.enableTraversal(cx);
     const handle = try cx.openWindow(.{
         .window_bounds = .centered(null, gpui.size(px(800), px(600)), cx.platform().displayContext()),
     }, DragDrop.make);
@@ -120,12 +123,16 @@ pub fn launch(cx: *gpui.App, headless: bool) !void {
     const host = try handle.erase().resolve(cx);
     const w = host.window;
     w.pointer.setHovered(true);
-    w.focusNext();
-    try host.draw(true);
-    _ = try w.dispatchEvent(&.{ .key_down = .{ .keystroke = .{ .key = "enter" } } });
-    _ = try w.dispatchEvent(&.{ .key_up = .{ .keystroke = .{ .key = "enter" } } });
-    const keyboard_drop = (try handle.read(cx)).drop_on orelse return error.KeyboardDrop;
-    if (keyboard_drop.index != 0) return error.WrongKeyboardTile;
+    try tabs.press(w, "ctrl-tab");
+    if (w.focusedId() != null) return error.StoleModifiedShortcut;
+    for ([_]usize{ 0, 2, 0 }) |index| {
+        try tabs.press(w, if (index == 2) "shift-tab" else "tab");
+        try host.draw(true);
+        try tabs.press(w, if (index == 2) "space" else "enter");
+        const dropped = (try handle.read(cx)).drop_on orelse return error.KeyboardDrop;
+        if (dropped.index != index) return error.WrongKeyboardTile;
+    }
+    const keyboard_drop = (try handle.read(cx)).drop_on.?;
     for ([_]usize{ 1, 0, 1, 2 }, 0..) |index, attempt| {
         const hits = w.pointer.recordedHitboxes();
         if (hits.len != 4) return error.MissingTile;

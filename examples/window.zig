@@ -4,6 +4,7 @@
 const std = @import("std");
 const gpui = @import("zgpui");
 const App = gpui.App;
+const tabs = @import("tab_stop.zig");
 const Window = gpui.Window;
 const Div = gpui.Div(Window);
 const Bounds = gpui.Bounds(gpui.Pixels);
@@ -89,7 +90,7 @@ const Command = enum {
             },
             .resize => {
                 const content = w.viewportSize();
-                try w.host.?.native.resize(.init(content.height, content.width));
+                try w.requestResize(.init(content.height, content.width));
             },
             .hide, .prompt, .translated, .ok, .cancel => {
                 var view = try w.root(WindowDemo) orelse return error.MissingRoot;
@@ -106,13 +107,6 @@ const Command = enum {
 };
 
 const main_buttons = [_]Command{ .normal, .popup, .floating, .dialog, .custom, .invisible, .unmovable, .unresizable, .unminimizable, .hide, .resize, .prompt, .translated };
-
-fn navigate(e: *const gpui.KeyDownEvent, w: *Window, _: *App) void {
-    const mods = e.keystroke.modifiers;
-    if (mods.control or mods.alt or mods.platform or mods.function or !std.mem.eql(u8, e.keystroke.key, "tab")) return;
-    if (mods.shift) w.focusPrev() else w.focusNext();
-    w.pointer.stopPropagation();
-}
 
 fn button(a: std.mem.Allocator, command: Command, label: []const u8) !Div {
     return (try gpui.div(Window, a)).id(label).role(.button).ariaLabel(label).tabIndex(0).flexNone().px2()
@@ -132,7 +126,7 @@ const SubWindow = struct {
 
     pub fn render(self: *SubWindow, _: *Window, cx: *gpui.Context(SubWindow)) !Div {
         const a = cx.app.allocator;
-        var root = (try gpui.div(Window, a)).onKeyDown(navigate).flex().flexCol().bg(gpui.white()).sizeFull().gap2();
+        var root = (try gpui.div(Window, a)).flex().flexCol().bg(gpui.white()).sizeFull().gap2();
         errdefer root.deinit();
         if (self.custom_titlebar) {
             var title = (try gpui.div(Window, a)).id("title").role(.title_bar).flex().h(px(32)).px4()
@@ -213,13 +207,16 @@ const Prompt = enum {
         const command: Command = if (std.mem.eql(u8, e.keystroke.key, "enter")) .ok else if (std.mem.eql(u8, e.keystroke.key, "escape")) .cancel else return;
         var entity = try w.root(WindowDemo) orelse return error.MissingRoot;
         defer entity.deinit();
+        // A focused button synthesizes its own click on key-up. Only
+        // activate the default answer while focus is on the dialog itself.
+        if (command == .ok and !w.isFocused(entity.read(cx).prompt_focus.id)) return;
         try entity.update(cx, Interaction{ .window = w, .command = command });
         w.pointer.stopPropagation();
     }
 
     fn render(self: Prompt, a: std.mem.Allocator, focus: *const gpui.FocusHandle) !Div {
         var root = (try gpui.div(Window, a)).id("prompt").role(.alert_dialog).ariaLabel(question).trackFocus(focus)
-            .onKeyDown(navigate).onKeyDown(key).sizeFull().bg(gpui.white()).flex().flexCol().gap3().justifyCenter().itemsCenter().child(gpui.text(@src(), question));
+            .onKeyDown(key).sizeFull().bg(gpui.white()).flex().flexCol().gap3().justifyCenter().itemsCenter().child(gpui.text(@src(), question));
         errdefer root.deinit();
         var row = (try gpui.div(Window, a)).flex().gap2();
         errdefer row.deinit();
@@ -266,11 +263,11 @@ const Interaction = struct {
                 }
             },
             .ok, .cancel => {
-                if (demo.prompt == null) return;
+                const prompt = demo.prompt orelse return;
+                try w.focus(&demo.triggers[@backingInt(prompt)], app);
                 const index: usize = if (self.command == .ok) 0 else 1;
                 demo.prompt = null;
                 demo.last_answer = index;
-                w.blur();
                 printAnswer(index);
                 cx.notify();
             },
@@ -282,6 +279,8 @@ const Interaction = struct {
 const WindowDemo = struct {
     headless: bool,
     prompt_focus: gpui.FocusHandle,
+    // Keep the invoking control alive while the fallback replaces the panel.
+    triggers: [2]gpui.FocusHandle,
     prompt: ?Prompt = null,
     last_answer: ?usize = null,
     restore: ?gpui.Task(void) = null,
@@ -290,25 +289,29 @@ const WindowDemo = struct {
     pub fn deinit(self: *WindowDemo) void {
         if (self.restore) |*task| task.deinitOnOwner();
         self.prompt_focus.deinit();
+        for (&self.triggers) |*item| item.deinit();
     }
 
-    pub fn render(self: *WindowDemo, w: *Window, cx: *gpui.Context(WindowDemo)) !Div {
-        // The host invalidates this view on both resize and move events.
-        const bounds = w.host.?.native.bounds();
-        if (self.last_bounds) |last| {
-            if (!last.eql(bounds)) std.debug.print("Window bounds changed: {f}, {f} {f} × {f}\n", .{
-                bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
-            });
-        }
+    fn boundsChanged(self: *WindowDemo, w: *Window, _: *gpui.Context(WindowDemo)) void {
+        const bounds = w.bounds();
         self.last_bounds = bounds;
+        std.debug.print("Window bounds changed: {f}, {f} {f} × {f}\n", .{
+            bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
+        });
+    }
+
+    pub fn render(self: *WindowDemo, _: *Window, cx: *gpui.Context(WindowDemo)) !Div {
         const a = cx.app.allocator;
         if (self.prompt) |prompt| return prompt.render(a, &self.prompt_focus);
-        var root = (try gpui.div(Window, a)).onKeyDown(navigate).p4().flex().flexWrap().bg(gpui.white()).sizeFull()
+        var root = (try gpui.div(Window, a)).p4().flex().flexWrap().bg(gpui.white()).sizeFull()
             .justifyCenter().contentCenter().gap2();
         errdefer root.deinit();
         for (main_buttons) |command| {
             if (!mac and command == .hide) continue;
-            root = root.child(try button(a, command, command.label()));
+            var control = try button(a, command, command.label());
+            if (command == .prompt) control = control.trackFocus(&self.triggers[@backingInt(Prompt.english)]);
+            if (command == .translated) control = control.trackFocus(&self.triggers[@backingInt(Prompt.chinese)]);
+            root = root.child(control);
         }
         return root;
     }
@@ -316,11 +319,26 @@ const WindowDemo = struct {
 
 const Build = struct {
     headless: bool,
-    pub fn call(self: *const Build, _: *Window, cx: *App) !gpui.Entity(WindowDemo) {
-        var focus = try cx.focusHandle();
-        errdefer focus.deinit();
-        return cx.create(WindowDemo{ .headless = self.headless, .prompt_focus = focus });
+    pub fn call(self: *const Build, w: *Window, cx: *App) !gpui.Entity(WindowDemo) {
+        const init = Init{ .headless = self.headless, .window = w };
+        return cx.new(WindowDemo, &init);
     }
+
+    const Init = struct {
+        headless: bool,
+        window: *Window,
+        pub fn call(self: *const Init, cx: *gpui.Context(WindowDemo)) !WindowDemo {
+            var focus = try cx.app.focusHandle();
+            errdefer focus.deinit();
+            var english = (try cx.app.focusHandle()).tabIndex(0).tabStop(true);
+            errdefer english.deinit();
+            var chinese = (try cx.app.focusHandle()).tabIndex(0).tabStop(true);
+            errdefer chinese.deinit();
+            var observer = try cx.observeWindowBounds(self.window, WindowDemo.boundsChanged);
+            observer.detach();
+            return .{ .headless = self.headless, .prompt_focus = focus, .triggers = .{ english, chinese } };
+        }
+    };
 };
 
 fn quit(_: *const Quit, cx: *App) void {
@@ -387,6 +405,17 @@ fn checkQuit(w: *Window, cx: *App) !void {
 
 fn exercise(cx: *App, handle: gpui.WindowHandle(WindowDemo)) !void {
     const host = try handle.erase().resolve(cx);
+    const w = host.window;
+    try tabs.press(w, "shift-tab");
+    try host.draw(true);
+    const translated = (try handle.read(cx)).triggers[@backingInt(Prompt.chinese)].id;
+    if (!w.isFocused(translated)) return error.ControlPanelTraversalFailed;
+    try tabs.press(w, "enter");
+    try host.draw(true);
+    if ((try handle.read(cx)).prompt != .chinese) return error.KeyboardPromptNotOpened;
+    try tabs.press(w, "escape");
+    try host.draw(true);
+    if ((try handle.read(cx)).last_answer != 1 or !w.isFocused(translated)) return error.EscapeDidNotCancel;
     var index: usize = 0;
     for (main_buttons) |command| {
         if (!mac and command == .hide) continue;
@@ -396,8 +425,12 @@ fn exercise(cx: *App, handle: gpui.WindowHandle(WindowDemo)) !void {
             .hide => if ((try handle.read(cx)).restore == null) return error.RestoreNotScheduled,
             .resize => {
                 if (!host.native.contentSize().eql(.init(px(600), px(800)))) return error.IncorrectResize;
+                // TestPlatform posts resize notifications asynchronously.
+                // Reconcile this one before drawing while launch owns the loop.
+                if (!w.viewportSize().eql(host.native.contentSize())) try w.boundsChanged();
+                const reported = (try handle.read(cx)).last_bounds orelse return error.BoundsChangeMissed;
+                if (!reported.size.eql(host.native.contentSize())) return error.IncorrectReportedBounds;
                 try host.draw(true);
-                if (!(try handle.read(cx)).last_bounds.?.size.eql(host.native.contentSize())) return error.BoundsChangeMissed;
             },
             .prompt, .translated => {
                 const demo = try handle.read(cx);
@@ -410,6 +443,22 @@ fn exercise(cx: *App, handle: gpui.WindowHandle(WindowDemo)) !void {
                 try click(cx, handle.erase(), boxes.len - 2 + answer);
                 if (demo.prompt != null or demo.last_answer != answer) return error.IncorrectAnswer;
                 try host.draw(true);
+                const trigger = demo.triggers[@backingInt(prompt)].id;
+                if (!w.isFocused(trigger)) return error.PromptFocusNotRestored;
+                try tabs.press(w, "enter");
+                try host.draw(true);
+                try tabs.press(w, "shift-tab");
+                try host.draw(true);
+                if (w.isFocused(demo.prompt_focus.id)) return error.PromptTraversalFailed;
+                try tabs.press(w, "enter");
+                if (demo.prompt != null or demo.last_answer != 1) return error.CancelActivatedDefault;
+                try host.draw(true);
+                if (!w.isFocused(trigger)) return error.KeyboardFocusNotRestored;
+                try tabs.press(w, "enter");
+                try host.draw(true);
+                try tabs.press(w, "enter");
+                if (demo.prompt != null or demo.last_answer != 0) return error.DefaultAnswerNotActivated;
+                try host.draw(true);
             },
             else => try checkSubWindow(cx, command),
         }
@@ -420,6 +469,7 @@ fn exercise(cx: *App, handle: gpui.WindowHandle(WindowDemo)) !void {
 
 /// Present the control panel and bind the application-wide quit command.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try tabs.enableTraversal(cx);
     const builder = Build{ .headless = headless };
     const handle = try cx.openWindow(.{ .window_bounds = centered(cx, .init(px(800), px(600)), headless) }, &builder);
     cx.activate(true);
@@ -438,5 +488,5 @@ test "translated prompt preserves roles even when labels are localized" {
 }
 
 test "window commands open nested dialogs and dispatch prompt actions during the active window lease" {
-    try @import("tab_stop.zig").testLaunch(launch);
+    try tabs.testLaunch(launch);
 }

@@ -112,7 +112,9 @@ const TextInput = struct {
     }
     fn move(self: *TextInput, index: usize, extend: bool, w: *Window, cx: *Cx) void {
         const anchor = if (!extend) index else if (self.reversed) self.selected.end else self.selected.start;
-        self.reversed = index < anchor;
+        // GPUI flips direction when the moving endpoint crosses the
+        // anchor. Merely reaching the anchor preserves the IME direction.
+        self.reversed = index < anchor or (extend and index == anchor and self.reversed);
         self.selected = .{ .start = @min(index, anchor), .end = @max(index, anchor) };
         w.notifyTextSelectionChanged(&self.focus_handle);
         cx.notify();
@@ -122,24 +124,37 @@ const TextInput = struct {
         w.notifyTextInputChanged(&self.focus_handle);
         cx.notify();
     }
-    fn hit(self: *const TextInput, position: Point) usize {
+    // Mouse input and IME geometry queries may both arrive between an
+    // edit and the next frame. Shape the current content at the last size.
+    fn refreshLayout(self: *const TextInput, line: *const Line, w: *Window) !*gpui.LineRef {
+        var buffer: [3]gpui.TextRun = undefined;
+        const parts = self.runs(&buffer, .{ .len = self.content.len, .font = line.font, .color = gpui.black() });
+        return w.textSystem().layoutLine(self.content, line.size, parts, null);
+    }
+
+    fn hit(self: *const TextInput, position: Point, w: *Window) !usize {
+        if (self.content.len == 0) return 0;
         const line = self.last orelse return 0;
         if (position.y.value < line.bounds.top().value) return 0;
         if (position.y.value > line.bounds.bottom().value) return self.content.len;
-        if (!std.mem.eql(u8, line.shaped.text, self.content)) return 0;
-        return line.shaped.layout.closestIndexForX(position.x.sub(line.bounds.left()));
+        const x = position.x.sub(line.bounds.left());
+        if (std.mem.eql(u8, line.shaped.text, self.content)) return line.shaped.layout.closestIndexForX(x);
+        const current = try self.refreshLayout(&line, w);
+        defer current.release();
+        return current.layout.closestIndexForX(x);
     }
     fn down(self: *TextInput, event: *const gpui.MouseDownEvent, w: *Window, cx: *Cx) !void {
         try w.focus(&self.focus_handle, cx.app);
         w.requestVirtualKeyboard();
+        const index = try self.hit(event.position, w);
         self.selecting = true;
-        self.move(self.hit(event.position), event.modifiers.shift, w, cx);
+        self.move(index, event.modifiers.shift, w, cx);
     }
     fn up(self: *TextInput, _: *const gpui.MouseUpEvent, _: *Window, _: *Cx) !void {
         self.selecting = false;
     }
     fn drag(self: *TextInput, event: *const gpui.MouseMoveEvent, w: *Window, cx: *Cx) !void {
-        if (self.selecting) self.move(self.hit(event.position), true, w, cx);
+        if (self.selecting) self.move(try self.hit(event.position, w), true, w, cx);
     }
     fn command(comptime op: Command) type {
         return struct {
@@ -246,10 +261,7 @@ const TextInput = struct {
         const line = self.last orelse return null;
         const bytes = Bytes.fromUtf16(self.content, r);
         if (std.mem.eql(u8, line.shaped.text, self.content)) return Line.region(line.shaped.layout, bounds, bytes);
-        // The IME may query the newly inserted text before the next paint.
-        var buffer: [3]gpui.TextRun = undefined;
-        const parts = self.runs(&buffer, .{ .len = self.content.len, .font = line.font, .color = gpui.black() });
-        const refreshed = w.textSystem().layoutLine(self.content, line.size, parts, null) catch return null;
+        const refreshed = self.refreshLayout(&line, w) catch return null;
         defer refreshed.release();
         return Line.region(&refreshed.layout, bounds, bytes);
     }
@@ -593,9 +605,29 @@ fn nativeEditor(cx: *App, _: bool) !void {
         try t.expect(rects[0].size.width.value > 0);
         try native.replaceTextInRange(.init(0, 10_000), "hello");
     }
+    // A typed edit and a pointer press can arrive before another paint.
+    // Use the new five-byte line, never an offset in the old 10,000-byte line.
+    w.pointer.setHovered(true);
+    const right = gpui.point(bounds.right().sub(px(3)), bounds.center().y);
+    _ = try w.dispatchEvent(&.{ .mouse_move = .{ .position = right } });
+    _ = try w.dispatchEvent(&.{ .mouse_down = .{ .position = right } });
+    _ = try w.dispatchEvent(&.{ .mouse_up = .{ .position = right } });
+    try t.expectEqual(Bytes.caret(5), editor.selected);
+    try tabs.press(w, "left");
+    try tabs.press(w, "shift-left");
+    try tabs.press(w, "shift-right");
+    try t.expectEqual(Bytes.caret(4), editor.selected);
+    {
+        const box = host.native.takeInputHandler().?;
+        defer host.native.setInputHandler(box);
+        const native = box.get(Window.PlatformInputHandler).?;
+        try t.expect(native.selectedTextRange(false).?.reversed);
+    }
+    try tabs.press(w, "shift-right");
+    try t.expect(!editor.reversed);
+    try t.expectEqual(Bytes{ .start = 4, .end = 5 }, editor.selected);
     try host.draw(true);
     const left = gpui.point(bounds.left(), bounds.center().y);
-    w.pointer.setHovered(true);
     _ = try w.dispatchEvent(&.{ .mouse_move = .{ .position = left } });
     _ = try w.dispatchEvent(&.{ .mouse_down = .{ .position = left } });
     try t.expect(editor.selecting);

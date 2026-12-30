@@ -3,6 +3,7 @@
 //! Press and release repeatedly to check that the active style clears.
 const std = @import("std");
 const gpui = @import("zgpui");
+const tabs = @import("tab_stop.zig");
 const Window = gpui.Window;
 const Div = gpui.Div(Window);
 const px = gpui.px;
@@ -43,6 +44,7 @@ const Example = struct {
         errdefer root.deinit();
         return root.child((try gpui.div(Window, a)).id("button").role(.button).ariaLabel("Click me")
             .focusable().tabStop(true).px2().py0p5().roundedMd().textSm().textColor(foreground)
+            .focusVisible(gpui.styled(gpui.StyleRefinement{}).bg(hover).finish())
             .hover(gpui.styled(gpui.StyleRefinement{}).bg(hover).finish())
             .active(gpui.styled(gpui.StyleRefinement{}).bg(active).finish())
             .onClick(Click{ .view = cx.weakEntity() }).child("Click me"));
@@ -56,6 +58,7 @@ fn hasColor(w: *Window, color: gpui.Hsla) bool {
 
 /// Open the dark-theme active-state regression case.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try tabs.enableTraversal(cx);
     const handle = try cx.openWindow(.{
         .window_bounds = .centered(null, gpui.size(px(200), px(60)), cx.platform().displayContext()),
     }, Example.make);
@@ -86,6 +89,11 @@ pub fn launch(cx: *gpui.App, headless: bool) !void {
     try host.draw(true);
     if ((try handle.read(cx)).clicks != 4) return error.ClickOutside;
     if (hasColor(w, hover) or hasColor(w, active) or !hasColor(w, background)) return error.StuckHover;
+    try tabs.press(w, "tab");
+    try host.draw(true);
+    if (!hasColor(w, hover)) return error.FocusIndicatorMissing;
+    try tabs.press(w, "enter");
+    if ((try handle.read(cx)).clicks != 5) return error.KeyboardClick;
 }
 
 test "repeated presses redraw and outside release cancels the click" {

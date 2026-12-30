@@ -3,6 +3,7 @@
 //! Fifty equal-height rows, created only for the requested range.
 const std = @import("std");
 const gpui = @import("zgpui");
+const tabs = @import("tab_stop.zig");
 const Window = gpui.Window;
 const Div = gpui.Div(Window);
 const px = gpui.px;
@@ -68,6 +69,7 @@ const UniformListExample = struct {
                 const entry = (try gpui.div(Window, cx.allocator)).id(index).role(.list_item)
                     .ariaLabel(labels[index]).ariaPositionInSet(index + 1).ariaSizeOfSet(count)
                     .focusable().tabStop(true).px2().cursorPointer()
+                    .focusVisible(gpui.styled(gpui.StyleRefinement{}).bg(gpui.blue().opacity(0.15)).finish())
                     .onClick(Click{ .view = self.view.clone(), .index = index }).child(labels[index]);
                 try out.append(entry);
             }
@@ -94,6 +96,7 @@ fn clickItem(w: *Window, scroll: gpui.ScrollHandle, index: usize) !void {
 
 /// Open the list. In headless mode click both ends through the same listeners.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try tabs.enableTraversal(cx);
     var builder = UniformListExample.Builder{ .headless = headless };
     const handle = try cx.openWindow(.{
         .window_bounds = .centered(null, gpui.size(px(300), px(300)), cx.platform().displayContext()),
@@ -105,6 +108,11 @@ pub fn launch(cx: *gpui.App, headless: bool) !void {
     w.pointer.setHovered(true);
     const scroll = (try handle.read(cx)).scroll.state.base_handle;
     if (scroll.maxOffset().y.value <= 0 or w.pointer.recordedHitboxes().len >= count) return error.UnvirtualizedList;
+    try tabs.press(w, "tab");
+    try tabs.press(w, "tab");
+    try host.draw(true);
+    try tabs.press(w, "enter");
+    if ((try handle.read(cx)).last_clicked != 2) return error.WrongKeyboardRow;
     try clickItem(w, scroll, 0);
     if ((try handle.read(cx)).last_clicked != 1) return error.FirstClick;
     _ = try w.dispatchEvent(&.{ .scroll = .{ .position = scroll.bounds().center(), .delta = .{ .pixels = .init(px(0), px(-5000)) } } });

@@ -5,6 +5,7 @@
 const std = @import("std");
 const gpui = @import("zgpui");
 const App = gpui.App;
+const tabs = @import("tab_stop.zig");
 const Window = gpui.Window;
 const Div = gpui.Div(Window);
 const px = gpui.px;
@@ -204,10 +205,15 @@ fn exercise(cx: *App, h: gpui.WindowHandle(HelloWorld), moves: u32) !void {
     try weak.updateIn(Current{ .cx = cx }, HelloWorld.tick);
     const w = (try h.erase().resolve(cx)).window;
     const state = entity.read(cx);
-    if (state.last_tick != h.id or state.ticks != moves + 1 or moves > 2) return error.WrongTickTarget;
-    if (moves == 2) return w.onNextFrame(finish);
+    if (state.last_tick != h.id or state.ticks != moves + 1 or moves > 3) return error.WrongTickTarget;
+    if (moves == 3) return w.onNextFrame(finish);
     try w.onNextFrame(missedMove);
     if (moves != 0) try w.onNextFrame(finish);
+    if (moves == 2) {
+        try tabs.press(w, "tab");
+        try (try h.erase().resolve(cx)).draw(true);
+        return tabs.press(w, "enter");
+    }
     const boxes = w.pointer.recordedHitboxes();
     if (boxes.len == 0) return error.NoMoveButton;
     const p = boxes[boxes.len - 1].bounds.center();
@@ -215,10 +221,25 @@ fn exercise(cx: *App, h: gpui.WindowHandle(HelloWorld), moves: u32) !void {
     _ = try w.dispatchEvent(&.{ .mouse_down = .{ .position = p } });
 }
 
-/// Open a view, then verify two consecutive rehosts using virtual input.
+/// Rehost the same view twice with the pointer and once with the keyboard.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try tabs.enableTraversal(cx);
     const builder = Build{ .headless = headless };
     const h = try cx.openWindow(optionsFor(cx, headless), &builder);
     cx.activate(true);
     if (headless) try exercise(cx, h, 0);
+}
+
+test "keyboard activation rehosts the entity after two pointer moves" {
+    const os = @import("builtin").os.tag;
+    if (os != .macos and os != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    try gpui.profiler.initThread(t.allocator, "headless-main", gpui.profiler.systemClock(t.io));
+    defer gpui.profiler.deinitThread();
+    var app = try gpui.gpui_platform.init(t.allocator, t.io, true, .{ .quit_mode = .last_window_closed });
+    defer app.deinit();
+    var job = @import("runner.zig").Launch(@This()){ .headless = true };
+    try app.run(&job);
+    try t.expect(job.started);
+    try t.expectEqual(0, app.runtime.windows.count());
 }

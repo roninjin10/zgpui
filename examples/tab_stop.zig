@@ -21,6 +21,23 @@ pub fn bindTabs(cx: *App) !void {
     try bind(cx, "shift-tab", TabPrev);
 }
 
+/// Enable traversal in standalone button demos that start with no focused
+/// element. A div's key listener cannot receive the first Tab in that state.
+/// Leave modified shortcuts (except Shift-Tab) to the platform or keymap.
+pub fn enableTraversal(cx: *App) !void {
+    const Navigation = struct {
+        fn key(event: *const gpui.KeystrokeEvent, w: *Window, app: *App) void {
+            const stroke = event.keystroke;
+            const mods = stroke.modifiers;
+            if (mods.control or mods.alt or mods.platform or mods.function or !std.mem.eql(u8, stroke.key, "tab")) return;
+            if (mods.shift) w.focusPrev() else w.focusNext();
+            app.stopPropagation();
+        }
+    };
+    var subscription = try cx.interceptKeystrokes(Navigation.key);
+    subscription.detach();
+}
+
 /// Retain the weak view only. Borrow the event and window during dispatch.
 pub fn listen(cx: anytype, comptime callback: anytype) Listener(@TypeOf(cx.handle.*).Value, callback) {
     return .{ .target = cx.weakEntity() };

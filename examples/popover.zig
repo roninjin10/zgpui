@@ -3,6 +3,7 @@
 //! ordinary content, and only the top dismissible layer handles outside presses.
 const std = @import("std");
 const gpui = @import("zgpui");
+const tabs = @import("tab_stop.zig");
 const Window = gpui.Window;
 const Div = gpui.Div(Window);
 const px = gpui.px;
@@ -10,7 +11,7 @@ const Allocator = std.mem.Allocator;
 
 fn button(a: Allocator, id: []const u8, label: []const u8) !Div {
     return (try gpui.div(Window, a)).id(id).role(.button).ariaLabel(label)
-        .bg(gpui.black()).textColor(gpui.white()).px3().py1().child(label);
+        .bg(gpui.black()).textColor(gpui.white()).focusVisible(gpui.styled(gpui.StyleRefinement{}).bg(gpui.blue()).finish()).px3().py1().child(label);
 }
 
 fn popover(a: Allocator, id: []const u8) !Div {
@@ -25,12 +26,19 @@ fn layer(a: Allocator, body: Div, priority: usize) !gpui.Deferred(Window) {
 }
 
 const Popovers = struct {
+    primary_focus: gpui.FocusHandle,
     open: bool = false,
     secondary_open: bool = false,
     const Context = gpui.Context(Popovers);
 
     fn make(_: *Window, cx: *gpui.App) !gpui.Entity(Popovers) {
-        return cx.create(Popovers{});
+        var focus = (try cx.focusHandle()).tabStop(true);
+        errdefer focus.deinit();
+        return cx.create(Popovers{ .primary_focus = focus });
+    }
+
+    pub fn deinit(self: *Popovers) void {
+        self.primary_focus.deinit();
     }
 
     const Action = enum {
@@ -67,9 +75,22 @@ const Popovers = struct {
         }
     };
 
+    fn escape(self: *Popovers, event: *const gpui.KeyDownEvent, w: *Window, cx: *Context) !void {
+        if (!self.open or event.is_held or event.keystroke.modifiers.modified() or !std.mem.eql(u8, event.keystroke.key, "escape")) return;
+        if (self.secondary_open) {
+            self.secondary_open = false;
+        } else {
+            self.open = false;
+            // The child trigger is about to disappear.
+            try w.focus(&self.primary_focus, cx.app);
+        }
+        w.pointer.stopPropagation();
+        cx.notify();
+    }
+
     fn childButton(self: *Popovers, cx: *Context) !Div {
         const a = cx.app.allocator;
-        var trigger = (try button(a, "secondary-btn", "Child Popover")).mt2()
+        var trigger = (try button(a, "secondary-btn", "Child Popover")).mt2().onKeyDown(tabs.listen(cx, escape))
             .focusable().tabStop(true).ariaExpanded(self.secondary_open).onClick(Listener.init(cx, .open_child));
         errdefer trigger.deinit();
         if (self.secondary_open) {
@@ -84,7 +105,7 @@ const Popovers = struct {
 
     fn firstButton(self: *Popovers, cx: *Context) !Div {
         const a = cx.app.allocator;
-        var trigger = (try button(a, "popover1", "Open Popover")).focusable().tabStop(true)
+        var trigger = (try button(a, "popover1", "Open Popover")).onKeyDown(tabs.listen(cx, escape)).trackFocus(&self.primary_focus)
             .ariaExpanded(self.open).onClick(Listener.init(cx, .open_first));
         errdefer trigger.deinit();
         if (self.open) {
@@ -165,6 +186,7 @@ fn center(w: *Window, role: gpui.a11y.Role, name: []const u8) !gpui.Point(gpui.P
 
 /// Open the default window and check nested opening and dismissal headlessly.
 pub fn launch(cx: *gpui.App, headless: bool) !void {
+    try tabs.enableTraversal(cx);
     const handle = try cx.openWindow(.{}, Popovers.make);
     cx.activate(true);
     if (!headless) return;
@@ -196,6 +218,31 @@ pub fn launch(cx: *gpui.App, headless: bool) !void {
     try host.draw(true);
     try verify(w, 1);
     if ((try handle.read(cx)).open) return error.ParentStillOpen;
+
+    // The floating layer has its own dispatch path. Navigate through both
+    // triggers, then dismiss one level per keypress.
+    w.blur();
+    try tabs.press(w, "tab");
+    try host.draw(true);
+    const parent = w.focusedId() orelse return error.MissingTriggerFocus;
+    try tabs.press(w, "enter");
+    try host.draw(true);
+    try verify(w, 2);
+    try tabs.press(w, "tab");
+    try host.draw(true);
+    const child = w.focusedId() orelse return error.MissingChildFocus;
+    if (child == parent) return error.ChildTriggerUnreachable;
+    try tabs.press(w, "space");
+    try host.draw(true);
+    try verify(w, 3);
+    try tabs.press(w, "escape");
+    try host.draw(true);
+    try verify(w, 2);
+    if (!w.isFocused(child)) return error.ChildFocusLost;
+    try tabs.press(w, "escape");
+    try host.draw(true);
+    try verify(w, 1);
+    if (!w.isFocused(parent)) return error.ParentFocusLost;
 }
 
 test "nested deferred panels dismiss one level at a time" {
