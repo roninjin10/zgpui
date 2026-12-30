@@ -1,5 +1,7 @@
 //! Tests use a recording window to verify the same paint requests a platform
 //! window would receive, without opening a native window or loading fonts.
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/text_system/line.rs at
+//! zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
 const std = @import("std");
 const t = std.testing;
 const expect = t.expect;
@@ -41,6 +43,7 @@ const Paint = struct {
     active: bool = false,
     layers: usize = 0,
     prepared: usize = 0,
+    fail_prepare: bool = false,
     fail_glyph: bool = false,
     glyphs: std.ArrayList(Glyph) = .empty,
     underlines: std.ArrayList(Mark) = .empty,
@@ -68,6 +71,7 @@ const Paint = struct {
         return .{};
     }
     pub fn prepareGlyphRun(self: *Paint, state: *State, font: f.FontId, size: Pixels, color: Hsla) !Run {
+        if (self.fail_prepare) return error.FailedPreparation;
         self.prepared += 1;
         state.prepared += 1;
         return .{ .font = font, .size = size, .color = color };
@@ -90,6 +94,105 @@ const Paint = struct {
         try self.backgrounds.append(a, .{ .bounds = bounds, .color = color });
     }
 };
+
+test "glyph spans borrow one painter, refresh after underline callbacks and close on failure" {
+    const Window = struct {
+        target: Paint = .{},
+        acquisitions: usize = 0,
+        callbacks: usize = 0,
+        synchronized_callbacks: usize = 0,
+
+        pub fn beginTextLayer(self: *@This()) !void {
+            try self.target.beginTextLayer();
+        }
+        pub fn endTextLayer(self: *@This()) void {
+            self.target.endTextLayer();
+        }
+        pub fn glyphPaintState(self: *@This()) Paint.State {
+            return self.target.glyphPaintState();
+        }
+        pub fn spritePainter(self: *@This()) *Paint {
+            self.acquisitions += 1;
+            self.synchronized_callbacks = self.callbacks;
+            return &self.target;
+        }
+        pub fn paintStrikethrough(self: *@This(), origin: Point, width: Pixels, style: f.StrikethroughStyle) !void {
+            try self.target.paintStrikethrough(origin, width, style);
+        }
+        fn underline(_: api.DecorationRange, origin: Point, width: Pixels, style: f.UnderlineStyle, self: *@This()) !void {
+            self.callbacks += 1;
+            try self.target.paintUnderline(origin, width, style);
+        }
+    };
+    var window: Window = .{};
+    defer window.target.deinit();
+    var line = try make("abcde", &.{ .{ 0, 0 }, .{ 1, 4 }, .{ 2, 8 }, .{ 3, 12 }, .{ 4, 16 } }, 20, &.{
+        .{ .len = 3, .color = blue, .underline = .{} },
+        .{ .len = 2, .color = white },
+    });
+    defer line.deinit();
+    try line.paintWithUnderlineHandler(.{}, px(20), .left, null, &window, Window.underline);
+    try eq(2, window.acquisitions);
+    try eq(1, window.synchronized_callbacks);
+    try eq(5, window.target.glyphs.items.len);
+    try eq(white, window.target.glyphs.items[3].run.color);
+    window.target.fail_prepare = true;
+    try t.expectError(error.FailedPreparation, line.paintWithUnderlineHandler(.{}, px(20), .left, null, &window, Window.underline));
+    try expect(!window.target.active);
+    try eq(5, window.target.glyphs.items.len);
+    window.target.fail_prepare = false;
+    window.target.fail_glyph = true;
+    try t.expectError(error.FailedGlyph, line.paintWithUnderlineHandler(.{}, px(20), .left, null, &window, Window.underline));
+    try expect(!window.target.active);
+    try eq(3, window.target.layers);
+}
+
+test "style spans respect repeated clusters, reverse order and mixed runs that return to a style" {
+    const styles = [_]Decoration{
+        .{ .len = 3, .color = blue, .background_color = black },
+        .{ .len = 0, .color = white },
+        .{ .len = 2, .color = white, .background_color = blue },
+    };
+    var prng = std.Random.DefaultPrng.init(0xf80b6f94);
+    const rng = prng.random();
+    for (0..96) |trial| {
+        var glyphs: [12]Descr = undefined;
+        for (&glyphs, 0..) |*glyph, i| {
+            const index = switch (trial % 3) {
+                0 => i / 2,
+                1 => 5 - i / 2,
+                else => if (i == 0 or i == glyphs.len - 1) @as(usize, 0) else rng.uintLessThan(usize, 6),
+            };
+            glyph.* = .{ index, @floatFromInt(i * 4) };
+        }
+        var line = try make("abcdef", &glyphs, 48, &styles);
+        defer line.deinit();
+        var paint: Paint = .{};
+        defer paint.deinit();
+        try line.paint(.{}, px(16), .left, null, &paint);
+        try line.paintBackground(.{}, px(16), .left, null, &paint);
+        try eq(glyphs.len, paint.glyphs.items.len);
+        var previous: ?Hsla = null;
+        var spans: usize = 0;
+        for (glyphs, paint.glyphs.items) |glyph, drawn| {
+            const color = if (glyph[0] < 3) blue else if (glyph[0] < 5) white else black;
+            const bg: ?Hsla = if (glyph[0] < 3) black else if (glyph[0] < 5) blue else null;
+            try eq(color, drawn.run.color);
+            if (previous == null or !previous.?.eql(color)) spans += 1;
+            previous = color;
+            var actual: ?Hsla = null;
+            for (paint.backgrounds.items) |fill| {
+                const left = fill.bounds.origin.x.value;
+                if (glyph[1] >= left and glyph[1] < left + fill.bounds.size.width.value) {
+                    try expect(actual == null);
+                    actual = fill.color;
+                }
+            }
+            try eq(bg, actual);
+        }
+        try eq(spans, paint.prepared);
+    }
+}
 
 const Handler = struct {
     ranges: std.ArrayList(api.DecorationRange) = .empty,

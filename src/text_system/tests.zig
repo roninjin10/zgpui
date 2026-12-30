@@ -1,3 +1,6 @@
+//! Text system contracts for the Zig rewrite under Apache-2.0 of
+//! crates/gpui/src/text_system.rs at zed-industries/gpui
+//! 8033604e6b36262fd4548998ff5d0091d824ff37.
 const std = @import("std");
 const api = @import("../text_system.zig");
 const f = @import("../font.zig");
@@ -282,6 +285,69 @@ test "generation invalidates window font and shape caches, dense metric identifi
     try eq(@as(usize, 3), backend.layout_calls);
 }
 
+test "recent font survives transient inputs and a failed clone after map growth" {
+    var backend: Backend = .{};
+    var system = try api.TextSystem.init(a, testing.io, .init(&backend));
+    defer system.deinit();
+    var failing = testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    var window = api.WindowTextSystem.init(failing.allocator(), &system);
+    defer window.deinit();
+    var family = "Test".*;
+    try eq(FontId.init(3), try window.resolveFont(.init(&family)));
+    family[0] = 'B';
+    try eq(FontId.init(42), try window.resolveFont(.init(&family)));
+    var descriptor = f.font("Arial").italic();
+    while (window.font_ids.available != 0) {
+        descriptor.weight.value += 1;
+        try eq(FontId.init(43), try window.resolveFont(descriptor));
+    }
+    const old_capacity = window.font_ids.capacity();
+    // Allow the table to move, then reject the new owned descriptor.
+    failing.fail_index = failing.alloc_index + 1;
+    try testing.expectError(error.OutOfMemory, window.resolveFont(.init("Alias")));
+    try expect(window.font_ids.capacity() > old_capacity);
+    try eq(FontId.init(43), try window.resolveFont(descriptor));
+    try eq(FontId.init(3), try window.resolveFont(.init("Test")));
+    failing.fail_index = std.math.maxInt(usize);
+    try eq(FontId.init(3), try window.resolveFont(.init("Alias")));
+    try system.addFonts(&.{"new"});
+    try eq(FontId.init(4), try window.resolveFont(.init("Alias")));
+}
+
+test "glyph cache preserves every raster parameter and canonical float identity" {
+    var backend: Backend = .{};
+    var system = try api.TextSystem.init(a, testing.io, .init(&backend));
+    defer system.deinit();
+    var base = glyphParams(7);
+    base.font_size = px(-0.0);
+    base.scale_factor = -0.0;
+    _ = try system.rasterBounds(base);
+    base.font_size = px(0);
+    base.scale_factor = 0;
+    _ = try system.rasterBounds(base);
+    try eq(1, backend.raster_calls);
+    for (0..11) |field| {
+        var other = base;
+        switch (field) {
+            0 => other.font_id = .init(std.math.maxInt(usize)),
+            1 => other.glyph_id = .init(std.math.maxInt(u32)),
+            2 => other.font_size = px(1),
+            3 => other.scale_factor = 1,
+            4 => other.subpixel_variant.x = 255,
+            5 => other.subpixel_variant.y = 255,
+            6 => other.dilation = 255,
+            7 => other.is_emoji = true,
+            8 => other.subpixel_rendering = true,
+            9 => other.font_size = px(@bitCast(@as(u32, 0x7fc00001))),
+            10 => other.font_size = px(@bitCast(@as(u32, 0x7fc00002))),
+            else => unreachable,
+        }
+        _ = try system.rasterBounds(other);
+        _ = try system.rasterBounds(other);
+        try eq(field + 2, backend.raster_calls);
+    }
+}
+
 test "raster bounds cap, flush, generation invalidation, and bitmap lifetime" {
     var backend: Backend = .{};
     var system = try api.TextSystem.init(a, testing.io, .init(&backend));
@@ -488,6 +554,47 @@ test "single and multiline shaping preserve independent font and decoration boun
     try eq(px(36), forced.layout.xForIndex(4));
     try testing.expectError(error.UnexpectedNewline, window.shapeLine("a\nb", px(10), &runs, null));
     try testing.expectError(error.InvalidUtf8, window.shapeLine("\xff", px(10), &runs, null));
+}
+
+test "a cached single-style line allocates only its returned slices even without remap" {
+    var backend: Backend = .{};
+    var system = try api.TextSystem.init(a, testing.io, .init(&backend));
+    defer system.deinit();
+    var counted = testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    const allocator = counted.allocator();
+    var window = api.WindowTextSystem.init(allocator, &system);
+    defer window.deinit();
+    const text = "aβcdef";
+    var runs = [_]f.TextRun{.{ .len = text.len, .font = .init("Test"), .color = .blue() }};
+    const first = try window.shapeText(text, px(10), &runs, px(12), null);
+    defer api.WrappedLine.deinitMany(allocator, first);
+    try expect(first[0].layout.rowCount() > 1);
+    runs[0].color = .white();
+    const index = window.layoutIndex();
+    const held = first[0].owner.refs.load(.acquire);
+    for (0..2) |offset| {
+        counted.fail_index = counted.alloc_index + offset;
+        try testing.expectError(error.OutOfMemory, window.shapeText(text, px(10), &runs, px(12), null));
+        try eq(index, window.layoutIndex());
+        try eq(held, first[0].owner.refs.load(.acquire));
+    }
+    if (@bitSizeOf(usize) > 32) {
+        try testing.expectError(error.RunTooLong, window.shapeLine(text, px(10), &.{.{ .len = std.math.maxInt(usize) }}, null));
+    }
+    counted.fail_index = std.math.maxInt(usize);
+    const before = counted.allocations;
+    const second = try window.shapeText(text, px(10), &runs, px(12), null);
+    defer api.WrappedLine.deinitMany(allocator, second);
+    try eq(2, counted.allocations - before);
+    try expect(first[0].owner == second[0].owner);
+    try eq(f.Hsla.blue(), first[0].decoration_runs[0].color);
+    try eq(f.Hsla.white(), second[0].decoration_runs[0].color);
+    const before_plain = counted.allocations;
+    var plain = try window.shapeLine(text, px(10), &runs, null);
+    defer plain.deinit();
+    try eq(1, counted.allocations - before_plain);
+    try expect(plain.owner == first[0].owner.line);
+    try eq(1, backend.layout_calls);
 }
 
 test "hard lines, empty runs, UTF-8 offsets, trailing newline, partial coverage and soft row clamp" {

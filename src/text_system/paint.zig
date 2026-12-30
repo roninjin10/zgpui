@@ -1,3 +1,5 @@
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/text_system/line.rs at
+//! zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
 //! Paint hooks mirror window glyph batching. The window supplies
 //! beginTextLayer() !void, endTextLayer() void, glyphPaintState() State,
 //! prepareGlyphRun(*State, FontId, Pixels, Hsla) !Run,
@@ -7,6 +9,8 @@
 //! paintStrikethrough(Point, Pixels, StrikethroughStyle) !void and
 //! paintTextBackground(Bounds, Hsla) !void. The window retains responsibility
 //! for clipping, device scale, subpixel positioning and atlas lookup.
+//! A window exposing spritePainter() supplies its prepared-run and glyph
+//! hooks through that painter for the duration of each span.
 const std = @import("std");
 const f = @import("../font.zig");
 const g = @import("../geometry.zig");
@@ -24,6 +28,16 @@ pub const DecorationRange = struct {
     pub fn contains(self: DecorationRange, index: usize) bool {
         return index >= self.start and index < self.end;
     }
+
+    // The first glyph has already been resolved. In a monotone fragment,
+    // if the last glyph belongs to this style, every glyph between does too.
+    // Mixed-direction runs can leave and re-enter the same source range.
+    fn spanLen(self: DecorationRange, glyphs: []const l.ShapedGlyph, order: l.GlyphIndexOrder) usize {
+        if (order != .unordered and self.contains(glyphs[glyphs.len - 1].index)) return glyphs.len;
+        var count: usize = 1;
+        while (count < glyphs.len and self.contains(glyphs[count].index)) count += 1;
+        return count;
+    }
 };
 
 const DecorationCursor = struct {
@@ -31,13 +45,13 @@ const DecorationCursor = struct {
     start: usize = 0,
 
     // Visual runs can visit logical source indices in either direction.
-    fn seek(self: *DecorationCursor, runs: []const DecorationRun, index: usize, active: *DecorationRange) ?DecorationRun {
+    fn seek(self: *DecorationCursor, runs: []const DecorationRun, index: usize, active: *DecorationRange) ?*const DecorationRun {
         while (index < self.start) {
             self.ix -= 1;
             self.start -= runs[self.ix].len;
         }
         while (self.ix < runs.len) {
-            const run = runs[self.ix];
+            const run = &runs[self.ix];
             const end = self.start + run.len;
             if (index < end) {
                 active.* = .{ .start = self.start, .end = end };
@@ -151,17 +165,20 @@ pub fn paintLine(line: l.PlacedLine, runs: []const DecorationRun, window: anytyp
                         if (next_strike) |s| strike = .{ .x = x, .style = s };
                     }
                 }
-                var count: usize = 1;
-                while (count < glyphs.len and active.contains(glyphs[count].index)) count += 1;
-                const run = try window.prepareGlyphRun(&state, fragment.font_id, size, color);
+                const count = active.spanLen(glyphs, fragment.order);
+                // Window synchronizes the painter's clip and opacity on
+                // access. No decoration callback can change them inside a
+                // span. Reacquire after any callback at the next boundary.
+                const painter = if (comptime std.meta.hasMethod(@TypeOf(window), "spritePainter")) window.spritePainter() else window;
+                const run = try painter.prepareGlyphRun(&state, fragment.font_id, size, color);
                 for (glyphs[0..count]) |*glyph| {
                     // Anchor to the row each time. Accumulating small advances
                     // can drift by pixels on long lines.
                     const origin = point(placed.glyphX(glyph), px(y + baseline.value + glyph.position.y.value));
                     if (glyph.is_emoji)
-                        try window.paintEmojiWithState(&state, origin, fragment.font_id, glyph.id, size)
+                        try painter.paintEmojiWithState(&state, origin, fragment.font_id, glyph.id, size)
                     else
-                        try window.paintGlyphWithState(&run, origin, glyph.id);
+                        try painter.paintGlyphWithState(&run, origin, glyph.id);
                 }
                 glyphs = glyphs[count..];
             }
@@ -194,20 +211,24 @@ pub fn paintLineBackground(line: l.PlacedLine, runs: []const DecorationRun, wind
         var background: ?Background = null;
         var fragments = placed.row.runs();
         while (fragments.next()) |fragment| {
-            for (fragment.glyphs) |*glyph| {
-                if (active.contains(glyph.index)) continue;
-                const x = placed.glyphX(glyph);
-                const style = cursor.seek(runs, glyph.index, &active);
-                const color = if (style) |s| s.background_color else null;
-                if (background) |bg| {
-                    if (color == null or !bg.color.eql(color.?)) {
-                        try bg.finish(x, placed.origin.y, line, window);
-                        background = null;
+            var glyphs = fragment.glyphs;
+            while (glyphs.len != 0) {
+                const first = &glyphs[0];
+                if (!active.contains(first.index)) {
+                    const x = placed.glyphX(first);
+                    const style = cursor.seek(runs, first.index, &active);
+                    const color = if (style) |s| s.background_color else null;
+                    if (background) |bg| {
+                        if (color == null or !bg.color.eql(color.?)) {
+                            try bg.finish(x, placed.origin.y, line, window);
+                            background = null;
+                        }
+                    }
+                    if (background == null) {
+                        if (color) |c| background = .{ .x = x, .color = c };
                     }
                 }
-                if (background == null) {
-                    if (color) |c| background = .{ .x = x, .color = c };
-                }
+                glyphs = glyphs[active.spanLen(glyphs, fragment.order)..];
             }
         }
         if (background) |bg| try bg.finish(placed.endX(), placed.origin.y, line, window);

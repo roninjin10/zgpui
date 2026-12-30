@@ -89,7 +89,7 @@ const Raster = struct {
 /// invalidations once before painting each frame, never once per glyph.
 pub const WindowGlyphCache = struct {
     allocator: Allocator,
-    entries: std.HashMapUnmanaged(Params, CachedGlyph, Params.Context, 80) = .empty,
+    entries: std.HashMapUnmanaged(Params, CachedGlyph, text.GlyphCacheContext, 80) = .empty,
 
     pub fn init(allocator: Allocator) WindowGlyphCache {
         return .{ .allocator = allocator };

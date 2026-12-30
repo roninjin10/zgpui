@@ -1,5 +1,7 @@
 //! Borrowed views of shaped lines. Coordinate tests use half-open row and
 //! glyph edges in the same coordinate system as the painted positions.
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/text_system/line_layout.rs
+//! at zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const g = @import("../geometry.zig");
@@ -31,6 +33,9 @@ pub const Hit = union(enum) {
 pub const RunFragment = struct {
     font_id: font.FontId,
     glyphs: []const ShapedGlyph,
+    /// Slicing a monotone run preserves its direction. A slice of a mixed
+    /// run conservatively keeps the unordered classification.
+    order: layout.GlyphIndexOrder = .unordered,
 };
 
 pub const RunIterator = struct {
@@ -50,7 +55,7 @@ pub const RunIterator = struct {
             if (at.run_ix == i) end = at.glyph_ix;
         }
         if (start >= end) return null;
-        return .{ .font_id = run.font_id, .glyphs = glyphs[start..end] };
+        return .{ .font_id = run.font_id, .glyphs = glyphs[start..end], .order = run.glyphs.order };
     }
 
     pub fn next(self: *RunIterator) ?RunFragment {

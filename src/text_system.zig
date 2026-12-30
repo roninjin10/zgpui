@@ -76,6 +76,32 @@ fn Measurements(comptime T: type) type {
 }
 
 const CachedFont = union(enum) { direct: FontId, fallback: FontId, missing: anyerror };
+
+/// Hash the same canonical glyph key for both the shared bounds cache and
+/// the window's resident glyphs. A fixed-size, padding-free input avoids a
+/// streaming hash update for each small field on every painted glyph.
+pub const GlyphCacheContext = struct {
+    pub fn hash(_: GlyphCacheContext, params: f.RenderGlyphParams) u64 {
+        const flags = [4]u8{
+            params.subpixel_variant.x,
+            params.subpixel_variant.y,
+            params.dilation,
+            @as(u8, @intFromBool(params.is_emoji)) | (@as(u8, @intFromBool(params.subpixel_rendering)) << 1),
+        };
+        const words = [4]u32{
+            params.glyph_id.value,
+            params.font_size.bits(),
+            g.canonicalFloatBits(params.scale_factor),
+            @bitCast(flags),
+        };
+        return std.hash.Wyhash.hash(params.font_id.value, std.mem.asBytes(&words));
+    }
+
+    pub fn eql(_: GlyphCacheContext, left: f.RenderGlyphParams, right: f.RenderGlyphParams) bool {
+        return left.eql(right);
+    }
+};
+
 const PoolEntry = struct {
     id: FontId,
     size: Pixels,
@@ -106,7 +132,7 @@ pub const TextSystem = struct {
     metrics_lock: Io.Mutex = .init,
     metrics: std.AutoHashMapUnmanaged(FontId, f.FontMetrics) = .empty,
     raster_lock: Io.Mutex = .init,
-    raster_bounds: std.HashMapUnmanaged(f.RenderGlyphParams, DeviceBounds, f.RenderGlyphParams.Context, 80) = .empty,
+    raster_bounds: std.HashMapUnmanaged(f.RenderGlyphParams, DeviceBounds, GlyphCacheContext, 80) = .empty,
     pool_lock: Io.Mutex = .init,
     pool: std.ArrayList(PoolEntry) = .empty,
     return_count: u64 = 0,
@@ -440,15 +466,27 @@ pub const DecorationRange = paint_api.DecorationRange;
 pub const paintLayout = paint_api.paintLayout;
 pub const paintLayoutBackground = paint_api.paintLayoutBackground;
 
+// An allocator may reject even a same-size remap. Transfer a full buffer
+// directly so an exactly sized result never needs another allocation.
+fn takeSlice(list: anytype, allocator: Allocator) Allocator.Error!@TypeOf(list.items) {
+    if (list.items.len == list.capacity) return list.toOwnedSliceAssert();
+    return list.toOwnedSlice(allocator);
+}
+
 /// Cached measurements, shaping, and frame-local layout reuse for a single
 /// window. Use text_system for access to the underlying shared services.
 pub const WindowTextSystem = struct {
+    const FontIds = std.HashMapUnmanaged(Font, FontId, Font.Context, 80);
+
     allocator: Allocator,
     text_system: *TextSystem,
     cache: l.LineLayoutCache,
     font_runs: std.ArrayList(l.FontRun) = .empty,
     generation: usize,
-    font_ids: std.HashMapUnmanaged(Font, FontId, Font.Context, 80) = .empty,
+    font_ids: FontIds = .empty,
+    // Borrow the map's owned key, never a caller's transient descriptor.
+    // Clear before any insertion or invalidation can move or drop it.
+    recent_font: ?FontIds.Entry = null,
     metrics: std.ArrayList(?f.FontMetrics) = .empty,
 
     const Measure = Measurements(@This());
@@ -496,14 +534,25 @@ pub const WindowTextSystem = struct {
     pub fn resolveFont(self: *WindowTextSystem, descriptor: Font) !FontId {
         const generation = self.fontGeneration();
         if (self.generation != generation) {
+            self.recent_font = null;
             clearDescriptors(self.allocator, &self.font_ids);
             self.generation = generation;
         }
-        if (self.font_ids.get(descriptor)) |id| return id;
+        if (self.recent_font) |entry| {
+            if (entry.key_ptr.eql(descriptor)) return entry.value_ptr.*;
+        }
+        if (self.font_ids.getEntry(descriptor)) |entry| {
+            self.recent_font = entry;
+            return entry.value_ptr.*;
+        }
         const id = try self.text_system.resolveFont(descriptor);
         if (self.generation == self.fontGeneration()) {
+            self.recent_font = null;
             try self.font_ids.ensureUnusedCapacity(self.allocator, 1);
-            self.font_ids.putAssumeCapacityNoClobber(try descriptor.clone(self.allocator), id);
+            const slot = self.font_ids.getOrPutAssumeCapacity(try descriptor.clone(self.allocator));
+            std.debug.assert(!slot.found_existing);
+            slot.value_ptr.* = id;
+            self.recent_font = .{ .key_ptr = slot.key_ptr, .value_ptr = slot.value_ptr };
         }
         return id;
     }
@@ -564,10 +613,14 @@ pub const WindowTextSystem = struct {
         if (std.mem.findScalar(u8, text, '\n') != null) return error.UnexpectedNewline;
         var styles: std.ArrayList(DecorationRun) = .empty;
         defer styles.deinit(self.allocator);
-        for (runs) |run| _ = try DecorationRun.append(&styles, self.allocator, try .fromRun(run));
+        for (runs) |run| {
+            const style = try DecorationRun.fromRun(run);
+            if (runs.len == 1) try styles.ensureTotalCapacityPrecise(self.allocator, 1);
+            _ = try DecorationRun.append(&styles, self.allocator, style);
+        }
         const ref = try self.layoutLine(text, size, runs, force_width);
         errdefer ref.release();
-        return .fromRef(ref, try styles.toOwnedSlice(self.allocator));
+        return .fromRef(ref, try takeSlice(&styles, self.allocator));
     }
 
     /// Shape hard lines, limiting the combined number of hard and soft rows.
@@ -598,15 +651,22 @@ pub const WindowTextSystem = struct {
                 if (run_index == runs.len) break;
                 const run = runs[run_index];
                 const part = run.withLen(@min(left, run.len - consumed));
-                const changed = try DecorationRun.append(&styles, a, try .fromRun(part));
+                const style = try DecorationRun.fromRun(part);
+                // One run covers the entire hard line, even if it wraps
+                // onto many visual rows or continues across a newline.
+                if (part.len == line.len) try styles.ensureTotalCapacityPrecise(a, 1);
+                const changed = try DecorationRun.append(&styles, a, style);
                 try self.appendFontRun(part, changed);
                 consumed += part.len;
                 left -= part.len;
             }
-            try lines.ensureUnusedCapacity(a, 1);
+            if (line.len == text.len or line_clamp == 1)
+                try lines.ensureTotalCapacityPrecise(a, 1)
+            else
+                try lines.ensureUnusedCapacity(a, 1);
             const ref = try self.cache.layoutWrappedLine(line, size, self.font_runs.items, wrap_width, remaining);
             errdefer ref.release();
-            lines.appendAssumeCapacity(.fromRef(ref, try styles.toOwnedSlice(a)));
+            lines.appendAssumeCapacity(.fromRef(ref, try takeSlice(&styles, a)));
             if (remaining) |*rows| {
                 rows.* -= ref.layout.rowCount();
                 if (rows.* == 0) break;
@@ -619,7 +679,7 @@ pub const WindowTextSystem = struct {
             }
             if (run_index < runs.len) consumed += 1;
         }
-        return lines.toOwnedSlice(a);
+        return takeSlice(&lines, a);
     }
 };
 

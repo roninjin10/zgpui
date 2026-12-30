@@ -1,4 +1,6 @@
 //! Keyed measurement and retained placement of GPUI text elements.
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/elements/text.rs at
+//! zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
 //! TextLayout is local to one UI thread. Its clones share placement, but the
 //! next frame receives a distinct placement even if its measured lines match.
 const std = @import("std");
@@ -256,6 +258,19 @@ pub const TextMeasure = struct {
     font_generation: usize,
     element_state: TextLayout,
     key: u64,
+    // Highlighted runs typically change only color, weight and style. The
+    // key already owns a deep copy of all the inherited font slices.
+    runs_borrow_font: bool = false,
+
+    fn inheritFontData(runs: []const f.TextRun, base: f.Font) bool {
+        for (runs) |*run| {
+            var font = run.font;
+            font.weight = base.weight;
+            font.style = base.style;
+            if (!font.eql(base)) return false;
+        }
+        return true;
+    }
 
     pub fn init(layout: TextLayout, input: *const SharedString, input_runs: ?[]const f.TextRun, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
         const a = layout.state.allocator;
@@ -272,7 +287,18 @@ pub const TextMeasure = struct {
         }
         errdefer freeOverflow(a, owned_style);
         const default_runs = [_]f.TextRun{inherited.toRun(input.asStr().len)};
-        const runs = try cloneRuns(a, input_runs orelse &default_runs);
+        const source = input_runs orelse &default_runs;
+        const borrow_font = input_runs == null or inheritFontData(source, inherited.font());
+        const runs = if (borrow_font) blk: {
+            const copies = try a.alloc(f.TextRun, source.len);
+            for (source, copies) |*run, *copy| {
+                copy.* = run.*;
+                copy.font.family = descriptor.family;
+                copy.font.features = descriptor.features;
+                copy.font.fallbacks = descriptor.fallbacks;
+            }
+            break :blk copies;
+        } else try cloneRuns(a, source);
         layout.state.next_key +%= 1;
         return .{
             .text = input.clone(),
@@ -284,6 +310,7 @@ pub const TextMeasure = struct {
             .font_generation = generation,
             .element_state = layout.clone(),
             .key = layout.state.next_key,
+            .runs_borrow_font = borrow_font,
         };
     }
 
@@ -297,7 +324,7 @@ pub const TextMeasure = struct {
         const a = self.element_state.state.allocator;
         self.element_state.deinit();
         self.text.deinit();
-        freeRuns(a, self.runs);
+        if (self.runs_borrow_font) a.free(self.runs) else freeRuns(a, self.runs);
         var descriptor = self.text_style.font();
         descriptor.deinit(a);
         freeOverflow(a, self.text_style);
@@ -458,4 +485,50 @@ pub fn cloneRuns(a: Allocator, runs: []const f.TextRun) ![]f.TextRun {
 pub fn freeRuns(a: Allocator, runs: []f.TextRun) void {
     for (runs) |*run| run.deinit(a);
     a.free(runs);
+}
+
+test "measurement owns inherited font slices once and preserves per-run overrides" {
+    const t = std.testing;
+    var counted = t.FailingAllocator.init(t.allocator, .{ .resize_fail_index = 0 });
+    const a = counted.allocator();
+    var layout = try TextLayout.init(a);
+    defer layout.deinit();
+    const input = SharedString.newStatic("abc");
+    var family = "Source".*;
+    var fallback = "Emoji".*;
+    var features = [_]f.FontFeature{.{ .tag = .CALT, .value = 0 }};
+    const base = style.TextStyle{
+        .font_family = &family,
+        .font_features = .init(&features),
+        .font_fallbacks = .fromFonts(&.{&fallback}),
+    };
+    var runs = [_]f.TextRun{ base.toRun(1), base.toRun(1), base.toRun(1) };
+    runs[1].font = runs[1].font.bold().italic();
+    runs[2].color = f.Hsla.blue();
+    const before = counted.allocations;
+    var plain = try TextMeasure.init(layout, &input, null, base, px(12), px(16), 1, 0);
+    defer plain.deinit();
+    const after_plain = counted.allocations;
+    var styled = try TextMeasure.init(layout, &input, &runs, base, px(12), px(16), 1, 0);
+    defer styled.deinit();
+    try t.expectEqual(after_plain - before, counted.allocations - after_plain);
+    try t.expect(styled.runs_borrow_font and plain.runs_borrow_font);
+    for (styled.runs, runs) |copy, source| {
+        try t.expect(copy.eql(source));
+        try t.expect(copy.font.family.ptr == styled.text_style.font_family.ptr);
+        try t.expect(copy.font.features.items.ptr == styled.text_style.font_features.items.ptr);
+        try t.expect(copy.font.fallbacks.?.families.ptr == styled.text_style.font_fallbacks.?.families.ptr);
+    }
+    runs[1].font.fallbacks = null;
+    var mixed = try TextMeasure.init(layout, &input, &runs, base, px(12), px(16), 1, 0);
+    defer mixed.deinit();
+    try t.expect(!mixed.runs_borrow_font);
+    try t.expect(mixed.runs[1].font.fallbacks == null);
+    family[0] = 'x';
+    fallback[0] = 'y';
+    features[0].value = 1;
+    try t.expectEqualStrings("Source", styled.runs[1].font.family);
+    try t.expectEqualStrings("Emoji", styled.runs[1].font.fallbacks.?.families[0]);
+    try t.expectEqual(false, styled.runs[1].font.features.isCaltEnabled().?);
+    try t.expectEqualStrings("Source", mixed.runs[1].font.family);
 }

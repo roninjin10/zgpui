@@ -1,6 +1,8 @@
 //! Single-owner frame cache with atomically retained layout handles. Lookup
 //! keys borrow the caller's bytes. On a miss one shared copy of the text and
 //! font runs backs every width variant and any externally held references.
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/text_system/line_layout.rs
+//! at zed-industries/gpui 8033604e6b36262fd4548998ff5d0091d824ff37.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const g = @import("../geometry.zig");
@@ -21,30 +23,38 @@ const Key = struct {
         return if (p) |value| g.canonicalFloatBits(value.value) else null;
     }
 
+    // FontRun is two integers. Keep hashing and comparisons independent of
+    // padding if its representation changes in the future.
+    fn runBytes(runs: []const FontRun) []const u8 {
+        comptime std.debug.assert(std.meta.hasUniqueRepresentation(FontRun));
+        return std.mem.sliceAsBytes(runs);
+    }
+
     pub fn eql(_: Context, a: Key, b: Key) bool {
         if (bits(a.size) != bits(b.size) or bits(a.wrap_width) != bits(b.wrap_width) or
             a.max_lines != b.max_lines or bits(a.force_width) != bits(b.force_width) or
             a.runs.len != b.runs.len or !std.mem.eql(u8, a.text, b.text)) return false;
-        for (a.runs, b.runs) |x, y| {
-            if (x.len != y.len or !x.font_id.eql(y.font_id)) return false;
-        }
-        return true;
+        return std.mem.eql(u8, runBytes(a.runs), runBytes(b.runs));
     }
 
     pub fn hash(_: Context, key: Key) u64 {
-        var h = std.hash.Wyhash.init(0);
-        std.hash.autoHash(&h, key.text.len);
-        h.update(key.text);
-        std.hash.autoHash(&h, bits(key.size));
-        std.hash.autoHash(&h, bits(key.wrap_width));
-        std.hash.autoHash(&h, key.max_lines);
-        std.hash.autoHash(&h, bits(key.force_width));
-        std.hash.autoHash(&h, key.runs.len);
-        for (key.runs) |run| {
-            std.hash.autoHash(&h, run.len);
-            std.hash.autoHash(&h, run.font_id.value);
-        }
-        return h.final();
+        // Hash each borrowed slice in place, including its length. Tag
+        // optional constraints separately so zero and absence stay distinct.
+        const presence = [4]u8{
+            @intFromBool(key.wrap_width != null),
+            @intFromBool(key.force_width != null),
+            @intFromBool(key.max_lines != null),
+            0,
+        };
+        const dimensions = [4]u32{
+            key.size.bits(),
+            bits(key.wrap_width) orelse 0,
+            bits(key.force_width) orelse 0,
+            @bitCast(presence),
+        };
+        const wyhash = std.hash.Wyhash.hash;
+        const seed = wyhash(key.max_lines orelse 0, std.mem.asBytes(&dimensions));
+        return wyhash(wyhash(seed, key.text), runBytes(key.runs));
     }
 
     const Context = struct {
@@ -52,6 +62,37 @@ const Key = struct {
         pub const hash = Key.hash;
     };
 };
+
+test "layout keys compare borrowed run contents and preserve optional pixel constraints" {
+    const t = std.testing;
+    const runs = [_]FontRun{ .{ .len = 1, .font_id = .init(7) }, .{ .len = 2, .font_id = .init(11) } };
+    const key = Key{ .text = "abc", .size = g.px(12), .runs = &runs, .wrap_width = g.px(-0.0) };
+    var entries: std.HashMapUnmanaged(Key, void, Key.Context, 80) = .empty;
+    defer entries.deinit(t.allocator);
+    try entries.put(t.allocator, key, {});
+    var copy = runs;
+    var probe = key;
+    probe.runs = &copy;
+    probe.wrap_width = g.px(0);
+    try t.expect(entries.contains(probe));
+    copy[1].font_id = .init(7);
+    try t.expect(!entries.contains(probe));
+    copy = runs;
+    copy[0].len += 1;
+    copy[1].len -= 1;
+    try t.expect(!entries.contains(probe));
+    copy = runs;
+    probe.max_lines = 0;
+    try t.expect(!entries.contains(probe));
+    probe.max_lines = null;
+    probe.wrap_width = null;
+    try t.expect(!entries.contains(probe));
+    probe.force_width = g.px(0);
+    try t.expect(!entries.contains(probe));
+    probe.force_width = null;
+    probe.wrap_width = g.px(0);
+    try t.expect(entries.contains(probe));
+}
 
 /// Treat layout as immutable. Retain when making an additional long-lived
 /// reference. The allocator must outlive all handles, including after eviction.
