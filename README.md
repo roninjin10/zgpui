@@ -302,7 +302,7 @@ Open [Actions](https://github.com/roninjin10/zgpui/actions) and select the run f
 
 | Workflow | Coverage |
 | --- | --- |
-| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean hit-test and draw-order proofs, Zig vector comparisons, fixed and scheduled stateful scroll campaigns |
+| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean proofs for hit testing, draw order and glyph substitution, Zig vector comparisons, fixed and scheduled stateful scroll campaigns |
 | [CI](.github/workflows/ci.yml) | Desktop tests, reference fixtures, packaged consumers, examples, API docs, native window and accessibility checks, Chrome with WebGL2 and WebGPU, single-threaded and threaded Wasm |
 | [Visual comparison](.github/workflows/visual.yml) | Rendered scenes and native text shaping on macOS, Windows and Linux, plus application and input callback traces on Linux |
 | [Benchmark comparison](.github/workflows/performance.yml) | Paired Zig and Rust workloads on the same macOS runner. Read the measured times in the artifact to evaluate performance for your use case. |

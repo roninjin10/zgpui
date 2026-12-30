@@ -76,10 +76,11 @@ pub const Alphabet = struct {
         return true;
     }
 
-    /// Revalidate the distinct alphabet against Core Text on the actual
-    /// sized face for every line. Use exactly the original attributes.
-    fn probe(self: *const Alphabet, native: cf.Ref, attrs: cf.Ref, units: []const u16) ?f32 {
-        var sample: [repertoire.len + 1]u16 = undefined;
+    pub const Sample = [repertoire.len + 1]u16;
+
+    /// Admission and sample construction use no native calls. The verifier
+    /// exercises this same scan on every supported platform.
+    pub inline fn collect(self: *const Alphabet, units: []const u16, sample: *Sample) ?usize {
         sample[0] = ' ';
         var n: usize = 1;
         var seen: [256]bool = @splat(false);
@@ -90,12 +91,20 @@ pub const Alphabet = struct {
             if (symbol.nominal == 0 or previous & symbol.after != 0) return null;
             previous = symbol.before;
             if (!seen[ch]) {
+                if (n == sample.len) return null;
                 sample[n] = ch;
                 n += 1;
                 seen[ch] = true;
             }
         }
-        if (n < 2) return null;
+        return if (n < 2) null else n;
+    }
+
+    /// Revalidate the distinct alphabet against Core Text on the actual
+    /// sized face for every line. Use exactly the original attributes.
+    fn probe(self: *const Alphabet, native: cf.Ref, attrs: cf.Ref, units: []const u16) ?f32 {
+        var sample: Sample = undefined;
+        const n = self.collect(units, &sample) orelse return null;
         const str = cf.CFStringCreateWithCharacters(null, &sample, @intCast(n)) orelse return null;
         defer cf.CFRelease(str);
         const text = cf.CFAttributedStringCreate(null, str, attrs) orelse return null;

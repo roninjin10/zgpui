@@ -118,6 +118,70 @@ fn verifyOrders(init: std.process.Init) !void {
     if (rows != 4096) return error.IncompleteOrderTrace;
 }
 
+/// Feed the two matrices in each Lean row through the production AAT
+/// decoder. Five states and seven columns include both initial states,
+/// both terminal classes, three explicit letter classes and a default.
+fn verifyFixedLatin(init: std.process.Init) !void {
+    const Alphabet = @import("apple_text/fixed_latin.zig").Alphabet;
+    var bytes: [344]u8 = @splat(0);
+    const header = [_]u32{ 7, 28, 56, 126, 336, 340, 342 };
+    for (header, 0..) |word, i| std.mem.writeInt(u32, bytes[4 * i ..][0..4], word, .big);
+    const lookup = [_]u16{ 6, 4, 3, 8, 1, 4, 'A', 4, 'B', 5, 'C', 6, 0xffff, 0xffff };
+    for (lookup, 0..) |word, i| std.mem.writeInt(u16, bytes[28 + 2 * i ..][0..2], word, .big);
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var rows: usize = 0;
+    while (try input.interface.takeDelimiter('\n')) |line| : (rows += 1) {
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+        var values: [5 + 2 * 35]u64 = undefined;
+        for (&values) |*v| v.* = try std.fmt.parseInt(u64, fields.next() orelse return error.ShortRow, 10);
+        if (fields.next() != null or values[0] != rows or rows >= 272 or values[1] > 9)
+            return error.InvalidLatinTrace;
+        var letters: Alphabet = .{};
+        for (0x20..0x7f) |ch| letters.symbols[ch].nominal = @intCast(ch);
+        for (0xc0..0x100) |ch| letters.symbols[ch].nominal = @intCast(ch);
+        var valid = true;
+        for (0..2) |table| {
+            for (values[5 + table * 35 ..][0..35], 0..) |value, i| {
+                const word = std.math.cast(u32, value) orelse return error.InvalidTransition;
+                // An invalid entry index models a missing transition.
+                const entry: u16 = if (word == 0xffffffff) 0xffff else @intCast(i);
+                std.mem.writeInt(u16, bytes[56 + i * 2 ..][0..2], entry, .big);
+                std.mem.writeInt(u32, bytes[126 + i * 6 ..][0..4], word, .big);
+            }
+            if (valid) valid = letters.inspect(&bytes);
+        }
+        const blocked: u8 = if (valid) letters.blocked else 9;
+        if (blocked != values[1]) {
+            std.debug.print("AAT row {d}, Lean {d}, Zig {d}\n", .{ rows, values[1], blocked });
+            return error.LatinInspectionMismatch;
+        }
+        var sample: Alphabet.Sample = undefined;
+        var text: [3]u16 = undefined;
+        var count: usize = 4;
+        for (values[2..5], 1..) |expected, length| {
+            var actual: u64 = 0;
+            if (valid) {
+                for (0..count) |pattern| {
+                    var rest = pattern;
+                    for (text[0..length]) |*ch| {
+                        ch.* = @intCast('A' + rest % 4);
+                        rest /= 4;
+                    }
+                    if (letters.collect(text[0..length], &sample) != null)
+                        actual |= @as(u64, 1) << @intCast(pattern);
+                }
+            }
+            if (actual != expected) {
+                std.debug.print("AAT row {d}, length {d}, first differing pattern {d}\n", .{ rows, length, @ctz(actual ^ expected) });
+                return error.LatinAdmissionMismatch;
+            }
+            count *= 4;
+        }
+    }
+    if (rows != 272) return error.IncompleteLatinTrace;
+}
+
 fn campaign(seed: u64, traces: usize) !void {
     if (traces == 0) return error.EmptyCampaign;
     var random = std.Random.DefaultPrng.init(seed);
@@ -137,6 +201,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "hits")) return verifyHits(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "orders")) return verifyOrders(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "fixed-latin")) return verifyFixedLatin(init);
     if (args.len == 4 and std.mem.eql(u8, args[1], "campaign"))
         return campaign(try std.fmt.parseInt(u64, args[2], 0), try std.fmt.parseInt(usize, args[3], 0));
     if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
@@ -144,5 +209,5 @@ pub fn main(init: std.process.Init) !void {
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scroll.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
-    return error.ExpectedHitsOrdersCampaignOrReplay;
+    return error.ExpectedHitsOrdersFixedLatinCampaignOrReplay;
 }

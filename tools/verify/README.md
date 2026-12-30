@@ -1,11 +1,11 @@
-# Verifying input, draw order and scrolling
+# Verifying input, draw order, text shaping and scrolling
 
 Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.0 distribution from [leanprover/lean4](https://github.com/leanprover/lean4/releases/tag/v4.35.0). Set `LEAN` to its executable if it is outside PATH. The [workflow](../../.github/workflows/verify.yml) checks the downloaded archive digest. Normal library builds need none of the proof tooling.
 
 | Command | What it checks |
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
-| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing and draw order |
+| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing, draw order and glyph substitution checks |
 | `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 production list traces with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
 | `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 list operations with the shipping tree fan-out |
@@ -28,6 +28,14 @@ The model assumes monotone conversion of encoded corners to cells, valid cell li
 The Lean program also computes expected orders using a linear scan of all earlier rectangles, independent of the index. It sends 16 frames of 256 insertions to the verifier's `orders` command. The command calls the production `BoundsTree.insert` and checks every order, input sequence number and frame length. Quarter-pixel positions and extents keep all additions exact. When changing these files, check the assumptions against the code before updating their entries in [the source manifest](hits.sha256).
 
 The verifier also checks each frame on the [scene order cache](../../src/scene/orders.zig), first after a different frame and then after an exact repeat. Only an unbroken prefix of identical ordering inputs can reuse results. Separate unit tests change positions, sharing limits, and kinds, shorten frames, exceed the cache capacity, and force allocation failure after replay.
+
+## Fixed-pitch text
+
+[FixedLatin.lean](FixedLatin.lean) models decoded Apple Advanced Typography ligature transitions. It proves that the two byte masks reject exactly the forbidden adjacent pairs. For any admitted string, every inspected machine starting in either initial state consumes each letter and the terminal marker in at most two transitions apiece, resets and performs no substitution.
+
+The `fixed-latin` command encodes 272 pairs of transition matrices from Lean as synthetic AAT tables. It checks the [production decoder, inspection and input scan](../../src/apple_text/fixed_latin.zig) without a platform font dependency. For each of the 259 approved pairs, it compares all 84 nonempty strings of one to three characters over a four-letter alphabet. The other 13 pairs must fail inspection.
+
+The proof starts with decoded transitions. Font parsing, canonical composition and glyph metrics remain outside it. Native tests independently compare long paragraphs, offsets and line breaks with Core Text. Review the correspondence between `inspect`, `collect` and the Lean transition rules before changing their entries in `hits.sha256`.
 
 ## Stateful list testing
 

@@ -49,6 +49,9 @@ def check(binary):
     orders = vectors(HERE / "BoundsTree.lean")
     subprocess.run([binary, "orders"], input=orders, text=True, timeout=60, check=True)
     print("Lean 4.35.0 and Zig agree on 4096 draw orders across 16 frames")
+    latin = vectors(HERE / "FixedLatin.lean")
+    subprocess.run([binary, "fixed-latin"], input=latin, text=True, timeout=60, check=True)
+    print("Lean 4.35.0 and Zig agree on 272 AAT table pairs and their permitted strings")
 
 
 if __name__ == "__main__":
