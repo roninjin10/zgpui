@@ -295,10 +295,18 @@ pub const Hsla = extern struct {
         return (try Rgba.parse(input)).toHsla();
     }
 
+    // Reduce the scaled hue by whole pairs of sectors. The divisor is
+    // a power of two, so each multiple is exact. A tiny h can underflow
+    // on halving, but then the truncated quotient is zero anyway.
+    inline fn hueWeight(h: f32) f32 {
+        const pair_offset = h - 2 * @trunc(h * 0.5);
+        return 1 - @abs(pair_offset - 1);
+    }
+
     pub fn toRgb(self: Hsla) Rgba {
         const h = self.h * 6;
         const c = (1 - @abs(2 * self.l - 1)) * self.s;
-        const x = c * (1 - @abs(@rem(h, 2) - 1));
+        const x = c * hueWeight(h);
         const m = self.l - c / 2;
         const cm = c + m;
         const xm = x + m;
@@ -642,6 +650,23 @@ test "JSON stores lowercase #rrggbbaa for RGBA and HSLA" {
     try testing.expectFmt("rgba(0x000001ff)", "{f}", .{rgb(1)});
     try testing.expectFmt("hsla(180.00, 50.00%, 25.00%, 0.75)", "{f}", .{hsla(0.5, 0.5, 0.25, 0.75)});
     try testing.expectFmt("sRGB Oklab", "{f} {f}", .{ ColorSpace.srgb, ColorSpace.oklab });
+}
+
+test "HSLA hue weights agree with remainder across sectors and raw f32 exponents" {
+    var prng = std.Random.DefaultPrng.init(0x8b6cef50);
+    const rand = prng.random();
+    for (0..32768) |i| {
+        const h: f32 = switch (i) {
+            0...12 => @as(f32, @floatFromInt(i)) - 6,
+            13...8191 => rand.float(f32) * 6,
+            else => @bitCast(rand.int(u32)),
+        };
+        const expected = 1 - @abs(@rem(h, 2) - 1);
+        const actual = Hsla.hueWeight(h);
+        if (std.math.isNan(expected)) {
+            try testing.expect(std.math.isNan(actual));
+        } else try testing.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(actual)));
+    }
 }
 
 test "round trips through HSLA include extremes and all hue sectors" {
