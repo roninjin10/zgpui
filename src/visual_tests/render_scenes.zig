@@ -6,6 +6,13 @@ const vt = @import("visual_tests");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
+fn parseScale(value: Str) !f32 {
+    const token = std.mem.trimEnd(u8, value, "x");
+    // Rust's str::parse::<f32>() rejects Zig's hex and digit-separator syntax.
+    if (std.mem.indexOfAny(u8, token, "xX_") != null) return error.InvalidScale;
+    return std.fmt.parseFloat(f32, token) catch return error.InvalidScale;
+}
+
 pub const Options = struct {
     out: Str = "target/visual-scenes/" ++ @tagName(@import("builtin").os.tag),
     scenes: std.ArrayList(Str) = .empty,
@@ -29,7 +36,7 @@ pub const Options = struct {
             switch (flag) {
                 .@"--out" => options.out = value,
                 .@"--scene" => try options.scenes.append(a, value),
-                .@"--scale" => try options.scales.append(a, std.fmt.parseFloat(f32, std.mem.trimEnd(u8, value, "x")) catch return error.InvalidScale),
+                .@"--scale" => try options.scales.append(a, try parseScale(value)),
                 .@"--backdrop" => try options.backdrops.append(a, std.meta.stringToEnum(vt.Backdrop, value) orelse return error.InvalidBackdrop),
             }
         }
@@ -104,8 +111,40 @@ test "visual render CLI repeatable filters intersect the catalog" {
     }
     try t.expectEqual(6, frames);
     try t.expectEqualStrings("output", opts.out);
-    try t.expectError(error.InvalidScale, Options.parse(t.allocator, &.{ "--scale", "oops" }));
+    try t.expectEqual(@as(f32, 1.5), try parseScale("15e-1xx"));
+    for ([_]Str{ "oops", "1_0", "0x1p0", "0X1.8p0x" }) |value| {
+        try t.expectError(error.InvalidScale, Options.parse(t.allocator, &.{ "--scale", value }));
+    }
     try t.expectError(error.InvalidBackdrop, Options.parse(t.allocator, &.{ "--backdrop", "bright" }));
     try t.expectError(error.UnknownArgument, Options.parse(t.allocator, &.{"--bad"}));
     try t.expectError(error.MissingValue, Options.parse(t.allocator, &.{"--out"}));
+}
+
+test "visual render plan matches all filenames and device extents at GPUI 8033604e6b36" {
+    const t = std.testing;
+    var opts = try Options.parse(t.allocator, &.{});
+    defer opts.deinit(t.allocator);
+    // SHA-256 of the ordered Rust manifest on each of Linux, macOS and Windows.
+    // Reproduce with jq -r '.images[] | "\(.file) \(.width)x\(.height)"' manifest.json | sha256sum
+    var digest = std.crypto.hash.sha2.Sha256.init(.{});
+    var count: usize = 0;
+    for (vt.catalog()) |spec| {
+        if (!opts.includesScene(spec)) continue;
+        var it = spec.variants.iter();
+        while (it.next()) |variant| {
+            if (!opts.includesVariant(variant)) continue;
+            const device = spec.size.toDevicePixels(variant.scale);
+            for (spec.frames) |frame| {
+                const stem = try variant.fileStem(t.allocator, spec, frame);
+                defer t.allocator.free(stem);
+                var buf: [160]u8 = undefined;
+                digest.update(try std.fmt.bufPrint(&buf, "{s}.png {d}x{d}\n", .{ stem, device.width.toU32(), device.height.toU32() }));
+                count += 1;
+            }
+        }
+    }
+    var result: [32]u8 = undefined;
+    digest.final(&result);
+    try t.expectEqual(148, count);
+    try t.expectEqualStrings("a751465a42b59b2deb99d5304573b9b6fd446d582d3998f053e2d573f6a666ea", &std.fmt.bytesToHex(result, .lower));
 }

@@ -250,9 +250,12 @@ const Layout = struct {
         var positions_count: u32 = 0;
         const positions = self.hb.buffer_get_glyph_positions(self.buffer, &positions_count);
         if (count != positions_count or (count > 0 and (infos == null or positions == null))) return error.ShapingFailed;
-        const scale = self.result.font_size.value / item.font.em();
-        const origin = width.*;
-        var pen: i64 = 0;
+        // Cosmic Text normalizes each glyph to ems before applying the
+        // logical font size. Scaling the accumulated design-unit pen can
+        // turn 12 full-width 16px advances into 192.000015px and wrap early.
+        const em = item.font.em();
+        const size = self.result.font_size.value;
+        var pen = width.*;
         for (0..count) |i| {
             const info = infos[i];
             const pos = positions[i];
@@ -264,12 +267,12 @@ const Layout = struct {
                 .id = glyph,
                 .index = index,
                 .position = .{
-                    .x = g.px(origin + @as(f32, @floatFromInt(pen + pos.x_offset)) * scale),
-                    .y = g.px(-@as(f32, @floatFromInt(pos.y_offset)) * scale),
+                    .x = g.px(pen + (@as(f32, @floatFromInt(pos.x_offset)) / em) * size),
+                    .y = g.px(-(@as(f32, @floatFromInt(pos.y_offset)) / em) * size),
                 },
                 .is_emoji = item.font.face.info.isColorGlyph(glyph),
             });
-            pen += pos.x_advance;
+            pen += (@as(f32, @floatFromInt(pos.x_advance)) / em) * size;
         }
         // HarfBuzz reverses the glyph stream, including attached marks,
         // when finishing a backward run. GPUI consumes the base first
@@ -285,7 +288,7 @@ const Layout = struct {
                 start = end;
             }
         }
-        width.* = origin + @as(f32, @floatFromInt(pen)) * scale;
+        width.* = pen;
         if (!std.math.isFinite(width.*)) return error.InvalidFontSize;
     }
 };

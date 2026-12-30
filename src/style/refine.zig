@@ -3,6 +3,7 @@
 //! opacity remain singly optional and an absent value leaves them alone.
 const std = @import("std");
 const valueEql = @import("../arc_cow.zig").valueEql;
+const json = @import("json.zig");
 
 pub fn Updates(comptime T: type, comptime Patch: type) type {
     return struct {
@@ -79,7 +80,8 @@ pub fn Updates(comptime T: type, comptime Patch: type) type {
 
         pub fn jsonStringify(self: Patch, out: *std.json.Stringify) std.json.Stringify.Error!void {
             try out.beginObject();
-            inline for (fields.field_names, fields.field_types) |field, Field| {
+            const count = comptime json.fieldCount(Patch);
+            inline for (fields.field_names[0..count], fields.field_types[0..count]) |field, Field| {
                 const value = @field(self, field);
                 if (@typeInfo(Field) == .optional) {
                     if (value) |provided| {

@@ -163,7 +163,10 @@ fn Runner(comptime H: type, comptime Set: type) type {
             const self: *Self = @ptrCast(@alignCast(raw));
             const result = try self.trial();
             if (self.config.verbose.? >= 2) std.debug.print("GPUI {s} shrink {any} -> {any}\n", .{ self.harness.name, self.harness.values, result });
-            return result == self.report.reason;
+            // The original failure is always present during minimization.
+            // A passing trial or a different error rejects the candidate.
+            const failure = result orelse return false;
+            return failure == self.report.reason.?;
         }
 
         fn minimize(self: *Self, arena: Allocator) !void {

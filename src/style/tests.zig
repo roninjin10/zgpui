@@ -278,7 +278,8 @@ test "style sparse JSON settings preserve PascalCase enums and omit empty subtre
     try t.expectError(error.MissingField, std.json.parseFromSlice(Patch, t.allocator, "{\"grid_cols\":{\"repeat\":3}}", .{}));
     var schema = try std.json.parseFromSlice(std.json.Value, t.allocator, Patch.json_schema, .{});
     defer schema.deinit();
-    try eq(@typeInfo(Patch).@"struct".field_names.len, schema.value.object.get("properties").?.object.count());
+    const debug_fields = if (@import("builtin").mode == .debug) 0 else 2;
+    try eq(@typeInfo(Patch).@"struct".field_names.len - debug_fields, schema.value.object.get("properties").?.object.count());
 }
 
 test "style JSON round-trips fills, shadows and all platform cursor variants" {
@@ -318,4 +319,101 @@ test "a group style owns its retained name and refines a style" {
     value.deinit();
     try t.expectEqualStrings("toolbar-action-buttons", copy.group.asStr());
     try eq(0.75, copy.style.resolve().opacity.?);
+}
+
+test "generic style cascades merge nested changes and borrow font data for the frame" {
+    const r = @import("../refineable.zig");
+    const D = r.Refineable(Style);
+    try eq(Patch, D.Refinement);
+    try eq(Patch, r.Refinement(Patch));
+    try eq(s.TextStyleRefinement, r.Refinement(s.TextStyle));
+
+    const features = f.FontFeatures.disableLigatures();
+    const fallbacks = f.FontFallbacks.fromFonts(&.{ "Mono", "Emoji" });
+    const first: Patch = .{
+        .size = .{ .height = .from(px(16)) },
+        .padding = .{ .left = .from(px(1)) },
+        .text = .{ .font_features = features, .font_fallbacks = fallbacks, .font_family = "Source" },
+    };
+    const second: Patch = .{
+        .size = .{ .width = .from(g.relative(0.5)) },
+        .padding = .{ .top = .from(rems(2)) },
+        .text = .{ .font_size = .from(px(24)), .font_family = "Title" },
+    };
+    var layers = r.Cascade(Style).init(t.allocator);
+    defer layers.deinit();
+    layers.base().* = first;
+    const low = try layers.reserve();
+    const high = try layers.reserve();
+    try layers.set(high, second);
+    try layers.set(low, .{ .opacity = 0.25, .text = .{ .font_fallbacks = .fromFonts(&.{}) } });
+    try eq(0, layers.merged().text.font_fallbacks.?.families.len);
+    try layers.set(low, null);
+    const merged = layers.merged();
+    try expect(merged.eql(first.refined(second)));
+    try expect(D.fromCascade(&layers).eql(merged.resolve()));
+    try expect(D.fromRefinement(merged).eql(Style.fromRefinement(merged)));
+    try expect(D.isSupersetOf(&merged, &second));
+    try expect(D.subtract(&merged, &second).eql(merged.subtract(second)));
+    try expect(merged.text.font_features.?.items.ptr == features.items.ptr);
+    try expect(merged.text.font_fallbacks.?.families.ptr == fallbacks.families.ptr);
+    try t.expectEqualStrings("Title", merged.text.font_family.?);
+    try expect(merged.text.font_features.?.isCaltEnabled().? == false);
+    try eq(2, merged.text.font_fallbacks.?.families.len);
+}
+
+test "style wire types follow serde through token and value decoders" {
+    const cases = [_][]const u8{
+        "{\"opacity\":\"0.5\"}",
+        "{\"flex_grow\":\"2\"}",
+        "{\"text\":{\"font_family\":[65,66]}}",
+        "{\"text\":{\"text_overflow\":{\"Truncate\":[65]}}}",
+        "{\"text\":{\"line_clamp\":3.0}}",
+        "{\"grid_cols\":{\"repeat\":\"3\",\"min_size\":\"Zero\"}}",
+        "{\"grid_location\":{\"row\":{\"start\":{\"Span\":\"3\"},\"end\":\"Auto\"},\"column\":{\"start\":\"Auto\",\"end\":\"Auto\"}}}",
+    };
+    for (cases) |input| {
+        try t.expectError(error.UnexpectedToken, std.json.parseFromSlice(Patch, t.allocator, input, .{}));
+        const value = try std.json.parseFromSlice(std.json.Value, t.allocator, input, .{});
+        defer value.deinit();
+        try t.expectError(error.UnexpectedToken, std.json.parseFromValue(Patch, t.allocator, value.value, .{}));
+    }
+    const input =
+        \\{"future":42,"text":{"line_clamp":3,"future":"ignored"},"grid_cols":{"repeat":2,"min_size":"Zero","future":null},"opacity":null}
+    ;
+    const parsed = try std.json.parseFromSlice(Patch, t.allocator, input, .{});
+    defer parsed.deinit();
+    try eq(3, parsed.value.text.line_clamp.?);
+    try eq(2, parsed.value.grid_cols.?.repeat);
+    try expect(parsed.value.opacity == null);
+    const dynamic = try std.json.parseFromSlice(std.json.Value, t.allocator, input, .{});
+    defer dynamic.deinit();
+    const from_value = try std.json.parseFromValue(Patch, t.allocator, dynamic.value, .{});
+    defer from_value.deinit();
+    try expect(parsed.value.eql(from_value.value));
+}
+
+test "style generic schema embeds structured geometry and text properties" {
+    const r = @import("../refineable.zig");
+    const D = r.Refineable(Style);
+    const raw = try std.json.Stringify.valueAlloc(t.allocator, D.json_schema, .{});
+    defer t.allocator.free(raw);
+    try t.expectEqualStrings(Patch.json_schema, raw);
+    const tree = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
+    defer tree.deinit();
+    const properties = tree.value.object.get("properties").?.object;
+    try t.expectEqualStrings("object", properties.get("padding").?.object.get("type").?.string);
+    const family = properties.get("text").?.object.get("properties").?.object.get("font_family").?;
+    try t.expectEqualStrings("string", family.object.get("anyOf").?.array.items[0].object.get("type").?.string);
+    const debug = @import("builtin").mode == .debug;
+    try eq(debug, properties.get("debug") != null);
+    try eq(debug, properties.get("debug_below") != null);
+
+    const saved: Patch = .{ .debug = true, .debug_below = true };
+    const expected = if (debug) "{\"debug\":true,\"debug_below\":true}" else "{}";
+    try t.expectFmt(expected, "{f}", .{std.json.fmt(D.json(&saved), .{})});
+    const decoded = try D.parseJson(t.allocator, "{\"debug\":true,\"debug_below\":true}");
+    defer decoded.deinit();
+    try eq(debug, decoded.value.debug != null);
+    try eq(debug, decoded.value.debug_below != null);
 }

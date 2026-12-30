@@ -11,7 +11,11 @@ const drop = @import("../element/common.zig").drop;
 const Image = @import("../atlas.zig").ImageTileKey;
 const Id = element.FrameRecordId;
 const Node = dispatch.DispatchNodeId;
-const Op = scene.PaintOperation(Id);
+// Each nested paint references the prefix visible on return to its parent.
+// One ID can be mounted more than once in a frame, appending more operations
+// to the same record. A root paint already sees only that prefix.
+const ChildPaint = struct { id: Id, op_count: usize };
+const Op = scene.PaintOperation(ChildPaint);
 const Allocator = std.mem.Allocator;
 const Checkpoint = t.FrameRecordsCheckpoint;
 const Freed = t.FreedRecords;
@@ -211,7 +215,17 @@ pub fn FrameRecords(comptime P: type) type {
             return self.allocate(false);
         }
         pub fn endRecord(self: *Self) void {
-            if (self.open.pop()) |parent| self.active = parent;
+            const child_id = self.active;
+            self.active = self.open.pop() orelse return;
+            if (self.isAtRoot()) return;
+            const child = self.get(child_id).?;
+            if (!child.painted) return; // Closing a prepaint record.
+            // beginPaint emitted the child link just before entering this
+            // record. The parent has not received any more operations yet.
+            const ops = self.current().paint_operations.items;
+            const link = &ops[ops.len - 1].child;
+            std.debug.assert(link.id == child_id);
+            link.op_count = child.paint_operations.items.len;
         }
 
         pub fn markUsed(self: *Self, id: Id) !void {
@@ -256,7 +270,9 @@ pub fn FrameRecords(comptime P: type) type {
             const r = self.current();
             try r.paint_children.ensureUnusedCapacity(self.allocator, 1);
             if (!self.isAtRoot()) {
-                try r.paint_operations.append(self.allocator, .{ .child = id });
+                // Replay uses the current length immediately. A new paint
+                // extends this prefix when endRecord closes the child.
+                try r.paint_operations.append(self.allocator, .{ .child = .{ .id = id, .op_count = child.paint_operations.items.len } });
                 self.invalidateLayer();
             }
             r.paint_children.appendAssumeCapacity(.{ .record = id, .offset = @intCast(r.mouse_listeners.items.len) });
@@ -376,8 +392,11 @@ pub fn FrameRecords(comptime P: type) type {
             const r = self.get(id) orelse return;
             try target.replayOperations(r.paint_operations.items, self, flattenChild);
         }
-        fn flattenChild(self: *const Self, target: *scene.Scene, id: Id) anyerror!void {
-            try self.flattenRecord(id, target);
+        fn flattenChild(self: *const Self, target: *scene.Scene, child: ChildPaint) anyerror!void {
+            const r = self.get(child.id) orelse return;
+            const ops = r.paint_operations.items;
+            if (child.op_count > ops.len) return error.StaleRecord;
+            try target.replayOperations(ops[0..child.op_count], self, flattenChild);
         }
 
         pub fn checkpoint(self: *Self) Checkpoint {

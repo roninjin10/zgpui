@@ -279,8 +279,16 @@ pub fn Methods(comptime Self: type) type {
         pub const textDecoration4 = preset(thickness, 4);
         pub const textDecoration8 = preset(thickness, 8);
 
-        pub fn fontFamily(self: Self, family: []const u8) Self {
-            return putText(self, "font_family", family);
+        /// Borrow the family name for the frame. A SharedString may store
+        /// short names inline, so borrow the caller's original by pointer.
+        pub fn fontFamily(self: Self, family: anytype) Self {
+            const SharedString = @import("../shared_string.zig").SharedString;
+            const name: []const u8 = switch (@TypeOf(family)) {
+                *const SharedString, *SharedString => family.asStr(),
+                SharedString => @compileError("pass &family to borrow the SharedString"),
+                else => family,
+            };
+            return putText(self, "font_family", name);
         }
 
         pub fn fontFeatures(self: Self, features: f.FontFeatures) Self {

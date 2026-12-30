@@ -11,6 +11,22 @@ pub const FALLBACK_FONTS = [_]Str{ "Noto Sans Arabic", "Noto Sans Hebrew", "Noto
 pub const CJK_FONT = "src/visual_tests/fonts/noto/NotoSansCJKsc-Regular.otf";
 pub const CJK_SHA256 = "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b";
 
+/// Production captures use current_text_system() at the upstream revision.
+/// On Linux this includes the system database and locale. A fixture-only
+/// registry keeps offline inspection independent of installed desktop fonts.
+pub const Registry = enum { platform, isolated };
+pub fn createBackend(comptime Backend: type, a: Allocator, io: std.Io, registry: Registry) !Backend {
+    return switch (@import("builtin").os.tag) {
+        .macos => Backend.init(a, io),
+        .windows => try Backend.init(a, io),
+        .linux, .freebsd => switch (registry) {
+            .platform => try Backend.init(a, io, UI_FONT),
+            .isolated => try Backend.initWithoutSystemFonts(a, io, UI_FONT),
+        },
+        else => error.UnsupportedPlatform,
+    };
+}
+
 pub const embedded = [_]Str{
     @embedFile("fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
     @embedFile("fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
@@ -107,6 +123,31 @@ fn expectTofu(owner: *Renderer, sample: Str, expected: []const u21) !void {
     try t.expectEqual(expected.len, drawn.count());
     for (expected) |cp| try t.expect(drawn.contains(cp));
 }
+test "visual platform and isolated Linux registries both prioritize bundled faces" {
+    const os = @import("builtin").os.tag;
+    if (comptime os != .linux and os != .freebsd) return;
+    const Backend = @import("../linux_text.zig").Backend;
+    for ([_]Registry{ .platform, .isolated }) |registry| {
+        var backend = try createBackend(Backend, t.allocator, t.io, registry);
+        defer backend.deinit();
+        try backend.addFonts(&embedded);
+        for ([_]f.Font{
+            .{ .family = UI_FONT },
+            .{ .family = UI_FONT, .style = .italic },
+            .{ .family = UI_FONT, .weight = .SEMIBOLD },
+            .{ .family = UI_FONT, .weight = .SEMIBOLD, .style = .italic },
+            .{ .family = MONO_FONT },
+            .{ .family = MONO_FONT, .weight = .BOLD },
+            .{ .family = MONO_FONT, .style = .italic },
+            .{ .family = MONO_FONT, .weight = .BOLD, .style = .italic },
+        }, embedded[0..8]) |descriptor, expected| {
+            const id = try backend.fontId(descriptor);
+            var file = (try backend.fontData(id)) orelse return error.MissingFontData;
+            defer file.deinit();
+            try t.expectEqualSlices(u8, expected, file.data);
+        }
+    }
+}
 test "visual bundled fonts cover every script sample" {
     var files = bundledFonts(t.allocator, t.io) catch |err| switch (err) {
         error.MissingCjkFont => return error.SkipZigTest,
@@ -117,6 +158,14 @@ test "visual bundled fonts cover every script sample" {
     defer owner.deinit();
     const catalog = @import("catalog.zig");
     for (catalog.SCRIPT_SAMPLES ++ catalog.WRAPPED_SCRIPT_SAMPLES) |sample| try expectTofu(owner, sample[1], &.{});
+    if (@import("builtin").os.tag == .linux) {
+        const sample = "行行行行行行行行行行行行";
+        const backend = owner.backend.platform();
+        const font = try backend.fontId(.init("Noto Sans CJK SC"));
+        var line = try backend.layoutLine(t.allocator, sample, @import("../geometry.zig").px(16), &.{.{ .len = sample.len, .font_id = font }});
+        defer line.deinit(t.allocator);
+        try t.expectEqual(@as(f32, 192), line.width.value);
+    }
 }
 test "visual non-CJK fixtures shape, tofu covers BMP supplementary and consecutive characters" {
     var files: ?BundledFonts = bundledFonts(t.allocator, t.io) catch |err| switch (err) {

@@ -280,3 +280,30 @@ test "styled exposes every upstream helper on the wrapper and Methods" {
         if (preset_count != 3132) @compileError("unexpected predefined setter count");
     }
 }
+
+test "styled borrows shared names and inspector presets refine an existing patch" {
+    const inspect = @import("../inspector/reflection.zig").styled_reflection;
+    const SharedString = @import("../shared_string.zig").SharedString;
+    var family = try SharedString.init(t.allocator, "Mono");
+    defer family.deinit();
+    const first = styled(Patch{}).fontFamily(&family).pt2().hPx().finish();
+    try expect(first.text.font_family.?.ptr == family.asStr().ptr);
+    const half = inspect.findMethod(Patch, "w_neg_1_2").?;
+    const padding = inspect.findMethod(Patch, "px_1p5").?;
+    const emphasis = inspect.findMethod(Patch, "italic").?;
+    const result = emphasis.invoke(padding.invoke(half.invoke(first)));
+    try expect(result.eql(styled(first).wNeg1_2().px1p5().italic().finish()));
+    const resolved = result.resolve();
+    try eq(g.Length.from(g.relative(-0.5)), resolved.size.width);
+    try eq(g.Length.from(px(1)), resolved.size.height);
+    try eq(g.DefiniteLength.from(rems(0.375)), resolved.padding.left);
+    try eq(g.DefiniteLength.from(rems(0.5)), resolved.padding.top);
+    try t.expectEqualStrings("Mono", resolved.text.font_family.?);
+    try eq(f.FontStyle.italic, resolved.text.font_style.?);
+
+    const bytes = try std.json.Stringify.valueAlloc(t.allocator, result, .{});
+    defer t.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(Patch, t.allocator, bytes, .{});
+    defer parsed.deinit();
+    try expect(result.eql(parsed.value));
+}

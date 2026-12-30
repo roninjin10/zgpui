@@ -231,7 +231,7 @@ pub const TextOverflow = union(enum) {
     truncate_start: []const u8,
     truncate_middle: []const u8,
 
-    const Wire = union(enum) { Truncate: []const u8, TruncateStart: []const u8, TruncateMiddle: []const u8 };
+    const Wire = union(enum) { Truncate: json.String, TruncateStart: json.String, TruncateMiddle: json.String };
     const Codec = json.Tagged(@This(), Wire);
     pub const json_schema = Codec.schema;
     pub const jsonStringify = Codec.stringify;
@@ -273,8 +273,8 @@ pub const BoxShadow = struct {
     inset: bool = false,
 
     pub const json_schema = records.recordSchema(BoxShadow);
-    pub const jsonParse = records.Record(BoxShadow).parse;
-    pub const jsonParseFromValue = records.Record(BoxShadow).parseFromValue;
+    pub const jsonParse = json.Record(BoxShadow, false).parse;
+    pub const jsonParseFromValue = json.Record(BoxShadow, false).fromValue;
 
     pub fn init(offset_x: Pixels, offset_y: Pixels, color: c.Hsla) BoxShadow {
         return .{ .color = color, .offset = .init(offset_x, offset_y) };

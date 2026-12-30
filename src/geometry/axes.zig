@@ -112,7 +112,7 @@ pub const GridPlacement = union(enum) {
 
     // GPUI uses externally tagged JSON. Auto is a string, the other
     // variants are one-key objects named after their Rust constructors.
-    const Wire = union(enum) { Line: i16, Span: u16 };
+    const Wire = union(enum) { Line: records.Scalar(i16), Span: records.Scalar(u16) };
     pub const json_schema =
         \\{"oneOf":[{"const":"Auto"},
         \\{"type":"object","properties":{"Line":{"type":"integer","minimum":-32768,"maximum":32767}},"required":["Line"],"additionalProperties":false},
@@ -121,16 +121,16 @@ pub const GridPlacement = union(enum) {
 
     fn fromWire(wire: Wire) GridPlacement {
         return switch (wire) {
-            .Line => |line| .{ .line = line },
-            .Span => |span| .{ .span = span },
+            .Line => |line| .{ .line = line.value },
+            .Span => |span| .{ .span = span.value },
         };
     }
 
     pub fn jsonStringify(self: GridPlacement, out: *json.Stringify) json.Stringify.Error!void {
         switch (self) {
             .auto => try out.write("Auto"),
-            .line => |index| try out.write(Wire{ .Line = index }),
-            .span => |count| try out.write(Wire{ .Span = count }),
+            .line => |index| try out.write(Wire{ .Line = .{ .value = index } }),
+            .span => |count| try out.write(Wire{ .Span = .{ .value = count } }),
         }
     }
 

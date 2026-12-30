@@ -69,8 +69,8 @@ pub const GridTemplate = struct {
     pub const isSupersetOf = Ops.isSupersetOf;
     pub const subtract = Ops.subtract;
     pub const json_schema = records.recordSchema(GridTemplate);
-    pub const jsonParse = records.Record(GridTemplate).parse;
-    pub const jsonParseFromValue = records.Record(GridTemplate).parseFromValue;
+    pub const jsonParse = json.Record(GridTemplate, false).parse;
+    pub const jsonParseFromValue = json.Record(GridTemplate, false).fromValue;
 
     pub fn fromRefinement(patch: Refinement) GridTemplate {
         return refined(.{}, patch);
@@ -96,6 +96,8 @@ pub const GridTemplateRefinement = struct {
     pub const subtract = Ops.subtract;
     pub const isEmpty = Ops.isEmpty;
     pub const isSome = Ops.isSome;
+    pub const jsonParse = json.Record(@This(), true).parse;
+    pub const jsonParseFromValue = json.Record(@This(), true).fromValue;
     pub const json_schema = json.patchSchema(@This());
     pub const jsonStringify = Ops.jsonStringify;
 };
@@ -140,6 +142,21 @@ pub const Style = struct {
     debug: bool = false,
     debug_below: bool = false,
 
+    /// The same fields the Rust derive marks #[refineable]. In particular,
+    /// text already stores a sparse refinement, even on a resolved Style.
+    pub const refineable_fields = .{
+        .overflow = g.Point(Overflow),
+        .inset = g.Edges(g.Length),
+        .size = g.Size(g.Length),
+        .min_size = g.Size(g.Length),
+        .max_size = g.Size(g.Length),
+        .margin = g.Edges(g.Length),
+        .padding = g.Edges(g.DefiniteLength),
+        .border_widths = g.Edges(g.AbsoluteLength),
+        .gap = g.Size(g.DefiniteLength),
+        .corner_radii = g.Corners(g.AbsoluteLength),
+        .text = TextStyle,
+    };
     pub const Refinement = StyleRefinement;
     const Ops = Updates(@This(), Refinement);
     pub const refine = Ops.refine;
@@ -238,6 +255,7 @@ pub const StyleRefinement = struct {
     debug: ?bool = null,
     debug_below: ?bool = null,
 
+    pub const refineable_fields = Style.refineable_fields;
     pub const Refinement = StyleRefinement;
     const Ops = Updates(@This(), Refinement);
     pub const refine = Ops.refine;
@@ -248,6 +266,8 @@ pub const StyleRefinement = struct {
     pub const subtract = Ops.subtract;
     pub const isEmpty = Ops.isEmpty;
     pub const isSome = Ops.isSome;
+    pub const jsonParse = json.Record(@This(), true).parse;
+    pub const jsonParseFromValue = json.Record(@This(), true).fromValue;
     pub const json_schema = json.patchSchema(@This());
     pub const jsonStringify = Ops.jsonStringify;
 
@@ -284,6 +304,9 @@ pub const TextStyle = struct {
     text_align: f.TextAlign = .left,
     line_clamp: ?usize = null,
 
+    /// These descriptors offer allocator-backed copies, but a style
+    /// borrows them from the frame just like its font family and markers.
+    pub const refineable_borrowed_fields: []const []const u8 = &.{ "font_features", "font_fallbacks" };
     pub const Refinement = TextStyleRefinement;
     const Ops = Updates(@This(), Refinement);
     pub const refine = Ops.refine;
@@ -354,6 +377,7 @@ pub const TextStyleRefinement = struct {
     text_align: ?f.TextAlign = null,
     line_clamp: ?usize = null,
 
+    pub const refineable_borrowed_fields = TextStyle.refineable_borrowed_fields;
     pub const Refinement = TextStyleRefinement;
     const Ops = Updates(@This(), Refinement);
     pub const refine = Ops.refine;
@@ -364,6 +388,8 @@ pub const TextStyleRefinement = struct {
     pub const subtract = Ops.subtract;
     pub const isEmpty = Ops.isEmpty;
     pub const isSome = Ops.isSome;
+    pub const jsonParse = json.Record(@This(), true).parse;
+    pub const jsonParseFromValue = json.Record(@This(), true).fromValue;
     pub const json_schema = json.patchSchema(@This());
     pub const jsonStringify = Ops.jsonStringify;
 

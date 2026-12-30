@@ -27,10 +27,25 @@ const Driver = switch (os) {
     .linux, .freebsd => *@import("../wgpu.zig").WgpuHeadlessRenderer,
     else => void,
 };
-fn openDriver(a: Allocator) !Driver {
+// GPUI's WgpuContext::new_headless shares the device, never the atlas,
+// between captures. Limit the retained reference to this renderer's lifetime.
+const uses_wgpu = os == .linux or os == .freebsd;
+const Device = if (uses_wgpu) @import("../wgpu.zig").WgpuContext else opaque {};
+fn openDriver(a: Allocator, device: *?*Device) !Driver {
     return switch (os) {
         .macos, .windows => Driver.init(a),
-        .linux, .freebsd => @import("../wgpu.zig").WgpuHeadlessRenderer.open(a, if (std.c.getenv("ZGPUI_WGPU_LIBRARY")) |path| .{ .library_path = std.mem.span(path) } else .{}),
+        .linux, .freebsd => blk: {
+            if (device.*) |ctx| {
+                if (!ctx.deviceLost()) break :blk try @import("../wgpu.zig").WgpuHeadlessRenderer.create(a, ctx);
+                ctx.release();
+                device.* = null;
+            }
+            const fresh = try Device.create(a, if (std.c.getenv("ZGPUI_WGPU_LIBRARY")) |path| .{ .library_path = std.mem.span(path) } else .{});
+            errdefer fresh.release();
+            const driver = try @import("../wgpu.zig").WgpuHeadlessRenderer.create(a, fresh);
+            device.* = fresh;
+            break :blk driver;
+        },
         else => error.UnsupportedPlatform,
     };
 }
@@ -146,28 +161,36 @@ pub const SceneRenderer = struct {
     cx: App,
     backend: Backend,
     system: ts.TextSystem,
+    device: ?*Device,
     pub fn init(a: Allocator, io: std.Io) !*SceneRenderer {
         if (Backend == void) return error.UnsupportedPlatform;
-        var probe = try openDriver(a);
+        var device: ?*Device = null;
+        errdefer {
+            if (comptime uses_wgpu) {
+                if (device) |ctx| ctx.release();
+            }
+        }
+        var probe = try openDriver(a, &device);
         probe.deinit();
         var files = try fonts.bundledFonts(a, io);
         defer files.deinit();
-        return initWithFonts(a, io, &files.files);
+        const renderer = try initText(a, io, &files.files, .platform);
+        renderer.device = device;
+        return renderer;
     }
     /// Explicit fixtures support offline scene inspection when CJK is unavailable.
     pub fn initWithFonts(a: Allocator, io: std.Io, files: []const []const u8) !*SceneRenderer {
+        return initText(a, io, files, .isolated);
+    }
+    fn initText(a: Allocator, io: std.Io, files: []const []const u8, registry: fonts.Registry) !*SceneRenderer {
         if (Backend == void) return error.UnsupportedPlatform;
         const self = try a.create(SceneRenderer);
         errdefer a.destroy(self);
         self.a = a;
+        self.device = null;
         self.runtime = try .init(a, io, .{});
         errdefer self.runtime.deinit();
-        self.backend = switch (os) {
-            .macos => Backend.init(a, io),
-            .windows => try Backend.init(a, io),
-            .linux, .freebsd => try Backend.initWithoutSystemFonts(a, io, fonts.UI_FONT),
-            else => unreachable,
-        };
+        self.backend = try fonts.createBackend(Backend, a, io, registry);
         errdefer self.backend.deinit();
         self.system = try .init(a, io, self.backend.platform());
         errdefer self.system.deinit();
@@ -185,6 +208,9 @@ pub const SceneRenderer = struct {
         self.system.deinit();
         self.backend.deinit();
         self.runtime.deinit();
+        if (comptime uses_wgpu) {
+            if (self.device) |ctx| ctx.release();
+        }
         self.a.destroy(self);
     }
     /// Read every frame, in order, from a fresh headless window.
@@ -193,7 +219,7 @@ pub const SceneRenderer = struct {
     }
     /// The caller releases the returned slice with freeImages.
     pub fn renderWith(self: *SceneRenderer, scene: s.SceneSpec, variant: s.Variant, options: RenderOptions) ![]RenderedImage {
-        var driver = try openDriver(self.a);
+        var driver = try openDriver(self.a, &self.device);
         defer driver.deinit();
         var session = try Session.init(self, scene, scene.size, variant, options, driver.spriteAtlas());
         defer session.deinit();
@@ -219,7 +245,7 @@ pub const SceneRenderer = struct {
             extent.width.value = @max(extent.width.value, scene.size.width.value);
             extent.height.value = @max(extent.height.value, scene.size.height.value);
         }
-        var driver = try openDriver(self.a);
+        var driver = try openDriver(self.a, &self.device);
         defer driver.deinit();
         var session = try Session.init(self, scenes[0], extent, variant, .{}, driver.spriteAtlas());
         defer session.deinit();
@@ -243,6 +269,7 @@ pub const SceneRenderer = struct {
         try session.settle();
         for (spec.frames) |frame| {
             try session.prepare(frame);
+            try session.deliverFrame();
             try @import("../element/common.zig").unwrap(@import("../entity.zig").invoke(observer, .{ spec, frame, session.window }));
         }
     }
@@ -258,6 +285,12 @@ const Session = struct {
         const extent = g.size(size.width.add(options.offset.x), size.height.add(options.offset.y));
         const w = try W.create(&owner.cx, &owner.system, .{ .viewport = extent, .sprite_atlas = atlas, .root_view = .fromU64(std.math.maxInt(u64)), .subpixel_supported = false });
         errdefer w.destroy();
+        // TestAppContext::open_headless_window is hidden and unfocused.
+        // A standalone Zig Window otherwise starts with the pointer at (0, 0).
+        w.keyboard.setActive(false, .{}, .{});
+        w.pointer.active = false;
+        w.pointer.setHovered(false);
+        _ = w.pointer.pointer.leave();
         const palette = variant.backdrop.palette();
         var view = try spec.build(palette, w, &owner.cx);
         errdefer view.deinit();
@@ -286,13 +319,25 @@ const Session = struct {
     fn draw(self: *Session, refresh: bool) anyerror!void {
         if (refresh) self.window.refresh();
         _ = try self.window.render(self);
+        try self.pump();
+    }
+    fn drain(self: *Session) !void {
         try self.owner.runtime.scheduler().run();
         try self.owner.cx.checkEffects();
     }
-    fn pump(self: *Session) anyerror!void {
-        try self.owner.runtime.scheduler().run();
+    /// Deliver at most one scheduled display tick. In particular, a callback
+    /// that requests the following frame cannot advance the animation clock.
+    fn deliverFrame(self: *Session) !void {
+        if (!self.window.dirty) return;
+        _ = try self.window.render(self);
         try self.owner.cx.checkEffects();
-        if (self.window.dirty) try self.draw(false);
+    }
+    fn pump(self: *Session) anyerror!void {
+        try self.drain();
+        if (self.window.dirty) {
+            try self.deliverFrame();
+            try self.drain();
+        }
     }
     fn settle(self: *Session) !void {
         try self.draw(true);
@@ -308,6 +353,9 @@ const Session = struct {
         }
     }
     fn capture(self: *Session, driver: *Driver) !Image {
+        // TestAppContext::capture_screenshot delivers a scheduled tick,
+        // without draining ready tasks or advancing virtual time.
+        try self.deliverFrame();
         const extent = self.window.viewportSize().toDevicePixels(self.window.scaleFactor());
         const headless = if (os == .linux or os == .freebsd) driver.* else driver;
         var bgra = try headless.renderSceneToImage(self.window.scene(), extent);
@@ -349,6 +397,66 @@ fn digest(a: Allocator, session: *Session, atlas: *atlas_api.PackedAtlas) !u64 {
         }
     }
     return hasher.final();
+}
+
+test "visual offscreen window matches TestWindow flags and delivers one scheduled frame at a time" {
+    const owner = try SceneRenderer.initWithFonts(t.allocator, t.io, &fonts.embedded);
+    defer owner.deinit();
+    const spec = s.catalog()[0];
+    var session = try Session.init(owner, spec, spec.size, .{ .scale = 1.25, .backdrop = .light }, .{}, null);
+    defer session.deinit();
+    const window = session.window;
+    try t.expect(!window.isWindowActive() and !window.keyboard.active);
+    try t.expect(!window.pointer.hovered and window.pointer.pointer.position() == null);
+    try t.expect(!window.sprite_options.subpixel_supported);
+    try t.expectEqual(.@"opaque", window.sprite_options.background_appearance);
+    try session.settle();
+    try t.expectEqual(0, window.scene().subpixel_sprites.items.len);
+
+    const Tick = struct {
+        calls: *usize,
+        pub fn call(self: *@This(), w: *W, _: *App) anyerror!void {
+            self.calls.* += 1;
+            if (self.calls.* == 1) try w.onNextFrame(self.*);
+        }
+    };
+    var count: usize = 0;
+    const time = owner.runtime.scheduler().clock();
+    const now = time.now();
+    try window.onNextFrame(Tick{ .calls = &count });
+    try session.pump();
+    try t.expectEqual(1, count);
+    try t.expectEqual(1, window.next_frame.items.len);
+    try session.deliverFrame();
+    try t.expectEqual(2, count);
+    try t.expectEqual(0, window.next_frame.items.len);
+    try t.expectEqual(now, time.now());
+}
+
+test "visual opacity_blend shares a cached square across anonymous rows and replays its parent exactly" {
+    const owner = try SceneRenderer.initWithFonts(t.allocator, t.io, &fonts.embedded);
+    defer owner.deinit();
+    const spec = for (s.catalog()) |candidate| {
+        if (candidate.kind == .opacity_blend) break candidate;
+    } else return error.MissingOpacityScene;
+    for ([_]ViewCaching{ .uncached, .cached }) |caching| {
+        var session = try Session.init(owner, spec, spec.size, .{ .scale = 1, .backdrop = .light }, .{ .caching = caching }, null);
+        defer session.deinit();
+        try session.settle();
+        try session.prepare(spec.frames[0]);
+        // The second paint shares the recording of the first. Rust emits
+        // first, then first + second. Both operations on the first square
+        // must be present separately, with the original, inherited opacity.
+        var first: usize = 0;
+        var second: usize = 0;
+        for (session.window.scene().quads.items) |q| {
+            if (q.bounds.origin.x.value != 640 or q.bounds.size.width.value != 40 or q.bounds.size.height.value != 40) continue;
+            if (q.background.solid.eql(session.palette.accent.opacity(0.5))) first += 1;
+            if (q.background.solid.eql(session.palette.accent.opacity(0.2))) second += 1;
+        }
+        try t.expectEqual(2, first);
+        try t.expectEqual(1, second);
+    }
 }
 
 test "visual CPU atlas and paint records repeat and replay with cached views" {

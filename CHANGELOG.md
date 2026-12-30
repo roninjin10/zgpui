@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Match the Rust scene catalog, track repeated child paints in cached views and preserve whole-em advances on Linux. Align style parsing and borrowed font lifetimes with style refinement. Add application action metadata, glyph delivery and ordered window refresh.
 - Add deterministic property tests with typed app contexts, shrinking and replay. Preserve SVG and checksum inputs on Windows and support axis queries on borrowed coordinates.
 - Expose the prelude, typed contexts, action inventories, consuming element conversions, timeout futures and geometry protocols. Compare geometry and derived refinements against the original Rust modules.
 - Restore focus cleanup when the last handle is dropped, release successful task values on cancellation and prevent adjacent scratch blocks from corrupting layout. Add editable browser text, context shaping, composition handling and browser tests.

@@ -118,9 +118,9 @@ fn opacity(v: *V, grid: cells.Grid, r: usize, i: usize) !Div {
         3 => return grid.cell((try v.box(40, 40)).opacity(o).bg(p.surface).border2().borderColor(p.accent).roundedMd().shadow(try v.shadows(&.{cells.shadow(0, 4, 6, p.shadow)}))),
         4 => return grid.cell((try v.div()).opacity(o).textSize(px(28)).fontWeight(.SEMIBOLD).child("Aa")),
         5 => return if (v.count == 0) grid.cell(try v.label("no image")) else grid.cell((try v.img(0)).size(px(48)).objectFit(.contain).opacity(o)),
-        // Both mounts use one entity. Separate their element state so the
-        // second row cannot overwrite the first row's recording.
-        else => return grid.cell((try v.box(40, 40)).id(if (r == 0) @as(Str, "cached-50") else "cached-20").opacity(o).child(W.Views.cached(try v.square.?.clone(), cells.fullSize()))),
+        // Rust mounts the same cached entity twice under anonymous divs.
+        // Both rows must exercise the same element-state slot.
+        else => return grid.cell((try v.box(40, 40)).opacity(o).child(W.Views.cached(try v.square.?.clone(), cells.fullSize()))),
     }
 }
 fn clipped(v: *V) !Div {

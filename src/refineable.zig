@@ -17,6 +17,9 @@
 //! Ordinary pointer and slice fields are views. Owning leaf types provide
 //! infallible clone(), deinit() and value-based eql(other). A borrowed patch
 //! can be reused after refine. refined and fromRefinement consume their inputs.
+//! To borrow a descriptor that can also own its storage, declare the leaf
+//! names on the base, e.g. pub const refineable_borrowed_fields = &.{"features"}.
+//! These values and their backing slices must outlive the cascade and results.
 
 const std = @import("std");
 const values = @import("arc_cow.zig");
@@ -142,6 +145,16 @@ fn defaultValue(comptime T: type) T {
 pub fn derive(comptime S: type, comptime nested: anytype) type {
     @setEvalBranchQuota(100_000);
     if (@typeInfo(S) != .@"struct") @compileError("Refineable requires a struct with named fields");
+    const views: []const []const u8 = if (@hasDecl(S, "refineable_borrowed_fields")) S.refineable_borrowed_fields else &.{};
+    return deriveFields(S, nested, views);
+}
+
+fn deriveFields(comptime S: type, comptime nested: anytype, comptime views: []const []const u8) type {
+    @setEvalBranchQuota(100_000);
+    for (views) |name| {
+        if (!@hasField(S, name)) @compileError("unknown borrowed field " ++ name);
+        if (@hasField(@TypeOf(nested), name)) @compileError("mark borrowed leaves on the nested type of " ++ name);
+    }
     const names = std.meta.fieldNames(S);
     const R = refinementType(S, nested);
     return struct {
@@ -151,7 +164,12 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
         pub const CascadeType = CascadeFor(Self);
         /// The companion is itself refineable with the same recursive fields.
         /// Use this when a generic consumer needs the patch as its base type.
-        pub const RefinementOps = derive(R, nested);
+        pub const RefinementOps = deriveFields(R, nested, views);
+
+        fn isBorrowed(comptime name: []const u8) bool {
+            for (views) |view| if (std.mem.eql(u8, view, name)) return true;
+            return false;
+        }
 
         fn isNested(comptime name: []const u8) bool {
             return @hasField(@TypeOf(nested), name);
@@ -167,7 +185,13 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
             comptime checkType(T);
             var result: T = undefined;
             inline for (names) |name| {
-                @field(result, name) = values.cloneValue(@field(source, name));
+                const field = @field(source, name);
+                @field(result, name) = if (comptime isNested(name))
+                    nestedOps(nested, name).clone(field)
+                else if (comptime isBorrowed(name))
+                    field
+                else
+                    values.cloneValue(field);
             }
             return result;
         }
@@ -175,7 +199,12 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
         /// Releases an owned base or patch. Do not use it again until assigned.
         pub fn deinit(target: anytype) void {
             comptime checkType(@TypeOf(target.*));
-            inline for (names) |name| values.deinitValue(&@field(target, name));
+            inline for (names) |name| {
+                const field = &@field(target, name);
+                if (comptime isNested(name)) {
+                    nestedOps(nested, name).deinit(field);
+                } else if (comptime !isBorrowed(name)) values.deinitValue(field);
+            }
             target.* = undefined;
         }
 
@@ -200,8 +229,8 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
                     nestedOps(nested, name).apply(dest, src, move);
                 } else if (src.*) |value| {
                     // Retain first so refining a patch with itself is safe.
-                    const replacement = if (move) value else values.cloneValue(value);
-                    values.deinitValue(dest);
+                    const replacement = if (comptime move or isBorrowed(name)) value else values.cloneValue(value);
+                    if (comptime !isBorrowed(name)) values.deinitValue(dest);
                     dest.* = replacement;
                 }
             }
@@ -249,7 +278,7 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
                 } else {
                     const actual: @FieldType(R, name) = @field(source, name);
                     if (!values.valueEql(actual, supplied))
-                        @field(result, name) = values.cloneValue(actual);
+                        @field(result, name) = if (comptime isBorrowed(name)) actual else values.cloneValue(actual);
                 }
             }
             return result;
@@ -331,6 +360,7 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
             patch: *const R,
 
             pub fn jsonStringify(self: Json, jw: *std.json.Stringify) Writer.Error!void {
+                if (comptime std.meta.hasFn(R, "jsonStringify")) return jw.write(self.patch.*);
                 try jw.beginObject();
                 inline for (names) |name| {
                     if (present(self.patch, name)) {
@@ -367,6 +397,7 @@ pub fn derive(comptime S: type, comptime nested: anytype) type {
         pub const json_schema = Schema{};
         pub const Schema = struct {
             pub fn jsonStringify(_: Schema, jw: *std.json.Stringify) Writer.Error!void {
+                if (@hasDecl(R, "json_schema")) return writeSchema(R, jw);
                 try jw.beginObject();
                 try jw.objectField("type");
                 try jw.write("object");
@@ -494,7 +525,24 @@ fn writeDebug(writer: *Writer, value: anytype) Writer.Error!void {
 /// json_schema value for a custom encoding.
 fn writeSchema(comptime T: type, jw: *std.json.Stringify) Writer.Error!void {
     switch (@typeInfo(T)) {
-        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "json_schema")) return jw.write(T.json_schema),
+        .@"struct", .@"union", .@"enum" => if (@hasDecl(T, "json_schema")) {
+            // Some leaf schemas (geometry, color, style and font) are
+            // already encoded JSON. Other leaves supply a typed Zig object.
+            const schema = T.json_schema;
+            const raw = comptime switch (@typeInfo(@TypeOf(schema))) {
+                .pointer => |p| switch (p.size) {
+                    .slice => p.child == u8,
+                    .one => @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8,
+                    else => false,
+                },
+                else => false,
+            };
+            if (!raw) return jw.write(schema);
+            try jw.beginWriteRaw();
+            try jw.writer.writeAll(schema);
+            jw.endWriteRaw();
+            return;
+        },
         else => {},
     }
     switch (@typeInfo(T)) {

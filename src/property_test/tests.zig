@@ -229,6 +229,12 @@ test "property port SEED pins scheduling and input generation but ITERATIONS lea
     }
 }
 
+fn describeShrink(report: *const api.Report) void {
+    std.debug.print("counterexample {any}, reason {any}, attempts {d}, accepted {d}, exhausted {}\n", .{
+        report.replay, report.reason, report.shrink_attempts, report.accepted_shrinks, report.budget_exhausted,
+    });
+}
+
 test "property port shrink deletes edits, retains the scheduler seed and ignores irrelevant failures" {
     const Case = struct {
         seed: ?u64 = null,
@@ -248,6 +254,7 @@ test "property port shrink deletes edits, retains the scheduler seed and ignores
     var report: api.Report = .{};
     var config = options(1);
     config.max_shrink_iters = 300;
+    errdefer describeShrink(&report);
     config.report = &report;
     try t.expectError(error.Diverged, api.propertyTest(a, t.io, "shrink", config, .{
         api.vector(api.range(u8, 1, 21), 1, 17), api.range(usize, 1, 33),
@@ -598,6 +605,7 @@ test "property port UTF-8 shrinks only complete Unicode scalars" {
     var report = api.Report{};
     config.report = &report;
     config.max_shrink_iters = 200;
+    errdefer describeShrink(&report);
     try t.expectError(error.Expected, api.propertyTest(a, t.io, "utf8", config, .{api.utf8(1, 25)}, &state));
     try expect(!state.invalid);
     try t.expectEqualStrings(".{ { 0, 0 } }", report.minimalInput());

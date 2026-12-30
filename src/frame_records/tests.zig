@@ -206,6 +206,55 @@ test "frame records dense and sparse lanes interleave, early stop and checkout" 
     try testing.expect(records.findHitbox(.{ .value = 3 }) != null);
 }
 
+test "frame records nested mounts freeze each shared child's visible paint prefix across replay" {
+    var records = try Records.init(a);
+    defer records.deinit();
+    var freed: f.FreedRecords = .{};
+    defer freed.deinit(a);
+    var direct = scene.Scene.init(a);
+    defer direct.deinit();
+    var replay = scene.Scene.init(a);
+    defer replay.deinit();
+
+    const prev = try records.beginFrame();
+    const parent = try records.beginPrepaint();
+    const shared = try records.beginPrepaint();
+    records.endRecord();
+    records.endRecord();
+
+    try records.beginPaint(parent);
+    // Root paints would flatten the child immediately after each mount.
+    // Include an empty paint and an intervening reuse so neither can pick
+    // up the operations appended on a later mount of the very same ID.
+    try records.beginPaint(shared);
+    records.endRecord();
+    try records.flattenRecord(shared, &direct);
+    try records.beginPaint(shared);
+    try records.insertPrimitive(quad(1));
+    records.endRecord();
+    try records.flattenRecord(shared, &direct);
+    try records.reusePaint(shared);
+    try records.flattenRecord(shared, &direct);
+    try records.beginPaint(shared);
+    try records.insertPrimitive(quad(2));
+    records.endRecord();
+    try records.flattenRecord(shared, &direct);
+    records.endRecord();
+    try records.finishFrame(prev, &freed);
+
+    try testing.expectEqual(4, direct.quads.items.len);
+    for ([_]f32{ 1, 1, 1, 2 }, direct.quads.items) |x, q| try testing.expectEqual(x, q.bounds.origin.x.value);
+    try records.flattenRecord(parent, &replay);
+    try testing.expectEqualDeep(direct.quads.items, replay.quads.items);
+    replay.clear();
+    const old = try records.beginFrame();
+    try records.reusePrepaint(parent);
+    try records.reusePaint(parent);
+    try records.flattenRecord(parent, &replay);
+    try records.finishFrame(old, &freed);
+    try testing.expectEqualDeep(direct.quads.items, replay.quads.items);
+}
+
 test "frame records real scene, focus, layers, cached child moves into new parent, then hides" {
     var app = try App.init(a, testing.io);
     defer app.deinit();
