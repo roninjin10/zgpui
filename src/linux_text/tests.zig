@@ -1638,3 +1638,67 @@ fn registerAutohintFace(allocator: std.mem.Allocator) !void {
 test "Linux scaler-only charmap allocation rolls back with face registration" {
     try t.checkAllAllocationFailures(a, registerAutohintFace, .{});
 }
+
+test "Linux text_wrap preserves the kerning before an ellipsis and resets it for the suffix" {
+    const TruncateFrom = @import("../line_wrapper.zig").TruncateFrom;
+    var backend = try init();
+    defer backend.deinit();
+    var system = try ts.TextSystem.init(a, t.io, backend.platform());
+    defer system.deinit();
+    try system.addFonts(&.{plex});
+    var window = ts.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+    const text = "The quick brown fox jumps over the lazy dog near the riverbank.";
+    const runs = [_]f.TextRun{.{ .font = font("IBM Plex Sans"), .len = text.len }};
+    const size = px(13);
+    var handle = try system.lineWrapper(runs[0].font, size);
+    defer handle.deinit();
+    const Case = struct { direction: TruncateFrom, result: []const u8, start: usize, units: f32 };
+    // IBM Plex Sans kerns f… by -30 units. The break after … suppresses
+    // the +5 for …a and -45 for …v, including on an unwrapped line.
+    for ([_]Case{
+        .{ .direction = .start, .result = "…azy dog near the riverbank.", .start = "…".len, .units = 803 },
+        .{ .direction = .middle, .result = "The quick brown f…verbank.", .start = "The quick brown f…".len, .units = 8755 },
+    }) |case| {
+        var cut = try handle.wrapper.truncateLine(text, px(170), "…", &runs, case.direction);
+        defer cut.deinit(a);
+        try t.expectEqualStrings(case.result, cut.text);
+        const lines = try window.shapeText(cut.text, size, cut.runs, null, null);
+        defer ts.WrappedLine.deinitMany(a, lines);
+        try t.expectEqual(1, lines.len);
+        const line = lines[0].layout.unwrapped_layout;
+        const x = line.xForIndex(case.start).value;
+        try t.expectApproxEqAbs(size.value * (case.units / 1000), x, 0.0001);
+        // Splitting at the break must not disable kerning within the
+        // remaining word. Compare all suffix positions to a fresh shape.
+        const suffix = cut.text[case.start..];
+        var alone = try layout(backend.platform(), handle.wrapper.font_id, suffix, size.value);
+        defer alone.deinit(a);
+        for (suffix, 0..) |_, i| {
+            try t.expectApproxEqAbs(x + alone.xForIndex(i).value, line.xForIndex(case.start + i).value, 0.0001);
+        }
+    }
+}
+
+test "Linux text_baselines keeps Lilex 16 on the half-pixel boundary at fractional scales" {
+    const grid = @import("../layout/rounding.zig");
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{lilex});
+    const id = try api.fontId(font("Lilex"));
+    var line = try layout(api, id, "Mono", 16);
+    defer line.deinit(a);
+    // GPUI normalizes the metrics to ems before scaling. Multiplying
+    // the design ascent by (size / em) instead moves the 1.25× row one
+    // pixel up because the measured baseline becomes 23.5000019.
+    try t.expectEqual(px(16.4), line.ascent);
+    try t.expectEqual(px(4.4), line.descent);
+    const logical = g.phi().toPixels(.from(px(16)), px(16));
+    for ([_]f32{ 1, 1.25, 1.5, 2 }, [_]f32{ 19, 23.5, 28.5, 38 }, [_]f32{ 19, 23, 28, 38 }) |scale, expected, snapped| {
+        const height = px(grid.roundToDevicePixel(logical.value, scale) / scale);
+        const baseline = line.baselineOffset(height);
+        try t.expectEqual(expected, baseline.value * scale);
+        try t.expectEqual(snapped, grid.roundToDevicePixel(baseline.value, scale));
+    }
+}
