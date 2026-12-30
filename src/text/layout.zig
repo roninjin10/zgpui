@@ -36,6 +36,72 @@ const Measurement = struct {
     }
 };
 
+// Syntax-highlighted lines can move between layout slots while scrolling.
+// Index the immutable inputs of *live* keys, never the placement or the
+// originating element. A collision just removes the older weak entry. The
+// final key or window shutdown disconnects the entry in either drop order.
+const HighlightIndex = struct {
+    const capacity = 512;
+    allocator: Allocator,
+    slots: [capacity]?*HighlightKey = @splat(null),
+
+    fn slot(input: *const SharedString) usize {
+        return @intCast(std.hash.Wyhash.hash(0, input.asStr()) % capacity);
+    }
+
+    fn deinit(self: *HighlightIndex) void {
+        for (self.slots) |entry| if (entry) |key| key.unlink();
+        self.allocator.destroy(self);
+    }
+};
+
+const HighlightKey = struct {
+    refs: usize = 1,
+    index: ?*HighlightIndex,
+    position: usize,
+    bytes: []const u8,
+    spans: []const style.HighlightSpan,
+    text_style: style.TextStyle,
+    runs: []f.TextRun,
+    size: Pixels,
+    height: Pixels,
+    scale: f32,
+    generation: usize,
+    measured: ?*Measurement = null,
+
+    fn matches(self: *const HighlightKey, input: *const SharedString, spans: []const style.HighlightSpan, base: *const style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) bool {
+        if (self.spans.len != spans.len or self.generation != generation or self.scale != scale or
+            !self.size.eql(size) or !self.height.eql(height) or !input.eqlStr(self.bytes) or
+            !self.text_style.eql(base.*)) return false;
+        for (spans, self.spans) |*next, *old| {
+            if (next.start != old.start or next.end != old.end or !next.style.eql(old.style)) return false;
+        }
+        return true;
+    }
+
+    fn unlink(self: *HighlightKey) void {
+        const index = self.index orelse return;
+        std.debug.assert(index.slots[self.position] == self);
+        index.slots[self.position] = null;
+        self.index = null;
+        index.allocator.free(self.bytes);
+        index.allocator.free(self.spans);
+        if (self.measured) |m| m.release();
+        self.measured = null;
+    }
+
+    fn release(self: *HighlightKey, a: Allocator) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        self.unlink();
+        a.free(self.runs);
+        var descriptor = self.text_style.font();
+        descriptor.deinit(a);
+        TextMeasure.freeOverflow(a, self.text_style);
+        a.destroy(self);
+    }
+};
+
 const Placement = struct { bounds: Bounds, alignment: f.TextAlign };
 const RunSource = union(enum) {
     runs: ?[]const f.TextRun,
@@ -56,6 +122,7 @@ const Label = struct {
 /// lists. Never reuse a live label or keep the measurement it used to own.
 pub const LabelPool = struct {
     owner: ?*Owner = null,
+    highlights: ?*HighlightIndex = null,
 
     // Layouts and retained measure keys can outlive their originating window.
     // Only the window and live labels own references. The spare owns none.
@@ -94,6 +161,8 @@ pub const LabelPool = struct {
     pub fn deinit(self: *LabelPool) void {
         if (self.owner) |owner| owner.release();
         self.owner = null;
+        if (self.highlights) |index| index.deinit();
+        self.highlights = null;
     }
 };
 
@@ -165,7 +234,10 @@ pub const TextLayout = struct {
         const rem = window.remSize();
         const size = inherited.font_size.toPixels(rem);
         const height = window.pixelSnap(inherited.line_height.toPixels(.from(size), rem));
-        return TextMeasure.initSource(self, input, source, inherited, size, height, window.scaleFactor(), window.textSystem().fontGeneration());
+        const system = window.textSystem();
+        if (@TypeOf(system) == *ts.WindowTextSystem and source == .highlights)
+            return TextMeasure.initHighlights(self, input, source.highlights, inherited, size, height, window.scaleFactor(), system);
+        return TextMeasure.initSource(self, input, source, inherited, size, height, window.scaleFactor(), system.fontGeneration());
     }
 
     pub fn request(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !lay.LayoutId {
@@ -359,6 +431,7 @@ pub const TextMeasure = struct {
     // key already owns a deep copy of all the inherited font slices.
     runs_borrow_font: bool = false,
     inline_label: bool = false,
+    highlight_key: ?*HighlightKey = null,
 
     fn inheritFontData(runs: []const f.TextRun, base: f.Font) bool {
         for (runs) |*run| {
@@ -372,6 +445,67 @@ pub const TextMeasure = struct {
 
     pub fn init(layout: TextLayout, input: *const SharedString, input_runs: ?[]const f.TextRun, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
         return initSource(layout, input, .{ .runs = input_runs }, inherited, size, height, scale, generation);
+    }
+
+    fn initHighlights(layout: TextLayout, input: *const SharedString, spans: []const style.HighlightSpan, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, system: *ts.WindowTextSystem) !TextMeasure {
+        const generation = system.fontGeneration();
+        const a = layout.state.allocator;
+        // A shared descriptor must not extend a temporary allocator's lifetime.
+        // Large documents already have a line cache. Bound the extra copies.
+        if (a.ptr != system.allocator.ptr or a.vtable != system.allocator.vtable or
+            input.asStr().len > 2048 or spans.len > 64)
+            return initSource(layout, input, .{ .highlights = spans }, inherited, size, height, scale, generation);
+        const index = system.labels.highlights orelse blk: {
+            const index = try a.create(HighlightIndex);
+            index.* = .{ .allocator = a };
+            system.labels.highlights = index;
+            break :blk index;
+        };
+        const position = HighlightIndex.slot(input);
+        const old = index.slots[position];
+        if (old) |key| {
+            if (key.matches(input, spans, &inherited, size, height, scale, generation)) {
+                key.refs += 1;
+                layout.state.next_key +%= 1;
+                return .{
+                    .text = input.clone(),
+                    .runs = key.runs,
+                    .text_style = key.text_style,
+                    .font_size = size,
+                    .line_height = height,
+                    .scale_factor = scale,
+                    .font_generation = generation,
+                    .element_state = layout.clone(),
+                    .key = layout.state.next_key,
+                    .runs_borrow_font = true,
+                    .highlight_key = key,
+                };
+            }
+        }
+        // Validation, descriptor cloning and run resolution all precede
+        // publication. An invalid span or failed allocation keeps the old hit.
+        var result = try initSource(layout, input, .{ .highlights = spans }, inherited, size, height, scale, generation);
+        errdefer result.deinit();
+        const key = try a.create(HighlightKey);
+        errdefer a.destroy(key);
+        const bytes = try a.dupe(u8, input.asStr());
+        errdefer a.free(bytes);
+        key.* = .{
+            .index = index,
+            .position = position,
+            .bytes = bytes,
+            .spans = try a.dupe(style.HighlightSpan, spans),
+            .text_style = result.text_style,
+            .runs = result.runs,
+            .size = size,
+            .height = height,
+            .scale = scale,
+            .generation = generation,
+        };
+        if (old) |prior| prior.unlink();
+        index.slots[position] = key;
+        result.highlight_key = key;
+        return result;
     }
 
     fn initSource(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
@@ -455,7 +589,9 @@ pub const TextMeasure = struct {
 
     pub fn deinit(self: *TextMeasure) void {
         const a = self.element_state.state.allocator;
-        if (self.inline_label) {
+        if (self.highlight_key) |key| {
+            key.release(a);
+        } else if (self.inline_label) {
             std.debug.assert(self.element_state.state.label == .borrowed);
             self.element_state.state.label = .available;
         } else {
@@ -470,10 +606,12 @@ pub const TextMeasure = struct {
     }
 
     pub fn reuseMeasurement(self: *TextMeasure, previous: *TextMeasure) bool {
-        if (!self.text.eql(previous.text) or !self.font_size.eql(previous.font_size) or !self.line_height.eql(previous.line_height) or
-            self.scale_factor != previous.scale_factor or self.font_generation != previous.font_generation or
-            self.runs.len != previous.runs.len or !self.text_style.eql(previous.text_style)) return false;
-        for (self.runs, previous.runs) |next, old| if (!next.eql(old)) return false;
+        if (self.highlight_key == null or self.highlight_key != previous.highlight_key) {
+            if (!self.text.eql(previous.text) or !self.font_size.eql(previous.font_size) or !self.line_height.eql(previous.line_height) or
+                self.scale_factor != previous.scale_factor or self.font_generation != previous.font_generation or
+                self.runs.len != previous.runs.len or !self.text_style.eql(previous.text_style)) return false;
+            for (self.runs, previous.runs) |next, old| if (!next.eql(old)) return false;
+        }
         const previous_state = previous.element_state.state;
         const m = previous_state.measured orelse return false;
         // Immutable measured lines are safe to share when the previous
@@ -508,6 +646,25 @@ pub const TextMeasure = struct {
         if (current) |existing| {
             if (equalWidth(wrap_width, existing.wrap_width) and equalWidth(trunc_width, existing.truncate_width)) return existing.result;
         }
+        // Another layout slot may own the same highlighted content. Only
+        // share immutable lines under the same constraints and font epoch.
+        // Keep ellipsis handling on the regular line-wrapper path.
+        const shared = if (self.highlight_key) |key|
+            if (key.index != null and key.index == system.labels.highlights and s.text_overflow == null and
+                self.font_generation == system.fontGeneration()) key else null
+        else
+            null;
+        if (shared) |key| {
+            if (key.measured) |m| {
+                if (equalWidth(wrap_width, m.wrap_width) and equalWidth(trunc_width, m.truncate_width)) {
+                    if (final or current == null) {
+                        m.refs += 1;
+                        state.replace(self.key, m);
+                    }
+                    return m.result;
+                }
+            }
+        }
         var clipped = try self.truncated(system, hard_break, wrap_width, trunc_width);
         defer clipped.deinit(system.text_system.allocator);
         const shaped = system.shapeText(clipped.text, self.font_size, clipped.runs, wrap_width, s.line_clamp) catch |err| switch (err) {
@@ -540,6 +697,14 @@ pub const TextMeasure = struct {
             };
             state.replace(self.key, m);
             retained = true;
+            if (shared) |key| {
+                // Do not publish a failed backend shape or a stale font epoch.
+                if (shaped.len != 0 and key.index != null and self.font_generation == system.fontGeneration()) {
+                    if (key.measured) |old| old.release();
+                    m.refs += 1;
+                    key.measured = m;
+                }
+            }
         }
         return result;
     }
@@ -815,4 +980,212 @@ test "window label pool holds only one spare during steady-state key replacement
         old = next;
     }
     try t.expectEqual(3, counted.allocations);
+}
+
+test "highlighted content can change layout slots without allocating, aliasing placement or overwriting a final width" {
+    const t = std.testing;
+    var counted = t.FailingAllocator.init(t.allocator, .{});
+    const a = counted.allocator();
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(a, &system);
+    var alive = true;
+    defer if (alive) window.deinit();
+    const input = SharedString.newStatic("Several words that wrap in a narrow parent");
+    const spans = [_]style.HighlightSpan{ .init(0, 7, f.Hsla.blue()), .init(8, 13, f.FontWeight.BOLD) };
+    var first = try TextLayout.init(a);
+    defer first.deinit();
+    var second = try TextLayout.init(a);
+    defer second.deinit();
+    var old = try TextMeasure.initHighlights(first, &input, &spans, .{}, px(10), px(16), 1, &window);
+    defer old.deinit();
+    const wide = lay.AvailableSpace.maxSize();
+    const narrow = lay.Constraints{ .width = .fromPixels(px(60)), .height = .max_content };
+    const natural = try old.measure(.{}, wide, true, &window);
+    const placed = Bounds.init(.init(px(3), px(17)), natural.size);
+    try first.prepaint(placed, .left);
+    window.finishFrame();
+    window.finishFrame();
+    try t.expectEqual(0, window.lastFrameWrappedLineCount());
+
+    counted.fail_index = counted.alloc_index;
+    var next = try TextMeasure.initHighlights(second, &input, &spans, .{}, px(10), px(16), 1, &window);
+    defer next.deinit();
+    try t.expect(old.highlight_key != null and old.highlight_key == next.highlight_key);
+    try t.expect(!second.isMeasured());
+    try t.expectEqual(natural, try next.measure(.{}, wide, true, &window));
+    try t.expect(first.state.measured == second.state.measured);
+    try t.expect(!second.isPlaced() and !counted.has_induced_failure);
+    counted.fail_index = std.math.maxInt(usize);
+    const wrapped = try next.measure(.{}, narrow, true, &window);
+    try t.expect(wrapped.size.height.value > natural.size.height.value);
+    try t.expect(first.state.measured != second.state.measured);
+    try t.expectEqual(wrapped, try old.measure(.{}, narrow, false, &window));
+    try t.expectEqual(placed, first.bounds().?);
+    try t.expectEqual(natural.size, first.lines()[0].layout.size(px(16)));
+    try t.expectEqual(wrapped.size, second.lines()[0].layout.size(px(16)));
+    window.deinit();
+    alive = false;
+    try t.expect(old.highlight_key.?.index == null);
+    try t.expectEqualStrings(input.asStr(), first.lines()[0].text);
+    try t.expect(next.runs[0].color.eql(f.Hsla.blue()));
+}
+
+test "highlighted snapshots match cold resolution through descriptor, span, generation and constraint changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(a, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+    const input = SharedString.newStatic("aébc def ghi jkl");
+    const spans = [_]style.HighlightSpan{ .init(1, 3, f.Hsla.blue()), .init(5, 5, f.FontStyle.italic) };
+    for (0..18) |change| {
+        var first = try TextLayout.init(a);
+        defer first.deinit();
+        var old = try TextMeasure.initHighlights(first, &input, &spans, .{}, px(10), px(16), 1, &window);
+        defer old.deinit();
+        _ = try old.measure(.{}, lay.AvailableSpace.maxSize(), true, &window);
+
+        var base = style.TextStyle{};
+        var edited = spans;
+        var size = px(10);
+        var height = px(16);
+        var scale: f32 = 1;
+        switch (change) {
+            0 => edited[0].start = 0,
+            1 => edited[0].end = 4,
+            2 => edited[0].style.color = null,
+            3 => edited[0].style.font_weight = .BOLD,
+            4 => edited[0].style.font_style = .italic,
+            5 => edited[0].style.underline = .{},
+            6 => edited[0].style.background_color = f.Hsla.blue(),
+            7 => edited[0].style.fade_out = 0.25,
+            8 => edited[0].style.strikethrough = .{},
+            9 => base.font_fallbacks = .fromFonts(&.{"Emoji"}),
+            10 => base.font_features = .disableLigatures(),
+            11 => base.text_overflow = .{ .truncate = "..." },
+            12 => base.white_space = .nowrap,
+            13 => base.line_clamp = 1,
+            14 => size = px(12),
+            15 => height = px(20),
+            16 => scale = 2,
+            else => try system.addFonts(&.{"new font data"}),
+        }
+        var second = try TextLayout.init(a);
+        defer second.deinit();
+        var next = try TextMeasure.initHighlights(second, &input, &edited, base, size, height, scale, &window);
+        defer next.deinit();
+        try t.expect(old.highlight_key != next.highlight_key);
+        try t.expect(old.highlight_key.?.index == null);
+        try t.expectEqualStrings(input.asStr(), first.lines()[0].text);
+        var cold_layout = try TextLayout.init(a);
+        defer cold_layout.deinit();
+        var cold = try TextMeasure.initSource(cold_layout, &input, .{ .highlights = &edited }, base, size, height, scale, system.fontGeneration());
+        defer cold.deinit();
+        try t.expectEqual(cold.runs.len, next.runs.len);
+        for (cold.runs, next.runs) |*expected, *actual| try t.expect(expected.eql(actual.*));
+        const width = lay.Constraints{ .width = .fromPixels(px(32)), .height = .max_content };
+        try t.expectEqual(try cold.measure(.{}, width, true, &window), try next.measure(.{}, width, true, &window));
+        const expected = try cold_layout.wrappedText(a);
+        defer a.free(expected);
+        const actual = try second.wrappedText(a);
+        defer a.free(actual);
+        try t.expectEqualStrings(expected, actual);
+        try t.expectEqualDeep(cold_layout.lines()[0].decoration_runs, second.lines()[0].decoration_runs);
+    }
+}
+
+fn exerciseHighlightReplacement(a: Allocator) !void {
+    const t = std.testing;
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&backend));
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+    const input = SharedString.newStatic("aébc");
+    const spans = [_]style.HighlightSpan{.init(1, 3, f.FontWeight.BOLD)};
+    var layout = try TextLayout.init(a);
+    defer layout.deinit();
+    var retained = try TextMeasure.initHighlights(layout, &input, &spans, .{}, px(12), px(16), 1, &window);
+    defer retained.deinit();
+    var family = "Emoji".*;
+    var marker = "...".*;
+    var edited = spans;
+    edited[0].style.underline = .{};
+    const next = style.TextStyle{ .font_fallbacks = .fromFonts(&.{&family}), .text_overflow = .{ .truncate = &marker } };
+    var replacement = TextMeasure.initHighlights(layout, &input, &edited, next, px(12), px(16), 1, &window) catch |err| {
+        var retry = try TextMeasure.initHighlights(layout, &input, &spans, .{}, px(12), px(16), 1, &window);
+        defer retry.deinit();
+        try t.expect(retained.highlight_key == retry.highlight_key);
+        return err;
+    };
+    defer replacement.deinit();
+    family[0] = 'X';
+    marker[0] = 'X';
+    edited[0].style.underline = null;
+    try t.expectEqualStrings("Emoji", replacement.text_style.font_fallbacks.?.families[0]);
+    try t.expectEqualStrings("...", replacement.text_style.text_overflow.?.truncate);
+    try t.expect(replacement.highlight_key.?.spans[0].style.underline != null);
+    try t.expect(retained.highlight_key.?.index == null);
+    try t.expect(retained.runs[1].font.weight.eql(.BOLD));
+}
+
+test "highlighted entry replacement is atomic under allocation failure and owns all copied inputs" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseHighlightReplacement, .{});
+}
+
+test "highlight collisions, invalid UTF-8 boundaries and transient backend failures never supply another line" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Backend = struct {
+        fn fail(_: *anyopaque, _: Allocator, _: []const u8, _: Pixels, _: []const l.FontRun) anyerror!l.LineLayout {
+            return error.ShapeFailed;
+        }
+    };
+    var backend = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(a, t.io, .init(&backend));
+    defer system.deinit();
+    const original = system.backend.vtable;
+    var faulty = original.*;
+    faulty.layoutLine = Backend.fail;
+    var window = ts.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+    var first = try TextLayout.init(a);
+    defer first.deinit();
+    var second = try TextLayout.init(a);
+    defer second.deinit();
+    const input = SharedString.newStatic("aébc");
+    const spans = [_]style.HighlightSpan{.init(1, 3, f.Hsla.blue())};
+    var old = try TextMeasure.initHighlights(first, &input, &spans, .{}, px(10), px(16), 1, &window);
+    defer old.deinit();
+    const invalid = [_]style.HighlightSpan{.init(1, 2, f.Hsla.blue())};
+    try t.expectError(error.InvalidTextRange, TextMeasure.initHighlights(second, &input, &invalid, .{}, px(10), px(16), 1, &window));
+    system.backend.vtable = &faulty;
+    _ = try old.measure(.{}, lay.AvailableSpace.maxSize(), true, &window);
+    try t.expect(first.lines().len == 0 and old.highlight_key.?.measured == null);
+    system.backend.vtable = original;
+    var retry = try TextMeasure.initHighlights(second, &input, &spans, .{}, px(10), px(16), 1, &window);
+    defer retry.deinit();
+    try t.expect(old.highlight_key == retry.highlight_key);
+    _ = try retry.measure(.{}, lay.AvailableSpace.maxSize(), true, &window);
+    try t.expectEqualStrings(input.asStr(), second.lines()[0].text);
+    var buf: [16]u8 = undefined;
+    for (0..16384) |n| {
+        const bytes = try std.fmt.bufPrint(&buf, "abc{d}", .{n});
+        var candidate = try SharedString.init(a, bytes);
+        defer candidate.deinit();
+        if (HighlightIndex.slot(&input) != HighlightIndex.slot(&candidate)) continue;
+        var changed = try TextMeasure.initHighlights(first, &candidate, &spans, .{}, px(10), px(16), 1, &window);
+        defer changed.deinit();
+        try t.expect(changed.highlight_key != retry.highlight_key);
+        try t.expect(retry.highlight_key.?.index == null);
+        _ = try changed.measure(.{}, lay.AvailableSpace.maxSize(), true, &window);
+        try t.expectEqualStrings(bytes, first.lines()[0].text);
+        try t.expectEqualStrings(input.asStr(), second.lines()[0].text);
+        return;
+    }
+    return error.NoCollisionFound;
 }
