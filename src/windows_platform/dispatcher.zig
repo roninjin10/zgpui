@@ -335,14 +335,18 @@ pub const WindowsDispatcher = struct {
         var timers = self.timers;
         self.timers = .{};
         self.mutex.unlock(self.io);
-        while (timers.popFirst()) |node| {
-            const pending: *PendingTimer = @fieldParentPtr("node", node);
-            SetThreadpoolTimer(pending.timer, null, 0, 0);
-            WaitForThreadpoolTimerCallbacks(pending.timer, 1);
-            CloseThreadpoolTimer(pending.timer);
-            if (pending.runnable) |r| r.deinit();
-            self.allocator.destroy(pending);
-        }
+        // The queue and its deterministic tests are portable. Only a
+        // native dispatcher can register a Windows timer.
+        if (comptime @import("builtin").os.tag == .windows) {
+            while (timers.popFirst()) |node| {
+                const pending: *PendingTimer = @fieldParentPtr("node", node);
+                SetThreadpoolTimer(pending.timer, null, 0, 0);
+                WaitForThreadpoolTimerCallbacks(pending.timer, 1);
+                CloseThreadpoolTimer(pending.timer);
+                if (pending.runnable) |r| r.deinit();
+                self.allocator.destroy(pending);
+            }
+        } else std.debug.assert(timers.first == null);
         while (self.failed.popFirst()) |node| self.cancel(.fromNode(node));
         while (self.queue.receiver.tryPop() catch null) |r| self.cancel(r);
         self.queue.deinit();
