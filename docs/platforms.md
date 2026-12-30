@@ -78,7 +78,7 @@ The illumos host runs the Unix dispatcher and timer-driven windows with fixed-wi
 python3 tools/illumos/build.py
 ```
 
-Zig 0.17.1 does not ship the target libc. Its illumos directory reader also propagates errors outside the declared error set. The [builder](../tools/illumos/build.py) verifies the standard library source, narrows those errors in a temporary copy and compiles the application with compiler-rt. It leaves the installed compiler unchanged. Copy `zig-out/hello_world.o` to x86-64 OmniOS and link against the guest libraries.
+Zig 0.17.1 does not ship the target libc. Its illumos directory reader also propagates errors outside the declared error set. The [builder](../tools/illumos/build.py) verifies the standard library source, narrows those errors in a temporary copy, supplies [pthread waits](../tools/illumos/parking.zig) for the two missing thread parking operations and compiles the application with compiler-rt. It leaves the installed compiler unchanged. Copy `zig-out/hello_world.o` to x86-64 OmniOS and link against the guest libraries.
 
 ```sh
 gcc -m64 -o hello_world hello_world.o -lsocket -lnsl -lm -lpthread -ldl

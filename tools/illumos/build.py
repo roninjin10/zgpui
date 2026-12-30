@@ -30,7 +30,17 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         patched = Path(work) / "lib"
         shutil.copytree(lib, patched)
-        (patched / threaded).write_bytes(data.replace(before, after))
+        # The other two illumos branches in this Zig release panic on
+        # every thread park/unpark. Keep the standard futex and cancellation
+        # protocol and supply its two missing operations via pthreads.
+        adapter = Path(__file__).with_name("parking.zig")
+        shutil.copyfile(adapter, (patched / threaded).with_name("parking.zig"))
+        data = data.replace(before, after)
+        data = data.replace(b'@panic("TODO: illumos lwp_park")',
+                            b'@import("parking.zig").park(timeout, unpark_flag, nowPosix, timestampToPosix) catch return error.Timeout')
+        data = data.replace(b'@panic("TODO: illumos lwp_unpark")',
+                            b'@import("parking.zig").unpark(tids)')
+        (patched / threaded).write_bytes(data)
         subprocess.run([
             "zig", "build", "check-unix", "-Dtarget=x86_64-illumos", "-j1",
             f"-Dillumos-zig-lib={patched}", "--summary", "all",
