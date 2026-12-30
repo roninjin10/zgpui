@@ -1515,7 +1515,7 @@ test "div mouse listeners survive frame teardown and every allocation failure du
             self.released.* += 1;
         }
 
-        fn exercise(gpa: std.mem.Allocator) !void {
+        fn exercise(gpa: std.mem.Allocator, paired: bool) !void {
             var created: usize = 0;
             var released: usize = 0;
             var next: usize = 0;
@@ -1532,8 +1532,14 @@ test "div mouse listeners survive frame teardown and every allocation failure du
                 var row = (try d.div(Window, gpa)).sizeFull();
                 var transferred = false;
                 defer if (!transferred) row.deinit();
+                if (paired) {
+                    created += 1;
+                    row = row.onMouseMove(@This(){ .index = 0, .next = &next, .released = &released });
+                    try row.check();
+                    next += 1;
+                }
                 const listeners = try row.interactivity().listeners();
-                for (0..4) |i| {
+                for (created..4) |i| {
                     created += 1;
                     const probe = @This(){ .index = i, .next = &next, .released = &released };
                     listeners.addMouse(.mouse_move, .bubble, null, .inside, probe) catch |err| {
@@ -1553,7 +1559,8 @@ test "div mouse listeners survive frame teardown and every allocation failure du
             if (failure) |err| return err;
         }
     };
-    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{false});
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{true});
 }
 
 test "div inline click listener survives spill failure and preserves delivery order" {
@@ -1570,7 +1577,7 @@ test "div inline click listener survives spill failure and preserves delivery or
             self.released.* += 1;
         }
 
-        fn exercise(gpa: std.mem.Allocator) !void {
+        fn exercise(gpa: std.mem.Allocator, paired: bool) !void {
             var app = try App.init(allocator, t.io);
             defer app.deinit();
             var w: Window = undefined;
@@ -1582,8 +1589,13 @@ test "div inline click listener survives spill failure and preserves delivery or
             defer std.debug.assert(released == created);
             var item = d.Interactivity(Window).init(gpa);
             defer item.deinit();
+            if (paired) {
+                created += 1;
+                _ = item.onClick(@This(){ .index = 0, .next = &next, .released = &released });
+                try item.check();
+            }
             const listeners = try item.listeners();
-            for (0..4) |i| {
+            for (created..4) |i| {
                 created += 1;
                 listeners.addClick(false, @This(){ .index = i, .next = &next, .released = &released }) catch |err| {
                     try t.expectEqual(i, listeners.clicks.items.len);
@@ -1596,7 +1608,85 @@ test "div inline click listener survives spill failure and preserves delivery or
             try t.expectEqual(4, next);
         }
     };
-    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{});
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{false});
+    try t.checkAllAllocationFailures(allocator, Probe.exercise, .{true});
+}
+
+test "div first retained listener shares its allocation and keeps an independent lifetime" {
+    const Probe = struct {
+        drops: *usize,
+        calls: *usize,
+        owner: ?*d.Interactivity(Window),
+        marker: u8 align(64) = 42,
+
+        pub fn call(self: *const @This(), _: *const input.ClickEvent, _: *Window, _: *App) !void {
+            if (self.owner) |owner| owner.deinit();
+            // The call's temporary reference must keep the capture alive
+            // even after releasing the last owning bundle from inside it.
+            try t.expectEqual(0, self.drops.*);
+            try t.expectEqual(42, self.marker);
+            self.calls.* += 1;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.drops.* += 1;
+        }
+    };
+    var app = try App.init(allocator, t.io);
+    defer app.deinit();
+    var w: Window = undefined;
+    try w.init(&app);
+    defer w.deinit();
+    for ([_]bool{ false, true }) |reentrant| {
+        var counted = t.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+        var drops: usize = 0;
+        var calls: usize = 0;
+        var item = d.Interactivity(Window).init(counted.allocator());
+        _ = item.onClick(Probe{ .drops = &drops, .calls = &calls, .owner = if (reentrant) &item else null });
+        try item.check();
+        try t.expectEqual(1, counted.allocations);
+        const click = item.bindings.?.clicks.items[0];
+        if (reentrant) {
+            try click.call(.{ &input.ClickEvent.default, &w, &app });
+        } else {
+            var held = click.clone();
+            item.deinit();
+            try t.expectEqual(0, drops);
+            try held.call(.{ &input.ClickEvent.default, &w, &app });
+            try t.expectEqual(0, drops);
+            held.deinit();
+        }
+        try t.expectEqual(1, calls);
+        try t.expectEqual(1, drops);
+        try t.expectEqual(1, counted.deallocations);
+    }
+}
+
+test "div first mouse listener uses one allocation and preserves capture destructor order" {
+    const Probe = struct {
+        sequence: *usize,
+        digit: usize,
+        pub fn call(_: *const @This(), _: anytype, _: *Window, _: *App) void {}
+        pub fn deinit(self: *@This()) void {
+            self.sequence.* = self.sequence.* * 10 + self.digit;
+        }
+    };
+    for ([_]bool{ false, true }) |click_first| {
+        var counted = t.FailingAllocator.init(allocator, .{ .fail_index = 2 });
+        var drop_sequence: usize = 0;
+        var item = d.Interactivity(Window).init(counted.allocator());
+        const mouse = Probe{ .sequence = &drop_sequence, .digit = 1 };
+        const click = Probe{ .sequence = &drop_sequence, .digit = 2 };
+        if (click_first) {
+            _ = item.onClick(click).onMouseMove(mouse);
+        } else {
+            _ = item.onMouseMove(mouse).onClick(click);
+        }
+        try item.check();
+        try t.expectEqual(2, counted.allocations);
+        item.deinit();
+        try t.expectEqual(12, drop_sequence);
+        try t.expectEqual(2, counted.deallocations);
+    }
 }
 
 test "anonymous Div preserves cursor, window controls and inherited paint scopes around a canvas" {

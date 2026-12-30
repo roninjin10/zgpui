@@ -48,17 +48,16 @@ pub fn Callback(comptime Args: type, comptime R: type) type {
             return create(a, listener, map, {});
         }
 
-        fn create(a: Allocator, listener: anytype, comptime map: anytype, owner: anytype) !Self {
-            const T = @TypeOf(listener);
+        fn Capture(comptime T: type, comptime direct: anytype, comptime map: anytype) type {
             const function = @typeInfo(T) == .@"fn";
-            const Box = struct {
+            return struct {
                 header: Header,
                 value: if (function) void else T,
 
                 fn call(h: *Header, args: Args) anyerror!R {
                     const self: *@This() = @alignCast(@fieldParentPtr("header", h));
                     const f = switch (@typeInfo(T)) {
-                        .@"fn" => listener,
+                        .@"fn" => direct,
                         .pointer => self.value,
                         else => &self.value,
                     };
@@ -76,6 +75,52 @@ pub fn Callback(comptime Args: type, comptime R: type) type {
                     allocator.destroy(self);
                 }
             };
+        }
+
+        // The first retained listener can share a reservation with its
+        // binding bundle. The callback may also be cloned independently or
+        // be held by an in-flight call when the bundle is destroyed. Drop
+        // each object at its own last reference, then free the pair.
+        pub fn initBeside(comptime Owner: type, a: Allocator, listener: anytype, comptime map: anytype) !struct {
+            owner: *Owner,
+            release_owner: *const fn (*Owner) void,
+            callback: Self,
+        } {
+            const T = @TypeOf(listener);
+            const function = @typeInfo(T) == .@"fn";
+            const Box = Capture(T, if (function) listener else {}, map);
+            const Pair = struct {
+                owner: Owner,
+                capture: Box,
+                remaining: u8,
+
+                fn release(self: *@This()) void {
+                    self.remaining -= 1;
+                    if (self.remaining == 0) self.capture.header.allocator.destroy(self);
+                }
+                fn releaseOwner(owner: *Owner) void {
+                    const self: *@This() = @alignCast(@fieldParentPtr("owner", owner));
+                    self.release();
+                }
+                fn destroy(h: *Header) void {
+                    const capture: *Box = @alignCast(@fieldParentPtr("header", h));
+                    const self: *@This() = @alignCast(@fieldParentPtr("capture", capture));
+                    Box.dropCapture(h);
+                    self.release();
+                }
+            };
+            var value = if (function) {} else listener;
+            errdefer common.drop(a, &value);
+            const pair = try a.create(Pair);
+            pair.remaining = 2;
+            pair.capture = .{ .header = .{ .allocator = a, .call = Box.call, .destroy = Pair.destroy }, .value = value };
+            return .{ .owner = &pair.owner, .release_owner = Pair.releaseOwner, .callback = .{ .header = &pair.capture.header } };
+        }
+
+        fn create(a: Allocator, listener: anytype, comptime map: anytype, owner: anytype) !Self {
+            const T = @TypeOf(listener);
+            const function = @typeInfo(T) == .@"fn";
+            const Box = Capture(T, if (function) listener else {}, map);
             var value = if (function) {} else listener;
             errdefer common.drop(a, &value);
             if (@TypeOf(owner) != void and owner.* == .arena and storage.drawInProgress()) {

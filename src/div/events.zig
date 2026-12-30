@@ -185,6 +185,7 @@ pub fn Bindings(comptime W: type) type {
 
         allocator: Allocator,
         refs: usize = 1,
+        release_storage: ?*const fn (*Self) void = null,
         // Bindings stay at a stable address even after the frame is gone.
         // The first mouse and click registrations need no separate lists.
         first_mouse: [1]Mouse = undefined,
@@ -238,7 +239,7 @@ pub fn Bindings(comptime W: type) type {
             inline for (.{ "aux_clicks", "drops", "drag_styles" }) |name| cb.clear(a, &@field(self, name));
             inline for (.{ "drag", "can_drop", "hover", "key_context", "focus_handle", "hover_group", "active_group", "scroll_handle" }) |name| common.drop(a, &@field(self, name));
             if (self.active) |state| state.release();
-            a.destroy(self);
+            if (self.release_storage) |release_storage| release_storage(self) else a.destroy(self);
         }
         fn cast(raw: ?*anyopaque) *Self {
             return @ptrCast(@alignCast(raw.?));
@@ -254,18 +255,47 @@ pub fn Bindings(comptime W: type) type {
             return self.clicks.items.len != 0 or self.aux_clicks.items.len != 0 or self.drag != null;
         }
 
-        pub fn addMouse(self: *Self, comptime tag: std.meta.Tag(input.MouseEvent), phase: Phase, button: ?input.MouseButton, filter: Filter, listener: anytype) !void {
-            const Map = struct {
+        fn MouseMap(comptime tag: std.meta.Tag(input.MouseEvent)) type {
+            return struct {
                 fn run(f: anytype, args: anytype) anyerror!void {
                     return invoke(f, .{ @field(args[0], @tagName(tag)), args[2], args[3] });
                 }
             };
+        }
+
+        // Construction of the bundle and its first listener is atomic.
+        // Additional listeners use the same spill path as an empty bundle.
+        pub fn initMouse(a: Allocator, comptime tag: std.meta.Tag(input.MouseEvent), phase: Phase, button: ?input.MouseButton, filter: Filter, listener: anytype) !*Self {
+            const pair = try @FieldType(Mouse, "listener").initBeside(Self, a, listener, MouseMap(tag).run);
+            const result = pair.owner;
+            result.* = .{ .allocator = a, .release_storage = pair.release_owner };
+            result.mouse = .initBuffer(&result.first_mouse);
+            result.mouse.appendAssumeCapacity(.{
+                .tag = tag,
+                .phase = phase,
+                .button = button,
+                .filter = filter,
+                .listener = pair.callback,
+            });
+            return result;
+        }
+
+        pub fn initClick(a: Allocator, listener: anytype) !*Self {
+            const pair = try Click.initBeside(Self, a, listener, invoke);
+            const result = pair.owner;
+            result.* = .{ .allocator = a, .release_storage = pair.release_owner };
+            result.clicks = .initBuffer(&result.first_click);
+            result.clicks.appendAssumeCapacity(pair.callback);
+            return result;
+        }
+
+        pub fn addMouse(self: *Self, comptime tag: std.meta.Tag(input.MouseEvent), phase: Phase, button: ?input.MouseButton, filter: Filter, listener: anytype) !void {
             try self.appendListener(Mouse, &self.mouse, &self.first_mouse, .{
                 .tag = tag,
                 .phase = phase,
                 .button = button,
                 .filter = filter,
-                .listener = try .initMapped(self.allocator, listener, Map.run),
+                .listener = try .initMapped(self.allocator, listener, MouseMap(tag).run),
             });
         }
 

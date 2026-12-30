@@ -20,6 +20,27 @@ pub fn InteractiveElement(comptime W: type, comptime Self: type) type {
         fn bind(self: Self, comptime method: []const u8, args: anytype) Self {
             var result = self;
             const i = result.interactivity();
+            // Preserve custom listener factories. For ordinary GPUI
+            // interactivity the bundle is still private at its first bind.
+            if (comptime @TypeOf(i) == *@import("interaction.zig").Interactivity(W)) {
+                if (comptime std.mem.eql(u8, method, "addMouse")) {
+                    if (i.bindings == null) {
+                        i.bindings = @call(.auto, Bindings.initMouse, .{i.allocator} ++ args) catch |err| {
+                            i.fail(err);
+                            return result;
+                        };
+                        return result;
+                    }
+                } else if (comptime std.mem.eql(u8, method, "addClick")) {
+                    if (!args[0] and i.bindings == null) {
+                        i.bindings = Bindings.initClick(i.allocator, args[1]) catch |err| {
+                            i.fail(err);
+                            return result;
+                        };
+                        return result;
+                    }
+                }
+            }
             const handlers = i.listeners() catch |err| {
                 // Storage was not allocated, so consume object listeners here.
                 inline for (args, 0..) |arg, index| {
