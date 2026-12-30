@@ -101,16 +101,26 @@ inline fn rectFromAxes(first: Pair, size: Pair) Rect {
 /// Preserve the subtraction in Rect.fromCorners even for a fully visible
 /// primitive. A rounded far corner may give a different extent than the input.
 pub inline fn visibleIntersection(bounds: Rect, mask: Rect) ?Rect {
+    var clipped: Rect = undefined;
+    return if (clipInto(bounds, mask, &clipped)) clipped else null;
+}
+
+inline fn clipInto(bounds: Rect, mask: Rect, out: *Rect) bool {
     const a: Pair = .{ bounds.left().value, bounds.top().value };
     const b: Pair = .{ mask.left().value, mask.top().value };
     const a_end = a + Pair{ bounds.size.width.value, bounds.size.height.value };
     const b_end = b + Pair{ mask.size.width.value, mask.size.height.value };
-    if (!finiteCorners(a_end, b_end)) return exceptionalIntersection(bounds, mask);
+    if (!finiteCorners(a_end, b_end)) {
+        @branchHint(.cold);
+        out.* = exceptionalIntersection(bounds, mask) orelse return false;
+        return true;
+    }
     const first = @select(f32, a > b, a, b);
     const last = @select(f32, a_end <= b_end, a_end, b_end);
     const size = last - first;
-    if (@reduce(.Or, size <= @as(Pair, @splat(0)))) return null;
-    return rectFromAxes(first, size);
+    if (@reduce(.Or, size <= @as(Pair, @splat(0)))) return false;
+    out.* = rectFromAxes(first, size);
+    return true;
 }
 
 /// Preserve total ordering of NaNs, including their signs and payloads.
@@ -587,7 +597,8 @@ pub const Scene = struct {
     }
 
     inline fn insertInstance(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind)) InsertError!bool {
-        const clipped = visibleIntersection(transformedBounds(kind, p), instanceMask(kind, p).bounds) orelse return false;
+        var clipped: Rect = undefined;
+        if (!clipInto(transformedBounds(kind, p), instanceMask(kind, p).bounds, &clipped)) return false;
         try self.insertVisible(kind, p, clipped);
         return true;
     }
@@ -604,7 +615,14 @@ pub const Scene = struct {
         } else null;
 
         if (self.layer_stack.getLastOrNull()) |layer_ix| {
-            try self.insertInLayer(kind, p, clipped, layer_ix);
+            if (comptime isSprite(kind)) {
+                try self.insertInLayer(kind, p, clipped, layer_ix);
+            } else {
+                // Isolate the large queue and relocation path from direct
+                // insertion. The input can refer to a list about to grow.
+                const pending = p.*;
+                try @call(.never_inline, insertInLayer, .{ self, kind, &pending, clipped, layer_ix });
+            }
         } else {
             try self.insertDirect(kind, p, clipped);
         }
@@ -1039,6 +1057,69 @@ fn countIndices(
     }
 }
 
+/// When both the draw order and the texture share their upper 28 bits
+/// across the list, the two low nibbles form an exact lexicographic key.
+/// Count while reading the instances and retain only a byte per source and
+/// two bytes per destination in the existing scratch. A late mismatch is
+/// harmless. The generic sort overwrites all scratch before reading it.
+fn sortDenseSprites(comptime kind: PrimitiveKind, instances: []Instance(kind), keys: []SortKey) bool {
+    std.debug.assert(instances.len == keys.len and instances.len > 0 and instances.len <= std.math.maxInt(u16));
+    const bytes = std.mem.sliceAsBytes(keys);
+    const split = instances.len * @sizeOf(u16);
+    const indices = @as([*]u16, @ptrCast(keys.ptr))[0..instances.len];
+    const codes = bytes[split..][0..instances.len];
+    var offsets: [256]u16 = @splat(0);
+    const first_order = instances[0].order;
+    const first_texture = instances[0].tile.texture_id.index;
+    for (instances, codes) |*sprite, *code| {
+        const order = sprite.order;
+        const texture = sprite.tile.texture_id.index;
+        if (((order ^ first_order) | (texture ^ first_texture)) >= 16) return false;
+        const bucket: u8 = @truncate((order << 4) | (texture & 15));
+        code.* = bucket;
+        offsets[bucket] += 1;
+    }
+    var start: u16 = 0;
+    for (&offsets) |*offset| {
+        const count = offset.*;
+        offset.* = start;
+        start += count;
+    }
+    for (codes, 0..) |bucket, source| {
+        const offset = &offsets[bucket];
+        indices[offset.*] = @intCast(source);
+        offset.* += 1;
+    }
+    applyPermutation(kind, instances, indices);
+    return true;
+}
+
+inline fn sourceIndex(entry: anytype) if (@TypeOf(entry) == *SortKey) *usize else *u16 {
+    return if (@TypeOf(entry) == *SortKey) &entry.index else entry;
+}
+
+/// Read the next index before copying the current payload. Each cycle
+/// marks its slots as fixed and only needs one saved instance.
+fn applyPermutation(comptime kind: PrimitiveKind, instances: []Instance(kind), indices: anytype) void {
+    for (indices, 0..) |*entry, start| {
+        const initial = sourceIndex(entry);
+        var source: usize = initial.*;
+        if (source == start) continue;
+        initial.* = @intCast(start);
+        const displaced = instances[start];
+        var target = start;
+        while (source != start) {
+            const slot = sourceIndex(&indices[source]);
+            const next = slot.*;
+            slot.* = @intCast(source);
+            instances[target] = instances[source];
+            target = source;
+            source = next;
+        }
+        instances[target] = displaced;
+    }
+}
+
 /// Follow cycles to move each displaced instance just once, without
 /// retaining its payload. A failed reservation leaves the list untouched.
 fn sortInPlace(
@@ -1059,6 +1140,11 @@ fn sortInPlace(
 
     try scratch.resize(allocator, instances.len);
     const keys = scratch.items;
+    if (comptime isSprite(kind)) {
+        // Bound histogram setup to at most two buckets per instance.
+        if (instances.len >= 128 and instances.len <= std.math.maxInt(u16) and
+            sortDenseSprites(kind, instances, keys)) return;
+    }
     const first = sortKey(kind, &instances[0]);
     var varying: u64 = 0;
     for (keys, instances, 0..) |*key, *p, i| {
@@ -1067,19 +1153,7 @@ fn sortInPlace(
         key.* = .{ .key = value, .index = i };
     }
     orderIndices(keys, varying);
-    for (keys, 0..) |*key, start| {
-        if (key.index == start) continue;
-        const displaced = instances[start];
-        var target = start;
-        while (true) {
-            const source = keys[target].index;
-            keys[target].index = target;
-            if (source == start) break;
-            instances[target] = instances[source];
-            target = source;
-        }
-        instances[target] = displaced;
-    }
+    applyPermutation(kind, instances, keys);
 }
 
 /// A half-open range in one of the scene's instance arrays.
@@ -2202,6 +2276,104 @@ test "scene compact and wide sort keys match a stable reference including consta
                 try testing.expectEqual(entry.source, sprite.tile.tile_id.value);
             }
         }
+    }
+}
+
+test "scene direct quad growth and order allocation failures preserve the borrowed payload" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var scene = Scene.init(failing.allocator());
+    defer scene.deinit();
+    try scene.quads.ensureTotalCapacityPrecise(scene.allocator, 1);
+    var input = quad(1.25);
+    input.order = 901;
+    input.border_style = .dashed;
+    input.background = .from(color.red());
+    input.border_color = color.red().alpha(0.375);
+    input.border_widths = .all(.init(0.625));
+    input.corner_radii = .all(.init(1.75));
+    try scene.insertPrimitive(input);
+    var expected = input;
+    expected.order = 1;
+
+    // The second draw must relocate the borrowed slot. The third fits in
+    // the enlarged list but takes the order cache past its inline entries.
+    for (1..3) |n| {
+        if (n == 2) try scene.quads.ensureUnusedCapacity(scene.allocator, 1);
+        failing.fail_index = failing.alloc_index;
+        try testing.expectError(error.OutOfMemory, scene.insertPrimitive(&scene.quads.items[0]));
+        try testing.expectEqual(n, scene.quads.items.len);
+        try testing.expectEqual(n, scene.sorted_prefix[@backingInt(PrimitiveKind.quad)]);
+        for (scene.quads.items) |item| try testing.expectEqualDeep(expected, item);
+        failing.fail_index = std.math.maxInt(usize);
+        try scene.insertPrimitive(&scene.quads.items[0]);
+    }
+    try scene.finish();
+    try testing.expectEqual(3, scene.quads.items.len);
+    for (scene.quads.items) |item| try testing.expectEqualDeep(expected, item);
+}
+
+test "scene dense sprite permutation preserves whole instances and rejects late high-bit changes" {
+    @setEvalBranchQuota(8192);
+    var generator = std.Random.DefaultPrng.init(0xfa7d_597e);
+    const rng = generator.random();
+    var scratch: std.ArrayList(SortKey) = .empty;
+    defer scratch.deinit(testing.allocator);
+    const len = 257;
+    try scratch.resize(testing.allocator, len);
+    inline for (.{ PrimitiveKind.monochrome_sprite, PrimitiveKind.subpixel_sprite, PrimitiveKind.polychrome_sprite }) |kind| {
+        const T = Instance(kind);
+        const Reference = struct {
+            fn less(_: void, a: T, b: T) bool {
+                if (a.order != b.order) return a.order < b.order;
+                return a.tile.texture_id.index < b.tile.texture_id.index;
+            }
+        };
+        for (0..3) |pass| {
+            var items: [len]T = undefined;
+            for (&items, 0..) |*sprite, i| {
+                const x: f32 = @floatFromInt(i);
+                const texture = (rng.int(u32) & 0xb) | 0x7fff_fff0;
+                sprite.* = switch (kind) {
+                    .monochrome_sprite => mono(x, texture),
+                    .subpixel_sprite => subpixel(x, texture),
+                    .polychrome_sprite => polychrome(x, texture),
+                    else => unreachable,
+                };
+                sprite.order = (rng.int(u32) & 0xd) | 0xffff_fff0;
+                // The format is payload, not a tertiary ordering key.
+                sprite.tile.texture_id.kind = if (i % 2 == 0) .polychrome else .subpixel;
+                sprite.tile.tile_id.value = @intCast(i);
+            }
+            if (pass == 1) items[len - 1].order ^= 0x10;
+            if (pass == 2) items[len - 1].tile.texture_id.index ^= 0x8000_0000;
+            var expected = items;
+            const accepted = sortDenseSprites(kind, &items, scratch.items);
+            try testing.expectEqual(pass == 0, accepted);
+            if (!accepted) {
+                try testing.expectEqualSlices(T, &expected, &items);
+                try sortInPlace(kind, testing.allocator, &items, &scratch, 0);
+            }
+            std.mem.sort(T, &expected, {}, Reference.less);
+            try testing.expectEqualSlices(T, &expected, &items);
+        }
+    }
+}
+
+test "scene dense sprite sort handles a full-length cycle at and beyond the u16 limit" {
+    const limit = std.math.maxInt(u16);
+    const sprites = try testing.allocator.alloc(MonochromeSprite, limit + 1);
+    defer testing.allocator.free(sprites);
+    var scratch: std.ArrayList(SortKey) = .empty;
+    defer scratch.deinit(testing.allocator);
+    for ([_]usize{ limit, limit + 1 }) |len| {
+        for (sprites[0..len], 0..) |*sprite, i| {
+            sprite.* = mono(0, if (i == 0) 15 else 0);
+            sprite.order = if (i == 0) 15 else 0;
+            sprite.tile.tile_id.value = @intCast(i);
+        }
+        try sortInPlace(.monochrome_sprite, testing.allocator, sprites[0..len], &scratch, 1);
+        for (sprites[0..len], 0..) |*sprite, i|
+            try testing.expectEqual((i + 1) % len, sprite.tile.tile_id.value);
     }
 }
 
