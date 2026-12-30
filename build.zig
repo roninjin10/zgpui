@@ -71,6 +71,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     configure(b, gpui);
+    const reference = b.addObject(.{ .name = "zgpui", .root_module = gpui });
+    const docs = b.addInstallDirectory(.{
+        .source_dir = reference.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
+    });
+    b.step("docs", "Generate a searchable Zig API reference in zig-out/docs").dependOn(&docs.step);
     @import("build/ios.zig").add(b, gpui);
     if (target.result.os.tag == .macos) {
         const appkit = b.createModule(.{

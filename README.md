@@ -37,6 +37,17 @@ The view's `render` method builds the element tree on each update. Change `"Worl
 
 Continue with [Build an interactive Zig application](docs/application.md) to handle clicks, add a keyboard shortcut, and test the counter in a virtual window.
 
+## Browse the API
+
+From a source checkout, generate a searchable reference and serve it on the loopback interface.
+
+```sh
+zig build docs
+python3 -m http.server --bind 127.0.0.1 --directory zig-out/docs 8000
+```
+
+Open [the package index](http://127.0.0.1:8000/) or jump to [App.openWindow](http://127.0.0.1:8000/#zgpui.App.openWindow). The reference includes declarations, doc comments and links to the Zig source. Press Ctrl+C in the terminal to stop the server.
+
 ## Run the checks
 
 Use [Zig 0.17.1](https://ziglang.org/download/). The package includes [Zafi](https://github.com/Addonay/zafi/tree/fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be), a Zig port of the Taffy layout engine. Its [source and license](vendor/zafi) are pinned in the repository so builds work offline. From a clean checkout, run the following commands.

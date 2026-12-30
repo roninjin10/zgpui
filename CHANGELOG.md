@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Build a searchable API reference with `zig build docs`. Check method availability from a downstream module and follow a counter application from creation to keyboard tests.
+- Add `Rems.fromPixels`, `WindowId.asU64`, `Style.paint` and seeded `Hsla` strategies.
+- Match JPEG chroma interpolation and WebP alpha blending to the pinned Rust decoders.
+- Reuse recent glyph and line layouts after comparing the complete key.
+
 - Match GPUI’s cached measurements when a parent changes height. Use `.measurement_cache = .include_parent_height` for height-sensitive measurement reuse.
 - Restore keyboard focus after closing prompts and popovers, and use the current text for editor hit testing between frames.
 

@@ -66,6 +66,11 @@ jobs:
         if: runner.os == 'Linux'
       - run: zig run tools/style/generate.zig -- check
         if: runner.os == 'Linux'
+      - name: Generate the Zig API reference
+        if: runner.os == 'Linux'
+        run: |
+          zig build docs --summary all
+          for file in index.html main.wasm main.js sources.tar; do test -s "zig-out/docs/$file"; done
       - run: zig build web --summary all
         if: runner.os == 'Linux'
       - run: zig build check test --summary all
@@ -110,6 +115,8 @@ jobs:
           python3 tools/geometry/compare.py --checkout upstream --offline --seed 42 --count 8192
           python3 tools/color/compare.py --checkout upstream
           python3 tools/layout/compare.py --checkout upstream
+          python3 tools/layout/compare.py --checkout upstream --offline --seed 42 --count 2014
+          python3 tools/layout/compare.py --checkout upstream --offline --seed 0xabcdef12 --count 6682 --case 6731
           python3 tools/keyboard/check.py upstream
           python3 tools/line_wrapper/compare.py --checkout upstream
   reference:
