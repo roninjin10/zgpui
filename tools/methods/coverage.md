@@ -4,11 +4,42 @@
 
 Source [zed-industries/gpui 8033604e](https://github.com/zed-industries/gpui/tree/8033604e6b36262fd4548998ff5d0091d824ff37).
 
-The fixture checks 2,264 distinct owner and method pairs on 273 public owners, including 52 named traits. 2,182 pairs are available from the root and 82 more are reached through public modules. 39 pairs use typed fields or callback pointers and 4 use target-specific clipboard functions. The remaining pairs require public Zig functions.
+The fixture checks 2,265 distinct owner and method pairs on 274 public owners, including 52 named traits. 2,182 pairs are available from the root and 83 more are reached through public modules. 39 pairs use typed fields or callback pointers and 4 use target-specific clipboard functions. The remaining pairs require public Zig functions.
 
 Every detected method has a fixture entry. Counts combine cfg variants and generic specializations. The check is limited to directly written methods. See [scope and limitations](README.md) before interpreting the totals.
 
-## Checked owners in gpui (258)
+## Free functions and constants
+
+Checks cover 81 distinct public functions including the external `block_on` re-export and the two generated styled reflection functions. All 17 public constants have value and type checks. Repeated module exports count once. The fixture separately validates 8 doc-hidden helper functions and the public reference to the shared profiler registry.
+
+The doc-hidden helpers are `calculate_seeds`, `get_all_timings`, `get_current_thread_task_timings`, `get_current_thread_timings`, `save_task_timing`, `take_action_stats`, `take_all_stats`, `update_running_task`.
+
+## Generated, indirect and nested public types
+
+The following entries have specialized consumer checks. Generated methods are excluded from the directly written method total.
+
+| Type | Source |
+| --- | --- |
+| `BoundsRefinement` | `Refineable derive on Bounds` |
+| `CornersRefinement` | `Refineable derive on Corners` |
+| `CursorStyleIter` | `EnumIter derive on CursorStyle` |
+| `DisplayChanges` | `bitflags! in platform.rs` |
+| `EdgesRefinement` | `Refineable derive on Edges` |
+| `GridTemplateRefinement` | `Refineable derive on GridTemplate` |
+| `Instant` | `web_time re-export through gpui_scheduler` |
+| `NoAction` | `actions! in action::no_action` |
+| `PointRefinement` | `Refineable derive on Point` |
+| `SizeRefinement` | `Refineable derive on Size` |
+| `StrikethroughStyleRefinement` | `Refineable derive on StrikethroughStyle` |
+| `StyleRefinement` | `Refineable derive on Style` |
+| `TextStyleRefinement` | `Refineable derive on TextStyle` |
+| `Unbind` | `tuple struct inside action::no_action` |
+| `UnderlineStyleRefinement` | `Refineable derive on UnderlineStyle` |
+| `WindowingModes` | `bitflags! in platform.rs` |
+| `layer_shell.Anchor` | `bitflags! in platform/layer_shell.rs` |
+| `popup.PopupConstraintAdjustment` | `bitflags! in platform/popup.rs` |
+
+## Checked owners in gpui (259)
 
 `A11ySubtreeBuilder (3)`, `AbsoluteLength (3)`, `Action (10)`, `ActivityGuard (2)`, `Along (2)`,
 `Anchor (4)`, `Anchored (7)`, `Animation (6)`, `AnimationElement (1)`, `AnimationExt (3)`,
@@ -64,8 +95,8 @@ Every detected method has a fixture entry. Counts combine cfg variants and gener
 `Window (232)`, `WindowBounds (2)`, `WindowButton (1)`, `WindowButtonLayout (2)`,
 `WindowContext (6)`, `WindowHandle (7)`, `WindowId (1)`, `WindowInsets (1)`, `WindowProfiler (16)`,
 `WindowTextSystem (6)`, `WindowVisibility (1)`, `WrappedLine (3)`, `WrappedLineLayout (15)`,
-`colors.Colors (4)`, `colors.DefaultColors (1)`, `prelude.FluentBuilder (5)`,
-`profiler.hang.HangDetector (4)`, `profiler.hang.HangIncident (2)`,
+`colors.Colors (4)`, `colors.DefaultColors (1)`, `inspector_reflection.FunctionReflection (1)`,
+`prelude.FluentBuilder (5)`, `profiler.hang.HangDetector (4)`, `profiler.hang.HangIncident (2)`,
 `profiler.hang.HangTrigger (1)`, `profiler.hang.SerializedHangIncident (1)`,
 `profiler.journal.ForegroundEvent (3)`, `profiler.journal.ForegroundJournal (1)`,
 `profiler.journal.ForegroundJournalCollector (1)`, `profiler.journal.FrameSnapshot (5)`,
@@ -98,7 +129,7 @@ None.
 
 `BenchMeasurement (6)`, `CountingAllocator (1)`, `MetricReport (7)`
 
-## Declared public owners without a detected direct method (275)
+## Declared public owners without a detected direct method (283)
 
 `A11yCallbacks`, `ActionBuildError`, `ActivationPolicy`, `AlignContent`, `AlignItems`, `AlignSelf`,
 `AnchoredFitMode`, `AnchoredPositionMode`, `AnchoredState`, `AnyDrag`, `AnyTooltip`,
@@ -148,13 +179,15 @@ None.
 `UniformListScrollState`, `ViewTiming`, `Visibility`, `WhiteSpace`, `WindowAppearance`,
 `WindowBackgroundAppearance`, `WindowControlArea`, `WindowControls`, `WindowDecorations`,
 `WindowKind`, `WindowOptions`, `WindowParams`, `WindowingRequest`, `WrapAffinity`, `WrapBoundary`,
-`colors.DefaultAppearance`, `colors.GlobalColors`, `profiler.hang.HangMonitorConfig`,
-`profiler.hang.HangMonitorError`, `profiler.hang.HangMonitorPoll`,
-`profiler.hang.HangMonitorPollReason`, `profiler.hang.SerializedHangContributor`,
-`profiler.journal.DrainedEntries`, `profiler.journal.ForegroundJournalEntry`,
-`profiler.journal.FrameSkipReason`, `profiler.journal.FrameSkipped`,
-`profiler.journal.FrameStateChange`, `profiler.journal.InputTiming`,
-`profiler.journal.PlatformSignal`, `profiler.journal.PollSummary`,
+`colors.DefaultAppearance`, `colors.GlobalColors`, `layer_shell.KeyboardInteractivity`,
+`layer_shell.Layer`, `layer_shell.LayerShellNotSupportedError`, `layer_shell.LayerShellOptions`,
+`popup.PopupAnchor`, `popup.PopupGravity`, `popup.PopupNotSupportedError`, `popup.PopupOptions`,
+`profiler.hang.HangMonitorConfig`, `profiler.hang.HangMonitorError`,
+`profiler.hang.HangMonitorPoll`, `profiler.hang.HangMonitorPollReason`,
+`profiler.hang.SerializedHangContributor`, `profiler.journal.DrainedEntries`,
+`profiler.journal.ForegroundJournalEntry`, `profiler.journal.FrameSkipReason`,
+`profiler.journal.FrameSkipped`, `profiler.journal.FrameStateChange`,
+`profiler.journal.InputTiming`, `profiler.journal.PlatformSignal`, `profiler.journal.PollSummary`,
 `profiler.journal.SmallPollFlush`, `randomized_element_tree.ChangeLocality`,
 `randomized_element_tree.RandomizedElementTreeAction`,
 `randomized_element_tree.RandomizedElementTreeMutation`,
@@ -162,12 +195,9 @@ None.
 `randomized_element_tree.RandomizedElementTreeWorkCounters`,
 `randomized_element_tree.RecoloredChildren`, `randomized_element_tree.TreePaint`
 
-## Other public names without a resolved owner or direct method (15)
+## Other public names without a resolved owner or direct method (0)
 
-`BoundsRefinement`, `CornersRefinement`, `CursorStyleIter`, `DisplayChanges`, `EdgesRefinement`,
-`GridTemplateRefinement`, `Instant`, `NoAction`, `PointRefinement`, `SizeRefinement`,
-`StrikethroughStyleRefinement`, `TextStyleRefinement`, `Unbind`, `UnderlineStyleRefinement`,
-`WindowingModes`
+None.
 
 ## Aliases grouped with another owner (2)
 

@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const g = @import("zgpui");
 const t = std.testing;
 
+pub const facade = @import("consumer_methods_facade.zig");
 pub const Settings = struct { size: u32 = 0 };
 pub const Editor = @import("view_example/example_editor.zig").Editor;
 pub const Handler = g.InputHandler(g.Window, g.App, g.ClipboardItem);
@@ -321,4 +322,8 @@ test "the foreground interval collector carries lost events across an empty batc
     try t.expectEqual(0, empty.len);
     try t.expectEqual(2, sealer.dropped_events);
     try t.expect(sealer.journal_discontinuous);
+}
+
+test {
+    _ = facade;
 }

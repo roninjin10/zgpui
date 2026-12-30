@@ -27,6 +27,10 @@ def read_checkout(checkout):
     if git("rev-parse", "HEAD").decode().strip() != PIN:
         raise ValueError(f"Expected upstream HEAD {PIN}")
     paths = [f"crates/{crate}/{path}" for crate, path in SOURCES.items()]
+    paths.extend([
+        "crates/gpui_macros/src/derive_inspector_reflection.rs",
+        "crates/refineable/derive_refineable/src/derive_refineable.rs",
+    ])
     archive = git("archive", "--format=tar", PIN, *paths)
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as files:
         return {
@@ -145,6 +149,14 @@ def exports(source):
     """Resolve names by source crate before matching any implementation."""
     for decl in DECL.finditer(source):
         yield "gpui", decl[1], decl[1], hidden(source, decl.start())
+    for root, name, alias, internal in reexports(source):
+        if not name[0].isupper() or name.isupper() or root == "gpui_macros":
+            continue
+        provider = root if root in SOURCES or root in {"accesskit", "anyhow", "lyon_path"} else "gpui"
+        yield provider, name, alias, internal
+
+
+def reexports(source):
     for use in USE.finditer(source):
         prefix, brace, tail = use[1].partition("{")
         if brace and ("{" in tail or not tail.endswith("}")):
@@ -156,14 +168,24 @@ def exports(source):
             path = prefix + part.strip() if brace else part
             original, _, alias = path.partition(" as ")
             root, name = original.split("::")[0], original.split("::")[-1]
-            if not name[0].isupper() or name.isupper() or root == "gpui_macros":
-                continue
-            provider = root if root in SOURCES or root in {"accesskit", "anyhow", "lyon_path"} else "gpui"
-            yield provider, name, alias or name, hidden(source, use.start())
+            yield root, name, alias or name, hidden(source, use.start())
 
 
 def public_modules(files, source, prefix=""):
     """Follow public out-of-line modules, including profiler's nested modules."""
+    if not prefix:
+        # These names are re-exported modules of private implementation
+        # modules. The inspection protocol is written inline.
+        for root, name, alias, internal in reexports(source):
+            if internal:
+                continue
+            if root == "platform" and name in {"popup", "layer_shell"}:
+                yield alias, files[f"gpui/src/platform/{name}.rs"]
+            if root == "inspector" and name == "inspector_reflection":
+                src = files["gpui/src/inspector.rs"]
+                start = src.index("pub mod inspector_reflection {")
+                end = END.search(src, start)
+                yield alias, "\n".join(line[4:] for line in src[start:end.start()].splitlines()[1:])
     for module in MODULE.finditer(source):
         if hidden(source, module.start()):
             continue
@@ -180,9 +202,10 @@ def sections(files):
     # The remaining public inherent impls at the pin are inside a feature
     # module or cfg_select! branch. Only admit the named owners there.
     nested = {
+        "gpui/src/action.rs": (4, {"Unbind"}),
         "gpui/src/color.rs": (4, {"Hsla"}),
         "gpui/src/geometry.rs": (4, {"Percentage"}),
-        "gpui/src/inspector.rs": (4, {"Inspector", "InspectorRenderer", "InspectorElementPath"}),
+        "gpui/src/inspector.rs": (4, {"Inspector", "InspectorRenderer", "InspectorElementPath", "FunctionReflection"}),
         "gpui/src/platform.rs": (8, {"GraphicalEnvironment"}),
     }
     for path, source in files.items():
@@ -277,7 +300,7 @@ class Catalog:
                 if specialization:
                     self.specializations[method.label].add(specialization)
 
-    def report(self, fields, conditional):
+    def report(self, fields, conditional, facade=None):
         counts = Counter(m.owner for m in self.table.values())
         owners = set(counts)
         nonhidden = set(self.owners.values()) - self.hidden
@@ -314,15 +337,18 @@ class Catalog:
                 row += (", " if row else "") + item
             lines.append(row or "None.")
 
+        if facade:
+            lines.extend(facade.summary())
         for crate in SOURCES:
             section(f"Checked owners in {crate}", [
                 f"{public} ({counts[public]})" for (provider, _), public in self.owners.items()
                 if provider == crate and public in owners
             ])
+        classified = set(facade.classified) if facade else set()
         section("Declared public owners without a detected direct method",
-                (self.declared & nonhidden) - owners)
+                (self.declared & nonhidden) - owners - classified)
         section("Other public names without a resolved owner or direct method",
-                nonhidden - self.declared - owners)
+                nonhidden - self.declared - owners - classified)
         section("Aliases grouped with another owner",
                 [f"{alias} → {target}" for alias, target in self.aliases.items()])
         section("External dependency types outside the pinned source", self.foreign)

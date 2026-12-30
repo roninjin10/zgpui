@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from catalog import Catalog, PIN, read_checkout
+from facade import Facade
 
 FIXTURE = Path(__file__).resolve().parents[2] / "examples/consumer_methods_generated.zig"
 REPORT = Path(__file__).with_name("coverage.md")
@@ -17,6 +18,7 @@ def camel_case(name):
 
 # Representative applications of public Zig generic types.
 TYPES = {
+    "inspector_reflection.FunctionReflection": "g.inspector_reflection.FunctionReflection(Div)",
     "prelude.FluentBuilder": "g.prelude.FluentBuilder(Div)",
     **{k: f"g.{k}(g.Pixels)" for k in
        ("Point", "Size", "Bounds", "Corners", "Edges", "ContentMask", "Half", "IsZero")},
@@ -221,7 +223,7 @@ def checks_for(catalog, method):
     return [check_line(method, unit) for unit in sorted(concrete) or [None]]
 
 
-def generate(catalog):
+def generate(catalog, facade=None):
     table = catalog.table
     stale_owners = (TYPES.keys() | RECEIVERS.keys()) - {m.owner for m in table.values()}
     if stale_owners:
@@ -248,6 +250,9 @@ def generate(catalog):
             lines.append(f"    // {last}" + (" (trait)" if last in catalog.traits else ""))
         for line in checks_for(catalog, method):
             lines.append("    " + line)
+    if facade:
+        lines.append("")
+        lines.extend("    " + line for line in facade.checks(camel_case))
     return "\n".join(lines + ["}", ""])
 
 
@@ -256,10 +261,12 @@ def main():
     parser.add_argument("--checkout", type=Path, required=True, help="Pinned zed-industries/gpui checkout")
     parser.add_argument("--write", action="store_true", help="Regenerate the committed Zig fixture and coverage report")
     args = parser.parse_args()
-    catalog = Catalog(read_checkout(args.checkout))
+    files = read_checkout(args.checkout)
+    catalog = Catalog(files)
+    facade = Facade(files, catalog)
     outputs = {
-        FIXTURE: generate(catalog),
-        REPORT: catalog.report(len(FIELDS), len(CLIPBOARD)),
+        FIXTURE: generate(catalog, facade),
+        REPORT: catalog.report(len(FIELDS), len(CLIPBOARD), facade),
     }
     changes = []
     for path, expected in outputs.items():
@@ -276,7 +283,9 @@ def main():
     owners = {method.owner for method in catalog.table.values()}
     print(f"{len(catalog.table)} Rust methods on {len(owners)} owners "
           f"({len(owners & catalog.traits)} traits), {len(FIELDS)} typed fields or callbacks, "
-          f"{len(CLIPBOARD)} target-conditional functions. Run zig build consumer-test.")
+          f"{len(CLIPBOARD)} target-conditional functions. "
+          f"{len(facade.functions)} public free functions and {len(facade.constants)} constants. "
+          "Run zig build consumer-test.")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Add platform entry points for background jobs, visual tests, text, offscreen rendering, Unix display modes and browser setup. Add headless illumos builds and an OmniOS guest check.
-- Cover 2,264 public method mappings and add guides for runtime ownership, keyboard input, accessibility and platform services.
+- Cover 2,265 public method mappings, 81 free functions and 17 constants and add guides for runtime ownership, keyboard input, accessibility and platform services.
 
 - Build a searchable API reference with `zig build docs`. Check method availability from a downstream module and follow a counter application from creation to keyboard tests.
 - Add `Rems.fromPixels`, `WindowId.asU64`, `Style.paint` and seeded `Hsla` strategies.
