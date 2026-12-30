@@ -190,12 +190,62 @@ pub const Layout = struct {
     }
 };
 
+/// One automatic shared heap per packed format, sized for a single page.
+/// Reusing the backing allocation avoids faulting in fresh VM pages on each
+/// refill. Metal creates a new, non-aliasable buffer and texture every time.
+/// Dedicated and overflow pages continue to allocate directly on the device.
+const PackedHeap = struct {
+    const SizeAndAlign = extern struct { size: usize, alignment: usize };
+    // MTLResourceStorageModeShared | MTLResourceCPUCacheModeDefaultCache |
+    // MTLResourceHazardTrackingModeTracked. Heaps default to untracked.
+    const options: usize = 2 << 8;
+    const non_volatile: usize = 2;
+    const purgeable: usize = 3;
+    handle: ?Id = null,
+
+    fn clear(self: *PackedHeap) void {
+        if (self.handle) |heap| m.release(heap);
+        self.handle = null;
+    }
+
+    fn newBuffer(self: *PackedHeap, device: Id, length: usize) ?Id {
+        if (self.handle) |heap| {
+            if (m.send(usize, heap, "usedSize", .{}) != 0) return null;
+            // Contents may have been discarded. Each tile is fully written
+            // before publication and sampling clamps to its texel centers.
+            _ = m.send(usize, heap, "setPurgeableState:", .{non_volatile});
+        } else {
+            const spec = m.send(SizeAndAlign, device, "heapBufferSizeAndAlignWithLength:options:", .{ length, options });
+            if (spec.size < length) return null;
+            const desc = m.new("MTLHeapDescriptor") catch return null;
+            defer m.release(desc);
+            m.send(void, desc, "setSize:", .{spec.size});
+            m.send(void, desc, "setResourceOptions:", .{options});
+            self.handle = m.send(?Id, device, "newHeapWithDescriptor:", .{desc}) orelse return null;
+        }
+        return m.send(?Id, self.handle.?, "newBufferWithLength:options:", .{ length, options }) orelse {
+            self.clear();
+            return null;
+        };
+    }
+
+    /// Called only after releasing both of our native references. A command
+    /// or caller can still retain the texture or its buffer beyond retirement.
+    /// In that case leave its memory nonvolatile and relinquish the heap.
+    fn retire(self: *PackedHeap) void {
+        const heap = self.handle.?;
+        if (m.send(usize, heap, "usedSize", .{}) != 0) return self.clear();
+        _ = m.send(usize, heap, "setPurgeableState:", .{purgeable});
+    }
+};
+
 /// A packed page exposes one linear CPU mapping on supported devices.
 /// Dedicated images keep Metal's native texture layout for repeated reads.
 const Mapping = struct {
     buffer: Id,
     contents: []u8,
     stride: usize,
+    from_heap: bool = false,
 
     fn rowStride(width: usize, pixel_bytes: usize, alignment: usize) ?usize {
         if (alignment == 0 or alignment & (alignment - 1) != 0) return null;
@@ -206,21 +256,29 @@ const Mapping = struct {
 
     const Page = struct { texture: Id, mapping: Mapping };
 
-    fn create(device: Id, size: Size, kind: Kind, format: m.Format) ?Page {
+    fn create(device: Id, size: Size, kind: Kind, format: m.Format, heap: *PackedHeap) ?Page {
         const alignment = m.send(usize, device, "minimumLinearTextureAlignmentForPixelFormat:", .{@backingInt(format)});
         const stride = rowStride(size.width.toUsize(), kind.bytesPerPixel(), alignment) orelse return null;
         const length = std.math.mul(usize, stride, size.height.toUsize()) catch return null;
         if (length > m.send(usize, device, "maxBufferLength", .{})) return null;
-        const buffer = m.send(?Id, device, "newBufferWithLength:options:", .{ length, 0 }) orelse return null;
+        const pooled = heap.newBuffer(device, length);
+        const buffer = pooled orelse m.send(?Id, device, "newBufferWithLength:options:", .{ length, 0 }) orelse return null;
         const ptr = m.send(?[*]u8, buffer, "contents", .{}) orelse {
             m.release(buffer);
+            if (pooled != null) heap.clear();
             return null;
         };
         const texture = m.newLinearTexture(buffer, size, format, stride) catch {
             m.release(buffer);
+            if (pooled != null) heap.clear();
             return null;
         };
-        return .{ .texture = texture, .mapping = .{ .buffer = buffer, .contents = ptr[0..length], .stride = stride } };
+        return .{ .texture = texture, .mapping = .{
+            .buffer = buffer,
+            .contents = ptr[0..length],
+            .stride = stride,
+            .from_heap = pooled != null,
+        } };
     }
 
     /// The allocator only hands out disjoint regions. Removed tiles remain
@@ -300,6 +358,7 @@ pub const MetalAtlasTextures = struct {
     device: Id,
     storage: m.Storage,
     pages: [2]List = @splat(.{}),
+    packed_heaps: [2]PackedHeap = @splat(.{}),
     // At most 64 KiB of empty CPU bookkeeping. Never pool textures,
     // mappings or in-flight IDs. Both packed formats use the same size.
     spare_layout: ?Layout = null,
@@ -332,6 +391,7 @@ pub const MetalAtlasTextures = struct {
             list.textures.clearRetainingCapacity();
             list.free_list.clearRetainingCapacity();
         }
+        for (&self.packed_heaps) |*heap| heap.clear();
         self.frames.reset();
         self.last_oldest = null;
         self.has_pending = false;
@@ -402,11 +462,15 @@ pub const MetalAtlasTextures = struct {
         const pool = m.objc_autoreleasePoolPush();
         defer m.objc_autoreleasePoolPop(pool);
         const format: m.Format = if (kind == .monochrome) .a8 else .bgra8;
+        const heap = &self.packed_heaps[@backingInt(kind)];
         const linear = if (!m.ios and !dedicated and self.storage == .shared and m.appleGpu(self.device))
-            Mapping.create(self.device, extent, kind, format)
+            Mapping.create(self.device, extent, kind, format, heap)
         else
             null;
-        errdefer if (linear) |page| m.release(page.mapping.buffer);
+        errdefer if (linear) |page| {
+            m.release(page.mapping.buffer);
+            if (page.mapping.from_heap) heap.clear();
+        };
         const handle = if (linear) |page| page.texture else try m.newTexture(self.device, extent, format, .read, self.storage);
         errdefer m.release(handle);
         // The linear texture aliases its buffer. Count the allocation once,
@@ -447,11 +511,13 @@ pub const MetalAtlasTextures = struct {
         if (page.layout.live == 0) {
             // Encoded commands retain the old texture independently.
             var dropped = self.pages[@backingInt(id.kind)].remove(id.index).?;
+            const from_heap = if (dropped.mapping) |mapping| mapping.from_heap else false;
             if (!dropped.info.dedicated and dropped.layout.prepareForReuse()) {
                 if (self.spare_layout) |*spare| spare.deinit();
                 self.spare_layout = dropped.layout;
                 dropped.releaseNative();
             } else dropped.deinit();
+            if (from_heap) self.packed_heaps[@backingInt(id.kind)].retire();
         } else if (newest != null) self.has_pending = true;
     }
 };
@@ -816,6 +882,83 @@ test "Metal mapped uploads preserve neighbors and row padding at every edge" {
             }
             try testing.expectEqualSlices(u8, &expected, &actual);
         }
+    }
+}
+
+test "Metal packed heaps refill after a purge and isolate overflow pages" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    if (m.ios or !m.appleGpu(device)) return error.SkipZigTest;
+    var b = try MetalAtlasTextures.init(testing.allocator, device, true);
+    defer b.deinit();
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        const slot = &b.packed_heaps[@backingInt(kind)];
+        const size = dims(7, 3);
+        const zero: [7 * 3 * 4]u8 = @splat(0);
+        const first = try b.insert(kind, false, size, &zero);
+        const heap = m.retain(slot.handle orelse return error.MissingPackedHeap);
+        defer m.release(heap);
+        try testing.expectEqual(2, m.send(usize, heap, "hazardTrackingMode", .{}));
+        try testing.expect(b.texture(first.texture_id).?.mapping.?.from_heap);
+
+        // Image and non-image tiles occupy different pages of this format.
+        const overflow = try b.insert(kind, true, size, &zero);
+        try testing.expect(!b.texture(overflow.texture_id).?.mapping.?.from_heap);
+        b.remove(overflow);
+        try testing.expect(b.isTileLive(first));
+        b.remove(first);
+        try testing.expectEqual(0, b.textureBytes(first.texture_id));
+        try testing.expect(slot.handle == heap);
+        try testing.expectEqual(0, m.send(usize, heap, "usedSize", .{}));
+        // Discard any remaining contents before reusing the empty heap.
+        _ = m.send(usize, heap, "setPurgeableState:", .{4}); // MTLPurgeableStateEmpty
+        var pixels: [zero.len]u8 = undefined;
+        for (&pixels, 1..) |*v, i| v.* = @intCast(i);
+        const next = try b.insert(kind, true, size, &pixels);
+        try testing.expect(!b.isTileLive(first));
+        const page = b.texture(next.texture_id).?;
+        const mapping = page.mapping.?;
+        try testing.expect(mapping.from_heap and slot.handle == heap);
+        try testing.expect(m.send(?Id, mapping.buffer, "heap", .{}) == heap);
+        try testing.expectEqual(PackedHeap.non_volatile, m.send(usize, heap, "setPurgeableState:", .{1}));
+        const stride = 7 * kind.bytesPerPixel();
+        var out: [pixels.len]u8 = undefined;
+        m.send(void, page.handle, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", .{ &out, stride, m.Region.init(next.bounds.origin.toGeometry(), size), 0 });
+        try testing.expectEqualSlices(u8, pixels[0 .. stride * 3], out[0 .. stride * 3]);
+        b.reset();
+        try testing.expect(slot.handle == null);
+    }
+}
+
+test "Metal buffers retained without a texture survive page removal, refills and reset" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    if (m.ios or !m.appleGpu(device)) return error.SkipZigTest;
+    var b = try MetalAtlasTextures.init(testing.allocator, device, true);
+    defer b.deinit();
+    for ([_]Kind{ .monochrome, .polychrome }) |kind| {
+        const slot = &b.packed_heaps[@backingInt(kind)];
+        const size = dims(5, 7);
+        const pixels: [5 * 7 * 4]u8 = @splat(0xa5);
+        const zero: [pixels.len]u8 = @splat(0);
+        const tile = try b.insert(kind, false, size, &pixels);
+        const old = b.texture(tile.texture_id).?.mapping.?;
+        try testing.expect(old.from_heap);
+        const retained = m.retain(old.buffer);
+        defer m.release(retained);
+        b.remove(tile);
+        try testing.expect(slot.handle == null);
+        const next = try b.insert(kind, false, size, &zero);
+        try testing.expectEqual(tile.texture_id, next.texture_id);
+        try testing.expect(b.texture(next.texture_id).?.mapping.?.buffer != retained);
+        b.reset();
+        const contents = m.send([*]u8, retained, "contents", .{});
+        const stride = 5 * kind.bytesPerPixel();
+        for (0..7) |y| try testing.expectEqualSlices(u8, pixels[0..stride], contents[y * old.stride ..][0..stride]);
     }
 }
 

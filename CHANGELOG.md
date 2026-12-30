@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reuse empty Metal heaps for packed glyph and color pages on Apple Silicon Macs. The atlas can hold one purgeable backing allocation per format while idle, about 5 MiB total before driver alignment. A retained buffer or texture keeps its own live allocation. Reset releases both cached heaps.
+
 - Preserve accessibility text passed to interactive builders through layout, including labels formatted in temporary buffers. Short labels use the existing element box.
 
 - Skip fully clipped text and quad work, reuse spilled child storage during layout and avoid redundant layout eviction. Keep fractional edge pixels, typed layout ownership and custom inspector behavior.
