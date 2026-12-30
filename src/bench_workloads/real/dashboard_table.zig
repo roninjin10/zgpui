@@ -487,3 +487,77 @@ test "real benchmark dashboard clamps scrolling and clips both ends after resize
     try win.update(ui.refresh);
     try D.check(win, .{ .height = 216, .scale = 2, .rows = 6, .hovered_y = -26 });
 }
+
+test "real benchmark dashboard input trace agrees with independent clipping and selection after every frame" {
+    const D = DashboardTest;
+    const t = std.testing;
+    var cx = try D.test_context.TestAppContext.single(t.allocator, t.io);
+    defer cx.deinit();
+    var root = try D.open(&cx);
+    defer root.deinit();
+    const win = &root.cx;
+    const seed = 0x5b4e_94f3;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    // The oracle uses only the table's logical dimensions and delivered
+    // inputs. It never reads the scroll handle, layout tree or hit test.
+    const model = struct {
+        fn position(y: i32) ui.Point {
+            return point(px(400), px(@as(f32, @floatFromInt(y)) + 0.5));
+        }
+    };
+    var y: i32 = 60;
+    var height: i32 = 172;
+    var scale: f32 = 1;
+    var top: i32 = 0;
+    var sorted = false;
+    var clicked: ?usize = null;
+    try win.simulateMouseMove(model.position(y), null, .{});
+    for (0..96) |step| {
+        const op = rng.int(u3);
+        errdefer std.debug.print("dashboard seed {d} step {d} op {d} y {d} offset {d} height {d} scale {d}\n", .{ seed, step, op, y, top, height, scale });
+        switch (op) {
+            0, 1 => {
+                y = rng.intRangeLessThan(i32, 0, height + 20);
+                try win.simulateMouseMove(model.position(y), null, .{});
+            },
+            2, 3 => {
+                const delta = if (op == 2) rng.intRangeAtMost(i32, -56, 56) * 2 else if (rng.boolean()) @as(i32, 2000) else @as(i32, -2000);
+                try win.simulateScroll(model.position(y), .init(px(0), px(@floatFromInt(delta))));
+                if (y < height) top -= delta;
+            },
+            4 => {
+                height = rng.intRangeAtMost(i32, 60, 142) * 2;
+                try win.simulateResize(.init(px(1280), px(@floatFromInt(height))));
+            },
+            5 => {
+                scale = ([_]f32{ 1, 1.5, 2 })[rng.uintLessThan(usize, 3)];
+                try win.simulateScaleFactorChange(scale);
+            },
+            6 => {
+                try win.simulateClick(model.position(y), .{});
+                if (y < height) {
+                    if (y + top < 40) {
+                        sorted = !sorted;
+                    } else if (@mod(y + top - 40, 44) != 43) {
+                        clicked = @intCast(@divFloor(y + top - 40, 44));
+                    }
+                }
+            },
+            7 => try win.update(ui.refresh),
+        }
+        top = std.math.clamp(top, 0, 40 + 30 * 44 - height);
+        var expected = D.Expected{ .rows = 0, .header = top < 40, .height = @floatFromInt(height), .scale = scale };
+        for (0..30) |i| {
+            const start = 40 + 44 * @as(i32, @intCast(i)) - top;
+            if (start < height and start + 44 > 0) expected.rows += 1;
+            // Rows paint their opaque bottom border. GPUI applies the
+            // overflow mask inside that border before inserting the hitbox.
+            if (y < height and start <= y and y < start + 43) expected.hovered_y = @floatFromInt(start);
+        }
+        try D.check(win, expected);
+        const current = try D.state(&root);
+        try t.expectEqual(clicked, current.clicked);
+        try t.expectEqual(sorted, current.sorted);
+    }
+}
