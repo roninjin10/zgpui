@@ -19,25 +19,41 @@ layout(location=10) in uvec4 r9;
 uniform vec2 viewport;
 uniform int kind;
 uniform vec4 legacyBounds;
+uniform uvec4 paint[7];
 uniform float depthStep,quadCursor;
 flat out uvec4 data[10];
 out vec2 uv;
 void main(){
     data[0]=r0; data[1]=r1; data[2]=r2; data[3]=r3; data[4]=r4; data[5]=r5; data[6]=r6; data[7]=r7; data[8]=r8; data[9]=r9;
     uv=corner;
-    vec4 b=uintBitsToFloat(uvec4(data[0].zw,data[1].xy));
-    if(kind==3)b=legacyBounds;
-    if(kind==8)b=uintBitsToFloat(r0);
-    if(kind==4||kind==6)b=uintBitsToFloat(uvec4(data[2].zw,data[3].xy));
-    if(kind==5)b=uintBitsToFloat(data[3]);
-    if(kind==7){
-        b=uintBitsToFloat(data[1]);
-        b.zw-=b.xy;
-    }
-    vec2 v=b.xy+uv*b.zw;
-    if(kind==4||kind==6){
-        vec4 m=uintBitsToFloat(uvec4(data[5].zw,data[6].xy));
-        v=vec2(dot(v,m.xy),dot(v,m.zw))+uintBitsToFloat(data[6].zw);
+    vec2 v;
+    if(kind==8){
+        // Pre-clipped by the depth pass builder.
+        vec4 rect=uintBitsToFloat(r0);
+        v=rect.xy+corner*rect.zw;
+    }else if(kind==4||kind==6){
+        vec4 rect=uintBitsToFloat(uvec4(r2.zw,r3.xy));
+        vec4 m=uintBitsToFloat(uvec4(r5.zw,r6.xy));
+        vec2 p=rect.xy+corner*rect.zw;
+        v=vec2(dot(p,m.xy),dot(p,m.zw))+uintBitsToFloat(r6.zw);
+    }else if(kind==7){
+        vec4 tileBox=uintBitsToFloat(r1);
+        vec4 clip=uintBitsToFloat(paint[1]);
+        vec2 lo=clamp(tileBox.xy,clip.xy,clip.xy+clip.zw);
+        vec2 hi=clamp(tileBox.zw,lo,clip.xy+clip.zw);
+        v=mix(lo,hi,corner);
+    }else{
+        // Clip in device space before rasterization, retaining the original
+        // bounds for gradients, shadows, waves, texture coordinates and SDFs.
+        vec4 rect=uintBitsToFloat(uvec4(r0.zw,r1.xy));
+        vec4 clip=uintBitsToFloat(uvec4(r1.zw,r2.xy));
+        if(kind==1)clip=uintBitsToFloat(uvec4(r2.zw,r3.xy));
+        if(kind==3){rect=legacyBounds;clip=uintBitsToFloat(r1);}
+        if(kind==5){rect=uintBitsToFloat(r3);clip=uintBitsToFloat(r4);}
+        vec2 lo=max(rect.xy,clip.xy);
+        vec2 hi=min(rect.xy+rect.zw,clip.xy+clip.zw);
+        v=lo+corner*max(hi-lo,vec2(0.));
+        if(kind==3||kind==5)uv=(v-rect.xy)/max(rect.zw,vec2(1e-8));
     }
     float depth=0.;
     if(kind==8)depth=uintBitsToFloat(r2.x);
@@ -67,7 +83,7 @@ uniform highp sampler2D tile;
 uniform highp sampler2D curves;
 vec2 pos;
 int fillType,option,space;
-vec4 bounds,mask,shape,radii,innerRadii,edges,color,border,c0,c1;
+vec4 bounds,shape,radii,innerRadii,edges,color,border,c0,c1;
 vec3 params;
 uint word(int i){return data[i/4][i%4];}
 float scalar(int i){return uintBitsToFloat(word(i));}
@@ -302,18 +318,18 @@ void main(){
     if(kind==8){result=vec4(rgba(field(4)).rgb,1.);return;}
     pos=vec2(gl_FragCoord.x,viewport.y-gl_FragCoord.y);
     if(kind==0){
-        bounds=field(2);mask=field(6);shape=bounds;prepareFill(10);
+        bounds=field(2);shape=bounds;prepareFill(10);
         border=field(28);radii=field(32);edges=field(36);option=int(word(1));
     }else if(kind==1){
-        bounds=field(2);radii=field(6);mask=field(10);color=field(14);
+        bounds=field(2);radii=field(6);color=field(14);
         shape=field(18);innerRadii=field(22);option=int(word(26));params.x=scalar(1);
     }else if(kind==2){
-        bounds=field(2);mask=field(6);color=field(10);
+        bounds=field(2);color=field(10);
         option=int(word(15));params.xy=vec2(scalar(14),scalar(1));
     }else if(kind==3){
-        shape=field(0);mask=field(4);prepareFill(8);
+        shape=field(0);prepareFill(8);
     }else if(kind==7){
-        shape=uintBitsToFloat(paint[0]);mask=uintBitsToFloat(paint[1]);
+        shape=uintBitsToFloat(paint[0]);
         fillType=int(paint[2].x);space=int(paint[2].y);
         color=uintBitsToFloat(uvec4(paint[2].zw,paint[3].xy));
         c0=uintBitsToFloat(uvec4(paint[3].w,paint[4].xyz));
@@ -322,13 +338,10 @@ void main(){
         option=int(paint[6].z);
     }else if(kind==5){
         option=int(word(10));params.x=scalar(11);
-        bounds=field(12);mask=field(16);radii=field(20);
+        bounds=field(12);radii=field(20);
     }else{
-        bounds=field(10);mask=field(14);color=field(18);
+        bounds=field(10);color=field(18);
     }
-    // Transparent black leaves the framebuffer unchanged under source-over.
-    // Avoid discard so occluded fragments are eligible for early depth tests.
-    if(any(lessThan(pos,mask.xy))||any(greaterThanEqual(pos,mask.xy+mask.zw))){result=vec4(0.);return;}
     if(kind==0)result=quad();
     else if(kind==1)result=shadow();
     else if(kind==2)result=line();
@@ -348,6 +361,13 @@ void main(){
             result.a*=params.x;
             if(option!=0||any(notEqual(radii,vec4(0.))))result.a*=coverage(bounds,radii);
         }else{
+            // Only transformed glyphs still need a fragment clip. Sample
+            // first so all pixels contribute derivatives at the mask edge.
+            vec4 clip=field(14);
+            if(any(lessThan(pos,clip.xy))||any(greaterThan(pos,clip.xy+clip.zw))){
+                result=vec4(0.);
+                return;
+            }
             result=rgba(color);
             // WGPU falls back to the monochrome pipeline without dual-source
             // blending. A BGRA upload stores that logical red channel in B.

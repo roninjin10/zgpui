@@ -271,6 +271,23 @@ async function glPackets(){
         const image=pixel(4,4);
         assert(image[0]===120 && image[1]===50 && image[2]===30 && Math.abs(image[3]-128)<2,"BGRA and opacity");
 
+        // The mask removes the left half. The right half of the source
+        // must stay in place, including interpolation at the new left edge.
+        begin();
+        u[8]=2;u[9]=1;f[11]=1;f.set(rect,12);f.set([16,2,16,12],16);
+        renderer.command(67,1,0,0,0,0,data.subarray(0,96),Uint8Array.of(0,0,255,255,255,0,0,255));end();
+        const crop=pixel(16,8);
+        assert(pixel(15,8)[3]===0&&pixel(18,1)[3]===0&&pixel(30,8)[2]===255&&
+            Math.abs(crop[0]-120)<=1&&Math.abs(crop[2]-135)<=1,"clipping changed image coordinates");
+        // Quarter-turn a glyph. Both endpoints of the mask are at sample
+        // centers and the right edge is outside the untransformed glyph.
+        begin();
+        u[8]=1;u[9]=1;f.set([0,0,16,12],10);f.set([15.5,4.5,3,9],14);
+        f.set(red,18);f.set([0,-1,1,0,20,0],22);
+        renderer.command(67,0,0,0,0,0,data.subarray(0,112),Uint8Array.of(255));end();
+        assert(pixel(15,4)[0]===255&&pixel(18,13)[0]===255&&pixel(14,4)[3]===0&&
+            pixel(19,8)[3]===0&&pixel(16,14)[3]===0,"transformed glyph clip distances");
+
         renderer.command(63,1,0,0,0,0,empty,empty);end();
         assert(pixel(12,6)[3]===255,"opaque window clears alpha");
         begin();
@@ -311,6 +328,9 @@ async function glPackets(){
         renderer.command(63,0,0,0,0,0,empty,empty);info[3]=1;u[26]=1;paths();
         assert(pixel(3,8)[3]===255&&Math.abs(pixel(4,8)[3]-64)<=1&&pixel(6,8)[3]===0,
             "even-odd path with nonzero backdrop");
+        renderer.command(63,0,0,0,0,0,empty,empty);info[3]=0;u[26]=0;f.set([6,2,20,10],4);paths();
+        assert(pixel(5,8)[3]===0&&pixel(6,8)[3]===255&&pixel(25,11)[3]===255&&pixel(25,12)[3]===0,
+            "path tile clip bounds");
 
         // Compare all pixels with ordered drawing. A translucent shadow is
         // between opaque rectangles, then a translucent foreground quad.
@@ -319,7 +339,7 @@ async function glPackets(){
             begin();
             if(scale){
                 const depth=new Uint8Array(Float32Array.of(
-                    13,1,8,14,...blue,2*scale,...rect,...red,scale
+                    13.5,1.5,8,13,...blue,2*scale,...rect,...red,scale
                 ).buffer);
                 assert(renderer.command(75,0,scale,0,0,0,empty,depth),"opaque depth pass");
             }
@@ -330,7 +350,7 @@ async function glPackets(){
             assert(packet(68,112),"between rectangles");
             const foreground=new Uint8Array(320);
             const records=new Float32Array(foreground.buffer);
-            records.set([10,0,14,16],2);records.set([13,1,8,14],6);records.set(blue,12);
+            records.set([10,0,14,16],2);records.set([13.5,1.5,8,13],6);records.set(blue,12);
             records.set([6,0,24,16],42);records.set(rect,46);records.set([0,0,1,.5],52);
             assert(renderer.command(65,0,0,0,0,0,empty,foreground),"front rectangles");end();
             const pixels=new Uint8Array(32*16*4);
