@@ -80,6 +80,25 @@ const AbsoluteLayout = struct {
 // inherited text style or the measurement key changes.
 const DefaultStyle = struct {};
 
+// Cache the common request shapes without retaining any pointer into
+// Zafi's relocatable node array. Every edit that can steal a child from
+// another parent advances the engine-wide edge epoch. Measurement boxes
+// themselves stay pinned until the engine clears or replaces the context.
+const SmallRequest = union(enum) {
+    empty,
+    measured: *anyopaque,
+    one: LayoutId,
+    two: [2]LayoutId,
+
+    inline fn matches(self: *const SmallRequest, children: []const LayoutId) bool {
+        return switch (self.*) {
+            .empty, .measured => children.len == 0,
+            .one => |child| children.len == 1 and children[0] == child,
+            .two => |pair| children.len == 2 and children[0] == pair[0] and children[1] == pair[1],
+        };
+    }
+};
+
 const CachedNode = struct {
     id: ?LayoutId = null,
     style: styles.Snapshot = undefined,
@@ -89,6 +108,8 @@ const CachedNode = struct {
     frame: u64 = 0,
     stretched: bool = false,
     default_style: bool = false,
+    request_epoch: u64 = 0,
+    request: SmallRequest = undefined,
     absolute_epoch: u64 = 0,
     absolute: AbsoluteLayout = undefined,
 
@@ -162,9 +183,33 @@ pub fn LayoutEngine(comptime Context: type) type {
         scratch: std.ArrayList(LayoutId) = .empty,
         frame: u64 = 1,
         absolute_epoch: u64 = 1,
+        edge_epoch: u64 = 1,
+        last_pass: ?RootPass = null,
         scale_factor: ?f32 = null,
         pass: ?*M.Pass = null,
         computing: bool = false,
+
+        // Reuse only a complete, successful, independent root pass. Zafi
+        // propagates style, context and measurement invalidation to the root.
+        const RootPass = struct {
+            root: LayoutId,
+            constraints: Constraints,
+            scale: f32,
+
+            fn sameAxis(a: AvailableSpace, b: AvailableSpace) bool {
+                return switch (a) {
+                    .definite => |p| b == .definite and std.math.isFinite(p.value) and
+                        @as(u32, @bitCast(p.value)) == @as(u32, @bitCast(b.definite.value)),
+                    .min_content => b == .min_content,
+                    .max_content => b == .max_content,
+                };
+            }
+
+            fn matches(self: RootPass, id: LayoutId, constraints: Constraints, scale: f32) bool {
+                return self.root == id and self.scale == scale and scale > 0 and std.math.isFinite(scale) and
+                    sameAxis(self.constraints.width, constraints.width) and sameAxis(self.constraints.height, constraints.height);
+            }
+        };
 
         /// Zafi's own rounding stays off. GPUI snaps absolute edges after
         /// the entire subtree has been positioned in device pixels.
@@ -216,6 +261,8 @@ pub fn LayoutEngine(comptime Context: type) type {
             self.requested_scopes.clearRetainingCapacity();
             self.frame = 1;
             self.absolute_epoch = 1;
+            self.edge_epoch = 1;
+            self.last_pass = null;
             self.scale_factor = null;
         }
 
@@ -247,9 +294,30 @@ pub fn LayoutEngine(comptime Context: type) type {
             return M.Header.fromPtr(self.tree.get_node_context(id));
         }
 
+        fn setContext(self: *Self, id: LayoutId, header: ?*M.Header) void {
+            self.tree.set_node_context(id, header) catch unreachable;
+            self.nodeFor(id).request_epoch = 0;
+        }
+
+        fn edgesChanged(self: *Self) void {
+            self.edge_epoch += 1;
+            self.last_pass = null;
+            self.absolute_epoch += 1;
+        }
+
+        fn setChildren(self: *Self, id: LayoutId, children: []const LayoutId) !void {
+            try self.tree.set_children(id, children);
+            self.edgesChanged();
+        }
+
+        fn detach(self: *Self, parent: LayoutId, child: LayoutId) !void {
+            _ = try self.tree.remove_child(parent, child);
+            self.edgesChanged();
+        }
+
         fn dropContext(self: *Self, id: LayoutId) void {
             if (self.contextOf(id)) |header| {
-                self.tree.set_node_context(id, null) catch unreachable;
+                self.setContext(id, null);
                 header.destroy(header, self.allocator);
             }
         }
@@ -271,7 +339,7 @@ pub fn LayoutEngine(comptime Context: type) type {
             const pending = try self.nextRequest(scope, children);
             const id = try self.acquireNode(&pending, scope, style, rem_size, scale_factor, children);
             if (pending.previous) |header| {
-                self.tree.set_node_context(id, null) catch unreachable;
+                self.setContext(id, null);
                 header.destroy(header, self.allocator);
             }
             return id;
@@ -362,7 +430,7 @@ pub fn LayoutEngine(comptime Context: type) type {
             errdefer self.allocator.destroy(box);
             const id = try self.acquireNode(&pending, scope, style, rem_size, scale_factor, &.{});
             box.* = .init(self.pass.?, key, measure);
-            self.tree.set_node_context(id, &box.header) catch unreachable;
+            self.setContext(id, &box.header);
             if (pending.previous) |header| header.destroy(header, self.allocator);
             return id;
         }
@@ -405,8 +473,13 @@ pub fn LayoutEngine(comptime Context: type) type {
                 if (scope.frame == self.frame) pending.ordinal = scope.requested;
                 if (pending.ordinal < scope.len) {
                     const id = scope.at(pending.ordinal);
-                    const data = self.tree.raw_node_const(id) orelse return error.InvalidParentNode;
+                    const node = self.nodeFor(id);
                     pending.cached = id;
+                    if (node.request_epoch == self.edge_epoch and node.request.matches(children)) {
+                        if (node.request == .measured) pending.previous = M.Header.fromPtr(node.request.measured);
+                        return pending;
+                    }
+                    const data = self.tree.raw_node_const(id) orelse return error.InvalidParentNode;
                     if (data.has_context) pending.previous = M.Header.fromPtr(data.context);
                     // Compare against current Zafi edges, since other parents
                     // can claim a child earlier in this frame. Every retained
@@ -416,7 +489,18 @@ pub fn LayoutEngine(comptime Context: type) type {
                         0 => true,
                         1 => old[0] == children[0],
                         else => std.mem.eql(LayoutId, old, children),
-                    }) return pending;
+                    }) {
+                        if (children.len <= 2) {
+                            node.request = switch (children.len) {
+                                0 => if (pending.previous) |header| .{ .measured = header } else .empty,
+                                1 => .{ .one = children[0] },
+                                2 => .{ .two = children[0..2].* },
+                                else => unreachable,
+                            };
+                            node.request_epoch = self.edge_epoch;
+                        }
+                        return pending;
+                    }
                 }
             }
             try self.validateChildren(children);
@@ -436,7 +520,7 @@ pub fn LayoutEngine(comptime Context: type) type {
                 // provenance bit, before a new source can claim the slot.
                 if (@TypeOf(style) == DefaultStyle) node.default_style = true;
             } else if (pending.replace_children) {
-                try self.tree.set_children(id, children);
+                try self.setChildren(id, children);
             }
             self.finishRequest(pending.scope.?, pending.ordinal, hash, id);
             return id;
@@ -499,7 +583,7 @@ pub fn LayoutEngine(comptime Context: type) type {
                 try self.nodes.resize(self.allocator, count);
                 @memset(self.nodes.items[old_len..], .{});
             }
-            if (children.len != 0) try self.tree.set_children(id, children);
+            if (children.len != 0) try self.setChildren(id, children);
             self.nodes.items[z.tree.node.indexOf(id)] = .{
                 .id = id,
                 .style = .init(style),
@@ -531,13 +615,13 @@ pub fn LayoutEngine(comptime Context: type) type {
                 // any edges, then transfer ownership in one infallible step.
                 var staged = try z.style.StoredStyle.init(self.allocator, resolved);
                 errdefer staged.deinit(self.allocator);
-                try self.tree.set_children(id, children);
+                try self.setChildren(id, children);
                 const raw = self.tree.raw_node(id).?;
                 raw.style.deinit(self.allocator);
                 raw.style = staged;
                 // set_children already dirtied the node and its ancestors.
             } else {
-                if (replace_children) try self.tree.set_children(id, children);
+                if (replace_children) try self.setChildren(id, children);
                 if (replace_style) try self.tree.set_style(id, resolved);
             }
             if (!same_grid) node.releaseTemplates(self.allocator);
@@ -598,15 +682,17 @@ pub fn LayoutEngine(comptime Context: type) type {
                 self.nodeFor(id).frame = 0;
                 self.dropContext(id);
                 if ((self.tree.child_count(id) catch unreachable) != 0)
-                    self.tree.set_children(id, &.{}) catch unreachable;
+                    self.setChildren(id, &.{}) catch unreachable;
             }
             // A partially retained frame may explicitly drop just a child.
             for (self.free_nodes.items) |id| {
                 if (self.tree.parent(id) catch unreachable) |parent|
-                    _ = self.tree.remove_child(parent, id) catch unreachable;
+                    self.detach(parent, id) catch unreachable;
             }
+            // A retained frame alone does not change coordinates. Pooled
+            // IDs can be reused for a new owner, including a detached root.
+            if (self.free_nodes.items.len != 0) self.last_pass = null;
             self.frame += 1;
-            self.absolute_epoch += 1;
         }
 
         fn checkLive(self: *const Self, id: LayoutId) !void {
@@ -638,12 +724,20 @@ pub fn LayoutEngine(comptime Context: type) type {
             try self.checkLive(id);
             self.computing = true;
             defer self.computing = false;
+            var independent = true;
             if (try self.tree.parent(id)) |parent| {
-                if (self.nodeFor(parent).frame != self.frame)
-                    _ = try self.tree.remove_child(parent, id);
+                if (self.nodeFor(parent).frame != self.frame) {
+                    try self.detach(parent, id);
+                } else independent = false;
             }
-            // An epoch also covers a subtree first measured on its own and
-            // subsequently attached to a larger root during this frame.
+            if (independent) {
+                if (self.last_pass) |prior| {
+                    if (prior.matches(id, available_space, scale_factor) and !(try self.tree.is_dirty(id))) return;
+                }
+            }
+            // Clear before the fallible pass. An error, a different root,
+            // or a subtree measured separately invalidates all absolute boxes.
+            self.last_pass = null;
             self.absolute_epoch += 1;
             const device = z.Size(z.AvailableSpace){
                 .width = available_space.width.toDevice(scale_factor),
@@ -658,12 +752,14 @@ pub fn LayoutEngine(comptime Context: type) type {
             if (self.pass) |pass| {
                 if (pass.failure) |err| return err;
             }
+            if (independent) self.last_pass = .{ .root = id, .constraints = available_space, .scale = scale_factor };
         }
 
         /// Logical bounds relative to the window. Snapping at shared absolute
         /// edges prevents gaps between adjacent fractional grid or flex cells.
         pub fn layoutBounds(self: *Self, id: LayoutId, scale_factor: f32) !Bounds(Pixels) {
             const layout = try self.absoluteLayout(id);
+            if (scale_factor == 1) return layout.snapped.map(px);
             return layout.snapped.div(scale_factor).map(px);
         }
 

@@ -1167,3 +1167,153 @@ test "a rejected box edit does not poison subsequent borrowed styles or ancestor
         try t.expectEqualDeep(expected, actual);
     }
 }
+
+test "clean snapped roots match cold layout through optional styles, order, scale and paint edits" {
+    const Resolved = @import("../style.zig").Style;
+    const Case = struct {
+        fn render(engine: *Engine, step: usize, phase: usize) ![3]Bounds {
+            const scale: f32 = ([_]f32{ 1, 1.25, 2 })[step / 16];
+            engine.clearIfScaleFactorChanged(scale);
+            const grid = step & 4 != 0;
+            const leaf = Resolved{
+                .size = .init(.from(px(17.5)), .auto),
+                .aspect_ratio = if (step & 1 != 0) 1.5 else null,
+                .align_self = if (step & 2 != 0) .center else null,
+                .grid_location = if (grid and step & 2 != 0) .{ .column = .{ .start = .{ .line = 2 } } } else null,
+                .opacity = if (phase & 1 != 0) 0.375 else null,
+            };
+            const a = try engine.requestStyledLayout(1, &leaf, rem, scale, &.{});
+            const b = try engine.requestLayout(2, fixed(26.25, 14.125), rem, scale, &.{});
+            const parent = Resolved{
+                .display = if (grid) .grid else .flex,
+                .size = .init(.from(px(154.5)), .from(px(62.25))),
+                .grid_cols = if (grid) .{ .repeat = 2 } else null,
+                .align_items = if (step & 2 != 0) .center else null,
+                .justify_content = if (step & 1 != 0) .center else null,
+                .padding = .all(.from(px(3.125))),
+            };
+            const children = if (step & 8 == 0) [2]Id{ a, b } else [2]Id{ b, a };
+            const root = try engine.requestStyledLayout(3, &parent, rem, scale, &children);
+            try engine.computeLayout(root, available(180, 90), scale, {});
+            const ids = [_]Id{ a, b, root };
+            var result: [ids.len]Bounds = undefined;
+            for (0..ids.len) |i| {
+                const j = if (phase & 1 == 0) i else ids.len - 1 - i;
+                result[j] = try engine.layoutBounds(ids[j], scale);
+            }
+            engine.clear();
+            return result;
+        }
+    };
+    var retained = Engine.init(t.allocator);
+    defer retained.deinit();
+    for (0..48) |step| {
+        var cold = Engine.init(t.allocator);
+        defer cold.deinit();
+        const expected = try Case.render(&cold, step, 0);
+        for (0..4) |phase| {
+            const before = retained.absolute_epoch;
+            try t.expectEqualDeep(expected, try Case.render(&retained, step, phase));
+            if (phase != 0) try t.expectEqual(before, retained.absolute_epoch);
+        }
+    }
+}
+
+test "a cached root must match both constraint tags and values after a separate subtree pass" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    const leaf = try engine.requestLayout(1, fixed(21, 9), rem, 1, &.{});
+    const root = try engine.requestLayout(2, .{ .padding = .all(.from(px(3))) }, rem, 1, &.{leaf});
+    for ([_]l.Constraints{
+        available(160, 80),
+        available(160, 70),
+        available(150, 70),
+        .init(.min_content, .fromPixels(px(70))),
+        .init(.max_content, .fromPixels(px(70))),
+        max_space,
+    }) |space| {
+        const before = engine.absolute_epoch;
+        try engine.computeLayout(root, space, 1, {});
+        try t.expect(engine.absolute_epoch != before);
+        const after = engine.absolute_epoch;
+        try engine.computeLayout(root, space, 1, {});
+        try t.expectEqual(after, engine.absolute_epoch);
+    }
+    const before_subtree = engine.absolute_epoch;
+    try engine.computeLayout(leaf, max_space, 1, {});
+    try t.expect(engine.last_pass == null);
+    try t.expect(engine.absolute_epoch != before_subtree);
+    const after_subtree = engine.absolute_epoch;
+    try engine.computeLayout(root, max_space, 1, {});
+    try t.expect(engine.absolute_epoch != after_subtree);
+}
+
+test "a warmed pair reclaims a child borrowed by another parent earlier in the frame" {
+    var engine = Engine.init(t.allocator);
+    defer engine.deinit();
+    var left: Id = undefined;
+    for (0..8) |frame| {
+        const first = try engine.requestLayout(1, fixed(11, 7), rem, 1, &.{});
+        const second = try engine.requestLayout(2, fixed(20, 9), rem, 1, &.{});
+        const steal = frame == 3 or frame == 7;
+        const right = try engine.requestLayout(3, .{}, rem, 1, if (steal) &.{first} else &.{});
+        if (steal) try t.expectEqualSlices(Id, &.{second}, try engine.tree.children(left));
+        left = try engine.requestLayout(4, .{ .display = .flex }, rem, 1, &.{ first, second });
+        try t.expectEqualSlices(Id, &.{ first, second }, try engine.tree.children(left));
+        try t.expectEqualSlices(Id, &.{}, try engine.tree.children(right));
+        try t.expectEqual(left, (try engine.tree.parent(first)).?);
+        const root = try engine.requestLayout(5, .{ .display = .flex }, rem, 1, &.{ left, right });
+        try engine.computeLayout(root, max_space, 1, {});
+        try t.expectEqual(bounds(11, 0, 20, 9), try engine.layoutBounds(second, 1));
+        engine.clear();
+    }
+}
+
+test "allocation and callback failures on a warm measured leaf leave a retryable root" {
+    const Once = struct {
+        failed: bool = false,
+
+        pub fn measure(self: *@This(), _: l.KnownDimensions, _: l.Constraints, _: *Counter) !Size {
+            if (!self.failed) {
+                self.failed = true;
+                return error.FailedProbe;
+            }
+            return size(27, 11);
+        }
+    };
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var engine = Measured.init(failing.allocator());
+    defer engine.deinit();
+    var counter = Counter{};
+    const key = Content{ .width = 23, .height = 12 };
+    var id: Id = undefined;
+    for (0..3) |_| {
+        id = try engine.requestDefaultKeyedMeasure(3, rem, 1, key, Content.same, Content.measure);
+        try engine.computeLayout(id, max_space, 1, &counter);
+        try t.expectEqual(bounds(0, 0, 23, 12), try engine.layoutBounds(id, 1));
+        engine.clear();
+    }
+    const warm_epoch = engine.absolute_epoch;
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, engine.requestMeasuredLayout(3, .{}, rem, 1, Once{}));
+    try t.expectEqual(0, engine.requestedScopeCount());
+    try t.expectEqual(id, try engine.requestDefaultKeyedMeasure(3, rem, 1, key, Content.same, Content.measure));
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expectEqual(warm_epoch, engine.absolute_epoch);
+    engine.clear();
+
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(id, try engine.requestMeasuredLayout(3, .{}, rem, 1, Once{}));
+    try t.expectError(error.FailedProbe, engine.computeLayout(id, max_space, 1, &counter));
+    try t.expect(engine.last_pass == null);
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expectEqual(bounds(0, 0, 27, 11), try engine.layoutBounds(id, 1));
+    engine.clear();
+    try t.expectEqual(id, try engine.requestLayout(3, fixed(8, 4), rem, 1, &.{}));
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expectEqual(bounds(0, 0, 8, 4), try engine.layoutBounds(id, 1));
+    engine.clear();
+    try t.expectEqual(id, try engine.requestDefaultKeyedMeasure(3, rem, 1, key, Content.same, Content.measure));
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expectEqual(bounds(0, 0, 23, 12), try engine.layoutBounds(id, 1));
+}

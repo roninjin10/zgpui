@@ -302,6 +302,7 @@ pub const Window = struct {
     element_states: elements.ElementStates,
     arena: elements.ElementArena,
     engine: layout.LayoutEngine(MeasureContext),
+    layout_offset: ?struct { scale: f32, raw: Point, snapped: Point } = null,
     layouts: text.WindowTextSystem,
     a11y: A11y.A11y,
     tree_update: ?A11y.TreeUpdate = null,
@@ -825,8 +826,9 @@ pub const Window = struct {
     /// Borrow the resolved style during this request only. This also lets
     /// callers avoid copying paint fields that layout never reads.
     pub fn requestLayoutRef(self: *Window, style: *const s.Style, children: []const LayoutId, _: *App) !LayoutId {
-        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestStyledLayout(self.element_id_stack.hash().value, style, self.remSize(), self.scaleFactor(), children);
+        const scope = self.element_id_stack.hash();
+        try self.rendered_frame.records.pushLayoutScope(scope);
+        return self.engine.requestStyledLayout(scope.value, style, self.remSize(), self.scaleFactor(), children);
     }
     /// Request a measured leaf whose layout style is always the default.
     pub fn requestDefaultKeyedMeasure(self: *Window, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
@@ -835,25 +837,41 @@ pub const Window = struct {
         return self.engine.requestDefaultKeyedMeasure(scope.value, self.remSize(), self.scaleFactor(), key, reuse, measure);
     }
     pub fn requestKeyedMeasure(self: *Window, style: s.Style, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
-        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestStyledKeyedMeasure(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), key, reuse, measure);
+        const scope = self.element_id_stack.hash();
+        try self.rendered_frame.records.pushLayoutScope(scope);
+        return self.engine.requestStyledKeyedMeasure(scope.value, &style, self.remSize(), self.scaleFactor(), key, reuse, measure);
     }
     /// As requestMeasuredLayout, but reuse a measurement while all of its
     /// dependencies outside the constraints compare equal through key.
     pub fn requestKeyedMeasuredLayout(self: *Window, style: s.Style, key: anytype, measure: anytype) !LayoutId {
-        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestStyledKeyedMeasuredLayout(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), key, measure);
+        const scope = self.element_id_stack.hash();
+        try self.rendered_frame.records.pushLayoutScope(scope);
+        return self.engine.requestStyledKeyedMeasuredLayout(scope.value, &style, self.remSize(), self.scaleFactor(), key, measure);
     }
     pub fn requestMeasuredLayout(self: *Window, style: s.Style, measure: anytype) !LayoutId {
-        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
-        return self.engine.requestStyledMeasuredLayout(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), measure);
+        const scope = self.element_id_stack.hash();
+        try self.rendered_frame.records.pushLayoutScope(scope);
+        return self.engine.requestStyledMeasuredLayout(scope.value, &style, self.remSize(), self.scaleFactor(), measure);
     }
     pub fn computeLayout(self: *Window, id: LayoutId, available: layout.Constraints, cx: *App) !void {
         try self.engine.computeLayout(id, available, self.scaleFactor(), .{ .window = self, .app = cx });
     }
     pub fn layoutBounds(self: *Window, id: LayoutId) !Bounds {
-        const b = try self.engine.layoutBounds(id, self.scaleFactor());
-        return b.add(self.pixelSnapPoint(self.elementOffset()));
+        const scale = self.scaleFactor();
+        const b = try self.engine.layoutBounds(id, scale);
+        const offset = self.elementOffset();
+        if (offset.x.value == 0 and offset.y.value == 0) return b.add(offset);
+        // A scrolling container shares a translation across its subtree.
+        // Keep it separate from the engine's window-relative coordinates.
+        if (self.layout_offset) |cached| {
+            if (cached.scale == scale and
+                @as(u32, @bitCast(cached.raw.x.value)) == @as(u32, @bitCast(offset.x.value)) and
+                @as(u32, @bitCast(cached.raw.y.value)) == @as(u32, @bitCast(offset.y.value)))
+                return b.add(cached.snapped);
+        }
+        const snapped = self.pixelSnapPoint(offset);
+        self.layout_offset = .{ .scale = scale, .raw = offset, .snapped = snapped };
+        return b.add(snapped);
     }
     pub fn elementPadding(self: *Window) g.Edges(P) {
         const id = self.layout_stack.getLastOrNull() orelse return .{};
@@ -1346,4 +1364,45 @@ test {
     _ = overlay;
     _ = @import("window/tests.zig");
     if (profiler.enabled) _ = @import("window/profile_tests.zig");
+}
+
+test "window layout caches translations separately across nested scroll offsets and scale changes" {
+    const t = std.testing;
+    var app = try App.init(t.allocator, t.io);
+    defer app.deinit();
+    var fonts = text.NoopTextSystem.init();
+    var system = try text.TextSystem.init(t.allocator, t.io, .init(&fonts));
+    defer system.deinit();
+    const window = try Window.create(&app, &system, .{ .viewport = g.size(g.px(200), g.px(120)), .scale_factor = 1.25 });
+    defer window.destroy();
+    for ([_]f32{ 1.25, 1.25, 1, 2, 1.25 }) |scale| {
+        try window.resize(window.viewportSize(), scale);
+        const id = try window.engine.requestLayout(1, .{
+            .size = .init(.from(g.px(34.5)), .from(g.px(7.75))),
+        }, window.remSize(), scale, &.{});
+        try window.computeLayout(id, layout.AvailableSpace.maxSize(), &app);
+        const natural = try window.engine.layoutBounds(id, scale);
+        try t.expectEqual(natural, try window.layoutBounds(id));
+        for ([_]Point{
+            .init(g.px(-0.0), g.px(-10.5)),
+            .init(g.px(4.8), g.px(-10.5)),
+            .init(g.px(4.8), g.px(17.25)),
+            .init(g.px(-0.0), g.px(-10.5)),
+        }) |offset| {
+            try window.pushAbsoluteElementOffset(offset);
+            defer window.popAbsoluteElementOffset();
+            const expected = natural.add(window.pixelSnapPoint(offset));
+            try t.expectEqual(expected, try window.layoutBounds(id));
+            try t.expectEqual(expected, try window.layoutBounds(id));
+            {
+                try window.pushElementOffset(.init(g.px(-1.5), g.px(1.25)));
+                defer window.popElementOffset();
+                const nested = natural.add(window.pixelSnapPoint(window.elementOffset()));
+                try t.expectEqual(nested, try window.layoutBounds(id));
+            }
+            try t.expectEqual(expected, try window.layoutBounds(id));
+        }
+        try t.expectEqual(natural, try window.layoutBounds(id));
+        window.engine.clear();
+    }
 }
