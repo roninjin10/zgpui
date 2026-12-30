@@ -115,7 +115,7 @@ The application checks the scene on a later frame and closes its virtual window.
 
 ### Proportional text on illumos
 
-Install the 64-bit Fontconfig, FreeType, HarfBuzz and FriBidi libraries and at least one system font. The VM uses [pkgsrc for illumos](https://pkgsrc.smartos.org/install-on-illumos/) with `pkgin install freetype2 fontconfig fribidi harfbuzz dejavu-ttf`. To select this backend, create the platform before the application.
+Install the 64-bit Fontconfig, FreeType, HarfBuzz and FriBidi libraries and at least one system font. The native text check uses OmniOS r151060 and [pkgsrc for illumos](https://pkgsrc.smartos.org/install-on-illumos/) with `pkgin install freetype2 fontconfig fribidi harfbuzz dejavu-ttf`. The current pkgsrc GLib needs `strtod_l` from `ILLUMOS_0.57`. On r151054 LTS, use libraries built for that libc or the default fixed-width backend. To select this backend, create the platform before the application.
 
 ```zig
 var platform = try gpui.linuxPlatformWithOptions(a, io, .{ .headless = true }, .{
@@ -126,13 +126,12 @@ var app = try gpui.Application.init(a, io, platform);
 defer app.deinit();
 ```
 
-The [text check](../tools/illumos/text.zig) rejects a display-only configuration, opens a virtual session, shapes `Wi` in DejaVu Sans and verifies that the first glyph is wider than the second and produces ink. Link the second object from the same cross-build with the pkgsrc libraries. Use the runtime library directory from the installed version of `gcc-libs` if it differs.
+The [text check](../tools/illumos/text.zig) rejects a display-only configuration, opens a virtual session, shapes `Wi` in DejaVu Sans and verifies that the first glyph is wider than the second and produces ink. The backend loads the libraries at runtime. Use the runtime library directory from the installed version of `gcc-libs` if it differs and check the HarfBuzz dependencies with `ldd`.
 
 ```sh
 export LD_LIBRARY_PATH_64=/opt/local/lib:/opt/local/gcc13/x86_64-sun-solaris2.11/lib/amd64
-gcc -m64 -o native_text native_text.o -L/opt/local/lib -R/opt/local/lib \
-    -lfreetype -lharfbuzz -lfribidi -lfontconfig -lsocket -lnsl -lm -lpthread -ldl
-ldd -r ./native_text
+ldd -r /opt/local/lib/libharfbuzz.so.0
+gcc -m64 -o native_text native_text.o -lsocket -lnsl -lm -lpthread -ldl
 ./native_text
 ```
 

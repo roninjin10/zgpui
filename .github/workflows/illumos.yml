@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   illumos:
-    name: Run a headless application on OmniOS
+    name: Run a headless application on OmniOS ${{ matrix.release }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [r151054-build, r151060-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -27,12 +31,13 @@ jobs:
           nm -u zig-out/hello_world.o
           rm -rf .zig-cache
       - name: Verify the pkgsrc bootstrap for the guest
+        if: matrix.release == 'r151060-build'
         run: |
           curl -fsSLO https://pkgsrc.smartos.org/packages/SmartOS/bootstrap/bootstrap-trunk-x86_64-20261028.tar.gz
           echo '6b238d7504f22dcae5ec1a1063c329fa2a9de6664923c21d361a7a2ee03864b0  bootstrap-trunk-x86_64-20261028.tar.gz' | sha256sum --check
       - uses: vmactions/omnios-vm@1995d6b3842e005f2cfde74b9c49d44139fc21cb # v1.3.9
         with:
-          release: r151054-build
+          release: ${{ matrix.release }}
           copyback: false
           run: |
             set -eu
@@ -40,13 +45,17 @@ jobs:
             gcc -m64 -o hello_world zig-out/hello_world.o -lsocket -lnsl -lm -lpthread -ldl
             ./hello_world
             ./hello_world --headless
-            tar -zxpf bootstrap-trunk-x86_64-20261028.tar.gz -C /
-            export PATH="/opt/local/sbin:/opt/local/bin:$PATH"
-            pkgin -y update
-            pkgin -y install freetype2 fontconfig fribidi harfbuzz dejavu-ttf
-            fc-cache -f
-            export LD_LIBRARY_PATH_64=/opt/local/lib:/opt/local/gcc13/x86_64-sun-solaris2.11/lib/amd64
-            ldd -r /opt/local/lib/libharfbuzz.so.0
-            gcc -m64 -o native_text zig-out/native_text.o -L/opt/local/lib -R/opt/local/lib -lfreetype -lharfbuzz -lfribidi -lfontconfig -lsocket -lnsl -lm -lpthread -ldl
-            ldd -r ./native_text
-            ./native_text
+            # pkgsrc trunk's GLib requires libc ILLUMOS_0.57 (strtod_l).
+            # The base headless application also runs on r151054 LTS.
+            if [ "${{ matrix.release }}" = r151060-build ]; then
+              tar -zxpf bootstrap-trunk-x86_64-20261028.tar.gz -C /
+              export PATH="/opt/local/sbin:/opt/local/bin:$PATH"
+              pkgin -y update
+              pkgin -y install freetype2 fontconfig fribidi harfbuzz dejavu-ttf
+              fc-cache -f
+              export LD_LIBRARY_PATH_64=/opt/local/lib:/opt/local/gcc13/x86_64-sun-solaris2.11/lib/amd64
+              ldd -r /opt/local/lib/libharfbuzz.so.0
+              gcc -m64 -o native_text zig-out/native_text.o -lsocket -lnsl -lm -lpthread -ldl
+              ldd -r ./native_text
+              ./native_text
+            fi
