@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal
       - run: zig build install-bench -Doptimize=ReleaseFast --summary all
-      - run: python3 tools/benchmarks/compare.py --checkout upstream
+      - run: python3 tools/benchmarks/compare.py --checkout upstream --extended
       - if: always()
         run: |
           if test -f target/performance/report.md; then

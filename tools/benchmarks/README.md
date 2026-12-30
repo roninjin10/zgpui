@@ -29,9 +29,11 @@ Use a clean checkout at the pinned revision with Rust 1.100.0 and Python 3.9 or 
 
 ```sh
 python3 -B tools/benchmarks/test_compare.py
-python3 tools/benchmarks/compare.py --checkout ../gpui
+python3 tools/benchmarks/compare.py --checkout ../gpui --extended
 ```
 
-The tool checks the upstream revision, builds with Cargo's locked benchmark profile, and selects matching cases. It disables extra counters in both programs. Rust runs first in each group. For each case, the tool divides each of Criterion's measured times by its iteration count, reads Zig's measured per-iteration samples and compares the medians of 20 samples from each. A ratio above one means Zig took longer. Arguments, unmatched results and malformed or missing samples cause a failure. The `--cpu-only` option restricts comparison to scene construction, sorting and line recording. The default also includes the workspace typing and full refresh interactions.
+The tool checks the upstream revision, builds with Cargo's locked benchmark profile, and selects matching cases. It disables extra counters in both programs. Rust runs first in each group. For each case, the tool divides each of Criterion's measured times by its iteration count, reads Zig's measured per-iteration samples and compares the medians. A ratio above one means Zig took longer. Arguments, unmatched results and malformed or missing samples cause a failure.
+
+The default covers seven cases with 20 samples per implementation. These exercise scene construction, sorting, line recording, typing and full refresh. The workflow uses `--extended` to run 16 cases. It adds a seeded random scene, editor scrolling and cursor blinking (20 samples), plain and wrapped layout cache hits and cold reflow of combining marks (100 samples), and focus cleanup for 10,000 handles, hover on a 300-row table and scrolling a 3,000-row table (10 samples). Add `--cpu-only` to either mode to omit workspace and dashboard frames.
 
 Read `target/performance/report.md` for the comparison and `measurements.json` in that directory for the individual observations. These workloads do not cover every interaction. Repeat on idle machines before drawing conclusions about regressions. Virtualized devices and temperature changes can affect results.
