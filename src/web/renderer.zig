@@ -86,6 +86,7 @@ pub const Renderer = union(enum) {
                 gl.store.deinit();
                 gl.buffer.deinit(allocator);
                 gl.seen.deinit(allocator);
+                gl.occluders.deinit(allocator);
             },
         }
     }
@@ -128,21 +129,57 @@ pub const Renderer = union(enum) {
         }
     }
 };
+// The depth pass needs neither border parameters nor gradient stops.
+// Send pre-clipped opaque instances front to back in nine words each.
+const DepthRect = extern struct {
+    bounds: [4]f32,
+    color: @import("../color.zig").Hsla,
+    depth: f32,
+    comptime {
+        if (@sizeOf(DepthRect) != 36 or @offsetOf(DepthRect, "depth") != 32) @compileError("invalid WebGL depth instance");
+    }
+};
 const WebGL = struct {
     allocator: A,
     host: h.Host,
     store: a.PackedAtlas,
     buffer: std.ArrayList(u8) = .empty,
     seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    occluders: std.ArrayList(DepthRect) = .empty,
     transparent: bool = false,
     fn resize(self: *WebGL, size: Size) void {
         const limit = self.store.backend.maxTextureDimension().value;
         self.host.send(.render_size, .{ .w = @floatFromInt(@min(limit, size.width.value)), .h = @floatFromInt(@min(limit, size.height.value)) });
     }
+    fn prepass(self: *WebGL, quads: []const scene.Quad) !void {
+        self.occluders.clearRetainingCapacity();
+        // Never quantize two distinct draw orders to the same depth.
+        // The host also checks the drawing buffer's actual depth precision.
+        if (quads.len == 0 or quads.len >= 1 << 23) return;
+        const scale = scene.quadDepthScale(quads.len);
+        var i = quads.len;
+        while (i != 0) {
+            i -= 1;
+            const quad = &quads[i];
+            if (quad.background.tag != .solid or quad.background.solid.a < 1 or
+                !quad.corner_radii.isZero() or !quad.border_widths.isZero()) continue;
+            const b = quad.bounds.intersect(quad.content_mask.bounds);
+            if (b.isEmpty()) continue;
+            try self.occluders.append(self.allocator, .{
+                .bounds = .{ b.origin.x.value, b.origin.y.value, b.size.width.value, b.size.height.value },
+                .color = quad.background.solid,
+                .depth = scene.quadDepth(@intCast(i), scale),
+            });
+        }
+        if (self.occluders.items.len != 0) {
+            try self.submit(.render_opaque, .{ .x = scale, .data = std.mem.sliceAsBytes(self.occluders.items) });
+        }
+    }
     fn draw(self: *WebGL, s: *const p.Scene) !void {
         const gamma = @import("../text_system/platform.zig").getGammaCorrectionRatios(1.8);
         if (self.host.call(.render_begin, .{ .flags = @intFromBool(!self.transparent), .data = std.mem.asBytes(&gamma) }) == 0) return error.GraphicsUnavailable;
         self.seen.clearRetainingCapacity();
+        try self.prepass(s.quads.items);
         var batches = s.batches();
         while (batches.next()) |batch| {
             const range = batch.range();
@@ -175,12 +212,9 @@ const WebGL = struct {
                     try self.submit(.render_curves, .{ .data = std.mem.sliceAsBytes(tiles.curves()) });
                     try self.submit(.render_path, .{ .flags = 1, .text = std.mem.asBytes(&path.paint), .data = std.mem.sliceAsBytes(tiles.tiles()) });
                 },
-                .native_views => for (s.native_views.items[range.start..range.end]) |v| {
-                    const quad = scene.Quad{ .bounds = v.bounds, .content_mask = v.content_mask, .background = .{ .solid = v.background } };
-                    try self.submit(.render_quad, .{ .data = std.mem.asBytes(&quad) });
-                },
-                // CVPixelBuffer-backed surfaces have no browser handle.
-                .surfaces => {},
+                // As in WGPU, native views and CVPixelBuffer video surfaces
+                // are composited only on the platforms with those handles.
+                .native_views, .surfaces => {},
             }
         }
         if (self.host.call(.render_end, .{}) == 0) return error.PresentationFailed;
@@ -284,4 +318,56 @@ test "web: replay skips retired tiles, batches live runs and uploads each missin
     try renderer.draw(&frame);
     try t.expectEqual(1, probe.frames);
     try t.expectEqual(0, probe.draws);
+}
+
+test "web: depth pass clips opaque rectangles, preserves depth gaps and ignores native views" {
+    const Probe = struct {
+        rectangles: [2]DepthRect = undefined,
+        scale: f64 = 0,
+        ordinary: usize = 0,
+        fn call(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (op) {
+                .render_opaque => {
+                    if (packet.data.len != @sizeOf(@TypeOf(self.rectangles))) return 0;
+                    self.scale = packet.x;
+                    @memcpy(std.mem.asBytes(&self.rectangles), packet.data);
+                },
+                .render_quad => self.ordinary += packet.data.len / @sizeOf(scene.Quad),
+                else => {},
+            }
+            return 1;
+        }
+    };
+    const t = std.testing;
+    const alloc = t.allocator;
+    var probe = Probe{};
+    var renderer = try Renderer.init(alloc, .{ .context = &probe, .invoke = Probe.call }, 1, a.deviceSize(32, 32), .webgl2, null);
+    defer renderer.deinit(alloc);
+    var frame = p.Scene.init(alloc);
+    defer frame.deinit();
+    var quad = scene.Quad{ .background = .{ .solid = .red() } };
+    quad.bounds = .init(.{}, .init(.init(20), .init(20)));
+    quad.content_mask.bounds = quad.bounds;
+    try frame.quads.append(alloc, quad);
+    quad.background.solid.a = 0.5;
+    try frame.quads.append(alloc, quad);
+    quad.background.solid = .green();
+    quad.border_widths.left = .init(2);
+    try frame.quads.append(alloc, quad);
+    quad.border_widths = .{};
+    quad.corner_radii.top_left = .init(2);
+    try frame.quads.append(alloc, quad);
+    quad.corner_radii = .{};
+    quad.content_mask.bounds = .init(.init(.init(5), .init(4)), .init(.init(30), .init(8)));
+    try frame.quads.append(alloc, quad);
+    quad.content_mask.bounds = .{};
+    try frame.quads.append(alloc, quad);
+    try frame.native_views.append(alloc, .{ .id = .forTest(1), .hitbox_id = .FIRST, .bounds = quad.bounds, .content_mask = .{ .bounds = quad.bounds }, .background = .red() });
+    try renderer.draw(&frame);
+    try t.expectEqual(6, probe.ordinary);
+    try t.expectEqual(0.125, probe.scale);
+    try t.expectEqual(0.625, probe.rectangles[0].depth);
+    try t.expectEqual([4]f32{ 5, 4, 15, 8 }, probe.rectangles[0].bounds);
+    try t.expectEqual(0.125, probe.rectangles[1].depth);
 }

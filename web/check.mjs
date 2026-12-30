@@ -312,6 +312,45 @@ async function glPackets(){
         assert(pixel(3,8)[3]===255&&Math.abs(pixel(4,8)[3]-64)<=1&&pixel(6,8)[3]===0,
             "even-odd path with nonzero backdrop");
 
+        // Compare all pixels with ordered drawing. A translucent shadow is
+        // between opaque rectangles, then a translucent foreground quad.
+        // The closer opaque rectangle is clipped on every side.
+        function overlap(scale){
+            begin();
+            if(scale){
+                const depth=new Uint8Array(Float32Array.of(
+                    13,1,8,14,...blue,2*scale,...rect,...red,scale
+                ).buffer);
+                assert(renderer.command(75,0,scale,0,0,0,empty,depth),"opaque depth pass");
+            }
+            f.set(rect,2);f.set(rect,6);f.set(red,12);
+            assert(packet(65,160),"back rectangle");
+            data.fill(0);
+            f.set(rect,2);f.set(rect,10);f.set([1/3,1,.5,.5],14);f.set(rect,18);
+            assert(packet(68,112),"between rectangles");
+            const foreground=new Uint8Array(320);
+            const records=new Float32Array(foreground.buffer);
+            records.set([10,0,14,16],2);records.set([13,1,8,14],6);records.set(blue,12);
+            records.set([6,0,24,16],42);records.set(rect,46);records.set([0,0,1,.5],52);
+            assert(renderer.command(65,0,0,0,0,0,empty,foreground),"front rectangles");end();
+            const pixels=new Uint8Array(32*16*4);
+            gl.readPixels(0,0,32,16,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+            return pixels;
+        }
+        const ordered=overlap(0),withDepth=overlap(.25);
+        assert(renderer.stats.depthPasses===1,"depth pass did not execute");
+        assert(withDepth.every((v,i)=>v===ordered[i]),"opaque pass changed ordered compositing");
+        const front=pixel(14,8),clipped=pixel(11,8);
+        assert(front[2]===255&&Math.abs(front[1]-128)<=1&&front[3]===255,"earlier shadow leaked through closer solid");
+        assert(Math.abs(clipped[1]-192)<=1&&Math.abs(clipped[2]-128)<=1,"masked solid hid an earlier shadow");
+        const lowPrecision=overlap(2**-24);
+        assert(renderer.stats.depthPasses===1&&lowPrecision.every((v,i)=>v===ordered[i]),"depth precision fallback");
+        begin();
+        u[8]=1;u[9]=1;
+        f.set(rect,10);f.set(rect,14);f.set(red,18);f.set([1,0,0,1,0,0],22);
+        renderer.command(67,2,0,0,0,0,data.subarray(0,112),Uint8Array.of(0,0,255,0));end();
+        assert(pixel(10,8)[0]===255,"subpixel fallback must use logical red coverage");
+
         // Two instances share a one-pixel atlas tile with transparent
         // neighbors. Magnification must clamp to the tile's texel centers.
         const gamma=new Uint8Array(Float32Array.of(.148,-.8946,1.476,-.3247).buffer);

@@ -57,6 +57,7 @@ pub const Op = enum(u32) {
     render_curves,
     render_tile,
     render_info,
+    render_opaque,
 };
 pub const Event = enum(u32) {
     job = 1,

@@ -426,7 +426,7 @@ export async function start({canvas=document.querySelector("canvas"),wasm=new UR
             if(!gl)return flags?0:(device?.limits.maxTextureDimension2D??0);
             return gl.command(op,flags,x,y,w,h,t,d,out);
         default:
-            if(op>=62 && op<=73){
+            if((op>=62 && op<=73)||op===75){
                 try{return gl.command(op,flags,x,y,w,h,t,d,out);}catch(err){console.warn(err);return 0;}
             }
             return 0;

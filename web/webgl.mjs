@@ -19,6 +19,7 @@ layout(location=10) in uvec4 r9;
 uniform vec2 viewport;
 uniform int kind;
 uniform vec4 legacyBounds;
+uniform float depthStep,quadCursor;
 flat out uvec4 data[10];
 out vec2 uv;
 void main(){
@@ -26,6 +27,7 @@ void main(){
     uv=corner;
     vec4 b=uintBitsToFloat(uvec4(data[0].zw,data[1].xy));
     if(kind==3)b=legacyBounds;
+    if(kind==8)b=uintBitsToFloat(r0);
     if(kind==4||kind==6)b=uintBitsToFloat(uvec4(data[2].zw,data[3].xy));
     if(kind==5)b=uintBitsToFloat(data[3]);
     if(kind==7){
@@ -37,7 +39,19 @@ void main(){
         vec4 m=uintBitsToFloat(uvec4(data[5].zw,data[6].xy));
         v=vec2(dot(v,m.xy),dot(v,m.zw))+uintBitsToFloat(data[6].zw);
     }
-    gl_Position=vec4((v/viewport*2.-1.)*vec2(1.,-1.),0.,1.);
+    float depth=0.;
+    if(kind==8)depth=uintBitsToFloat(r2.x);
+    else if(depthStep>0.){
+        // Solids are already present, clipped and in front-to-back order.
+        // Each non-quad batch lies just in front of the preceding quad.
+        if(kind==0&&r2.z==0u&&uintBitsToFloat(r3.w)>=1.&&
+           all(equal(uintBitsToFloat(r8),vec4(0.)))&&all(equal(uintBitsToFloat(r9),vec4(0.)))){
+            gl_Position=vec4(0.,0.,0.,1.);
+            return;
+        }
+        depth=(quadCursor+1.+(kind==0?float(gl_InstanceID):0.))*depthStep;
+    }
+    gl_Position=vec4((v/viewport*2.-1.)*vec2(1.,-1.),2.*depth-1.,1.);
 }`;
 const fragment=`#version 300 es
 precision highp float;
@@ -285,6 +299,7 @@ float alphaCorrection(float alpha,vec3 rgb){
     return a+a*(1.-a)*((g.x*brightness+g.y)*a+g.z*brightness+g.w);
 }
 void main(){
+    if(kind==8){result=vec4(rgba(field(4)).rgb,1.);return;}
     pos=vec2(gl_FragCoord.x,viewport.y-gl_FragCoord.y);
     if(kind==0){
         bounds=field(2);mask=field(6);shape=bounds;prepareFill(10);
@@ -311,7 +326,9 @@ void main(){
     }else{
         bounds=field(10);mask=field(14);color=field(18);
     }
-    if(any(lessThan(pos,mask.xy))||any(greaterThanEqual(pos,mask.xy+mask.zw)))discard;
+    // Transparent black leaves the framebuffer unchanged under source-over.
+    // Avoid discard so occluded fragments are eligible for early depth tests.
+    if(any(lessThan(pos,mask.xy))||any(greaterThanEqual(pos,mask.xy+mask.zw))){result=vec4(0.);return;}
     if(kind==0)result=quad();
     else if(kind==1)result=shadow();
     else if(kind==2)result=line();
@@ -332,9 +349,9 @@ void main(){
             if(option!=0||any(notEqual(radii,vec4(0.))))result.a*=coverage(bounds,radii);
         }else{
             result=rgba(color);
-            // This adapter never advertises dual-source blending. Accept
-            // externally supplied subpixel records as neutral grayscale.
-            float alpha=kind==4?value.r:dot(value.rgb,vec3(1./3.));
+            // WGPU falls back to the monochrome pipeline without dual-source
+            // blending. A BGRA upload stores that logical red channel in B.
+            float alpha=kind==4?value.r:value.b;
             result.a*=alphaCorrection(alpha,result.rgb);
         }
     }
@@ -342,11 +359,12 @@ void main(){
 }`;
 
 export function createWebGL(canvas){
-    const gl=canvas.getContext("webgl2",{alpha:true,antialias:false,premultipliedAlpha:true,depth:false,stencil:false});
+    const gl=canvas.getContext("webgl2",{alpha:true,antialias:false,premultipliedAlpha:true,depth:true,stencil:false});
     if(!gl)throw Error("WebGL2 unavailable");
     let program,texture,curveTexture,instances,corners,vao,u,limit,closed=false,invalid=false;
+    let depthBits,depthActive,quadCursor;
     const pages=new Map();
-    const stats={draws:0,uploads:0,pages:0};
+    const stats={draws:0,uploads:0,pages:0,depthPasses:0};
     const words=bytes=>new Uint32Array(bytes.buffer,bytes.byteOffset,bytes.length/4);
     const floats=bytes=>new Float32Array(bytes.buffer,bytes.byteOffset,bytes.length/4);
     function newTexture(filter){
@@ -359,6 +377,9 @@ export function createWebGL(canvas){
     }
     function configure(){
         limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        depthBits=gl.getParameter(gl.DEPTH_BITS);
+        gl.depthFunc(gl.GREATER);
+        gl.clearDepth(0);
         program=gl.createProgram();
         for(const [type,code] of [[gl.VERTEX_SHADER,vertex],[gl.FRAGMENT_SHADER,fragment]]){
             const shader=gl.createShader(type);
@@ -373,7 +394,7 @@ export function createWebGL(canvas){
         if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
         gl.useProgram(program);
         u={};
-        for(const key of ["viewport","kind","legacyBounds","gammaRatios","paint[0]","tile","curves"])
+        for(const key of ["viewport","kind","depthStep","quadCursor","legacyBounds","gammaRatios","paint[0]","tile","curves"])
             u[key]=gl.getUniformLocation(program,key);
         gl.uniform1i(u.tile,0);gl.uniform1i(u.curves,1);
         gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
@@ -467,6 +488,7 @@ export function createWebGL(canvas){
     function draw(kind,stride,records){
         if(!records.length||records.length%stride)return 0;
         gl.uniform1i(u.kind,kind);
+        if(depthActive)gl.uniform1f(u.quadCursor,quadCursor);
         gl.bufferData(gl.ARRAY_BUFFER,records,gl.STREAM_DRAW);
         for(let i=0;i<10;i++){
             if(i*16>=stride){gl.disableVertexAttribArray(i+1);continue;}
@@ -474,6 +496,7 @@ export function createWebGL(canvas){
             gl.vertexAttribIPointer(i+1,Math.min(4,stride/4-i*4),gl.UNSIGNED_INT,stride,i*16);
         }
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,records.length/stride);
+        if(kind===0)quadCursor+=records.length/stride;
         stats.draws++;
         return 1;
     }
@@ -491,7 +514,27 @@ export function createWebGL(canvas){
             gl.viewport(0,0,canvas.width,canvas.height);
             gl.uniform2f(u.viewport,canvas.width,canvas.height);
             if(d?.length===16)gl.uniform4fv(u.gammaRatios,floats(d));
-            gl.clearColor(0,0,0,flags&1);gl.clear(gl.COLOR_BUFFER_BIT);return 1;
+            quadCursor=0;depthActive=false;
+            gl.uniform1f(u.depthStep,0);
+            gl.disable(gl.DEPTH_TEST);
+            gl.depthMask(true);
+            gl.clearColor(0,0,0,flags&1);
+            gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);return 1;
+        case 75:
+            // A fixed-point depth buffer can store only so many distinct
+            // orders. Fall back to the regular ordered pass when necessary.
+            if(!depthBits||x<2**(1-Math.min(24,depthBits)))return 1;
+            gl.enable(gl.DEPTH_TEST);
+            gl.disable(gl.BLEND);
+            gl.uniform1f(u.depthStep,x);
+            depthActive=true;
+            try{
+                stats.depthPasses++;
+                return draw(8,36,d);
+            }finally{
+                gl.depthMask(false);
+                gl.enable(gl.BLEND);
+            }
         case 64:{
             // Keep a complete sampler bound when the last page is retired.
             gl.bindTexture(gl.TEXTURE_2D,texture);
