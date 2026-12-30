@@ -799,9 +799,6 @@ pub fn Interactivity(comptime W: type) type {
                 if (self.hover_style) |*patch| handlers.layout_hover.element = affectsLayout(patch.get());
                 if (self.group_hover_style) |*group| handlers.layout_hover.group = affectsLayout(group.patch.get());
                 if (self.tracked_focus_handle) |handle| handlers.focus_handle = handle.clone();
-                if (self.group_hover_style) |group| {
-                    if (try w.interactions.groupHitbox(group.name, w)) |bound| handlers.hover_group = bound.clone();
-                }
                 if (self.group_active_style) |group| {
                     if (try w.interactions.groupHitbox(group.name, w)) |bound| handlers.active_group = bound.clone();
                 }
@@ -952,6 +949,14 @@ pub fn Interactivity(comptime W: type) type {
                             w.interactions.debug_depth -= 1;
                         };
                         if (context.box) |hit| try @import("debug.zig").paint(W, item, context.id, hit, &style, w, context.app);
+                        // Capture the ancestor used by resolve before this element
+                        // introduces a group of the same name for its children.
+                        if (item.group_hover_style) |hover| {
+                            if (try w.interactions.groupHitbox(hover.name, w)) |bound| {
+                                const handlers = try item.listeners();
+                                handlers.hover_group = bound.clone();
+                            }
+                        }
                         const group = item.group_name != null and context.box != null;
                         if (group) try w.interactions.pushGroup(w, item.group_name.?, context.box.?, false);
                         defer if (group) w.interactions.popGroup();

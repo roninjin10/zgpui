@@ -444,9 +444,8 @@ test "visual opacity_blend shares a cached square across anonymous rows and repl
         defer session.deinit();
         try session.settle();
         try session.prepare(spec.frames[0]);
-        // The second paint shares the recording of the first. Rust emits
-        // first, then first + second. Both operations on the first square
-        // must be present separately, with the original, inherited opacity.
+        // Each mount owns one recording and inherits its row's opacity.
+        // Replaying the second row must not paint the first one again.
         var first: usize = 0;
         var second: usize = 0;
         for (session.window.scene().quads.items) |q| {
@@ -454,7 +453,7 @@ test "visual opacity_blend shares a cached square across anonymous rows and repl
             if (q.background.solid.eql(session.palette.accent.opacity(0.5))) first += 1;
             if (q.background.solid.eql(session.palette.accent.opacity(0.2))) second += 1;
         }
-        try t.expectEqual(2, first);
+        try t.expectEqual(1, first);
         try t.expectEqual(1, second);
     }
 }

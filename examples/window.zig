@@ -424,9 +424,9 @@ fn exercise(cx: *App, handle: gpui.WindowHandle(WindowDemo)) !void {
         switch (command) {
             .hide => if ((try handle.read(cx)).restore == null) return error.RestoreNotScheduled,
             .resize => {
+                // The test platform applies geometry on its foreground turn.
+                if (cx.foregroundExecutor().scheduler().asTest()) |driver| try driver.run();
                 if (!host.native.contentSize().eql(.init(px(600), px(800)))) return error.IncorrectResize;
-                // TestPlatform posts resize notifications asynchronously.
-                // Reconcile this one before drawing while launch owns the loop.
                 if (!w.viewportSize().eql(host.native.contentSize())) try w.boundsChanged();
                 const reported = (try handle.read(cx)).last_bounds orelse return error.BoundsChangeMissed;
                 if (!reported.size.eql(host.native.contentSize())) return error.IncorrectReportedBounds;

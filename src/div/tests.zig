@@ -656,6 +656,23 @@ test "div resolves each phase again when focus changes during prepaint" {
     try t.expect(w.paints[0].textStyle() == null);
 }
 
+test "div group hover watches an ancestor without reacting to its own group" {
+    var cx = try App.init(allocator, t.io);
+    defer cx.deinit();
+    var w: Window = undefined;
+    try w.init(&cx);
+    defer w.deinit();
+    for (0..3) |_| {
+        var scope = try w.begin();
+        defer scope.deinit();
+        try w.render((try div()).id("card").size(px(80)).opacity(0.9).group("card").groupHover("card", whenOver)
+            .child((try div()).size(px(20)).opacity(0.9).groupHover("card", whenOver)));
+        try t.expectEqual(@as(f32, 0.9), w.paints[0].opacity.?);
+        try t.expectEqual(@as(f32, 0.75), w.paints[1].opacity.?);
+        try cx.flush();
+    }
+}
+
 test "div grouped styles and explicit hover dominate base style" {
     var cx = try App.init(allocator, t.io);
     defer cx.deinit();
