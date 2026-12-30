@@ -36,14 +36,19 @@ def check(binary):
     version = subprocess.check_output([lean, "--version"], text=True)
     if LEAN not in version or "version 4.35.0," not in version:
         raise ValueError(f"Expected Lean 4.35.0 at {LEAN}, got {version}")
-    source = HERE / "HitTest.lean"
-    if re.search(r"\b(sorry|admit|axiom|unsafe|native_decide)\b", source.read_text()):
-        raise ValueError("Proof contains a forbidden escape or additional assumption")
-    spec = subprocess.check_output([lean, "-DwarningAsError=true", "--run", source],
-                                   text=True, timeout=120).splitlines()
+    def vectors(source):
+        if re.search(r"\b(sorry|admit|axiom|unsafe|native_decide)\b", source.read_text()):
+            raise ValueError(f"{source.name} contains a forbidden escape or additional assumption")
+        return subprocess.check_output([lean, "-DwarningAsError=true", "--run", source],
+                                       text=True, timeout=120)
+
+    spec = vectors(HERE / "HitTest.lean").splitlines()
     actual = subprocess.check_output([binary, "hits"], text=True, timeout=60).splitlines()
     compare(spec, actual)
     print(f"Lean 4.35.0 and Zig agree on all {CASES} hit stacks")
+    orders = vectors(HERE / "BoundsTree.lean")
+    subprocess.run([binary, "orders"], input=orders, text=True, timeout=60, check=True)
+    print("Lean 4.35.0 and Zig agree on 4096 draw orders across 16 frames")
 
 
 if __name__ == "__main__":

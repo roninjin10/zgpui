@@ -60,6 +60,37 @@ fn verifyHits(init: std.process.Init) !void {
     try out.interface.flush();
 }
 
+/// Read each complete frame from the independent Lean specification.
+/// Integer quarter pixels keep every endpoint exactly representable.
+fn verifyOrders(init: std.process.Init) !void {
+    const bounds = @import("bounds_tree.zig");
+    var tree = bounds.BoundsTree.init(init.gpa);
+    defer tree.deinit();
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var rows: usize = 0;
+    while (try input.interface.takeDelimiter('\n')) |line| : (rows += 1) {
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+        var v: [9]i32 = undefined;
+        for (&v) |*value| value.* = try std.fmt.parseInt(i32, fields.next() orelse return error.ShortRow, 10);
+        if (fields.next() != null or v[0] != rows / 256 or v[1] != rows % 256 or rows >= 4096)
+            return error.InvalidOrderTrace;
+        if (v[1] == 0) tree.clear();
+        var coords: [4]g.ScaledPixels = undefined;
+        for (&coords, v[2..6]) |*to, from| {
+            if (from < -32768 or from > 32768) return error.InvalidCoordinate;
+            to.* = .init(@as(f32, @floatFromInt(from)) * 0.25);
+        }
+        if (v[6] < 0 or v[6] > 8 or v[7] < 0 or v[7] > 8) return error.InvalidKind;
+        const order = try tree.insert(.init(.init(coords[0], coords[1]), .init(coords[2], coords[3])), @fromBackingInt(@intCast(v[6])), @fromBackingInt(@intCast(v[7])));
+        if (order != v[8]) {
+            std.debug.print("frame {d}, insertion {d}, Lean {d}, Zig {d}\n", .{ v[0], v[1], v[8], order });
+            return error.DrawOrderMismatch;
+        }
+    }
+    if (rows != 4096) return error.IncompleteOrderTrace;
+}
+
 fn campaign(seed: u64, traces: usize) !void {
     if (traces == 0) return error.EmptyCampaign;
     var random = std.Random.DefaultPrng.init(seed);
@@ -78,6 +109,7 @@ fn campaign(seed: u64, traces: usize) !void {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "hits")) return verifyHits(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "orders")) return verifyOrders(init);
     if (args.len == 4 and std.mem.eql(u8, args[1], "campaign"))
         return campaign(try std.fmt.parseInt(u64, args[2], 0), try std.fmt.parseInt(usize, args[3], 0));
     if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
@@ -85,5 +117,5 @@ pub fn main(init: std.process.Init) !void {
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scroll.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
-    return error.ExpectedHitsCampaignOrReplay;
+    return error.ExpectedHitsOrdersCampaignOrReplay;
 }

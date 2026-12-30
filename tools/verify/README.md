@@ -1,11 +1,11 @@
-# Verifying input and scrolling
+# Verifying input, draw order and scrolling
 
 Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.0 distribution from [leanprover/lean4](https://github.com/leanprover/lean4/releases/tag/v4.35.0). Set `LEAN` to its executable if it is outside PATH. The [workflow](../../.github/workflows/verify.yml) checks the downloaded archive digest. Normal library builds need none of the proof tooling.
 
 | Command | What it checks |
 | --- | --- |
 | `zig build test` | Unit, integration, dashboard input, deterministic scroll and Smith corpus tests |
-| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean kernel checks, production hit stacks and correspondence |
+| `zig build verify-lean -Doptimize=ReleaseSafe` | Lean proofs and comparisons with production hit testing and draw order |
 | `zig build verify-fuzz -Doptimize=ReleaseSafe` | 512 production list traces with seed 200111698 |
 | `zig build verify` | All three checks in the selected build mode |
 | `zig build verify-run -Doptimize=ReleaseSafe -- campaign 6719815 100000` | 12,800,000 list operations with the shipping tree fan-out |
@@ -18,6 +18,14 @@ Use Zig 0.17.1 and Python 3.9 or newer. The Lean checks use the stock Lean 4.35.
 [hits.py](hits.py) checks the Lean version, rejects added proof assumptions, runs Lean with warnings treated as errors and checks every vector against [the verifier](../../src/verify_main.zig). The executable enumerates all 9,331 stacks through depth five with distinct IDs. It runs real clipped and geometric misses, checks the native-view cutoff, direct record queries, capture and clearing, and compares the emitted IDs and hover count with Lean. The bounded comparison connects the proofs to current Zig code. It gives no general proof of Zig compilation, floating-point geometry, resource lifetimes or the traversal of cached record trees.
 
 For changes to pinned files, review the transition order in `HitTest.update`, `Frame.hitTest` and the frame record visitor against the model. Check the direct per-ID query and the decoding order. Update the proofs and vectors where necessary, then update [the reviewed source hashes](hits.sha256) with SHA-256 over the source bytes. Run `python3 -B tools/verify/test_hits.py` for completeness and mismatch controls.
+
+## Scene draw order
+
+[BoundsTree.lean](BoundsTree.lean) proves that the wrapped bucket search visits every possible origin cell for an intersecting local rectangle. The proof covers signed coordinates, the 32-cell period, queries wider than the directory and hash collisions. It also proves selection of the highest intersecting key over sorted pages and pruned branches, both search orders with a fallback tree, removal of covered entries, and the effect of the search floor on draw-order assignment and overflow.
+
+The model assumes monotone conversion of encoded corners to cells, valid cell links and key ceilings, sorted lanes, and that each discarded rectangle is covered by a retained rectangle with at least its key. The proof does not establish those invariants for machine code. [The Zig tests](../../src/bounds_tree.zig) inspect index storage, compare against flat paint history, inject allocation failures, and exercise 65,536 signed corner inputs at both cell widths.
+
+The Lean program also computes expected orders using a linear scan of all earlier rectangles, independent of the index. It sends 16 frames of 256 insertions to the verifier's `orders` command. The command calls the production `BoundsTree.insert` and checks every order, input sequence number and frame length. Quarter-pixel positions and extents keep all additions exact. When changing these files, check the assumptions against the code before updating their entries in [the source manifest](hits.sha256).
 
 ## Stateful list testing
 

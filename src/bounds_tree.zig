@@ -505,7 +505,146 @@ inline fn scanLeaf(page: *const LeafPage, query: NodeBounds, best: *SearchResult
     }
 }
 
+/// An order-preserving quantization of the encoded corners. Saturate the
+/// signed integer keys before decoding, so neither NaNs nor infinities can
+/// reach the float-to-int conversion. Truncation and arithmetic shift are
+/// monotonic, including across zero. The directory is only a broad phase.
+const CellRange = struct {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+
+    inline fn from(b: NodeBounds, tier: usize) CellRange {
+        const Four = @Vector(4, i32);
+        const cap: Four = @splat(@as(i32, @bitCast(@as(f32, 0x1p28))));
+        const keys = @min(cap, @max(~cap, Four{ b.min_x, b.min_y, b.max_x, b.max_y }));
+        const bits = keys ^ ((keys >> @splat(31)) & @as(Four, @splat(0x7fff_ffff)));
+        const pixels: Four = @intFromFloat(@as(@Vector(4, f32), @bitCast(bits)));
+        const shift: u5 = if (tier == 1) 7 else 5;
+        const cells = pixels >> @as(@Vector(4, u5), @splat(shift));
+        return .{ .x0 = cells[0], .y0 = cells[1], .x1 = cells[2], .y1 = cells[3] };
+    }
+};
+
+/// A bounded spatial hash for local geometry. Store each primitive once
+/// in the cell of its lower corner. An indexed upper corner can reach at
+/// most the next cell on either axis. Thus all earlier hits have origins
+/// between query.low - 1 and query.high, inclusive. Hash collisions only
+/// add candidates, and each leaf still compares the original exact edges.
+/// Long spans and crowded cells continue through the ordinary R-tree.
+const LocalPages = struct {
+    const side = 32;
+    const chain_limit = 4;
+    const PageLink = struct {
+        leaf: LeafPage = .{},
+        previous: u16 = 0,
+        depth: u8,
+        chain_max: Key,
+    };
+    const Row = struct {
+        heads: [side]u16 = @splat(0),
+        max_key: Key = 0,
+    };
+    const Directory = [side]Row;
+
+    directory: ?*Directory = null,
+    pages: std.ArrayList(PageLink) = .empty,
+    max_key: Key = 0,
+
+    fn deinit(self: *LocalPages, a: Allocator) void {
+        if (self.directory) |d| a.destroy(d);
+        self.pages.deinit(a);
+    }
+
+    fn clear(self: *LocalPages) void {
+        if (self.max_key == 0) return;
+        self.max_key = 0;
+        self.pages.clearRetainingCapacity();
+        @memset(self.directory.?, .{});
+    }
+
+    inline fn bucket(cell: i32) usize {
+        return @as(u32, @bitCast(cell)) & (side - 1);
+    }
+
+    /// At most 32 * 32 * 4 one-based page IDs fit comfortably in u16.
+    /// Grow before publishing a link, including when the directory is
+    /// allocated successfully but the first page allocation fails.
+    fn offer(self: *LocalPages, a: Allocator, b: NodeBounds, key: Key, tier: usize) !bool {
+        const range = CellRange.from(b, tier);
+        if (range.x1 - range.x0 > 1 or range.y1 - range.y0 > 1 or
+            b.max_x < b.min_x or b.max_y < b.min_y) return false;
+        const directory = self.directory orelse blk: {
+            const d = try a.create(Directory);
+            @memset(d, .{});
+            self.directory = d;
+            break :blk d;
+        };
+        const row = &directory[bucket(range.y0)];
+        const head = &row.heads[bucket(range.x0)];
+        const item = LeafPage.Entry{ .bounds = b, .key = key, .child = {} };
+        var depth: u8 = 1;
+        var maximum = key;
+        append: {
+            if (head.* != 0) {
+                const current = &self.pages.items[head.* - 1];
+                maximum = @max(maximum, current.chain_max);
+                if (subsumedSlot(&current.leaf, b, key)) |slot| {
+                    current.leaf.update(slot, b, key);
+                } else if (!current.leaf.isFull()) {
+                    current.leaf.push(item);
+                } else {
+                    if (current.depth == chain_limit) return false;
+                    depth = current.depth + 1;
+                    break :append;
+                }
+                current.chain_max = maximum;
+                row.max_key = @max(row.max_key, key);
+                self.max_key = @max(self.max_key, key);
+                return true;
+            }
+        }
+        const link = try self.pages.addOne(a);
+        link.* = .{ .previous = head.*, .depth = depth, .chain_max = maximum };
+        link.leaf.push(item);
+        head.* = @intCast(self.pages.items.len);
+        row.max_key = @max(row.max_key, key);
+        self.max_key = @max(self.max_key, key);
+        return true;
+    }
+
+    fn search(self: *const LocalPages, b: NodeBounds, tier: usize, best: *SearchResult) void {
+        const range = CellRange.from(b, tier);
+        const x0 = range.x0 - 1;
+        const y0 = range.y0 - 1;
+        // Once a full period is covered, further cells only repeat buckets.
+        const x1 = @min(x0 + side - 1, range.x1);
+        const y1 = @min(y0 + side - 1, range.y1);
+        const directory = self.directory.?;
+        var y = y0;
+        while (y <= y1) : (y += 1) {
+            const row = &directory[bucket(y)];
+            if (row.max_key <= best.key) continue;
+            var x = x0;
+            while (x <= x1) : (x += 1) {
+                var head = row.heads[bucket(x)];
+                while (head != 0) {
+                    const page = &self.pages.items[head - 1];
+                    if (page.chain_max <= best.key) break;
+                    if (page.leaf.maxKey() > best.key) {
+                        scanLeaf(&page.leaf, b, best);
+                        if (best.key == self.max_key) return;
+                    }
+                    head = page.previous;
+                }
+            }
+        }
+    }
+};
+
 const PageTree = struct {
+    local: LocalPages = .{},
     leaf_pages: std.ArrayList(LeafPage) = .empty,
     internal_pages: std.ArrayList(InternalPage) = .empty,
     root: ?NodeId = null,
@@ -516,18 +655,34 @@ const PageTree = struct {
     const Pending = struct { page_index: u31, mask: u8 };
 
     fn deinit(self: *PageTree, allocator: Allocator) void {
+        self.local.deinit(allocator);
         self.leaf_pages.deinit(allocator);
         self.internal_pages.deinit(allocator);
     }
 
     fn clear(self: *PageTree) void {
+        self.local.clear();
         self.leaf_pages.clearRetainingCapacity();
         self.internal_pages.clearRetainingCapacity();
         self.root = null;
         self.root_max_key = 0;
     }
 
-    fn search(self: *const PageTree, query: NodeBounds, best: *SearchResult) void {
+    inline fn ceiling(self: *const PageTree) Key {
+        return @max(self.root_max_key, self.local.max_key);
+    }
+
+    fn search(self: *const PageTree, query: NodeBounds, tier: usize, best: *SearchResult) void {
+        if (self.local.max_key > self.root_max_key) {
+            self.local.search(query, tier, best);
+            if (self.root_max_key > best.key) self.searchTree(query, best);
+        } else {
+            self.searchTree(query, best);
+            if (self.local.max_key > best.key) self.local.search(query, tier, best);
+        }
+    }
+
+    fn searchTree(self: *const PageTree, query: NodeBounds, best: *SearchResult) void {
         const root = self.root orelse return;
         if (self.root_max_key <= best.key or !self.root_bounds.intersects(query)) return;
         if (root.leaf) return scanLeaf(&self.leaf_pages.items[root.index], query, best);
@@ -581,7 +736,12 @@ const PageTree = struct {
         try self.internal_pages.ensureUnusedCapacity(allocator, count);
     }
 
-    fn insert(self: *PageTree, allocator: Allocator, b: NodeBounds, key: Key) BoundsTree.InsertError!void {
+    fn insert(self: *PageTree, allocator: Allocator, b: NodeBounds, key: Key, tier: usize) BoundsTree.InsertError!void {
+        if (tier != 0 and try self.local.offer(allocator, b, key, tier)) return;
+        return self.insertTree(allocator, b, key);
+    }
+
+    fn insertTree(self: *PageTree, allocator: Allocator, b: NodeBounds, key: Key) BoundsTree.InsertError!void {
         const item: LeafPage.Entry = .{ .bounds = b, .key = key, .child = {} };
         var node = self.root orelse {
             const page = try self.leaf_pages.addOne(allocator);
@@ -654,10 +814,10 @@ const PageTree = struct {
     }
 };
 
-/// A paged R-tree for assigning draw orders to overlapping scene primitives.
-/// Large, medium and small rectangles use separate trees to keep large
-/// overlays from inflating the pages holding small primitives. Search
-/// considers all three tiers. Placement heuristics never decide an order.
+/// A spatial index for assigning draw orders to overlapping primitives.
+/// Each tier has a paged R-tree. Medium and small rectangles can also use
+/// bounded local leaf directories, avoiding both tree descents for nearby
+/// primitives. Search considers all tiers and compares exact draw keys.
 ///
 /// The tree owns its page buffers. Move it by value only when transferring
 /// ownership, and keep its allocator alive until deinit.
@@ -733,7 +893,8 @@ pub const BoundsTree = struct {
             const total = b.halfPerimeter();
             break :blk .{ b, total * large_tier_min_fraction, total * medium_tier_min_fraction };
         };
-        try self.tiers[tierForThresholds(b, large, medium)].insert(self.allocator, b, key);
+        const tier = tierForThresholds(b, large, medium);
+        try self.tiers[tier].insert(self.allocator, b, key, tier);
         self.scene_bounds = scene;
         self.large_threshold = large;
         self.medium_threshold = medium;
@@ -766,13 +927,13 @@ pub const BoundsTree = struct {
         // Search the highest-key tier first to prune lower tiers immediately,
         // breaking ties in tier order (large -> medium -> small) to favor subsumption.
         var order = [tier_count]usize{ 0, 1, 2 };
-        if (self.tiers[order[0]].root_max_key < self.tiers[order[1]].root_max_key) std.mem.swap(usize, &order[0], &order[1]);
-        if (self.tiers[order[1]].root_max_key < self.tiers[order[2]].root_max_key) std.mem.swap(usize, &order[1], &order[2]);
-        if (self.tiers[order[0]].root_max_key < self.tiers[order[1]].root_max_key) std.mem.swap(usize, &order[0], &order[1]);
+        if (self.tiers[order[0]].ceiling() < self.tiers[order[1]].ceiling()) std.mem.swap(usize, &order[0], &order[1]);
+        if (self.tiers[order[1]].ceiling() < self.tiers[order[2]].ceiling()) std.mem.swap(usize, &order[1], &order[2]);
+        if (self.tiers[order[0]].ceiling() < self.tiers[order[1]].ceiling()) std.mem.swap(usize, &order[0], &order[1]);
         for (order) |tier_ix| {
             const tier = &self.tiers[tier_ix];
-            if (tier.root_max_key <= best.key) break;
-            tier.search(query, &best);
+            if (tier.ceiling() <= best.key) break;
+            tier.search(query, tier_ix, &best);
             if (best.key == upper_bound) break;
         }
         return if (best.key == floor) .{} else best;
@@ -950,12 +1111,65 @@ const Audit = struct {
     }
 };
 
+fn checkLocal(tree: *const BoundsTree, tier: usize, stats: *Stats, found_cache: *bool) !void {
+    const local = &tree.tiers[tier].local;
+    const pages = local.pages.items;
+    if (local.max_key == 0) {
+        try testing.expectEqual(0, pages.len);
+        return;
+    }
+    try testing.expect(tier != 0);
+    const seen = try testing.allocator.alloc(bool, pages.len);
+    defer testing.allocator.free(seen);
+    @memset(seen, false);
+    var maximum: Key = 0;
+    for (local.directory.?, 0..) |*row, y| {
+        var row_max: Key = 0;
+        for (row.heads, 0..) |first, x| {
+            var head = first;
+            while (head != 0) {
+                try testing.expect(head <= pages.len and !seen[head - 1]);
+                seen[head - 1] = true;
+                const page = &pages[head - 1];
+                try testing.expect(page.previous < head);
+                const old = if (page.previous == 0) null else &pages[page.previous - 1];
+                try testing.expectEqual(if (old) |p| p.depth + 1 else @as(u8, 1), page.depth);
+                try testing.expect(page.depth <= LocalPages.chain_limit);
+                try Audit.checkKeys(&page.leaf, if (first == head) 1 else page_capacity);
+                try testing.expectEqual(@max(page.leaf.maxKey(), if (old) |p| p.chain_max else 0), page.chain_max);
+                row_max = @max(row_max, page.leaf.maxKey());
+                stats.count += page.leaf.len;
+                stats.height = @max(stats.height, 1);
+                for (0..page.leaf.len) |slot| {
+                    const b = page.leaf.lanes.get(slot);
+                    try testing.expect(tree.scene_bounds.?.contains(b));
+                    const range = CellRange.from(b, tier);
+                    try testing.expectEqual(x, LocalPages.bucket(range.x0));
+                    try testing.expectEqual(y, LocalPages.bucket(range.y0));
+                    try testing.expect(range.x1 >= range.x0 and range.x1 - range.x0 <= 1);
+                    try testing.expect(range.y1 >= range.y0 and range.y1 - range.y0 <= 1);
+                    if (tree.max_leaf) |cached| {
+                        if (page.leaf.keys[slot] == cached.key and std.meta.eql(b, cached.bounds)) found_cache.* = true;
+                    }
+                }
+                head = page.previous;
+            }
+        }
+        try testing.expectEqual(row_max, row.max_key);
+        maximum = @max(maximum, row_max);
+    }
+    try testing.expectEqual(maximum, local.max_key);
+    try testing.expect(std.mem.indexOfScalar(bool, seen, false) == null);
+}
+
 fn checkInvariants(tree: *const BoundsTree, inserted: usize) !Stats {
     var stats: Stats = .{};
     var max_key: Key = 0;
     var found_cache = false;
     for (&tree.tiers, 0..) |*tier, tier_index| {
         errdefer std.debug.print("while checking tier {d}, {d} inserted\n", .{ tier_index, inserted });
+        try checkLocal(tree, tier_index, &stats, &found_cache);
+        max_key = @max(max_key, tier.local.max_key);
         const page_count = tier.leaf_pages.items.len + tier.internal_pages.items.len;
         const root = tier.root orelse {
             try testing.expectEqual(0, page_count);
@@ -1559,4 +1773,130 @@ test "cached tier thresholds stay exact across expansion, clear and allocation f
     tree.clear();
     try testing.expectEqual(@as(f32, 0), tree.large_threshold);
     try testing.expectEqual(@as(f32, 0), tree.medium_threshold);
+}
+
+test "local cell conversion is monotone on signed corner keys including saturation and special values" {
+    var gen = std.Random.DefaultPrng.init(0x1956_2d17_b654_ad19);
+    const rng = gen.random();
+    const special = [_]i32{ std.math.minInt(i32), -0x7f800001, -0x4d800001, -1, 0, 1, 0x4d800000, 0x7f800000, std.math.maxInt(i32) };
+    for (0..65536) |i| {
+        const x = if (i < special.len) special[i] else rng.int(i32);
+        const y = rng.int(i32);
+        const b: NodeBounds = .{
+            .min_x = x,
+            .max_x = x +| 1,
+            .min_y = @min(x, y),
+            .max_y = @max(x, y),
+        };
+        for ([_]usize{ 1, 2 }) |tier| {
+            const cells = CellRange.from(b, tier);
+            try testing.expect(cells.x0 <= cells.x1 and cells.y0 <= cells.y1);
+            const width: i32 = if (tier == 1) 128 else 32;
+            const clamped = std.math.clamp(x, -0x4d800001, 0x4d800000);
+            const want = @divFloor(@as(i32, @intFromFloat(decode(clamped))), width);
+            try testing.expectEqual(want, cells.x0);
+            try testing.expectEqual(@as(usize, @intCast(@mod(want, 32))), LocalPages.bucket(cells.x0));
+        }
+    }
+}
+
+test "local pages and tree overflow agree with flat paint history at fractional seams and hash aliases" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    var history: [384]OracleEntry = undefined;
+    var gen = std.Random.DefaultPrng.init(0x782a_31ba_cc24_1410);
+    const rng = gen.random();
+    for (0..4) |frame| {
+        tree.clear();
+        try OracleEntry.check(&tree, &history, 0, rect(-256, -256, 512, 512), .shadow, .shadow);
+        try OracleEntry.check(&tree, &history, 1, rect(103.25, 100.5, 80.25, 40.5), .path, .quad);
+        // Distinct entries in a single cell, including the first item
+        // beyond its page limit. A spill must remain visible to the grid.
+        const count = LocalPages.chain_limit * page_capacity + 8;
+        for (0..count) |i| {
+            const x = -31.875 + @as(f32, @floatFromInt(i % 8)) * 3;
+            const y = -31.875 + @as(f32, @floatFromInt(i / 8)) * 3;
+            try OracleEntry.check(&tree, &history, i + 2, rect(x, y, 1.375, 1.375), .quad, .quad);
+        }
+        try testing.expectEqual(LocalPages.chain_limit, tree.tiers[2].local.pages.items.len);
+        try testing.expect(tree.tiers[2].root != null and tree.tiers[1].local.max_key != 0);
+        try OracleEntry.check(&tree, &history, count + 2, rect(-32, -32, 29, 17), .shadow, .shadow);
+        for (count + 3..history.len) |i| {
+            const tile: f32 = if (frame & 1 != 0) 128 else 32;
+            const x = @as(f32, @floatFromInt(rng.int(i8))) * tile;
+            const y = @as(f32, @floatFromInt(rng.int(i8))) * tile;
+            const b = switch (i % 8) {
+                0 => rect(x - 0.125, y, 0.25, tile),
+                1 => rect(x + tile * LocalPages.side, y - 0.25, tile, tile + 0.5),
+                2 => rect(x, y, -0.25, 0),
+                3 => rect(-0.0, -0.25, 0.25, 32.125),
+                4 => rect(-1e30, -1e30, 2e30, 2e30),
+                5 => rect(-32.125, -32, 64.25, 64),
+                6 => rect(-1.5, -1.5, 0.0625, 0.125),
+                else => rect(x, y, tile * 0.875, tile * 0.25),
+            };
+            try OracleEntry.check(&tree, &history, i, b, randomKind(rng, &all_kinds), randomKind(rng, &all_kinds));
+        }
+        _ = try checkInvariants(&tree, history.len);
+    }
+}
+
+test "failed local page allocation cannot publish a link or change a draw order" {
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var tree = BoundsTree.init(fail.allocator());
+    defer tree.deinit();
+    var history: [128]OracleEntry = undefined;
+    try OracleEntry.check(&tree, &history, 0, rect(-512, -512, 1024, 1024), .shadow, .shadow);
+    fail.fail_index = fail.alloc_index;
+    var failures: usize = 0;
+    for (1..history.len) |i| {
+        const b = rect(-510.5 + @as(f32, @floatFromInt(i % 16)) * 32, -509.5 + @as(f32, @floatFromInt(i / 16)) * 32, 4.25, 4.25);
+        const before = tree.max_leaf;
+        const scene = tree.scene_bounds;
+        while (true) {
+            const order = tree.insert(b, .quad, .quad) catch |err| {
+                if (err != error.OutOfMemory or !fail.has_induced_failure) return err;
+                try testing.expectEqual(before, tree.max_leaf);
+                try testing.expectEqual(scene, tree.scene_bounds);
+                try testing.expectEqual(i, (try checkInvariants(&tree, i)).count);
+                const prior = OracleEntry.maximum(history[0..i], b);
+                try testing.expectEqual(makeKey(prior.order, prior.kind), tree.findMaxKeyAbove(NodeBounds.fromBounds(b), 0).key);
+                fail.has_induced_failure = false;
+                fail.fail_index += 1;
+                failures += 1;
+                continue;
+            };
+            try testing.expectEqual(1, order);
+            history[i] = .{ .bounds = b, .kind = .quad, .order = order };
+            break;
+        }
+    }
+    try testing.expect(failures >= 3);
+    try testing.expectEqual(history.len, (try checkInvariants(&tree, history.len)).count);
+}
+
+test "local draw order overflow leaves the searched and cached winners intact" {
+    var tree = BoundsTree.init(testing.allocator);
+    defer tree.deinit();
+    _ = try tree.insert(rect(-256, -256, 512, 512), .shadow, .shadow);
+    const a = rect(-36.5, 1, 9, 4);
+    const b = rect(64, 1, 8, 4);
+    _ = try tree.insert(a, .quad, .quad);
+    _ = try tree.insert(b, .quad, .quad);
+    const local = &tree.tiers[2].local;
+    const last = std.math.maxInt(u32);
+    const key = makeKey(last, .quad);
+    try testing.expectEqual(2, local.pages.items.len);
+    for (local.pages.items) |*page| {
+        page.leaf.keys[0] = key;
+        page.chain_max = key;
+    }
+    local.directory.?[0].max_key = key;
+    local.max_key = key;
+    tree.max_leaf.?.key = key;
+    for ([_]ScaledBounds{ a, b }) |bounds| {
+        try testing.expectError(error.DrawOrderOverflow, tree.insert(bounds, .quad, .shadow));
+        try testing.expectEqual(last, try tree.insert(bounds, .quad, .quad));
+        try testing.expectEqual(3, (try checkInvariants(&tree, 3)).count);
+    }
 }

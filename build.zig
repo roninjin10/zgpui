@@ -161,8 +161,8 @@ pub fn build(b: *std.Build) void {
     b.step("verify-fuzz", "Exercise 65536 scroll operations against the independent list model").dependOn(&campaign.step);
     const hits = b.addSystemCommand(&.{ "python3", "tools/verify/hits.py" });
     hits.addArtifactArg(verifier);
-    b.step("verify-lean", "Prove hit-test invariants and compare Lean with Zig").dependOn(&hits.step);
-    const quality = b.step("verify", "Run tests, hit-test proofs and the scroll campaign");
+    b.step("verify-lean", "Prove hit-test and draw-order invariants and compare Lean with Zig").dependOn(&hits.step);
+    const quality = b.step("verify", "Run tests, Lean proofs and the scroll campaign");
     quality.dependOn(tests);
     quality.dependOn(&hits.step);
     quality.dependOn(&campaign.step);
