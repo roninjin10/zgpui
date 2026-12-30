@@ -191,12 +191,21 @@ pub const AtlasAllocator = struct {
     size: Size,
     shelves: std.ArrayList(Shelf) = .empty,
     allocations: std.HashMapUnmanaged(Id, Record, Identity, 80) = .empty,
+    // A new GPU page typically receives a run of consecutive IDs. Keep
+    // those records once, indexed by ID, and spill gaps and long-lived
+    // churn to allocations. Retired entries still reserve their space.
+    dense: std.ArrayList(Record) = .empty,
+    dense_first: u32 = 0,
+    dense_count: usize = 0,
+    last_shelf: ?usize = null,
+    last_width: i32 = 0,
     allocated_area: u64 = 0,
     last_id: u32 = 0,
 
     gpu: bool = false,
 
-    const Record = struct { bounds: Bounds, reserved_right: i32, retired: bool = false };
+    pub const dense_limit = 4096;
+    const Record = struct { bounds: Bounds, reserved_right: i32, state: enum { live, retired, free } = .live };
 
     // IDs are issued sequentially, never chosen by the caller. An odd
     // multiplier permutes all low-bit buckets for a contiguous range and
@@ -231,6 +240,13 @@ pub const AtlasAllocator = struct {
     }
 
     fn selectGpu(self: *const AtlasAllocator, width: i32, height: i32) ?usize {
+        // The previous exact-height shelf was the first fit. No earlier
+        // shelf can have become a fit for an equal or wider request unless
+        // space was released, which invalidates this hint.
+        if (self.last_shelf) |i| {
+            const row = &self.shelves.items[i];
+            if (row.height == height and width >= self.last_width and row.max_gap >= width) return i;
+        }
         var chosen: ?usize = null;
         var limit: i64 = std.math.maxInt(i64);
         const max_used_height = height +| @divTrunc(height, 2);
@@ -258,6 +274,7 @@ pub const AtlasAllocator = struct {
     pub fn deinit(self: *AtlasAllocator) void {
         self.clear();
         self.shelves.deinit(self.allocator);
+        self.dense.deinit(self.allocator);
         self.allocations.deinit(self.allocator);
         self.* = undefined;
     }
@@ -265,24 +282,34 @@ pub const AtlasAllocator = struct {
     pub fn clear(self: *AtlasAllocator) void {
         for (self.shelves.items) |*shelf| shelf.gaps.deinit(self.allocator);
         self.shelves.clearRetainingCapacity();
+        self.last_shelf = null;
+        self.dense.clearRetainingCapacity();
+        self.dense_count = 0;
         self.allocations.clearRetainingCapacity();
         self.allocated_area = 0;
     }
 
     pub fn count(self: *const AtlasAllocator) usize {
-        return self.allocations.count();
+        return self.dense_count + self.allocations.count();
     }
 
-    pub fn lookup(self: *const AtlasAllocator, id: Id) ?Bounds {
-        const record = self.allocations.get(id) orelse return null;
-        return if (record.retired) null else record.bounds;
+    inline fn denseRecord(self: *const AtlasAllocator, id: Id) ?*Record {
+        // IDs never wrap, so a subtraction below the start is always
+        // outside the allocated range, even when it ends at maxInt(u32).
+        const offset = id.value -% self.dense_first;
+        return if (offset < self.dense.items.len) &self.dense.items[offset] else null;
+    }
+
+    pub inline fn lookup(self: *const AtlasAllocator, id: Id) ?Bounds {
+        const record = self.denseRecord(id) orelse (self.allocations.getPtr(id) orelse return null);
+        return if (record.state == .live) record.bounds else null;
     }
 
     /// Invalidate a handle immediately while its pixels remain in flight.
     pub fn retire(self: *AtlasAllocator, id: Id) bool {
-        const record = self.allocations.getPtr(id) orelse return false;
-        if (record.retired) return false;
-        record.retired = true;
+        const record = self.denseRecord(id) orelse (self.allocations.getPtr(id) orelse return false);
+        if (record.state != .live) return false;
+        record.state = .retired;
         return true;
     }
 
@@ -315,7 +342,12 @@ pub const AtlasAllocator = struct {
         const index = (if (self.gpu) self.selectGpu(w, h) else self.select(w, h)) orelse return null;
         if (self.last_id == std.math.maxInt(u32)) return error.AtlasIdExhausted;
 
-        try self.allocations.ensureUnusedCapacity(self.allocator, 1);
+        const id = Id.deserialize(self.last_id + 1);
+        const consecutive = self.gpu and self.dense.items.len < dense_limit and
+            (self.dense.items.len == 0 or id.value -% self.dense_first == self.dense.items.len);
+        if (consecutive) {
+            try self.dense.ensureUnusedCapacity(self.allocator, 1);
+        } else try self.allocations.ensureUnusedCapacity(self.allocator, 1);
         const threshold: i32 = if (self.gpu) 8 else 0;
         const split = self.shelves.items[index].live == 0 and self.shelves.items[index].height - h > threshold;
         if (split) try self.shelves.ensureUnusedCapacity(self.allocator, 1);
@@ -334,9 +366,17 @@ pub const AtlasAllocator = struct {
         }
         const span = shelf.take(w, self.gpu);
         const bounds = Bounds.init(.init(.init(span.left), .init(shelf.top)), size);
-        self.last_id += 1;
-        const id = Id.deserialize(self.last_id);
-        self.allocations.putAssumeCapacityNoClobber(id, .{ .bounds = bounds, .reserved_right = span.right });
+        if (self.gpu) {
+            self.last_shelf = if (shelf.height == h) index else null;
+            self.last_width = w;
+        }
+        self.last_id = id.value;
+        const record = Record{ .bounds = bounds, .reserved_right = span.right };
+        if (consecutive) {
+            if (self.dense.items.len == 0) self.dense_first = id.value;
+            self.dense.appendAssumeCapacity(record);
+            self.dense_count += 1;
+        } else self.allocations.putAssumeCapacityNoClobber(id, record);
         self.allocated_area += area(size);
         return .{ .id = id, .rectangle = bounds };
     }
@@ -347,7 +387,15 @@ pub const AtlasAllocator = struct {
 
     /// Double frees and IDs from an earlier page lifetime are harmless.
     pub fn deallocate(self: *AtlasAllocator, id: Id) bool {
-        const record = (self.allocations.fetchRemove(id) orelse return false).value;
+        const record = if (self.denseRecord(id)) |slot| blk: {
+            if (slot.state == .free) return false;
+            const value = slot.*;
+            slot.state = .free;
+            self.dense_count -= 1;
+            if (self.dense_count == 0) self.dense.clearRetainingCapacity();
+            break :blk value;
+        } else (self.allocations.fetchRemove(id) orelse return false).value;
+        self.last_shelf = null;
         const bounds = record.bounds;
         self.allocated_area -= area(bounds.size);
         var lo: usize = 0;
@@ -498,4 +546,119 @@ test "GPU shelf selection, split tails and hole reuse match the pinned etagere t
         try testing.expectEqual(0, atlas.allocated_area);
         try testing.expect(try atlas.allocate(dims(side, side)) != null);
     }
+}
+
+test "GPU dense rectangles and shelf hints agree with full scans under interleaved retirement" {
+    const Pair = struct { tile: Allocation, other: Id, retired: bool = false };
+    var fast = try AtlasAllocator.initGpu(testing.allocator, dims(256, 192));
+    defer fast.deinit();
+    var scan = try AtlasAllocator.initGpu(testing.allocator, fast.size);
+    defer scan.deinit();
+    var rows: [256]Pair = undefined;
+    var len: usize = 0;
+    var rng = std.Random.DefaultPrng.init(0xa108ce ^ @as(u64, testing.random_seed));
+    const random = rng.random();
+    for (0..12000) |step| {
+        if (step % 751 == 0) {
+            fast.clear();
+            scan.clear();
+            len = 0;
+        }
+        const add = len == 0 or (len < rows.len and random.uintLessThan(u8, 100) < 62);
+        if (add) {
+            // Alternate runs of equal-height, increasing widths with
+            // narrower requests and oversized rows that require a scan.
+            const w: i32 = if (step % 23 < 15) @intCast(3 + step % 15) else random.intRangeAtMost(i32, 1, 49);
+            const h: i32 = if (step % 23 < 15) 8 else random.intRangeAtMost(i32, 1, 43);
+            const size = dims(w, h);
+            scan.last_shelf = null;
+            // Gaps drive the reference into sparse storage. Vary the
+            // optimized allocator's ID stream independently of placement.
+            scan.last_id += 1;
+            if (step % 347 == 0) fast.last_id += 3;
+            const actual = try fast.allocate(size);
+            const expected = try scan.allocate(size);
+            try testing.expectEqual(expected == null, actual == null);
+            if (actual) |block| {
+                try testing.expectEqual(expected.?.rectangle, block.rectangle);
+                rows[len] = .{ .tile = block, .other = expected.?.id };
+                len += 1;
+            }
+        } else {
+            const i = random.uintLessThan(usize, len);
+            const item = rows[i];
+            if (!item.retired and random.boolean()) {
+                try testing.expect(fast.retire(item.tile.id) and scan.retire(item.other));
+                try testing.expect(!fast.retire(item.tile.id));
+                rows[i].retired = true;
+            } else {
+                try testing.expect(fast.deallocate(item.tile.id) and scan.deallocate(item.other));
+                try testing.expect(!fast.deallocate(item.tile.id));
+                len -= 1;
+                rows[i] = rows[len];
+            }
+            try testing.expect(fast.lookup(item.tile.id) == null);
+        }
+        try testing.expectEqual(len, fast.count());
+        try testing.expectEqual(len, scan.count());
+        try testing.expectEqual(scan.allocated_area, fast.allocated_area);
+        if (len != 0) {
+            const probe = rows[random.uintLessThan(usize, len)];
+            const expected: ?Bounds = if (probe.retired) null else probe.tile.rectangle;
+            try testing.expectEqual(expected, fast.lookup(probe.tile.id));
+            try testing.expectEqual(expected, scan.lookup(probe.other));
+        }
+    }
+}
+
+test "GPU dense range restarts beside older sparse IDs and rejects wrapped IDs" {
+    var page = try AtlasAllocator.initGpu(testing.allocator, dims(128, 32));
+    defer page.deinit();
+    const size = dims(7, 7);
+    const first = (try page.allocate(size)).?;
+    page.last_id += 5;
+    const sparse = (try page.allocate(size)).?;
+    try testing.expectEqual(1, page.allocations.count());
+    try testing.expect(page.deallocate(first.id));
+    page.last_id = std.math.maxInt(u32) - 2;
+    const high = (try page.allocate(size)).?;
+    const last = (try page.allocate(size)).?;
+    try testing.expectEqual(2, page.dense.items.len);
+    try testing.expectError(error.AtlasIdExhausted, page.allocate(size));
+    try testing.expectEqual(sparse.rectangle, page.lookup(sparse.id).?);
+    try testing.expect(page.lookup(.deserialize(0)) == null and page.lookup(first.id) == null);
+    try testing.expect(page.retire(high.id) and page.retire(sparse.id));
+    try testing.expectEqual(3, page.count());
+    try testing.expectEqual(last.rectangle, page.lookup(last.id).?);
+    try testing.expect(page.deallocate(sparse.id) and page.deallocate(last.id) and page.deallocate(high.id));
+    try testing.expectEqual(0, page.count());
+    try testing.expectEqual(0, page.allocated_area);
+}
+
+test "GPU allocation failures preserve live and retired records across dense and sparse growth" {
+    const Exercise = struct {
+        fn run(allocator: Allocator) !void {
+            var page = try AtlasAllocator.initGpu(allocator, dims(256, 128));
+            defer page.deinit();
+            var items: [72]Allocation = undefined;
+            for (&items, 0..) |*item, i| {
+                if (i == items.len / 2) page.last_id += 1;
+                const previous = page.last_id;
+                item.* = (page.allocate(dims(11, 8)) catch |err| {
+                    try testing.expectEqual(previous, page.last_id);
+                    try testing.expectEqual(i, page.count());
+                    try testing.expectEqual(i * 11 * 8, page.allocated_area);
+                    for (items[0..i], 0..) |saved, j| {
+                        const want: ?Bounds = if (j % 5 == 0) null else saved.rectangle;
+                        try testing.expectEqual(want, page.lookup(saved.id));
+                        try testing.expect(page.deallocate(saved.id));
+                    }
+                    try testing.expectEqual(0, page.count());
+                    return err;
+                }).?;
+                if (i % 5 == 0) try testing.expect(page.retire(item.id));
+            }
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Exercise.run, .{});
 }
