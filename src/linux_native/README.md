@@ -124,15 +124,32 @@ before use. Review both the URLs and published digests when updating
 those pins. The image boots in QEMU with a read-only NoCloud ISO carrying
 a Git archive of the tested commit and the verified compiler. FreeBSD's
 [nuageinit](https://github.com/freebsd/freebsd-src/blob/releng/15.2/libexec/nuageinit/nuageinit.7)
-runs provisioning on first boot. The ports come from the guest's signed
-package repositories and their versions can change between runs.
+runs provisioning on first boot. The guest uses FreeBSD's signed latest
+ports repository for [wgpu-native](https://github.com/freebsd/freebsd-ports/blob/main/graphics/wgpu-native/Makefile)
+and its other dependencies. Package versions can change between runs.
+The WebGPU loader requires version 29.0.1.1.
 
 Provisioning takes the network interface down before starting the
 [build and test commands](../../tools/freebsd/test.sh) as a separate user.
 The serial log must contain exactly one `ZGPUI_FREEBSD_RESULT=0` and QEMU
 must exit successfully. Missing KVM, a failed boot, a timeout or a failing
-test fails the job. These checks cover amd64 headless operation. Real
-display sessions, GPU presentation and arm64 execution remain separate.
+test fails the job.
+
+After the headless suite, the [X11 check](../../tools/freebsd/display.sh)
+starts a private, cookie-protected Xvfb with TCP disabled. It requires
+`xorg-vfbserver`, `xauth`, `xdpyinfo`, `mesa-dri`, `vulkan-loader` and
+`wgpu-native`. Run `sh tools/freebsd/display.sh` as a regular user in a
+disposable FreeBSD amd64 guest with no display or session bus and the X11
+socket directory provisioned as in the guest script.
+
+The fixture maps an X11 window, presents at least two frames via Mesa
+lavapipe and checks the red quad with an independent XCB connection, as
+in [GPUI's display test](https://github.com/zed-industries/gpui/blob/8033604e6b36262fd4548998ff5d0091d824ff37/crates/gpui_platform_linux/src/linux/platform/display_tests.rs).
+It separately checks a glyph and the red quad in an offscreen BGRA image,
+device sharing and release, and the return to headless mode. Both a zero
+exit status and `ZGPUI_FREEBSD_X11_PASS` are required. This exercises the
+Vulkan software driver. Hardware acceleration, Wayland sessions and
+arm64 execution remain outside the FreeBSD job.
 
 ### Compositor checks
 

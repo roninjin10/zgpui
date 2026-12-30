@@ -61,4 +61,4 @@ if [[ $status != 0 || $result != ZGPUI_FREEBSD_RESULT=0 ]]; then
     echo "::error::QEMU status $status. FreeBSD did not report one successful test run."
     exit 1
 fi
-echo 'FreeBSD native headless smoke and unit tests passed.'
+echo 'FreeBSD native headless, unit and X11 Vulkan tests passed.'

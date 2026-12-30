@@ -17,3 +17,5 @@ export GPUI_HEADLESS=1
 # before the complete library and consumer suite. No cross target override.
 timeout 600 zig build hello_world -j2 --summary all -- --headless
 timeout 1200 zig build check test -j2 --summary all
+unset GPUI_HEADLESS
+timeout 360 /bin/sh tools/freebsd/display.sh

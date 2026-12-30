@@ -1,6 +1,6 @@
-//! The integration test is enabled only by linux_native/test.py in a private
-//! Xvfb + nested Weston session. It does not synthesize input, access
-//! selections, or depend on the logged-in user's session.
+//! Private display fixtures for linux_native/test.py (Xvfb and Weston) and
+//! tools/freebsd/display.sh (Xvfb only). Neither renderer fixture injects
+//! input, reads selections or depends on a logged-in user's session.
 const std = @import("std");
 const builtin = @import("builtin");
 const t = std.testing;
@@ -21,22 +21,26 @@ fn env(comptime key: [:0]const u8) ![]const u8 {
 const Session = struct {
     display: []const u8,
     runtime: []const u8,
-    socket: []const u8,
+    socket: ?[]const u8,
     library: []const u8,
 
-    fn isolated() !Session {
+    fn isolated(comptime with_wayland: bool) !Session {
         if (!@import("../linux_platform/unix.zig").desktop or !builtin.link_libc) return error.SkipZigTest;
         const root = env("ZGPUI_NATIVE_SANDBOX") catch return error.SkipZigTest;
         const runtime = try env("XDG_RUNTIME_DIR");
         const display = try env("DISPLAY");
-        const socket = try env("WAYLAND_DISPLAY");
+        const socket: ?[]const u8 = if (with_wayland) try env("WAYLAND_DISPLAY") else null;
+        if (socket) |name| {
+            if (!std.mem.eql(u8, name, "wayland-zgpui-ci")) return error.NotIsolated;
+        } else if (std.c.getenv("WAYLAND_DISPLAY") != null or
+            !std.mem.eql(u8, try env("GPUI_TEST_COMPOSITOR"), "X11") or
+            !std.mem.eql(u8, try env("GPUI_TEST_ISOLATED_DISPLAY"), display)) return error.NotIsolated;
         const library = try env("ZGPUI_WGPU_LIBRARY");
         const authority = try env("XAUTHORITY");
         if (!std.fs.path.isAbsolute(root) or !std.mem.startsWith(u8, std.fs.path.basename(root), "zgpui-linux-") or
             !std.mem.eql(u8, std.fs.path.dirname(runtime) orelse "", root) or
             !std.mem.eql(u8, std.fs.path.dirname(try env("HOME")) orelse "", root) or
             !std.mem.eql(u8, std.fs.path.dirname(authority) orelse "", root) or !std.mem.eql(u8, std.fs.path.basename(authority), "authority") or
-            !std.mem.eql(u8, socket, "wayland-zgpui-ci") or
             !std.fs.path.isAbsolute(library) or display.len < 2 or display[0] != ':' or
             std.c.getenv("WAYLAND_SOCKET") != null or std.c.getenv("DBUS_SESSION_BUS_ADDRESS") != null) return error.NotIsolated;
         for (display[1..]) |ch| if (!std.ascii.isDigit(ch)) return error.NotIsolated;
@@ -191,6 +195,39 @@ fn exerciseInput(desktop: *native.Desktop, window: p.PlatformWindow, backend: li
     try t.expect(dropped);
 }
 
+// As in GPUI's platform/display_tests.rs::check_pixels, read back from the
+// server over an independent connection. A successful present and an
+// offscreen render alone do not prove that the window contains the scene.
+fn verifyXvfbWindow(desktop: *native.Desktop, capture: *Capture, id: u32) !void {
+    const x = @import("../x11/native.zig");
+    const Image = struct {
+        const Reply = opaque {};
+        extern fn xcb_get_image(*x.Connection, u8, u32, i16, i16, u16, u16, u32) x.Cookie;
+        extern fn xcb_get_image_reply(*x.Connection, x.Cookie, ?*?*anyopaque) ?*Reply;
+        extern fn xcb_get_image_data(*const Reply) [*]const u8;
+        extern fn xcb_get_image_data_length(*const Reply) c_int;
+    };
+    const display = std.c.getenv("DISPLAY") orelse return error.NoDisplay;
+    const conn = x.xcb_connect(display, null) orelse return error.ConnectionFailed;
+    defer x.xcb_disconnect(conn);
+    if (x.xcb_connection_has_error(conn) != 0) return error.ConnectionFailed;
+    const deadline = std.Io.Timestamp.now(t.io, .awake).addDuration(.fromSeconds(5));
+    while (true) {
+        // Z_PIXMAP, one pixel inside the red quad on this 24-bit Xvfb.
+        const cookie = Image.xcb_get_image(conn, 2, id, 8, 8, 1, 1, 0xffffffff);
+        const reply = Image.xcb_get_image_reply(conn, cookie, null) orelse return error.WindowReadbackFailed;
+        defer std.c.free(reply);
+        if (Image.xcb_get_image_data_length(reply) < 3) return error.ShortPixel;
+        const bgr = Image.xcb_get_image_data(reply)[0..3];
+        if (std.mem.eql(u8, bgr, &.{ 0, 0, 255 })) return;
+        if (std.Io.Timestamp.now(t.io, .awake).toNanoseconds() >= deadline.toNanoseconds()) {
+            std.debug.print("Xvfb window pixel BGR {any}\n", .{bgr});
+            return error.WindowReadbackTimeout;
+        }
+        try capture.present(desktop);
+    }
+}
+
 fn exercise(desktop: *native.Desktop, platform: p.Platform, backend: linux.Backend) !void {
     try t.expectEqualStrings(if (backend == .x11) "X11" else "Wayland", platform.compositorName());
     try t.expect(platform.displays().len > 0);
@@ -225,6 +262,7 @@ fn exercise(desktop: *native.Desktop, platform: p.Platform, backend: linux.Backe
     try capture.present(desktop);
     try capture.present(desktop);
     try t.expect(capture.ticks >= 2);
+    if (builtin.os.tag == .freebsd and backend == .x11) try verifyXvfbWindow(desktop, &capture, @intCast(handle.x11.window));
     var image = try window.renderToImage(&frame);
     defer image.deinit();
     try t.expect(image.dimensions.width.value >= 64 and image.dimensions.height.value >= 32);
@@ -278,7 +316,17 @@ fn windowOutlivesPlatform(session: Session, backend: linux.Backend) !void {
 
 test "linux native isolated Xvfb and Weston share renderer per display and switch through headless" {
     if (!@import("../linux_platform/unix.zig").desktop or !builtin.link_libc) return error.SkipZigTest;
-    const session = try Session.isolated();
+    try exerciseSession(try Session.isolated(true), &.{ .x11, .wayland });
+    std.debug.print("ZGPUI_LINUX_NATIVE_PASS\n", .{});
+}
+
+test "FreeBSD isolated Xvfb Vulkan presentation and native window lifetime" {
+    if (builtin.os.tag != .freebsd or !builtin.link_libc or std.c.getenv("GPUI_TEST_COMPOSITOR") == null) return error.SkipZigTest;
+    try exerciseSession(try Session.isolated(false), &.{.x11});
+    std.debug.print("ZGPUI_FREEBSD_X11_PASS\n", .{});
+}
+
+fn exerciseSession(session: Session, backends: []const linux.Backend) !void {
     const desktop = try native.Desktop.create(a, t.io, .all(), session.options());
     var owner = desktop.intoPlatform() catch |err| {
         desktop.deinit();
@@ -290,7 +338,7 @@ test "linux native isolated Xvfb and Weston share renderer per display and switc
     try desktop.backend.connectInitially();
     try t.expectEqualStrings("headless", platform.compositorName());
     try platform.textSystem().addFonts(&.{@embedFile("../linux_text/fixtures/plex/IBMPlexSans-Regular.ttf")});
-    for ([_]linux.Backend{ .x11, .wayland }) |backend| {
+    for (backends) |backend| {
         try transition(platform, desktop, .{ .windowed = session.environment(backend) });
         try exercise(desktop, platform, backend);
         try t.expectEqual(@as(usize, 0), desktop.graphics.windows);
@@ -298,10 +346,8 @@ test "linux native isolated Xvfb and Weston share renderer per display and switc
         try transition(platform, desktop, .headless);
         try t.expectEqualStrings("headless", platform.compositorName());
     }
-    try t.expectEqual(@as(u64, 2), desktop.graphics.devices_created);
-    try t.expect(desktop.graphics.presented_frames >= 4);
+    try t.expectEqual(@as(u64, backends.len), desktop.graphics.devices_created);
+    try t.expect(desktop.graphics.presented_frames >= backends.len * 2);
     try t.expectError(error.NoAllowedDisplay, native.visualTestPlatform(a, t.io, session.options()));
-    try windowOutlivesPlatform(session, .x11);
-    try windowOutlivesPlatform(session, .wayland);
-    std.debug.print("ZGPUI_LINUX_NATIVE_PASS\n", .{});
+    for (backends) |backend| try windowOutlivesPlatform(session, backend);
 }

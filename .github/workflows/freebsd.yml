@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   freebsd:
-    name: FreeBSD 15.2 amd64 headless
+    name: FreeBSD 15.2 amd64 headless and X11 Vulkan
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

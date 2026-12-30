@@ -29,11 +29,25 @@ export ASSUME_ALWAYS_YES=yes
 if [ ! -x /usr/local/sbin/pkg ]; then
     /usr/sbin/pkg bootstrap -y
 fi
-/usr/local/sbin/pkg install -y pkgconf libX11 libxcb libXi libXext libXcursor \
+# The signed latest channel has graphics/wgpu-native 29.0.1.1. The release
+# quarterly snapshot predates that port. Keep the official trust roots.
+mkdir -p /usr/local/etc/pkg/repos
+cat > /usr/local/etc/pkg/repos/zgpui.conf <<'EOF'
+FreeBSD-ports: {
+    url: "pkg+https://pkg.FreeBSD.org/${ABI}/latest",
+    mirror_type: "srv",
+    signature_type: "fingerprints",
+    fingerprints: "/usr/share/keys/pkg",
+    enabled: yes
+}
+EOF
+/usr/local/sbin/pkg install -y -r FreeBSD-ports pkgconf libX11 libxcb libXi libXext libXcursor \
     libXrandr libxkbcommon xkeyboard-config wayland fontconfig freetype2 \
-    harfbuzz fribidi dejavu dbus libsecret libdrm
+    harfbuzz fribidi dejavu dbus libsecret libdrm xorg-vfbserver xauth \
+    xdpyinfo mesa-dri vulkan-loader wgpu-native
 /sbin/ldconfig -m /usr/local/lib
-/usr/local/sbin/pkg query '%n-%v' pkg libX11 wayland fontconfig harfbuzz
+/usr/local/sbin/pkg query '%n-%v' pkg libX11 wayland fontconfig harfbuzz xorg-vfbserver mesa-dri vulkan-loader wgpu-native
+install -d -m 1777 /tmp/.X11-unix
 
 # Keep package setup separate from the build. No runner credentials, guest
 # root privileges or external network are required to execute project code.
