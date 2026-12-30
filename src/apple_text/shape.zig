@@ -211,9 +211,13 @@ fn sourceFor(requested: []const Requested, index: usize) ?Requested {
 }
 
 /// Direct pointers are optional for every CTRun array independently.
-/// Bounded scratch storage keeps long runs off the allocation path.
+/// Core Text can walk the glyph stream up to the requested start index
+/// for every copy. Keep typical runs on the stack and batch longer copies
+/// into a bounded scratch allocation shared by all runs on the line.
 const Scratch = struct {
     const chunk = 128;
+    const Large = std.MultiArrayList(struct { index: isize, glyph: u16, position: cf.Point });
+    const max_chunk = 8192;
     indices: [chunk]isize = undefined,
     glyphs: [chunk]u16 = undefined,
     positions: [chunk]cf.Point = undefined,
@@ -229,6 +233,7 @@ const Output = struct {
     missing: std.ArrayList(usize) = .empty,
     report_missing: bool,
     exact_faces: bool = true,
+    large: Scratch.Large = .empty,
 
     fn appendRun(self: *Output, run: Ref) !void {
         const count: usize = @intCast(cf.CTRunGetGlyphCount(run));
@@ -239,24 +244,35 @@ const Output = struct {
         const glyphs = cf.CTRunGetGlyphsPtr(run);
         const positions = cf.CTRunGetPositionsPtr(run);
         var scratch = Scratch{};
+        const copy = indices == null or glyphs == null or positions == null;
+        const chunk = if (copy) @min(count, Scratch.max_chunk) else count;
+        const large = copy and chunk > Scratch.chunk;
+        if (large and self.large.len < chunk) {
+            try self.large.setCapacity(self.allocator, chunk);
+            self.large.len = chunk;
+        }
+        const buffers = self.large.slice();
         var id: f.FontId = undefined;
         var last_resort = false;
         var output: *l.ShapedGlyphs = undefined;
         var start: usize = 0;
-        while (start < count) : (start += Scratch.chunk) {
-            const len = @min(count - start, Scratch.chunk);
+        while (start < count) : (start += chunk) {
+            const len = @min(count - start, chunk);
             const range = cf.Range.init(start, len);
             const ix = if (indices) |ptr| ptr[start..][0..len] else blk: {
-                cf.CTRunGetStringIndices(run, range, &scratch.indices);
-                break :blk scratch.indices[0..len];
+                const values = if (large) buffers.items(.index) else &scratch.indices;
+                cf.CTRunGetStringIndices(run, range, values.ptr);
+                break :blk values[0..len];
             };
             const ids = if (glyphs) |ptr| ptr[start..][0..len] else blk: {
-                cf.CTRunGetGlyphs(run, range, &scratch.glyphs);
-                break :blk scratch.glyphs[0..len];
+                const values = if (large) buffers.items(.glyph) else &scratch.glyphs;
+                cf.CTRunGetGlyphs(run, range, values.ptr);
+                break :blk values[0..len];
             };
             const points = if (positions) |ptr| ptr[start..][0..len] else blk: {
-                cf.CTRunGetPositions(run, range, &scratch.positions);
-                break :blk scratch.positions[0..len];
+                const values = if (large) buffers.items(.position) else &scratch.positions;
+                cf.CTRunGetPositions(run, range, values.ptr);
+                break :blk values[0..len];
             };
             if (start == 0) {
                 const source = if (ix[0] >= 0) sourceFor(self.requested, @intCast(ix[0])) else null;
@@ -347,7 +363,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         const end = start + run.len;
         if (end < text.len and text[end] & 0xc0 == 0x80) return error.InvalidFontRun;
         const bytes = text[start..end];
-        const len = if (offsets == null) bytes.len else try std.unicode.calcUtf16LeLen(bytes);
+        const len = if (offsets == null) bytes.len else if (end == text.len) unit_count - utf16 else try std.unicode.calcUtf16LeLen(bytes);
         const loaded = try backend.state.get(run.font_id);
         const metrics = loaded.metrics;
         const scale = size.value / @as(f32, @floatFromInt(metrics.units_per_em));
@@ -394,6 +410,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         .report_missing = backend.sink != null,
     };
     defer output.missing.deinit(a);
+    defer output.large.deinit(a);
     for (0..cf.count(native_runs)) |i| try output.appendRun(cf.at(native_runs, i));
     if (result.runs.getLastOrNull()) |last| {
         if (last.glyphs.items().len == 0) {

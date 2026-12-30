@@ -82,6 +82,13 @@ pub const GraphemeIterator = struct {
 
     pub fn next(self: *GraphemeIterator) ?[]const u8 {
         const start = self.offset();
+        const bytes = self.utf8.bytes;
+        // CRLF is the sole pair of ASCII code points without a break.
+        // A non-ASCII lookahead can still extend an ASCII base.
+        if (start + 1 < bytes.len and bytes[start] < 0x80 and bytes[start + 1] < 0x80 and bytes[start] != '\r') {
+            self.utf8.i += 1;
+            return bytes[start..self.utf8.i];
+        }
         const first = self.utf8.nextCodepoint() orelse return null;
         var boundary: Boundary = .{};
         boundary.consume(first, category(first));

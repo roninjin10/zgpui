@@ -588,7 +588,7 @@ test "Apple randomized split runs retain valid byte offsets through reorder and 
     for (0..48) |iteration| {
         text.clearRetainingCapacity();
         runs.clearRetainingCapacity();
-        const total = if (iteration == 0) 600 else random.intRangeLessThan(usize, 1, 65);
+        const total = if (iteration == 0) 8237 else random.intRangeLessThan(usize, 1, 65);
         for (0..total) |_| {
             const sample = if (iteration == 0) "é" else samples[random.uintLessThan(usize, samples.len)];
             try text.appendSlice(a, sample);
@@ -606,7 +606,7 @@ test "Apple randomized split runs retain valid byte offsets through reorder and 
             if (iteration == 0) try t.expectEqual(count * 2, glyph.index);
             count += 1;
         };
-        if (iteration == 0) try t.expectEqual(600, count);
+        if (iteration == 0) try t.expectEqual(8237, count);
     }
 }
 
