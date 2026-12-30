@@ -574,9 +574,11 @@ test "windows.dispatcher shutdown joins racing timers and cancels distant deadli
     {
         defer queue.deinit();
         for (0..64) |i| {
-            var dropped = try executor.inner.timer(if (i % 2 == 0) .zero else .fromSeconds(3600));
+            // A zero-duration scheduler timer is already complete. Use a
+            // positive duration that converts to an immediate Win32 FILETIME.
+            var dropped = try executor.inner.timer(if (i % 2 == 0) .fromNanoseconds(1) else .fromSeconds(3600));
             dropped.deinit();
         }
     }
-    try t.expectError(error.DispatcherClosed, executor.inner.timer(.zero));
+    try t.expectError(error.DispatcherClosed, executor.inner.timer(.fromMilliseconds(1)));
 }
