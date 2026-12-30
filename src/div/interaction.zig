@@ -422,8 +422,9 @@ pub fn Interactivity(comptime W: type) type {
                             s.active_tooltip = null;
                         }
                     }
-                    try unwrap(w.pushTextStyle(style.textStyle()));
-                    defer w.popTextStyle();
+                    const text_patch = style.textStyle();
+                    if (text_patch != null) try unwrap(w.pushTextStyle(text_patch));
+                    defer if (text_patch != null) w.popTextStyle();
                     try unwrap(w.pushContentMask(style.overflowMask(context.rect, w.remSize())));
                     defer w.popContentMask();
                     const box: ?p.Hitbox = if (item.needsHitbox(&style, w, context.app))
@@ -553,8 +554,9 @@ pub fn Interactivity(comptime W: type) type {
                         // Finish even if a child fails so debug depth, clipping
                         // and inherited paint state cannot leak to its siblings.
                         errdefer unwrap(w.finishStyle(context.rect, &style, context.app)) catch {};
-                        try unwrap(w.pushTextStyle(style.textStyle()));
-                        defer w.popTextStyle();
+                        const text_patch = style.textStyle();
+                        if (text_patch != null) try unwrap(w.pushTextStyle(text_patch));
+                        defer if (text_patch != null) w.popTextStyle();
                         try unwrap(w.pushContentMask(style.overflowMask(context.rect, w.remSize())));
                         defer w.popContentMask();
                         try unwrap(w.pushElementTabGroup(if (item.tab_group) item.tab_index else null, if (item.tracked_focus_handle) |*handle| handle else null));

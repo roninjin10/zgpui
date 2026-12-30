@@ -384,6 +384,16 @@ pub fn FrameRecords(comptime P: type) type {
             if (self.activeLayer()) |layer| layer.recordPrimitive(&primitive, bounds);
             ops.appendAssumeCapacity(.{ .primitive = primitive.clone() });
         }
+        /// Write an untransformed text sprite directly into its retained
+        /// operation. Clip before allocation, exactly as for insertPrimitive.
+        pub fn insertGlyph(self: *Self, glyph: *const @import("../window_sprites/records.zig").Glyph) !void {
+            const bounds = glyph.bounds.intersect(glyph.content_mask.bounds);
+            if (bounds.isEmpty()) return;
+            const ops = &self.current().paint_operations;
+            const op = try ops.addOne(self.allocator);
+            op.* = .{ .primitive = glyph.primitive() };
+            if (self.activeLayer()) |layer| layer.recordPrimitive(&op.primitive, bounds);
+        }
         pub fn insertAnimatedSprite(self: *Self, sprite: scene.MonochromeSprite, animation: scene.SpriteAnimation) !void {
             try self.current().paint_operations.append(self.allocator, .{ .animated_sprite = .{ .sprite = sprite, .animation = animation } });
             self.invalidateLayer();

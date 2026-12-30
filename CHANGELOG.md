@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stage outer layers in their final scene buffers. Reduce repeated shaping, style and keyboard routing work when a window redraws.
+
 - Decode multipart and compressed OpenEXR files, Group 4 TIFFs and floating-point TIFF predictors. Preserve CMYK, alpha and planar samples in JPEG-compressed TIFFs.
 - Cancel deferred AppKit operations and Quick Look requests when their window closes, including before the main queue runs.
 

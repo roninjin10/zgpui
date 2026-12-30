@@ -1,5 +1,6 @@
-//! Frame-local keyboard routing and chord replay. Port of GPUI's
-//! key_dispatch.rs at 8033604e6b36. The UI thread owns the tree and borrows
+//! Frame-local keyboard routing and chord replay. Zig rewrite under Apache-2.0
+//! of crates/gpui/src/key_dispatch.rs at zed-industries/gpui 8033604e6b36.
+//! The UI thread owns the tree and borrows
 //! its keymap and action registry. Publish at frame commit. Query results
 //! which outlive a callback (DispatchResult, ReplayBatch) own their contents.
 const std = @import("std");
@@ -268,6 +269,9 @@ pub const DispatchTree = struct {
     /// Borrowed from live nodes on the current traversal path.
     context_stack: std.ArrayList(KeyContext) = .empty,
     view_stack: std.ArrayList(EntityId) = .empty,
+    // A published reparent can change the ancestry of the current traversal.
+    // Keep its borrowed contexts intact until the next activation.
+    path_current: bool = true,
     root_node: ?DispatchNodeId = null,
     free_head: ?DispatchNodeId = null,
     focusable_node_ids: Lookup(FocusId) = .{},
@@ -303,6 +307,7 @@ pub const DispatchTree = struct {
         self.node_stack.clearRetainingCapacity();
         self.context_stack.clearRetainingCapacity();
         self.view_stack.clearRetainingCapacity();
+        self.path_current = true;
     }
 
     pub fn pendingUpdatesLen(self: *const DispatchTree) usize {
@@ -359,6 +364,28 @@ pub const DispatchTree = struct {
 
     /// Activate an existing node and restore its ancestor views and contexts.
     pub fn setActiveNode(self: *DispatchTree, id: DispatchNodeId) !void {
+        if (!self.live(id)) return error.InvalidNode;
+        // Paint usually visits a child of the current node or a sibling
+        // under a still-active ancestor. Keep that prefix, including the
+        // sparse view and context stacks. Reserve before popping so a
+        // failed activation leaves all three paths unchanged.
+        if (self.path_current) {
+            const item = self.node(id);
+            const depth: ?usize = if (item.parent) |parent|
+                if (std.mem.findScalarLast(DispatchNodeId, self.node_stack.items, parent)) |i| i + 1 else null
+            else
+                0;
+            if (depth) |keep| {
+                try self.node_stack.ensureTotalCapacity(self.allocator, keep + 1);
+                if (item.context != null) try self.context_stack.ensureUnusedCapacity(self.allocator, 1);
+                if (item.view_id != null) try self.view_stack.ensureUnusedCapacity(self.allocator, 1);
+                while (self.node_stack.items.len > keep) self.popNode();
+                self.node_stack.appendAssumeCapacity(id);
+                if (item.context) |ctx| self.context_stack.appendAssumeCapacity(ctx);
+                if (item.view_id) |view| self.view_stack.appendAssumeCapacity(view);
+                return;
+            }
+        }
         const depth = try self.pathLength(id);
         try self.node_stack.ensureTotalCapacity(self.allocator, depth);
         try self.context_stack.ensureTotalCapacity(self.allocator, depth);
@@ -474,7 +501,7 @@ pub const DispatchTree = struct {
                     self.view_node_ids.add(id, update.id);
                     item.published_view = id;
                 },
-                .reparent => {},
+                .reparent => self.path_current = false,
             }
         }
         self.root_node = root;
@@ -851,6 +878,57 @@ const alloc = testing.allocator;
 const FocusRegistry = @import("focus.zig").FocusRegistry;
 const alpha = Action.unit("test::Alpha");
 const beta = Action.unit("test::Beta");
+
+test "activation preserves sparse contexts and views across branches and published moves" {
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var tree = DispatchTree.init(alloc, &map, &registry);
+    defer tree.deinit();
+    var workspace = try KeyContext.parse(alloc, "Workspace");
+    defer workspace.deinit(alloc);
+    var editor = try KeyContext.parse(alloc, "Editor");
+    defer editor.deinit(alloc);
+    var rng = std.Random.DefaultPrng.init(0x8033604e);
+    const random = rng.random();
+    var nodes: [100]DispatchNodeId = undefined;
+    for (&nodes, 0..) |*id, i| {
+        if (i != 0) try tree.setActiveNode(nodes[if (i < 4) i - 1 else random.uintLessThan(usize, i)]);
+        id.* = try tree.pushNode();
+        if (i % 2 == 0) try tree.setKeyContext(if (i % 4 == 0) workspace else editor);
+        if (i % 3 == 0) try tree.setViewId(.fromU64(i + 1));
+    }
+    try tree.publish(nodes[0]);
+    // Change the active node's grandparent while its parent is on the stack.
+    try tree.setActiveNode(nodes[3]);
+    try tree.setParent(nodes[2], nodes[0]);
+    try tree.publish(nodes[0]);
+    for (0..1000) |i| {
+        const id = if (i == 0) nodes[3] else nodes[random.uintLessThan(usize, nodes.len)];
+        try tree.setActiveNode(id);
+        const path = try tree.dispatchPath(alloc, id);
+        defer alloc.free(path);
+        try testing.expectEqualSlices(DispatchNodeId, path, tree.node_stack.items);
+        var contexts: usize = 0;
+        var views: usize = 0;
+        for (path) |step| {
+            if (tree.node(step).context) |context| {
+                try testing.expect(context.eql(tree.context_stack.items[contexts]));
+                contexts += 1;
+            }
+            if (tree.node(step).view_id) |view| {
+                try testing.expect(view.eql(tree.view_stack.items[views]));
+                views += 1;
+            }
+        }
+        try testing.expectEqual(contexts, tree.context_stack.items.len);
+        try testing.expectEqual(views, tree.view_stack.items.len);
+    }
+    const active = tree.activeNodeId();
+    try testing.expectError(error.InvalidNode, tree.setActiveNode(@fromBackingInt(@intCast(nodes.len))));
+    try testing.expectEqual(active, tree.activeNodeId());
+}
 
 test "published lookups, active contexts, reparent rollback, duplicate focus and slot reuse" {
     var registry = try ActionRegistry.init(alloc);

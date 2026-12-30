@@ -1,3 +1,4 @@
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/elements/div.rs at 8033604e6b36.
 //! A GPUI container. Keep only a handle to the larger style and interaction
 //! state in a Div value so consuming fluent calls stay inexpensive.
 const std = @import("std");
@@ -188,8 +189,9 @@ pub fn Div(comptime W: type) type {
                 container: *Self,
                 layouts: []W.LayoutId,
                 pub fn call(body: *@This(), resolved: styles.Style, win: *W, app: *App) anyerror!W.LayoutId {
-                    try common.unwrap(win.pushTextStyle(resolved.textStyle()));
-                    defer win.popTextStyle();
+                    const text_patch = resolved.textStyle();
+                    if (text_patch != null) try common.unwrap(win.pushTextStyle(text_patch));
+                    defer if (text_patch != null) win.popTextStyle();
                     for (body.container.items.items, body.layouts) |*item, *layout| layout.* = try item.requestLayout(win, app);
                     return win.requestLayout(resolved, body.layouts, app);
                 }

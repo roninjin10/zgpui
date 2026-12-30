@@ -268,21 +268,16 @@ pub const SpritePainter = struct {
             .dilation = run.dilation,
         }, baseline.origin, run.content_mask.bounds, self.text_system, self.sprite_atlas) orelse return;
 
-        if (run.subpixel_rendering) {
-            try self.insert(sc.SubpixelSprite{
-                .bounds = resolved.bounds,
-                .content_mask = run.content_mask,
-                .color = run.color,
-                .tile = resolved.tile,
-            });
-        } else {
-            try self.insert(sc.MonochromeSprite{
-                .bounds = resolved.bounds,
-                .content_mask = run.content_mask,
-                .color = run.color,
-                .tile = resolved.tile,
-            });
-        }
+        const sprite = @import("window_sprites/records.zig").Glyph{
+            .bounds = resolved.bounds,
+            .content_mask = run.content_mask,
+            .color = run.color,
+            .tile = resolved.tile,
+            .subpixel = run.subpixel_rendering,
+        };
+        try self.checkPaint();
+        if (self.journal()) |records| return records.paintGlyph(&sprite);
+        try self.scene.insertPrimitive(sprite.primitive());
     }
 
     /// Emoji are untinted color bitmaps, always on whole device pixels.

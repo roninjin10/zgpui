@@ -130,12 +130,17 @@ pub fn isBoundary(bytes: []const u8, index: usize) bool {
     return index == bytes.len or (index < bytes.len and (bytes[index] & 0xc0) != 0x80);
 }
 
-fn validateSpans(bytes: []const u8, spans: anytype) !void {
+// Every span, including an empty one, emits a run. Count unstyled gaps
+// during validation so the final buffer can be allocated at its exact size.
+fn validatedRunCount(bytes: []const u8, spans: anytype) !usize {
     var end: usize = 0;
+    var count = spans.len;
     for (spans) |span| {
         if (span.start < end or span.end < span.start or !isBoundary(bytes, span.start) or !isBoundary(bytes, span.end)) return error.InvalidTextRange;
+        count += @intFromBool(end < span.start);
         end = span.end;
     }
+    return count + @intFromBool(end < bytes.len);
 }
 
 /// Owned UTF-8 and optional styles. with* builders consume the previous
@@ -212,7 +217,7 @@ pub const StyledText = struct {
         var result = self;
         errdefer result.deinit();
         if (self.runs != null) return error.ConflictingStyles;
-        try validateSpans(self.asStr(), spans);
+        _ = try validatedRunCount(self.asStr(), spans);
         const copy = try self.allocator.dupe(style.HighlightSpan, spans);
         if (result.highlights) |old| result.allocator.free(old);
         result.highlights = copy;
@@ -222,7 +227,7 @@ pub const StyledText = struct {
     pub fn withFontFamilyOverrides(self: StyledText, spans: []const FontFamilyOverride) !StyledText {
         var result = self;
         errdefer result.deinit();
-        try validateSpans(self.asStr(), spans);
+        _ = try validatedRunCount(self.asStr(), spans);
         const owned = try self.allocator.alloc(FontFamilyOverride, spans.len);
         var count: usize = 0;
         errdefer {
@@ -242,23 +247,31 @@ pub const StyledText = struct {
     /// The returned run slice owns only its array. Font names and feature
     /// lists borrow the input descriptors. Free it with the supplied allocator.
     pub fn computeRuns(a: Allocator, bytes: []const u8, base: style.TextStyle, spans: []const style.HighlightSpan) ![]f.TextRun {
-        try validateSpans(bytes, spans);
-        var runs: std.ArrayList(f.TextRun) = .empty;
-        defer runs.deinit(a);
+        const runs = try a.alloc(f.TextRun, try validatedRunCount(bytes, spans));
+        var index: usize = 0;
         var offset: usize = 0;
         for (spans) |span| {
-            if (offset < span.start) try runs.append(a, base.toRun(span.start - offset));
-            try runs.append(a, base.highlight(span.style).toRun(span.end - span.start));
+            if (offset < span.start) {
+                runs[index] = base.toRun(span.start - offset);
+                index += 1;
+            }
+            runs[index] = base.highlight(span.style).toRun(span.end - span.start);
+            index += 1;
             offset = span.end;
         }
-        if (offset < bytes.len) try runs.append(a, base.toRun(bytes.len - offset));
-        return runs.toOwnedSlice(a);
+        if (offset < bytes.len) runs[index] = base.toRun(bytes.len - offset);
+        return runs;
     }
 
     /// Apply inherited styles and then override family at the byte boundaries
     /// of each sorted, non-overlapping range. Only the returned array is owned.
     pub fn resolveRuns(self: *const StyledText, a: Allocator, inherited: style.TextStyle) ![]f.TextRun {
         const base = [_]f.TextRun{inherited.toRun(self.asStr().len)};
+        if (self.overrides.len == 0) {
+            if (self.runs) |runs| return a.dupe(f.TextRun, runs);
+            if (self.highlights) |spans| return computeRuns(a, self.asStr(), inherited, spans);
+            return a.dupe(f.TextRun, &base);
+        }
         const highlighted = if (self.highlights) |spans| try computeRuns(a, self.asStr(), inherited, spans) else null;
         defer if (highlighted) |runs| a.free(runs);
         const runs: []const f.TextRun = if (self.runs) |r| r else if (highlighted) |r| r else &base;
@@ -296,8 +309,12 @@ pub const StyledText = struct {
     }
 
     pub fn requestLayout(self: *StyledText, _: ?*const GlobalId, _: anytype, window: anytype, _: *App) !Request(@TypeOf(window), void) {
-        if (self.overrides.len == 0 and self.highlights == null) {
-            return .{ .layout_id = try self.text_layout.request(&self.content, self.runs, window), .state = {} };
+        if (self.overrides.len == 0) {
+            const id = if (self.highlights) |spans|
+                try self.text_layout.requestHighlighted(&self.content, spans, window)
+            else
+                try self.text_layout.request(&self.content, self.runs, window);
+            return .{ .layout_id = id, .state = {} };
         }
         const runs = try self.resolveRuns(self.allocator, window.textStyle());
         defer self.allocator.free(runs);

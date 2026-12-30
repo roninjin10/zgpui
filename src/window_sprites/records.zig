@@ -4,6 +4,31 @@
 const scene = @import("../scene.zig");
 const atlas = @import("../atlas.zig");
 
+/// A glyph has no transform or owned resources. Keep the payload small
+/// across the erased journal call and expand it in the destination slot.
+pub const Glyph = struct {
+    bounds: @FieldType(scene.MonochromeSprite, "bounds"),
+    content_mask: @FieldType(scene.MonochromeSprite, "content_mask"),
+    color: @FieldType(scene.MonochromeSprite, "color"),
+    tile: atlas.AtlasTile,
+    subpixel: bool,
+
+    pub inline fn primitive(self: *const Glyph) scene.Primitive {
+        if (self.subpixel) return .{ .subpixel_sprite = .{
+            .bounds = self.bounds,
+            .content_mask = self.content_mask,
+            .color = self.color,
+            .tile = self.tile,
+        } };
+        return .{ .monochrome_sprite = .{
+            .bounds = self.bounds,
+            .content_mask = self.content_mask,
+            .color = self.color,
+            .tile = self.tile,
+        } };
+    }
+};
+
 /// Optional borrowed bridge to the window's frame journal. Image keys are
 /// recorded at all depths. Root primitives and layers go directly to Scene.
 /// insertPrimitive borrows its argument, so the journal must clone retained
@@ -12,6 +37,7 @@ pub const FrameRecords = struct {
     ptr: *anyopaque,
     at_root: *const fn (*anyopaque) bool,
     record: *const fn (*anyopaque, Operation) anyerror!void,
+    record_glyph: ?*const fn (*anyopaque, *const Glyph) anyerror!void = null,
     image: *const fn (*anyopaque, atlas.ImageTileKey) anyerror!void,
 
     const Operation = scene.PaintOperation(void);
@@ -37,8 +63,17 @@ pub const FrameRecords = struct {
             fn push(ptr: *anyopaque, key: atlas.ImageTileKey) anyerror!void {
                 try cast(ptr).pushPaintedImage(key);
             }
+            fn glyph(ptr: *anyopaque, value: *const Glyph) anyerror!void {
+                try cast(ptr).insertGlyph(value);
+            }
         };
-        return .{ .ptr = records, .at_root = Adapter.root, .record = Adapter.paint, .image = Adapter.push };
+        return .{
+            .ptr = records,
+            .at_root = Adapter.root,
+            .record = Adapter.paint,
+            .image = Adapter.push,
+            .record_glyph = if (@hasDecl(@TypeOf(records.*), "insertGlyph")) Adapter.glyph else null,
+        };
     }
 
     pub fn isAtRoot(self: FrameRecords) bool {
@@ -47,6 +82,11 @@ pub const FrameRecords = struct {
 
     pub fn paint(self: FrameRecords, op: Operation) !void {
         try self.record(self.ptr, op);
+    }
+
+    pub fn paintGlyph(self: FrameRecords, value: *const Glyph) !void {
+        if (self.record_glyph) |record| return record(self.ptr, value);
+        try self.paint(.{ .primitive = value.primitive() });
     }
 
     pub fn pushPaintedImage(self: FrameRecords, key: atlas.ImageTileKey) !void {

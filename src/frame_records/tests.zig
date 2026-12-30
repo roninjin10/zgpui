@@ -1046,6 +1046,56 @@ test "frame records randomized cache forest agrees with flat hit, cursor, listen
     }
 }
 
+test "glyph journal matches generic insertion for clipping, sprite modes and layer summaries" {
+    const bridge = @import("../window_sprites/records.zig");
+    var actual = try Records.init(a);
+    defer actual.deinit();
+    var expected = try Records.init(a);
+    defer expected.deinit();
+    const journal = bridge.FrameRecords.init(&actual);
+    try testing.expect(journal.record_glyph != null);
+    var rng = std.Random.DefaultPrng.init(0xe1a7146);
+    const random = rng.random();
+    for (0..32) |_| {
+        try actual.pushLayer();
+        try expected.pushLayer();
+        for (0..64) |index| {
+            const subpixel = random.boolean();
+            const glyph = bridge.Glyph{
+                .bounds = quad(random.float(f32) * 80 - 40).bounds,
+                .content_mask = quad(0).content_mask,
+                .color = .{ .a = random.float(f32) },
+                .tile = .{
+                    .texture_id = .{ .kind = if (subpixel) .subpixel else .monochrome, .index = 1 },
+                    .tile_id = .deserialize(@intCast(index)),
+                    .bounds = .{},
+                },
+                .subpixel = subpixel,
+            };
+            try journal.paintGlyph(&glyph);
+            if (subpixel) {
+                try expected.insertPrimitive(scene.SubpixelSprite{ .tile = glyph.tile, .bounds = glyph.bounds, .color = glyph.color, .content_mask = glyph.content_mask });
+            } else {
+                try expected.insertPrimitive(scene.MonochromeSprite{ .tile = glyph.tile, .bounds = glyph.bounds, .color = glyph.color, .content_mask = glyph.content_mask });
+            }
+        }
+        try actual.popLayer();
+        try expected.popLayer();
+    }
+    const operations = actual.current().paint_operations.items;
+    try testing.expectEqual(expected.current().paint_operations.items.len, operations.len);
+    for (expected.current().paint_operations.items, operations) |want, got| switch (want) {
+        .flat_layer => |layer| try testing.expectEqualDeep(layer, got.flat_layer),
+        .primitive => |value| switch (value) {
+            .subpixel_sprite => |sprite| try testing.expectEqualDeep(sprite, got.primitive.subpixel_sprite),
+            .monochrome_sprite => |sprite| try testing.expectEqualDeep(sprite, got.primitive.monochrome_sprite),
+            else => unreachable,
+        },
+        .end_layer => try testing.expect(got == .end_layer),
+        else => unreachable,
+    };
+}
+
 test "frame records animated sprite invalidates flat layer and receives a new scene animation on replay" {
     var r = try Records.init(a);
     defer r.deinit();

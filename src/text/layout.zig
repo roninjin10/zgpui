@@ -37,6 +37,10 @@ const Measurement = struct {
 };
 
 const Placement = struct { bounds: Bounds, alignment: f.TextAlign };
+const RunSource = union(enum) {
+    runs: ?[]const f.TextRun,
+    highlights: []const style.HighlightSpan,
+};
 const State = struct {
     allocator: Allocator,
     refs: usize = 1,
@@ -81,15 +85,29 @@ pub const TextLayout = struct {
 
     /// Snapshot all layout inputs, including inherited styles and fallbacks.
     pub fn measurement(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !TextMeasure {
+        return self.measurementFor(input, .{ .runs = runs }, window);
+    }
+
+    fn measurementFor(self: TextLayout, input: *const SharedString, source: RunSource, window: anytype) !TextMeasure {
         const inherited: style.TextStyle = window.textStyle();
         const rem = window.remSize();
         const size = inherited.font_size.toPixels(rem);
         const height = window.pixelSnap(inherited.line_height.toPixels(.from(size), rem));
-        return TextMeasure.init(self, input, runs, inherited, size, height, window.scaleFactor(), window.textSystem().fontGeneration());
+        return TextMeasure.initSource(self, input, source, inherited, size, height, window.scaleFactor(), window.textSystem().fontGeneration());
     }
 
     pub fn request(self: TextLayout, input: *const SharedString, runs: ?[]const f.TextRun, window: anytype) !lay.LayoutId {
-        var key = try self.measurement(input, runs, window);
+        return self.requestSource(input, .{ .runs = runs }, window);
+    }
+
+    /// Resolve spans against the retained font descriptor. Neither the spans
+    /// nor the window's current style need to survive this call.
+    pub fn requestHighlighted(self: TextLayout, input: *const SharedString, spans: []const style.HighlightSpan, window: anytype) !lay.LayoutId {
+        return self.requestSource(input, .{ .highlights = spans }, window);
+    }
+
+    fn requestSource(self: TextLayout, input: *const SharedString, source: RunSource, window: anytype) !lay.LayoutId {
+        var key = try self.measurementFor(input, source, window);
         errdefer key.deinit();
         return window.requestKeyedMeasure(style.Style{}, key, TextMeasure.reuseMeasurement, Callback{ .system = window.textSystem() });
     }
@@ -273,6 +291,10 @@ pub const TextMeasure = struct {
     }
 
     pub fn init(layout: TextLayout, input: *const SharedString, input_runs: ?[]const f.TextRun, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
+        return initSource(layout, input, .{ .runs = input_runs }, inherited, size, height, scale, generation);
+    }
+
+    fn initSource(layout: TextLayout, input: *const SharedString, source: RunSource, inherited: style.TextStyle, size: Pixels, height: Pixels, scale: f32, generation: usize) !TextMeasure {
         const a = layout.state.allocator;
         var owned_style = inherited;
         var descriptor = try inherited.font().clone(a);
@@ -286,19 +308,24 @@ pub const TextMeasure = struct {
             };
         }
         errdefer freeOverflow(a, owned_style);
-        const default_runs = [_]f.TextRun{inherited.toRun(input.asStr().len)};
-        const source = input_runs orelse &default_runs;
-        const borrow_font = input_runs == null or inheritFontData(source, inherited.font());
-        const runs = if (borrow_font) blk: {
-            const copies = try a.alloc(f.TextRun, source.len);
-            for (source, copies) |*run, *copy| {
-                copy.* = run.*;
-                copy.font.family = descriptor.family;
-                copy.font.features = descriptor.features;
-                copy.font.fallbacks = descriptor.fallbacks;
-            }
-            break :blk copies;
-        } else try cloneRuns(a, source);
+        var borrow_font = true;
+        const runs = switch (source) {
+            // Highlights can override weight and style, never font slices.
+            .highlights => |spans| try @import("../text.zig").StyledText.computeRuns(a, input.asStr(), owned_style, spans),
+            .runs => |provided| blk: {
+                const input_runs = provided orelse break :blk try a.dupe(f.TextRun, &.{owned_style.toRun(input.asStr().len)});
+                borrow_font = inheritFontData(input_runs, inherited.font());
+                if (!borrow_font) break :blk try cloneRuns(a, input_runs);
+                const copies = try a.alloc(f.TextRun, input_runs.len);
+                for (input_runs, copies) |*run, *copy| {
+                    copy.* = run.*;
+                    copy.font.family = descriptor.family;
+                    copy.font.features = descriptor.features;
+                    copy.font.fallbacks = descriptor.fallbacks;
+                }
+                break :blk copies;
+            },
+        };
         layout.state.next_key +%= 1;
         return .{
             .text = input.clone(),
@@ -531,4 +558,38 @@ test "measurement owns inherited font slices once and preserves per-run override
     try t.expectEqualStrings("Emoji", styled.runs[1].font.fallbacks.?.families[0]);
     try t.expectEqual(false, styled.runs[1].font.features.isCaltEnabled().?);
     try t.expectEqualStrings("Source", mixed.runs[1].font.family);
+}
+
+fn exerciseHighlights(a: Allocator) !void {
+    const t = std.testing;
+    var layout = try TextLayout.init(a);
+    defer layout.deinit();
+    const input = SharedString.newStatic("aébc");
+    var name = "Example".*;
+    var fallback = "Symbols".*;
+    const base = style.TextStyle{ .font_family = &name, .font_fallbacks = .fromFonts(&.{&fallback}), .text_overflow = .{ .truncate = "..." } };
+    const spans = [_]style.HighlightSpan{
+        .init(0, 0, f.Hsla.blue()),
+        .init(1, 3, f.FontWeight.BOLD),
+        .init(3, 4, f.FontStyle.italic),
+    };
+    var key = try TextMeasure.initSource(layout, &input, .{ .highlights = &spans }, base, px(12), px(16), 1, 0);
+    defer key.deinit();
+    name[0] = 'X';
+    fallback[0] = 'X';
+    try t.expect(key.runs_borrow_font);
+    try t.expectEqual(5, key.runs.len);
+    for (key.runs, [_]usize{ 0, 1, 2, 1, 1 }) |run, len| {
+        try t.expectEqual(len, run.len);
+        try t.expectEqualStrings("Example", run.font.family);
+        try t.expectEqualStrings("Symbols", run.font.fallbacks.?.families[0]);
+        try t.expect(run.font.family.ptr == key.text_style.font_family.ptr);
+    }
+    try t.expect(key.runs[0].color.eql(f.Hsla.blue()));
+    try t.expect(key.runs[2].font.weight.eql(.BOLD));
+    try t.expectEqual(f.FontStyle.italic, key.runs[3].font.style);
+}
+
+test "highlighted measurement owns its descriptor through allocation failures and UTF-8 gaps" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseHighlights, .{});
 }

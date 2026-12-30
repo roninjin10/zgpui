@@ -35,6 +35,7 @@ pub const AppleTextSystem = struct {
     state: fonts.State,
     sized: raster.SizedFonts = .{},
     tabs: shape.Tabs = .empty,
+    short_lines: shape.ShortLines = .{},
     sink: ?f.MissingGlyphSink = null,
     serialized: std.AutoHashMapUnmanaged(f.FontId, p.FontData) = .empty,
     remaining: usize = 64 * 1024 * 1024,
@@ -51,6 +52,7 @@ pub const AppleTextSystem = struct {
         var styles = self.tabs.valueIterator();
         while (styles.next()) |style| cf.CFRelease(style.*);
         self.tabs.deinit(a);
+        self.short_lines.clear(a);
         self.sized.deinit(a);
         self.state.deinit();
         self.* = undefined;
@@ -67,6 +69,7 @@ pub const AppleTextSystem = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         try self.state.addFonts(files);
+        self.short_lines.clear(self.allocator);
     }
 
     /// The sink runs synchronously during layout and must not reenter the
@@ -74,6 +77,7 @@ pub const AppleTextSystem = struct {
     pub fn setMissingGlyphSink(self: *AppleTextSystem, sink: ?f.MissingGlyphSink) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
+        self.short_lines.clear(self.allocator);
         self.sink = sink;
     }
 
@@ -230,5 +234,6 @@ test "Apple native platform integration" {
 }
 
 test {
+    _ = shape;
     _ = @import("apple_text/tests.zig");
 }

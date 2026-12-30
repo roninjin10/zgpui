@@ -3,6 +3,7 @@
 //! Keep their storage alive for every consumer, including derived runs.
 //! Use .refined(patch) to layer a patch over an existing style or
 //! Style.fromCascade(&.{...}) to layer patches over the UI defaults.
+//! Zig rewrite under Apache-2.0 of crates/gpui/src/style.rs at 8033604e6b36.
 const std = @import("std");
 const g = @import("geometry.zig");
 const c = @import("color.zig");
@@ -283,9 +284,47 @@ pub const StyleRefinement = struct {
     /// Resolve over UI defaults. Use Style.fromRefinement for the separate
     /// field-default conversion defined by the upstream derive macro.
     pub fn resolve(self: StyleRefinement) Style {
-        return (Style{}).refined(self);
+        // A first layer has no prior optional values to preserve. Copy
+        // matching fields (including the sparse text patch) directly and
+        // apply UI defaults only to the remaining fields.
+        const defaults = Style{};
+        var result: Style = undefined;
+        inline for (@typeInfo(Style).@"struct".field_names) |field| {
+            const value = @field(self, field);
+            const default = @field(defaults, field);
+            if (@TypeOf(value) == @TypeOf(default)) {
+                @field(result, field) = value;
+            } else if (@typeInfo(@TypeOf(value)) == .optional) {
+                @field(result, field) = value orelse default;
+            } else {
+                @field(result, field) = default.refined(value);
+            }
+        }
+        return result;
     }
 };
+
+test "initial style resolution matches refining UI defaults for sparse and dense patches" {
+    var rng = std.Random.DefaultPrng.init(0xad145);
+    const random = rng.random();
+    for (0..256) |_| {
+        var patch: StyleRefinement = .{};
+        if (random.boolean()) patch.display = .flex;
+        if (random.boolean()) patch.grid_location = .{};
+        if (random.boolean()) patch.opacity = random.float(f32);
+        if (random.boolean()) patch.size.width = .from(g.px(14));
+        if (random.boolean()) patch.inset.top = .from(g.px(0));
+        if (random.boolean()) patch.padding.right = .from(g.rems(0.5));
+        if (random.boolean()) patch.overflow.x = .hidden;
+        if (random.boolean()) patch.flex_shrink = 0;
+        if (random.boolean()) patch.border_color = c.red();
+        if (random.boolean()) patch.text.font_family = "Editor";
+        if (random.boolean()) patch.text.color = c.white();
+        if (random.boolean()) patch.text.font_weight = .BOLD;
+        if (random.boolean()) patch.text.text_overflow = .{ .truncate = "…" };
+        try std.testing.expect((Style{}).refined(patch).eql(patch.resolve()));
+    }
+}
 
 pub const TextStyle = struct {
     color: c.Hsla = c.black(),
