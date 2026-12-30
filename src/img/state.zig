@@ -29,6 +29,13 @@ pub const ImgState = struct {
         self.mount.cancel();
         self.started_loading = null;
     }
+    /// A failed or still image has neither a pending deadline nor playback.
+    /// Retain the frame index, but discard elapsed time until playback resumes.
+    pub fn stop(self: *ImgState) void {
+        self.mount.deinit();
+        self.started_loading = null;
+        self.last_frame_time = null;
+    }
     pub fn showLoading(self: *ImgState, window: anytype, cx: *App) !bool {
         const timer = try self.clock(window, cx);
         const now = timer.now();
@@ -57,14 +64,10 @@ pub const ImgState = struct {
     /// Advance at most once per draw and carry excess elapsed time to the
     /// next draw. Resuming activity starts the current frame's clock anew.
     pub fn advance(self: *ImgState, data: *const assets.RenderImage, window: anytype, cx: *App) !void {
-        self.clearLoading();
         const count = data.frameCount();
         self.frame_index = @min(self.frame_index, count -| 1);
-        if (count < 2) {
-            self.last_frame_time = null;
-            self.mount.deinit();
-            return;
-        }
+        if (count < 2) return self.stop();
+        self.clearLoading();
         const timer = try self.clock(window, cx);
         if (!window.pointer.active or cx.reduceMotion()) {
             self.last_frame_time = null;

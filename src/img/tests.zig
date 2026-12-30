@@ -219,12 +219,14 @@ test "img: 200 ms delay, cancellation, fallback, anonymous sources and repeated 
     try t.expectEqual(0, blank.quads.items.len);
     try clock.advanceClock(.fromSeconds(1));
     try t.expectEqual(0, loading.calls);
+    const timer = try @import("../animation/runtime.zig").Runtime.ensure(h.cx);
     const states = [_]@FieldType(Provider, "status"){ .pending, .pending, .pending, .pending, .failed, .ready, .pending, .ready, .pending, .pending };
     for (states, [_]i64{ 0, 199, 1, 1, 0, 0, 0, 90, 0, 201 }, [_]usize{ 0, 0, 0, 1, 1, 0, 0, 0, 0, 1 }) |status, elapsed, quads| {
         provider.status = status;
         try clock.advanceClock(.fromMilliseconds(elapsed));
         const frame = try h.window.draw((try Img.init(a, source)).id("async").withLoading(&loading).withFallback(&fallback));
         try t.expectEqual(quads, frame.quads.items.len);
+        try t.expectEqual(status == .pending, timer.mounts.first != null);
         try t.expectEqual(@as(usize, @intFromBool(status == .ready)), frame.polychrome_sprites.items.len);
     }
     try t.expectEqual(2, loading.calls);
@@ -780,4 +782,25 @@ test "img: animation schedules its enclosing cached view and stops when playback
     _ = try h.draw(W.Views.cached(try viewer.clone(), style));
     try t.expect(h.window.dirty);
     try t.expectEqual(paused + 1, viewer.read(h.cx).renders);
+}
+
+test "img: invalid animated image scales use fallback without scheduling more frames" {
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    var data = try assets.RenderImage.forTest(a, 2, 10, 20);
+    defer data.deinit();
+    var fallback = Replacement{};
+    try expectFrame(&h, &data, 0, true);
+    const timer = try @import("../animation/runtime.zig").Runtime.ensure(h.cx);
+    for ([_]f32{ 0, -1, std.math.inf(f32), std.math.nan(f32) }) |scale| {
+        data.scale_factor = scale;
+        const frame = try h.window.draw((try Img.init(a, &data)).id("animated").sizeFull().objectFit(.fill).withFallback(&fallback));
+        try t.expectEqual(0, h.window.next_frame.items.len);
+        try t.expect(timer.mounts.first == null);
+        try t.expectEqual(0, frame.polychrome_sprites.items.len);
+        try t.expectEqual(1, frame.quads.items.len);
+    }
+    data.scale_factor = 1;
+    try expectFrame(&h, &data, 0, true);
 }

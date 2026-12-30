@@ -404,10 +404,26 @@ fn Entry(comptime A: type) type {
     return struct {
         source: A.Source,
         load: CachedLoad(A.Output),
+
+        const bytes = switch (@typeInfo(A.Source)) {
+            .pointer => |p| p.size == .slice and p.child == u8,
+            else => false,
+        };
+
+        fn retain(a: Allocator, source: A.Source) !A.Source {
+            if (!bytes) return arc.cloneValue(source);
+            const p = @typeInfo(A.Source).pointer;
+            const copy = try a.allocWithOptions(u8, source.len, .fromByteUnitsOptional(p.attrs.@"align"), p.sentinel());
+            @memcpy(copy, source);
+            return copy;
+        }
+        fn release(self: *@This(), a: Allocator) void {
+            if (bytes) a.free(self.source) else arc.deinitValue(&self.source);
+        }
         fn destroy(a: Allocator, raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.load.deinit();
-            if (A.Source == []const u8) a.free(self.source) else arc.deinitValue(&self.source);
+            self.release(a);
             a.destroy(self);
         }
     };
@@ -435,23 +451,43 @@ pub fn install(cx: *App, foreground: executor.ForegroundExecutor) !void {
     try cx.setGlobal(cache);
 }
 
+// A.load runs synchronously on the foreground thread and can request other
+// assets, including from a newly installed cache. Keep this short-lived stack
+// independent of the cache so replacement cannot invalidate a pending key.
+const Loading = struct {
+    threadlocal var current: ?*const Loading = null;
+
+    cx: *App,
+    key: Key,
+    parent: ?*const Loading,
+};
+
 /// Borrows the entry until removal. Source handles and byte slice keys are
-/// independently retained. A loader must own its captures beyond load().
+/// independently retained. A loader must own its captures beyond load() and
+/// treat the key as immutable. Cyclic dependencies return RecursiveAssetLoad.
 pub fn assetEntry(comptime A: type, source: *const A.Source, cx: *App) !*CachedLoad(A.Output) {
     comptime _ = Asset(A);
-    const table = &(try cx.globalMut(AssetCache)).entries;
-    if (table.get(Key.of(A, source))) |erased| {
+    const key = Key.of(A, source);
+    if ((try cx.globalMut(AssetCache)).entries.get(key)) |erased| {
         const entry: *Entry(A) = @ptrCast(@alignCast(erased.ptr));
         return &entry.load;
+    }
+    var parent = Loading.current;
+    while (parent) |active| : (parent = active.parent) {
+        if (active.cx == cx and (Key.Context{}).eql(active.key, key)) return error.RecursiveAssetLoad;
     }
     const a = cx.allocator;
     const entry = try a.create(Entry(A));
     errdefer a.destroy(entry);
-    entry.source = if (A.Source == []const u8) try a.dupe(u8, source.*) else arc.cloneValue(source.*);
-    errdefer if (A.Source == []const u8) a.free(entry.source) else arc.deinitValue(&entry.source);
+    entry.source = try Entry(A).retain(a, source.*);
+    errdefer entry.release(a);
+    const loading = Loading{ .cx = cx, .key = Key.of(A, &entry.source), .parent = Loading.current };
+    Loading.current = &loading;
+    defer Loading.current = loading.parent;
     entry.load = try .init(try A.load(&entry.source, cx), cx);
     errdefer entry.load.deinit();
-    try table.putNoClobber(a, Key.of(A, &entry.source), .{ .ptr = entry, .destroy = Entry(A).destroy });
+    const table = &(try cx.globalMut(AssetCache)).entries;
+    try table.putNoClobber(a, loading.key, .{ .ptr = entry, .destroy = Entry(A).destroy });
     return &entry.load;
 }
 
@@ -735,4 +771,63 @@ test "asset cache byte keys survive mutation, rehashing and reentrant removal du
             try testing.expect(!hasAsset(Logged, &key, h.cx));
         } else try testing.expectEqual(i, try (try fetchAsset(Logged, &key, h.cx)).?);
     }
+}
+
+const ByteFuture = struct {
+    pub const Output = u8;
+    byte: u8,
+    pub fn poll(self: *@This(), _: scheduler.Waker) scheduler.Poll(u8) {
+        return .{ .ready = self.byte };
+    }
+};
+
+test "asset cache owns mutable, aligned and sentinel byte slice keys" {
+    inline for (.{ []u8, []const u8, [:0]u8, [:0]const u8, []align(8) u8 }) |Slice| {
+        const Byte = struct {
+            const Source = Slice;
+            const Output = u8;
+            const Future = ByteFuture;
+            pub fn load(key: *const Source, _: *App) !Future {
+                return .{ .byte = key.*[0] };
+            }
+        };
+        var h = try Harness.init();
+        defer h.deinit();
+        var original: [1:0]u8 align(8) = .{'X'};
+        const first: Slice = &original;
+        try testing.expect(try fetchAsset(Byte, &first, h.cx) == null);
+        original[0] = 'Y';
+        var lookup: [1:0]u8 align(8) = .{'X'};
+        const second: Slice = &lookup;
+        try testing.expect(hasAsset(Byte, &second, h.cx));
+        try testing.expect(!hasAsset(Byte, &first, h.cx));
+        try h.queue.run();
+        try testing.expectEqual('X', (try fetchAsset(Byte, &second, h.cx)).?);
+        try removeAsset(Byte, &second, h.cx);
+    }
+}
+
+test "asset cache loaders can replace the installation and load dependencies without recursive insertion" {
+    const Number = struct {
+        const Source = u8;
+        const Output = u8;
+        const Future = ByteFuture;
+        const Visited = struct { key: u8 };
+        pub fn load(source: *const u8, cx: *App) anyerror!Future {
+            if (source.* == 1) {
+                if (cx.hasGlobal(Visited)) return error.DuplicateEntered;
+                try cx.setGlobal(Visited{ .key = source.* });
+                try testing.expectError(error.RecursiveAssetLoad, fetchAsset(@This(), source, cx));
+                try install(cx, cx.global(AssetCache).foreground);
+                try testing.expect(try fetchAsset(@This(), &2, cx) == null);
+            }
+            return .{ .byte = source.* };
+        }
+    };
+    var h = try Harness.init();
+    defer h.deinit();
+    try testing.expect(try fetchAsset(Number, &1, h.cx) == null);
+    try h.queue.run();
+    try testing.expectEqual(1, (try fetchAsset(Number, &1, h.cx)).?);
+    try testing.expectEqual(2, (try fetchAsset(Number, &2, h.cx)).?);
 }

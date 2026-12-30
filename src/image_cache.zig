@@ -91,6 +91,7 @@ pub const AnyImageCache = struct {
 /// Active and idle windows stay registered, so nested window updates cannot
 /// hide a window from an eviction. Frame records protect in-flight tiles.
 const Binding = struct {
+    serial: u64 = 0,
     window: *anyopaque,
     cache: *atlas.WindowImageAtlasCache,
     platform: atlas.PlatformAtlas,
@@ -105,8 +106,37 @@ pub const Windows = struct {
     bindings: std.ArrayList(Binding) = .empty,
     stack: std.ArrayList(StackEntry) = .empty,
 
+    serial: u64 = 0,
+
+    fn add(self: *Windows, a: Allocator, binding: Binding) !void {
+        const slot = try self.bindings.addOne(a);
+        self.serial += 1;
+        slot.* = binding;
+        slot.serial = self.serial;
+    }
+
+    // As with app.Dependencies, the host can close windows or register new
+    // ones from a callback. Reacquire the ordered list each time and only
+    // visit registrations that were live at the start of this dispatch.
+    const Cursor = struct {
+        end: u64,
+        last: u64 = 0,
+        index: usize = 0,
+
+        fn next(self: *Cursor, windows: *const Windows) ?Binding {
+            const items = windows.bindings.items;
+            while (self.index > 0 and (self.index > items.len or items[self.index - 1].serial > self.last)) self.index -= 1;
+            if (self.index == items.len or items[self.index].serial > self.end) return null;
+            const binding = items[self.index];
+            self.last = binding.serial;
+            self.index += 1;
+            return binding;
+        }
+    };
+
     pub fn invalidate(self: *const Windows, cx: *App, id: entity.EntityId) void {
-        for (self.bindings.items) |binding|
+        var cursor = Cursor{ .end = self.serial };
+        while (cursor.next(self)) |binding|
             binding.invalidate(binding.window, id) catch |err| cx.recordEffectError(err);
     }
     pub fn deinit(self: *Windows, a: Allocator) void {
@@ -139,7 +169,7 @@ pub fn registerWindow(window: anytype, cache: *atlas.WindowImageAtlasCache, plat
     const cx = window.app;
     const windows = &cx.image_windows;
     for (windows.bindings.items) |binding| if (binding.window == @as(*anyopaque, window)) return error.WindowAlreadyRegistered;
-    try windows.bindings.append(cx.allocator, .{
+    try windows.add(cx.allocator, .{
         .window = window,
         .cache = cache,
         .platform = platform,
@@ -151,7 +181,7 @@ pub fn registerWindow(window: anytype, cache: *atlas.WindowImageAtlasCache, plat
 pub fn unregisterWindow(window: anytype) void {
     const list = &window.app.image_windows.bindings;
     for (list.items, 0..) |binding, i| if (binding.window == @as(*anyopaque, window)) {
-        _ = list.swapRemove(i);
+        _ = list.orderedRemove(i);
         return;
     };
 }
@@ -179,7 +209,8 @@ pub const ImageDrop = struct {
 };
 
 pub fn dropImage(image: *const assets.RenderImage, current_window: ?*anyopaque, cx: *App) void {
-    for (cx.image_windows.bindings.items) |binding| binding.drop(binding, image);
+    var cursor = Windows.Cursor{ .end = cx.image_windows.serial };
+    while (cursor.next(&cx.image_windows)) |binding| binding.drop(binding, image);
     if (cx.tryGlobal(ImageDrop)) |hook| hook.drop(hook.context, image, current_window);
 }
 
@@ -661,4 +692,92 @@ test "image cache retain all deduplicates, clears failures, cancels loads and dr
     other.deinit();
     try h.cx.flush();
     try t.expectEqual(1, drops.released);
+}
+
+test "image cache visits only original live windows when callbacks unregister and register windows" {
+    const Host = struct {
+        app: *App,
+        cache: *atlas.WindowImageAtlasCache,
+        platform: atlas.PlatformAtlas,
+        successor: ?*@This() = null,
+        notifications: usize = 0,
+        evictions: usize = 0,
+
+        fn add(self: *@This()) !void {
+            try self.app.image_windows.add(self.app.allocator, .{
+                .window = self,
+                .cache = self.cache,
+                .platform = self.platform,
+                .drop = drop,
+                .invalidate = notify,
+            });
+        }
+        fn notify(raw: *anyopaque, _: entity.EntityId) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.notifications += 1;
+            if (self.successor) |next| {
+                unregisterWindow(self);
+                const list = &self.app.image_windows.bindings;
+                try list.ensureTotalCapacity(self.app.allocator, list.capacity + 1);
+                try next.add();
+            }
+        }
+        fn drop(binding: Binding, _: *const assets.RenderImage) void {
+            const self: *@This() = @ptrCast(@alignCast(binding.window));
+            self.evictions += 1;
+            unregisterWindow(self);
+        }
+    };
+    var h = try Harness.init();
+    defer h.deinit();
+    var backend = try atlas.PackedAtlas.init(t.allocator);
+    defer backend.deinit();
+    var cache = atlas.WindowImageAtlasCache.init(t.allocator, 0);
+    defer cache.deinit();
+    var hosts: [4]Host = @splat(.{ .app = h.cx, .cache = &cache, .platform = backend.platform() });
+    hosts[0].successor = &hosts[3];
+    defer for (&hosts) |*host| unregisterWindow(host);
+    for (hosts[0..3]) |*host| try host.add();
+    h.cx.image_windows.invalidate(h.cx, .fromU64(7));
+    try h.cx.checkEffects();
+    for (&hosts, 0..) |*host, i| try t.expectEqual(@intFromBool(i < 3), host.notifications);
+    var image = try assets.RenderImage.forTest(t.allocator, 1, 1, 1);
+    defer image.deinit();
+    dropImage(&image, null, h.cx);
+    for (&hosts, 0..) |*host, i| try t.expectEqual(@intFromBool(i != 0), host.evictions);
+    try t.expectEqual(0, h.cx.image_windows.bindings.items.len);
+}
+
+test "image cache completion reaches every still-mounted window sharing a subscribed view" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var files: Files = .{};
+    try h.cx.setGlobal(files.services());
+    var fonts = ts.NoopTextSystem.init();
+    var system = try ts.TextSystem.init(t.allocator, t.io, .init(&fonts));
+    defer system.deinit();
+    const size = g.size(g.px(40), g.px(32));
+    const left = try Window.create(h.cx, &system, .{ .viewport = size });
+    defer left.destroy();
+    const right = try Window.create(h.cx, &system, .{ .viewport = size, .root_view = left.root_view });
+    defer right.destroy();
+    const other = try Window.create(h.cx, &system, .{ .viewport = size, .root_view = .fromU64(777) });
+    defer other.destroy();
+    for ([_]*Window{ left, right, other }) |window| _ = try window.draw(Window.E.Empty{});
+    var key = try Resource.fromPath(t.allocator, "shared");
+    defer key.deinit();
+    var item = try ImageCacheItem.init(&key, h.cx);
+    defer item.deinit();
+    try t.expect(try item.useImage(left) == null);
+    try t.expect(try item.useImage(right) == null);
+    {
+        const closed = try Window.create(h.cx, &system, .{ .viewport = size, .root_view = left.root_view });
+        defer closed.destroy();
+        try t.expect(try item.useImage(closed) == null);
+    }
+    try h.queue.run();
+    try h.cx.checkEffects();
+    try t.expectEqual(1, files.reads);
+    try t.expect(left.dirty and right.dirty and !other.dirty);
+    try t.expect(left.isViewDirty(left.root_view) and right.isViewDirty(right.root_view));
 }

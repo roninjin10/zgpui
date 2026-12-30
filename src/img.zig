@@ -237,7 +237,17 @@ pub fn Img(comptime W: type) type {
             const explicit = if (self.image_cache) |*cache| cache else null;
             var cache = try window.resolveImageCache(explicit);
             defer if (cache) |*owned| owned.deinit();
-            return self.source.useData(if (cache) |*value| value else null, window, cx);
+            var result = (try self.source.useData(if (cache) |*value| value else null, window, cx)) orelse return null;
+            // Custom sources can supply their own rasterization scale. Reject
+            // invalid geometry before sizing, animating, or painting the image.
+            if (result == .ok) {
+                const scale = result.ok.scale_factor;
+                if (!(scale > 0) or !std.math.isFinite(scale)) {
+                    result.deinit();
+                    return loader.ImageResult.failure(error.InvalidImageScale);
+                }
+            }
+            return result;
         }
         const Request = struct {
             image: *Self,
@@ -272,7 +282,7 @@ pub fn Img(comptime W: type) type {
                         applySize(&resolved, data.renderSize(request.layout.frame_index), win.remSize());
                     },
                     .err => {
-                        if (request.state) |s| s.clearLoading();
+                        if (request.state) |s| s.stop();
                         if (image.image_style.fallback) |builder|
                             replacement_id = try request.layout.replace(builder, win, app);
                     },

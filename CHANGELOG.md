@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preserve HarfBuzz byte offsets for caret placement and hit testing inside Indic graphemes on Linux.
+- Retain mutable byte keys in the asset cache. Loaders may request other assets or replace the cache. A cycle returns `error.RecursiveAssetLoad`.
+- Keep image notifications consistent when a listener closes or adds windows. Respect request cancellation, release failed animation subscriptions and show the fallback for invalid raster scales.
+- Correct cleanup when a `Div` allocates children from a temporary allocator separate from its interaction state.
+
 - Store the first two children of a `Div` alongside its interaction state. Small containers avoid extra allocations. Large element arenas can use more memory. The internal `items` and `interaction_box` types changed. Build children with `child`, `children` or `extend` and use the listener and image cache setters.
 - Skip empty paint and stack operations and avoid measuring child bounds twice for containers without scrolling, inspector data or prepaint listeners.
 

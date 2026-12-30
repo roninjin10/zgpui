@@ -245,11 +245,13 @@ fn cancelled(token: ?*const Cancellation) bool {
 /// Synchronous worker entry point. Never reads more than one byte past an
 /// inclusive success limit, or more than 1 KiB for a failure response.
 pub fn fetchRemoteImage(a: Allocator, client: http.HttpClient, uri: *const SharedUri, limit: u64, token: ?*const Cancellation) RemoteResult {
+    if (cancelled(token)) return .{ .err = .{ .io = error.Canceled } };
     const req = http.Request.get(a, uri.asStr()).followRedirects(.follow_all).timeout(remote_image_timeout).body(.empty()) catch |e|
         return .{ .err = .{ .other = .{ .cause = e, .operation = .build_request, .uri = uri.clone() } } };
     var response = client.send(req) catch |e|
         return .{ .err = .{ .other = .{ .cause = e, .operation = .send_request, .uri = uri.clone() } } };
     defer response.deinit();
+    if (cancelled(token)) return .{ .err = .{ .io = error.Canceled } };
     if (!response.isSuccess()) {
         var raw: [max_error_body_bytes]u8 = undefined;
         var len: usize = 0;
@@ -367,10 +369,12 @@ const ResponseProbe = struct {
     read_cap: usize = std.math.maxInt(usize),
     pos: usize = 0,
     attempts: usize = 0,
+    cancel_on_send: ?*Cancellation = null,
     fail: ?anyerror = null,
 
     pub fn send(self: *@This(), req: *http.Request) !http.Response {
         self.attempts += 1;
+        if (self.cancel_on_send) |token| token.cancelled.store(true, .release);
         try t.expectEqual(http.Method.GET, req.method);
         try t.expectEqualStrings(test_uri.asStr(), req.uri);
         try t.expect(req.redirect_policy.? == .follow_all);
@@ -393,6 +397,23 @@ const ResponseProbe = struct {
         return fetchRemoteImage(t.allocator, .init(self), &test_uri, limit, null);
     }
 };
+
+test "image loader cancellation avoids transport and discards response headers on return" {
+    var token = Cancellation{ .allocator = t.allocator };
+    var probe = ResponseProbe{ .bytes = "hello", .length = "5", .read_cap = 0 };
+    token.cancelled.store(true, .release);
+    var early = fetchRemoteImage(t.allocator, .init(&probe), &test_uri, 4, &token);
+    defer early.deinit(t.allocator);
+    try t.expectEqual(0, probe.attempts);
+    try t.expectEqual(error.Canceled, early.err.io);
+    token.cancelled.store(false, .release);
+    probe.cancel_on_send = &token;
+    var late = fetchRemoteImage(t.allocator, .init(&probe), &test_uri, 4, &token);
+    defer late.deinit(t.allocator);
+    try t.expectEqual(1, probe.attempts);
+    try t.expect(late.err == .io);
+    try t.expectEqual(error.Canceled, late.err.io);
+}
 
 test "image loader remote response cap, header, deadline and randomized short reads" {
     var random = std.Random.DefaultPrng.init(13576);
