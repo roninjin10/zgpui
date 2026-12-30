@@ -52,6 +52,10 @@ pub fn Div(comptime W: type) type {
         const ChildStorage = struct {
             items: []UI.AnyElement = &.{},
             capacity: usize = inline_count,
+            // A frame can use scratch storage for children while retaining
+            // callbacks with the application allocator. Once spilled, use
+            // the original owner even if the builder changes allocators.
+            spill_allocator: Allocator = undefined,
             local: [inline_count]UI.AnyElement = undefined,
             prepaint_listener: ?Listener = null,
             image_cache: ?ImageProvider = null,
@@ -70,12 +74,13 @@ pub fn Div(comptime W: type) type {
                     // Reserve the entire spill before moving any child.
                     const len = std.math.add(usize, old_len, values.len) catch return error.OutOfMemory;
                     try list.ensureTotalCapacity(allocator, len);
+                    self.spill_allocator = allocator;
                     list.appendSliceAssumeCapacity(self.items);
                     list.appendSliceAssumeCapacity(values);
                 } else {
                     list.items = self.items;
                     list.capacity = self.capacity;
-                    try list.appendSlice(allocator, values);
+                    try list.appendSlice(self.spill_allocator, values);
                 }
                 self.items = list.items;
                 self.capacity = list.capacity;
@@ -83,7 +88,7 @@ pub fn Div(comptime W: type) type {
 
             fn clear(self: *ChildStorage, allocator: Allocator) void {
                 for (self.items) |*item| item.deinit();
-                if (self.capacity != inline_count) allocator.free(self.items.ptr[0..self.capacity]);
+                if (self.capacity != inline_count) self.spill_allocator.free(self.items.ptr[0..self.capacity]);
                 common.drop(allocator, &self.prepaint_listener);
                 common.drop(allocator, &self.image_cache);
                 common.drop(allocator, &self.prepaint_order);

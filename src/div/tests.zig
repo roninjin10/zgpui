@@ -1146,3 +1146,27 @@ test "div skips identity stack operations and passes inherited clip and opacity 
     try w.render((try div()).onChildrenPrepainted(Observe{ .depth = 0 }).child(clipped));
     try t.expectEqual(2, w.callbacks);
 }
+
+test "div retains the child array allocator separately from the interaction allocator through frame teardown" {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var arena = try e.ElementArena.init(allocator, 65536);
+    defer arena.deinit();
+    var released: usize = 0;
+    for ([_]bool{ false, true }) |in_frame| {
+        var scope = if (in_frame) e.ElementArenaScope.enter(&arena) else null;
+        defer if (scope) |*s| s.deinit();
+        var container = (try div()).onClick(OwnedClick{ .releases = &released });
+        container.allocator = scratch.allocator();
+        for (0..3) |_| container = container.child(try div());
+        try container.check();
+        try t.expect(container.items.capacity > 2);
+        container.allocator = allocator;
+        for (0..24) |_| container = container.child(try div());
+        try container.check();
+        try t.expectEqual(27, container.items.items.len);
+        var root = try container.intoAny();
+        root.deinit();
+    }
+    try t.expectEqual(2, released);
+}
