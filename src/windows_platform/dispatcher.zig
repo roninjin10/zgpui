@@ -1,6 +1,8 @@
 //! Zig rewrite under Apache-2.0 of crates/gpui_platform_windows/src/dispatcher.rs.
 //! The thread-safe allocator and Io must outlive outstanding callbacks. Only
 //! the owning thread may drain a queue or release the ForegroundQueue owner.
+//! Shutdown joins accepted pool callbacks. A running synchronous job must
+//! be able to finish without another turn of the foreground event loop.
 const std = @import("std");
 const s = @import("../scheduler.zig");
 const core = @import("../scheduler/core.zig");
@@ -17,7 +19,12 @@ const Queue = @import("../queue.zig").PriorityQueue(Runnable, s.Priority);
 
 const PoolEnvironment = extern struct {
     version: u32 = 3,
-    pointers: [6]usize = @splat(0),
+    pool: usize = 0,
+    cleanup_group: usize = 0,
+    cleanup_group_cancel: usize = 0,
+    race_dll: usize = 0,
+    activation_context: usize = 0,
+    finalization_callback: usize = 0,
     flags: u32 = 0,
     priority: i32,
     size: u32 = @sizeOf(PoolEnvironment),
@@ -25,6 +32,9 @@ const PoolEnvironment = extern struct {
 
 const WorkCallback = *const fn (usize, *core.Header) callconv(.winapi) void;
 const TimerCallback = *const fn (usize, *PendingTimer, usize) callconv(.winapi) void;
+extern "kernel32" fn CreateThreadpoolCleanupGroup() callconv(.winapi) usize;
+extern "kernel32" fn CloseThreadpoolCleanupGroupMembers(usize, i32, ?*anyopaque) callconv(.winapi) void;
+extern "kernel32" fn CloseThreadpoolCleanupGroup(usize) callconv(.winapi) void;
 extern "kernel32" fn TrySubmitThreadpoolCallback(WorkCallback, *core.Header, *const PoolEnvironment) callconv(.winapi) i32;
 extern "kernel32" fn CreateThreadpoolTimer(TimerCallback, *PendingTimer, ?*const PoolEnvironment) callconv(.winapi) usize;
 extern "kernel32" fn SetThreadpoolTimer(usize, ?*const i64, u32, u32) callconv(.winapi) void;
@@ -118,16 +128,29 @@ fn timerFired(instance: usize, pending: *PendingTimer, timer: usize) callconv(.w
     }
 }
 
-fn submit(callback: WorkCallback, r: Runnable, priority: s.Priority, long_running: bool) void {
-    const env: PoolEnvironment = .{ .priority = nativePriority(priority), .flags = @intFromBool(long_running) };
-    if (TrySubmitThreadpoolCallback(callback, r.header, &env) == 0) r.fail(error.ThreadpoolSubmitFailed);
+fn submit(d: *WindowsDispatcher, callback: WorkCallback, r: Runnable, priority: s.Priority, long_running: bool) void {
+    // A successful submission must belong to the group before close can
+    // claim it. Both rejection paths can reenter this dispatcher on drop.
+    d.mutex.lockUncancelable(d.io);
+    if (d.closed) {
+        d.mutex.unlock(d.io);
+        return r.deinit();
+    }
+    const env: PoolEnvironment = .{
+        .cleanup_group = d.worker_group,
+        .priority = nativePriority(priority),
+        .flags = @intFromBool(long_running),
+    };
+    const accepted = TrySubmitThreadpoolCallback(callback, r.header, &env) != 0;
+    d.mutex.unlock(d.io);
+    if (!accepted) r.fail(error.ThreadpoolSubmitFailed);
 }
 
-fn dispatch(_: *anyopaque, r: Runnable, priority: s.Priority) void {
-    submit(work, r, priority, false);
+fn dispatch(ctx: *anyopaque, r: Runnable, priority: s.Priority) void {
+    submit(WindowsDispatcher.from(ctx), work, r, priority, false);
 }
-fn dispatchBlocking(_: *anyopaque, r: Runnable) void {
-    submit(blockingWork, r, .medium, true);
+fn dispatchBlocking(ctx: *anyopaque, r: Runnable) void {
+    submit(WindowsDispatcher.from(ctx), blockingWork, r, .medium, true);
 }
 fn dispatchAfter(ctx: *anyopaque, delay: Io.Duration, r: Runnable) !void {
     const d = WindowsDispatcher.from(ctx);
@@ -193,6 +216,7 @@ pub const WindowsDispatcher = struct {
     owner: std.Thread.Id,
     refs: std.atomic.Value(usize) = .init(1),
     blocking: Io.Group = .init,
+    worker_group: usize = 0,
     mutex: Io.Mutex = .init,
     queue: Queue.Endpoints,
     failed: std.DoublyLinkedList = .{},
@@ -215,6 +239,13 @@ pub const WindowsDispatcher = struct {
             .queue = try Queue.Receiver.init(a, io),
             .counter = profiler.journal.foregroundRunnableCounter(),
         };
+        if (comptime @import("builtin").os.tag == .windows) {
+            self.worker_group = CreateThreadpoolCleanupGroup();
+            if (self.worker_group == 0) {
+                self.queue.deinit();
+                return error.ThreadpoolCleanupGroupCreationFailed;
+            }
+        }
         enterProfile(io, "Windows foreground");
         return self;
     }
@@ -350,6 +381,15 @@ pub const WindowsDispatcher = struct {
         while (self.failed.popFirst()) |node| self.cancel(.fromNode(node));
         while (self.queue.receiver.tryPop() catch null) |r| self.cancel(r);
         self.queue.deinit();
+        if (comptime @import("builtin").os.tag == .windows) {
+            // A task can be consumed while its worker is still dropping
+            // the waiter's waker and the last runnable reference. Wait for
+            // callback return after releasing foreground captures, outside
+            // the mutex. Never cancel a queued callback at the Win32 level:
+            // every accepted runnable still needs its poll or cancellation.
+            CloseThreadpoolCleanupGroupMembers(self.worker_group, 0, null);
+            CloseThreadpoolCleanupGroup(self.worker_group);
+        }
         leaveProfile();
         release(self);
     }
@@ -393,6 +433,7 @@ pub const ForegroundQueue = struct {
 
 test "windows.dispatcher saturates relative FILETIME and preserves priority order" {
     try std.testing.expectEqual(if (@sizeOf(usize) == 8) @as(usize, 72) else 40, @sizeOf(PoolEnvironment));
+    try std.testing.expectEqual(2 * @sizeOf(usize), @offsetOf(PoolEnvironment, "cleanup_group"));
     try std.testing.expectEqual(0, relativeTime(.fromNanoseconds(-1)));
     try std.testing.expectEqual(0, relativeTime(.fromNanoseconds(99)));
     try std.testing.expectEqual(-1, relativeTime(.fromNanoseconds(199)));
@@ -565,6 +606,8 @@ test "windows.dispatcher randomized priorities advance during resize and restart
     }
 }
 
+const shutdown_test_timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+
 test "windows.dispatcher shutdown joins racing timers and cancels distant deadlines" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const t = std.testing;
@@ -581,4 +624,142 @@ test "windows.dispatcher shutdown joins racing timers and cancels distant deadli
         }
     }
     try t.expectError(error.DispatcherClosed, executor.inner.timer(.fromMilliseconds(1)));
+}
+
+test "windows.dispatcher shutdown joins the waiter release after a result has been consumed" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Gate = struct {
+        start: Io.Event = .unset,
+        signalled: Io.Event = .unset,
+        unblock: Io.Event = .unset,
+        dropped: std.atomic.Value(bool) = .init(false),
+        timed_out: std.atomic.Value(bool) = .init(false),
+
+        fn get(waker: s.Waker) *@This() {
+            return @ptrCast(@alignCast(waker.context));
+        }
+        fn clone(waker: s.Waker) s.Waker {
+            return waker;
+        }
+        fn wake(waker: s.Waker) void {
+            const gate = get(waker);
+            // Header.run has published .done but still owns our clone
+            // and the runnable. Force the consumer to win this race.
+            gate.signalled.set(t.io);
+            gate.unblock.waitTimeout(t.io, shutdown_test_timeout) catch gate.timed_out.store(true, .release);
+        }
+        fn drop(waker: s.Waker) void {
+            get(waker).dropped.store(true, .release);
+        }
+    };
+    const Work = struct {
+        pub const Output = u32;
+        gate: *Gate,
+
+        pub fn run(self: *@This()) Output {
+            self.gate.start.waitUncancelable(t.io);
+            return 17;
+        }
+        pub fn poll(self: *@This(), _: s.Waker) s.Poll(Output) {
+            return .{ .ready = self.run() };
+        }
+    };
+    const ReleaseOnClose = struct {
+        pub const Output = void;
+        gate: *Gate,
+
+        pub fn poll(_: *@This(), _: s.Waker) s.Poll(void) {
+            unreachable;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.gate.unblock.set(t.io);
+        }
+    };
+
+    for ([_]bool{ false, true }) |blocking| {
+        var gate = Gate{};
+        var queue = try ForegroundQueue.init(t.allocator, t.io, 0, 0);
+        var closed = false;
+        defer if (!closed) queue.deinit();
+        const bg = queue.executor().backgroundExecutor();
+        defer bg.deinit();
+        var release_gate = try queue.executor().spawn(ReleaseOnClose{ .gate = &gate });
+        release_gate.detach();
+        const job = Work{ .gate = &gate };
+        var task = if (blocking) try bg.spawnBlocking(job) else try bg.spawn(job);
+        defer task.deinit();
+        defer gate.start.set(t.io);
+        const waiter: s.Waker = .{
+            .context = &gate,
+            .vtable = &.{ .clone = Gate.clone, .wake = Gate.wake, .drop = Gate.drop },
+        };
+        try t.expect(task.poll(waiter) == .pending);
+        gate.start.set(t.io);
+        try gate.signalled.waitTimeout(t.io, shutdown_test_timeout);
+        const result = task.poll(.noop);
+        try t.expect(result == .ready);
+        try t.expectEqual(17, result.ready);
+        try t.expect(!gate.dropped.load(.acquire));
+        queue.deinit();
+        closed = true;
+        try t.expect(gate.dropped.load(.acquire));
+        try t.expect(!gate.timed_out.load(.acquire));
+
+        // A retained executor cannot enqueue into the released group.
+        var late = if (blocking) try bg.spawnBlocking(job) else try bg.spawn(job);
+        defer late.deinit();
+        try t.expect(late.poll(.noop) == .cancelled);
+    }
+}
+
+test "windows.dispatcher a worker waking itself across closure is cancelled exactly once" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const State = struct {
+        entered: Io.Event = .unset,
+        unblock: Io.Event = .unset,
+        polls: std.atomic.Value(usize) = .init(0),
+        drops: std.atomic.Value(usize) = .init(0),
+    };
+    const Future = struct {
+        pub const Output = void;
+        state: *State,
+        pub fn poll(self: *@This(), waker: s.Waker) s.Poll(void) {
+            if (self.state.polls.fetchAdd(1, .monotonic) != 0) return .{ .failed = error.UnexpectedPoll };
+            waker.wakeByRef();
+            self.state.entered.set(t.io);
+            self.state.unblock.waitTimeout(t.io, shutdown_test_timeout) catch |err| return .{ .failed = err };
+            return .pending;
+        }
+        pub fn deinit(self: *@This()) void {
+            _ = self.state.drops.fetchAdd(1, .release);
+        }
+    };
+    const Release = struct {
+        pub const Output = void;
+        state: *State,
+        pub fn poll(_: *@This(), _: s.Waker) s.Poll(void) {
+            unreachable;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.state.unblock.set(t.io);
+        }
+    };
+    var state = State{};
+    var queue = try ForegroundQueue.init(t.allocator, t.io, 0, 0);
+    var closed = false;
+    defer if (!closed) queue.deinit();
+    const bg = queue.executor().backgroundExecutor();
+    defer bg.deinit();
+    var release_gate = try queue.executor().spawn(Release{ .state = &state });
+    release_gate.detach();
+    var task = try bg.spawn(Future{ .state = &state });
+    defer task.deinit();
+    try state.entered.waitTimeout(t.io, shutdown_test_timeout);
+    queue.deinit();
+    closed = true;
+    try t.expect(task.poll(.noop) == .cancelled);
+    try t.expectEqual(1, state.polls.load(.acquire));
+    try t.expectEqual(1, state.drops.load(.acquire));
 }
