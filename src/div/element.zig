@@ -68,6 +68,11 @@ pub fn Div(comptime W: type) type {
         pub fn check(self: *const Self) !void {
             try (try self.interaction_box.tryGet()).check();
         }
+        /// Move this container into an erased element. Conversion consumes
+        /// the element even when allocating the erased storage fails.
+        pub fn intoAny(self: Self) !UI.AnyElement {
+            return UI.intoAny(self);
+        }
         pub fn interactivity(self: *Self) *Interactivity {
             return self.interaction_box.getMut();
         }

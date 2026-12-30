@@ -1507,6 +1507,11 @@ pub fn Context(comptime T: type) type {
         pub const observeReleaseIn = wc.observeReleaseIn;
         pub const listener = wc.listener;
         pub const processor = wc.processor;
+        /// Focus another entity in this context’s app. The window validates
+        /// the registry, and reading a currently leased view fails cleanly.
+        pub fn focusView(self: *const Self, view: anytype, window: *@import("window.zig").Window) !void {
+            try wc.focusView(window, self.app, view);
+        }
         pub const focusSelf = wc.focusSelf;
         pub const spawnIn = wc.spawnIn;
         pub const spawnInWithPriority = wc.spawnInWithPriority;

@@ -243,6 +243,19 @@ pub const Window = struct {
     pub const setTouchPredictionEnabled = services.setTouchPredictionEnabled;
     pub const freeContextStack = Keyboard.freeContextStack;
     pub const renderedScene = scene;
+    const scopes = @import("window/public/scopes.zig");
+    pub const withRemSize = scopes.withRemSize;
+    pub const withTextStyle = scopes.withTextStyle;
+    pub const withContentMask = scopes.withContentMask;
+    pub const withElementOffset = scopes.withElementOffset;
+    pub const withAbsoluteElementOffset = scopes.withAbsoluteElementOffset;
+    pub const paintLayer = scopes.paintLayer;
+    pub const useAsset = scopes.useAsset;
+    pub const getAsset = scopes.getAsset;
+    pub const dropImage = scopes.dropImage;
+    pub const hasImageAtlasEntry = scopes.hasImageAtlasEntry;
+    pub const hasImageFrameAtlasEntry = scopes.hasImageFrameAtlasEntry;
+    pub const withImageCache = image_caches.withImageCache;
     pub const ImageCache = image_caches.AnyImageCache;
     pub const pushImageCache = image_caches.pushImageCache;
     pub const popImageCache = image_caches.popImageCache;
@@ -764,6 +777,12 @@ pub const Window = struct {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
         return self.engine.requestKeyedMeasure(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), key, reuse, measure);
     }
+    /// As requestMeasuredLayout, but reuse a measurement while all of its
+    /// dependencies outside the constraints compare equal through key.
+    pub fn requestKeyedMeasuredLayout(self: *Window, style: s.Style, key: anytype, measure: anytype) !LayoutId {
+        try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
+        return self.engine.requestKeyedMeasuredLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), key, measure);
+    }
     pub fn requestMeasuredLayout(self: *Window, style: s.Style, measure: anytype) !LayoutId {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
         return self.engine.requestMeasuredLayout(self.element_id_stack.hash().value, .fromStyle(&style), self.remSize(), self.scaleFactor(), measure);
@@ -1259,6 +1278,7 @@ pub const Window = struct {
 test {
     _ = paint;
     _ = public;
+    _ = @import("window/public/scopes.zig");
     _ = prompts;
     _ = inspection;
     _ = overlay;

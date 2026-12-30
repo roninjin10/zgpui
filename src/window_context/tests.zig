@@ -918,3 +918,54 @@ test "WindowContext foreign focus registry and direct callback failure leave the
     try t.expectEqual(handle.id, try cx.update(windowId));
     try f.application.check();
 }
+
+test "Window assets share work and only useAsset records a view dependency" {
+    const asset = @import("../asset_cache.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    const w = f.application.runtime.lookup(handle.id).?.window;
+    const Byte = struct {
+        pub const Source = []const u8;
+        pub const Output = u8;
+        pub const Future = struct {
+            pub const Output = u8;
+            byte: u8,
+            pub fn poll(self: *@This(), _: s.Waker) s.Poll(u8) {
+                return .{ .ready = self.byte };
+            }
+        };
+        pub fn load(key: *const Source, _: *App) !Future {
+            return .{ .byte = key.*[0] };
+        }
+    };
+    const key: []const u8 = "glyph";
+    try t.expect(try w.getAsset(Byte, &key) == null);
+    const entry = try asset.assetEntry(Byte, &key, f.cx);
+    try t.expectEqual(0, entry.state.views.ids.count());
+    try t.expect(try w.useAsset(Byte, &key) == null);
+    try t.expect(try w.useAsset(Byte, &key) == null);
+    try t.expectEqual(1, entry.state.views.ids.count());
+    try t.expect(entry.state.views.ids.contains(w.currentView()));
+    try f.clock.scheduler().run();
+    try t.expectEqual('g', (try w.getAsset(Byte, &key)).?);
+    try t.expectEqual('g', (try w.useAsset(Byte, &key)).?);
+}
+
+test "Context.focusView checks both app ownership and the focusable entity" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const handle = try f.open();
+    const w = f.application.runtime.lookup(handle.id).?.window;
+    var recipient = try f.cx.create(Focusable{ .handle = try f.cx.focusHandle() });
+    defer recipient.deinit();
+    var owner = try f.cx.create(@as(u8, 1));
+    defer owner.deinit();
+    const context = app.Context(u8){ .app = f.cx, .handle = &owner };
+    try context.focusView(&recipient, w);
+    try t.expectEqual(recipient.read(f.cx).handle.id, w.focusedId().?);
+    var other = try Fixture.init();
+    defer other.deinit();
+    const second = try other.open();
+    try t.expectError(error.WrongContext, context.focusView(&recipient, other.application.runtime.lookup(second.id).?.window));
+}
