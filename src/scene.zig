@@ -611,7 +611,7 @@ pub const Scene = struct {
         if (placement) |first| self.native_view_paint_order.appendAssumeCapacity(first);
     }
 
-    fn insertDirect(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
+    inline fn insertDirect(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect) InsertError!void {
         var saved: Instance(kind) = undefined;
         const source = try self.reserveInstance(kind, p, &saved, 0);
         // Both kinds are known here. Specialize the prefix comparison
@@ -619,7 +619,7 @@ pub const Scene = struct {
         const order = try @call(.always_inline, BoundsTree.insert, .{
             &self.primitive_bounds, clipped, kind, kind.maxSharedKind(),
         });
-        self.appendOwned(kind, retainInstance(kind, source), order);
+        self.appendInstance(kind, source, order, .borrow);
     }
 
     fn insertInLayer(self: *Scene, comptime kind: PrimitiveKind, p: *const Instance(kind), clipped: Rect, layer_ix: usize) Allocator.Error!void {
@@ -680,16 +680,22 @@ pub const Scene = struct {
 
     fn pushOwned(self: *Scene, primitive: Primitive, order: DrawOrder) void {
         switch (primitive) {
-            inline else => |instance, k| self.appendOwned(k, instance, order),
+            inline else => |*instance, k| self.appendInstance(k, instance, order, .transfer),
         }
     }
 
     /// Commit a single instance after reservation and draw-order assignment.
-    inline fn appendOwned(self: *Scene, comptime kind: PrimitiveKind, instance: Instance(kind), order: DrawOrder) void {
+    /// Copy large plain instances straight to the reserved slot. Only
+    /// borrowed paths and surfaces need a new resource reference.
+    inline fn appendInstance(self: *Scene, comptime kind: PrimitiveKind, instance: *const Instance(kind), order: DrawOrder, comptime ownership: enum { borrow, transfer }) void {
         const list = &@field(self, listName(kind));
         const n = list.items.len;
         const p = list.addOneAssumeCapacity();
-        p.* = instance;
+        if (ownership == .borrow and (kind == .path or kind == .surface)) {
+            p.* = instance.clone();
+        } else {
+            p.* = instance.*;
+        }
         p.order = order;
         const prefix = &self.sorted_prefix[@backingInt(kind)];
         if (prefix.* == n and (n == 0 or sortKey(kind, &list.items[n - 1]) <= sortKey(kind, p))) {
@@ -781,7 +787,7 @@ pub const Scene = struct {
                                 inline else => |*p, k| {
                                     const list = &@field(self, listName(k));
                                     if (list.items.len == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
-                                    self.appendOwned(k, retainInstance(k, p), order);
+                                    self.appendInstance(k, p, order, .borrow);
                                     j += 1;
                                 },
                             }
@@ -2227,6 +2233,28 @@ test "scene partial finish retries unsorted kinds and tracks appends after finis
     try scene.insertPrimitive(quad(0));
     try scene.finish();
     try testing.expectEqual(1, scene.sorted_prefix[q]);
+}
+
+test "scene copies a borrowed quad across growth without changing its source or prefix" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var scene = Scene.init(failing.allocator());
+    defer scene.deinit();
+    try scene.quads.ensureTotalCapacityPrecise(scene.allocator, 1);
+    var initial = quad(7);
+    initial.order = 93;
+    initial.background = .from(color.red());
+    for (0..3) |_| {
+        scene.clear();
+        try scene.insertPrimitive(&initial);
+        for (0..32) |_| try scene.insertPrimitive(&scene.quads.items[0]);
+        try scene.finish();
+        try testing.expectEqual(93, initial.order);
+        try testing.expectEqual(33, scene.quads.items.len);
+        // Overlapping quads share a draw order, unlike textured sprites.
+        var expected = initial;
+        expected.order = 1;
+        for (scene.quads.items) |item| try testing.expectEqualDeep(expected, item);
+    }
 }
 
 test "scene typed path insert retains only after reservation and survives borrowing across growth" {
