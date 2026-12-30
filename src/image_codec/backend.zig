@@ -77,9 +77,12 @@ pub fn decode(a: Allocator, bytes: []const u8, fmt: t.Format, limits: t.Limits) 
     var bitmap = try t.alloc(a, if (swap) h else w, if (swap) w else h, 4, limits);
     errdefer bitmap.deinit();
     const out = t.pixels(&bitmap);
+    // A WebP that advertises RGB exports three channels, even when a
+    // VP8L bitstream happens to contain nonopaque alpha samples.
+    const force_opaque = kind == .webp and !info.has_alpha;
     for (0..h) |y| {
         for (surface.getStride(0, @intCast(y), w).argb, 0..) |p, x| {
-            out[t.orientedIndex(x, y, w, h, @backingInt(orientation))] = .{ p.b, p.g, p.r, p.a };
+            out[t.orientedIndex(x, y, w, h, @backingInt(orientation))] = .{ p.b, p.g, p.r, if (force_opaque) 255 else p.a };
         }
     }
     return RenderImage.fromFrames(a, &.{.{ .image = bitmap, .delay = .zero }});
@@ -178,20 +181,30 @@ fn play(a: Allocator, r: *Reader, kind: lib.Format, info: lib.Info, limits: t.Li
                 .previous => {},
             }
         };
+        // image-webp composites on a transparent RGBA canvas. If VP8X
+        // omits alpha it then exports RGB, so uncovered or disposed
+        // regions in the returned frame become opaque black. Preserve
+        // the original alpha in the working canvas for the next frame.
+        if (kind == .webp and !info.has_alpha) {
+            for (out) |*pixel| pixel[3] = 255;
+        }
         try result.append(.{ .image = bitmap, .delay = .fromMilliseconds(frame.delay_ms) });
     }
     if (result.frames.items.len == 0) return error.InvalidImageData;
     return result.finish();
 }
 
-/// WebP's non-premultiplied integer OVER operation.
+/// Straight-alpha OVER as in image-webp 0.2.5, alpha_blending.rs.
+/// GIF uses only the fully opaque and transparent cases.
 fn over(src: t.Pixel, dst: t.Pixel) t.Pixel {
     if (src[3] == 0) return dst;
     if (src[3] == 255 or dst[3] == 0) return src;
     const sa: u32 = src[3];
-    const da = (@as(u32, dst[3]) * (256 - sa)) >> 8;
+    // Round the retained destination alpha to nearest, then bias the
+    // fixed-point reciprocal up before converting back to straight RGB.
+    const da = (@as(u32, dst[3]) * (255 - sa) + 127) / 255;
     const alpha = sa + da;
-    const scale = (@as(u32, 1) << 24) / alpha;
+    const scale = (@as(u32, 1) << 24) / alpha + 1;
     var result: t.Pixel = .{ 0, 0, 0, @intCast(alpha) };
     for (0..3) |i| result[i] = @intCast(((src[i] * sa + dst[i] * da) * scale) >> 24);
     return result;

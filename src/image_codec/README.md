@@ -115,10 +115,14 @@ from decoded pixels and omits source metadata, profiles and filenames.
   and 12-bit JPEG files are unsupported. JPEG output is checked byte for
   byte on the fixtures below. Other decoders can use different rounding
   and interpolation.
-- Lossy VP8 results may vary by rounding or interpolation.
-  The lossless WebP writer uses literal codes, which
-  favors bounded working memory over file compression. The adapter
-  preserves raw delays and pixels, without a color-management step.
+- WebP uses the VP8 decoder's smooth chroma interpolation and integer
+  color conversion. The fixtures below match image-webp 0.2.5 byte for
+  byte. Other decoders may use different chroma filters. Animated frames
+  share a straight RGBA canvas. Disposal clears to transparent black and
+  the ANIM background color is a hint. Images that declare RGB output
+  export opaque pixels, including uncovered canvas regions. The lossless
+  WebP writer uses literal codes to bound working memory. The adapter
+  preserves raw delays and pixels without a color-management step.
 
 The test suite uses GPUI reference fixtures, native size boundaries,
 malformed records, orientation mappings, transparent clipboard pixels,
@@ -143,3 +147,30 @@ Each `.jpg.bgra` file is an independent reference decoded by Rust
 image 0.25.10 with zune-jpeg 0.5.15. The reference applies the
 decoder's orientation, converts to RGBA8 and swaps red and blue.
 The Zig tests read the checked-in inputs and expected bytes offline.
+
+## WebP fixtures
+
+The [WebP tests](webp/tests.zig) use synthetic rasters encoded with
+libwebp 1.6.0. The first pattern uses the RGB formula above and alpha
+`9x+79y`. The second uses `(103⌊x/8⌋+2y, 61⌊y/9⌋+x, 3x−2y+90)` and
+alpha `17(3+xy)`. The third uses `(192,69,233)` and cycles alpha through
+0, 1, 128, 254 and 255 along diagonals. The fourth uses
+`(17x,93y,97xy)` and alpha from `[6,46,129,201,225,255]` at index
+`(2x+y) % 6`. Values wrap modulo 256.
+
+Standalone names give the encoding, dimensions and zero-based pattern.
+The `sharp` and `coarse` encodings use opaque VP8 at qualities 83 and 8
+with strong and simple filters. The `packed` and `raw` encodings use
+quality 53 with compressed alpha and quality 67 with uncompressed
+alpha. The opacity cases clear the alpha hint in VP8L or VP8X.
+The small animations mix VP8, ALPH and VP8L chunks with even frame
+offsets, explicit delays and the ANMF blend and disposal flags. The
+`alpha-pairs` animation overlays RGB (214,109,12) at alpha x on RGB
+(19,142,254) at alpha y for every combination of alpha bytes.
+
+Rust image 0.25.10 with image-webp 0.2.5 supplied the reference RGBA
+frames. Each `.bgra` file holds the corresponding full-canvas frames in
+order with red and blue exchanged. The alpha-pair test stores the SHA-256
+of the two concatenated BGRA frames. The [blend calculation](backend.zig)
+adapts [image-webp 0.2.5](https://crates.io/crates/image-webp/0.2.5)
+under its [MIT license](webp/LICENSE-image-webp).

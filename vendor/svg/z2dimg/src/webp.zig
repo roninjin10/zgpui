@@ -115,6 +115,7 @@ const Info = common.Info;
 const Limits = common.Limits;
 const pixels = @import("pixels.zig");
 const Rgba8 = pixels.Rgba8;
+const gpui_webp = @hasDecl(pixels, "gpui_webp") and pixels.gpui_webp;
 
 /// The bit stream and its prefix codes.
 pub const prefix = @import("webp/prefix.zig");
@@ -534,6 +535,9 @@ pub const Animation = struct {
             }
 
             if (chunk.is("ALPH")) {
+                // image-webp decodes a still's ALPH plane only for RGBA
+                // output. Animation frames always use an RGBA canvas.
+                if (gpui_webp and !self.decoder.animated and !self.decoder.has_alpha) continue;
                 // Two of them for one frame is a file contradicting itself,
                 // and taking the second would be choosing which of the two
                 // contradictory things it says to believe.
@@ -543,6 +547,8 @@ pub const Animation = struct {
             }
 
             if (chunk.is("VP8 ")) {
+                if (gpui_webp and !self.decoder.animated and self.decoder.has_alpha and plane == null)
+                    return error.InvalidData;
                 const surface = try self.readLossy(gpa, rect, plane);
                 return .{
                     .surface = surface,
@@ -595,11 +601,14 @@ pub const Animation = struct {
         // told a caller there is no alpha here. The same gate `ANMF` gets,
         // for the same reason: an entry point that disagrees with another is
         // worse than one that refuses.
-        if (!self.decoder.has_alpha) return error.InvalidData;
+        if (!gpui_webp and !self.decoder.has_alpha) return error.InvalidData;
         if (chunk.len < 1) return error.InvalidData;
         var head: [1]u8 = undefined;
         self.decoder.chunks.readSome(&head) catch |err| return fromRiff(err);
-        const h = try alpha.parseHeader(head[0]);
+        // image-webp 0.2.5 ignores the two reserved bits and accepts
+        // preprocessing values 0 (none) and 1 (level reduction).
+        const h = try alpha.parseHeader(if (gpui_webp) head[0] & 0x3f else head[0]);
+        if (gpui_webp and h.preprocessing > 1) return error.InvalidData;
 
         const count = @as(usize, rect.width) * rect.height;
         const plane = try gpa.alloc(u8, count);

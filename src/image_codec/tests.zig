@@ -11,6 +11,7 @@ const blue = [_]u8{ 255, 0, 0, 255 };
 
 test {
     _ = @import("jpeg/tests.zig");
+    _ = @import("webp/tests.zig");
 }
 
 test "ImageCodec decodes GPUI orientation and animated fixtures" {
