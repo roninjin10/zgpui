@@ -1281,22 +1281,17 @@ pub const App = struct {
         self.startUpdate();
         defer self.finishUpdate();
         var copy = notification orelse try slot.clone();
-        defer copy.deinit();
+        errdefer copy.deinit();
         var cx = Context(T){ .app = self, .handle = &slot.handle.? };
         var value: T = try unwrap(invoke(build, .{&cx}));
         errdefer drop(self.allocator, &value);
-        try self.pending.ensureUnusedCapacity(self.allocator, 1);
-        try routes.prepareInsertion(self);
-        const result = try self.entities.insert(slot, value);
-        routes.inserted(self, result.entityId());
-        self.pending.pushBackAssumeCapacity(.{ .created = copy.intoAny() });
-        return result;
+        return self.finishInsertion(slot, value, &copy);
     }
 
     pub fn new(self: *App, comptime T: type, build: anytype) !Entity(T) {
         var notification: ?Entity(T) = null;
         var slot = try self.entities.reserveForCreation(T, &notification);
-        defer slot.deinit();
+        errdefer slot.deinit();
         return self.insertReserved(&slot, build, notification);
     }
 
@@ -1307,12 +1302,19 @@ pub const App = struct {
         defer self.finishUpdate();
         var notification: ?Entity(T) = null;
         var slot = try self.entities.reserveForCreation(T, &notification);
-        defer slot.deinit();
+        errdefer slot.deinit();
         var copy = notification orelse try slot.clone();
-        defer copy.deinit();
-        try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        errdefer copy.deinit();
+        return self.finishInsertion(&slot, value, &copy);
+    }
+
+    /// Commit both owners together after all fallible preparation. The
+    /// constructor can enqueue effects, so check space only after it returns.
+    inline fn finishInsertion(self: *App, slot: anytype, value: @TypeOf(slot.*).Value, copy: *Entity(@TypeOf(slot.*).Value)) !Entity(@TypeOf(slot.*).Value) {
+        if (self.pending.len == self.pending.buffer.len)
+            try self.pending.ensureUnusedCapacity(self.allocator, 1);
         try routes.prepareInsertion(self);
-        const result = try self.entities.insert(&slot, value);
+        const result = try self.entities.insert(slot, value);
         routes.inserted(self, result.entityId());
         self.pending.pushBackAssumeCapacity(.{ .created = copy.intoAny() });
         return result;

@@ -334,12 +334,14 @@ pub const EntityRefCounts = struct {
         return slot;
     }
 
-    fn makeHandle(self: *EntityRefCounts, id: EntityId, tid: TypeId) !AnyEntity {
+    inline fn makeHandle(self: *EntityRefCounts, id: EntityId, tid: TypeId, paired: bool) !AnyEntity {
         const handle_id = if (self.detector) |*detector|
             try detector.created(self.allocator, id, tid.name)
         else
             HandleId{ .id = 0 };
-        increment(&self.pins);
+        std.debug.assert(!paired or self.detector == null);
+        const pins: usize = if (paired) 2 else 1;
+        self.pins = std.math.add(usize, self.pins, pins) catch @panic("entity reference count overflow");
         return .{ .entity_id = id, .entity_type = tid, .ref_counts = self, .handle_id = handle_id };
     }
 
@@ -347,10 +349,10 @@ pub const EntityRefCounts = struct {
         self.lock();
         defer self.unlock();
         // Detached strong handles can still be copied after App shutdown.
-        if (!weak and self.owners == 0) return try self.makeHandle(id, tid);
+        if (!weak and self.owners == 0) return try self.makeHandle(id, tid, false);
         const slot = self.slotFor(id) orelse return null;
         if (slot.count == 0) return null;
-        const handle = try self.makeHandle(id, tid);
+        const handle = try self.makeHandle(id, tid, false);
         increment(&slot.count);
         return handle;
     }
@@ -454,27 +456,112 @@ pub const DroppedEntities = struct {
     }
 };
 
+/// Consecutive slots, including slots drawn from the free list in reverse,
+/// form a dense interval within a generation. Keep one such interval above
+/// all sparse keys. Reserving the full capacity at insertion time keeps both
+/// taking the public EntitySet and removing an interior key infallible.
+const FrameAccesses = struct {
+    sparse: EntitySet = .empty,
+    sparse_ceiling: u64 = 0,
+    first: u64 = 0,
+    len: u32 = 0,
+
+    pub fn count(self: *const FrameAccesses) u32 {
+        return self.sparse.count() + self.len;
+    }
+
+    pub fn contains(self: *const FrameAccesses, id: EntityId) bool {
+        return id.raw -% self.first < self.len or self.sparse.contains(id);
+    }
+
+    fn ensureUnusedCapacity(self: *FrameAccesses, a: Allocator, extra: u32) !void {
+        const required = std.math.add(u32, self.len, extra) catch return error.OutOfMemory;
+        if (required > self.sparse.available) try self.sparse.ensureUnusedCapacity(a, required);
+    }
+
+    fn materialize(self: *FrameAccesses) void {
+        if (self.len == 0) return;
+        for (0..self.len) |i| self.sparse.putAssumeCapacity(.{ .raw = self.first + i }, {});
+        self.sparse_ceiling = self.first + (self.len - 1);
+        self.len = 0;
+    }
+
+    fn putAssumeCapacity(self: *FrameAccesses, id: EntityId, _: void) void {
+        if (id.raw > self.sparse_ceiling) {
+            if (self.len == 0) {
+                self.first = id.raw;
+                self.len = 1;
+                return;
+            }
+            const offset = id.raw -% self.first;
+            if (offset < self.len) return;
+            if (offset == self.len or id.raw +% 1 == self.first) {
+                self.first = @min(self.first, id.raw);
+                self.len += 1;
+                return;
+            }
+            if (id.raw > self.first) {
+                self.materialize();
+                self.first = id.raw;
+                self.len = 1;
+                return;
+            }
+            self.sparse_ceiling = id.raw;
+        }
+        self.sparse.putAssumeCapacity(id, {});
+    }
+
+    /// Report only hash removals, since shrinking the interval makes no
+    /// tombstones. A hole in the middle falls back to ordinary hash storage.
+    fn removeSparseOrShrink(self: *FrameAccesses, id: EntityId) bool {
+        const offset = id.raw -% self.first;
+        if (offset < self.len) {
+            if (offset == 0 or offset == self.len - 1) {
+                self.first +%= @intFromBool(offset == 0);
+                self.len -= 1;
+                return false;
+            }
+            self.materialize();
+        }
+        if (!self.sparse.remove(id)) return false;
+        if (self.sparse.count() == 0) self.sparse_ceiling = 0;
+        return true;
+    }
+};
+
 const AccessedEntities = struct {
-    frame: EntitySet = .empty,
+    frame: FrameAccesses = .{},
     frame_removals: u32 = 0,
     frame_epoch: u64 = 1,
     scopes: std.ArrayList(EntitySet) = .empty,
 
     fn innermost(self: *AccessedEntities) *EntitySet {
         const scopes = self.scopes.items;
-        return if (scopes.len == 0) &self.frame else &scopes[scopes.len - 1];
+        if (scopes.len != 0) return &scopes[scopes.len - 1];
+        self.frame.materialize();
+        return &self.frame.sparse;
+    }
+
+    fn ensureUnusedCapacity(self: *AccessedEntities, a: Allocator, extra: u32) !void {
+        if (self.scopes.items.len == 0) return self.frame.ensureUnusedCapacity(a, extra);
+        try self.innermost().ensureUnusedCapacity(a, extra);
+    }
+
+    fn putAssumeCapacity(self: *AccessedEntities, id: EntityId) void {
+        if (self.scopes.items.len == 0) return self.frame.putAssumeCapacity(id, {});
+        self.innermost().putAssumeCapacity(id, {});
     }
 
     // Long-lived frames may create and drop many generations of entities.
     // A remove leaves a tombstone. Compact only after enough removals to
     // amortize a scan, and only after draining the last batch of the queue.
     fn compactFrame(self: *AccessedEntities) void {
-        if (self.frame_removals < self.frame.capacity() / 4 or self.frame_removals == 0) return;
+        if (self.frame_removals < self.frame.sparse.capacity() / 4 or self.frame_removals == 0) return;
         self.frame_removals = 0;
-        if (self.frame.count() == 0) {
-            self.frame.clearRetainingCapacity();
+        if (self.frame.sparse.count() == 0) {
+            self.frame.sparse.clearRetainingCapacity();
         } else {
-            self.frame.rehash(std.hash_map.AutoContext(EntityId){});
+            self.frame.sparse.rehash(std.hash_map.AutoContext(EntityId){});
         }
     }
 
@@ -482,13 +569,15 @@ const AccessedEntities = struct {
         self.frame_removals = 0;
         for (self.scopes.items) |*scope| scope.deinit(allocator);
         self.scopes.clearRetainingCapacity();
-        self.frame.clearRetainingCapacity();
+        self.frame.sparse.clearRetainingCapacity();
+        self.frame.sparse_ceiling = 0;
+        self.frame.len = 0;
     }
 
     fn deinit(self: *AccessedEntities, allocator: Allocator) void {
         self.clear(allocator);
         self.scopes.deinit(allocator);
-        self.frame.deinit(allocator);
+        self.frame.sparse.deinit(allocator);
     }
 };
 
@@ -679,16 +768,10 @@ pub const EntityMap = struct {
         };
 
         // Do all fallible work before making the slot visible.
-        const handle = try refs.makeHandle(id, TypeId.of(T));
-        var initial = RefSlot{ .generation = id.generationOf() };
-        if (notification) |out| {
-            out.* = null;
-            if (refs.detector == null) {
-                EntityRefCounts.increment(&refs.pins);
-                initial.count = 2;
-                out.* = .{ .any_entity = handle };
-            }
-        }
+        const paired = notification != null and refs.detector == null;
+        const handle = try refs.makeHandle(id, TypeId.of(T), paired);
+        const initial = RefSlot{ .generation = id.generationOf(), .count = if (paired) 2 else 1 };
+        if (notification) |out| out.* = if (paired) .{ .any_entity = handle } else null;
         if (free != 0) {
             const slot = &refs.slots.items[free - 1];
             refs.first_free = slot.next;
@@ -707,11 +790,11 @@ pub const EntityMap = struct {
         const handle = slot.handle orelse return error.SlotConsumed;
         const entry = try self.lookup(&handle.any_entity);
         if (entry.state != .reserved) return error.SlotConsumed;
-        const set = self.accessed_entities.innermost();
-        try set.ensureUnusedCapacity(self.allocator, 1);
+        const accessed = self.accessed_entities;
+        try accessed.ensureUnusedCapacity(self.allocator, 1);
         const box = try EntityValue.init(self.allocator, T, value);
-        set.putAssumeCapacity(entry.id, {});
-        if (set == &self.accessed_entities.frame) entry.frame_epoch = self.accessed_entities.frame_epoch;
+        accessed.putAssumeCapacity(entry.id);
+        if (accessed.scopes.items.len == 0) entry.frame_epoch = accessed.frame_epoch;
         entry.state = .{ .stored = box };
         slot.handle = null;
         return handle;
@@ -734,15 +817,24 @@ pub const EntityMap = struct {
         return entry;
     }
 
+    fn recordAccess(self: *const EntityMap, entry: *Entry) !void {
+        const accessed = self.accessed_entities;
+        if (accessed.scopes.items.len != 0) return accessed.innermost().put(self.allocator, entry.id, {});
+        const frame = &accessed.frame;
+        // A scope merge or restore can have supplied this key even if its
+        // per-entry cache is cold. Reading an existing key never requires growth.
+        if (frame.len < frame.sparse.available or !frame.contains(entry.id)) {
+            try frame.ensureUnusedCapacity(self.allocator, 1);
+            frame.putAssumeCapacity(entry.id, {});
+        }
+        entry.frame_epoch = accessed.frame_epoch;
+    }
+
     fn access(self: *const EntityMap, handle: *const AnyEntity) AccessError!*Entry {
         const entry = try self.lookup(handle);
         const accessed = self.accessed_entities;
-        if (accessed.scopes.items.len != 0) {
-            try accessed.innermost().put(self.allocator, entry.id, {});
-        } else if (entry.frame_epoch != accessed.frame_epoch) {
-            try accessed.frame.put(self.allocator, entry.id, {});
-            entry.frame_epoch = accessed.frame_epoch;
-        }
+        if (accessed.scopes.items.len != 0 or entry.frame_epoch != accessed.frame_epoch)
+            try self.recordAccess(entry);
         switch (entry.state) {
             .leased => return error.AlreadyLeased,
             .reserved => return error.NotInserted,
@@ -799,7 +891,7 @@ pub const EntityMap = struct {
     /// Record the dependencies of a reused draw. Pending releases still
     /// exist in the slot table. Drained ids, including old generations, do not.
     pub fn extendAccessed(self: *EntityMap, ids: anytype) !void {
-        const set = self.accessed_entities.innermost();
+        const set = self.accessed_entities;
         const refs = self.ref_counts;
         refs.lock();
         defer refs.unlock();
@@ -807,13 +899,13 @@ pub const EntityMap = struct {
             try set.ensureUnusedCapacity(self.allocator, ids.count());
             var it = ids.keyIterator();
             while (it.next()) |id| {
-                if (refs.slotFor(id.*) != null) set.putAssumeCapacity(id.*, {});
+                if (refs.slotFor(id.*) != null) set.putAssumeCapacity(id.*);
             }
         } else {
             const slice: []const EntityId = ids;
             try set.ensureUnusedCapacity(self.allocator, std.math.cast(u32, slice.len) orelse return error.OutOfMemory);
             for (slice) |id| {
-                if (refs.slotFor(id) != null) set.putAssumeCapacity(id, {});
+                if (refs.slotFor(id) != null) set.putAssumeCapacity(id);
             }
         }
     }
@@ -844,20 +936,28 @@ pub const EntityMap = struct {
             if (builtin.mode.runtimeSafety()) @panic("popped an access scope that wasn't pushed");
             return .empty;
         }
-        const parent = if (scopes.len == 1) &accessed.frame else &scopes[scopes.len - 2];
         const child = &scopes[scopes.len - 1];
+        if (scopes.len == 1) {
+            try self.mergeAccesses(&accessed.frame, child);
+        } else {
+            try self.mergeAccesses(&scopes[scopes.len - 2], child);
+        }
+        return accessed.scopes.pop().?;
+    }
+
+    fn mergeAccesses(self: *EntityMap, parent: anytype, child: *const EntitySet) !void {
         try parent.ensureUnusedCapacity(self.allocator, child.count());
         var it = child.keyIterator();
         while (it.next()) |id| parent.putAssumeCapacity(id.*, {});
-        return accessed.scopes.pop().?;
     }
 
     pub fn takeAccessed(self: *EntityMap) EntitySet {
         if (builtin.mode.runtimeSafety() and self.accessed_entities.scopes.items.len != 0)
             @panic("access scope left open");
-        const result = self.accessed_entities.frame;
+        self.accessed_entities.frame.materialize();
+        const result = self.accessed_entities.frame.sparse;
         self.invalidateFrameCache();
-        self.accessed_entities.frame = .empty;
+        self.accessed_entities.frame = .{};
         self.accessed_entities.frame_removals = 0;
         return result;
     }
@@ -865,8 +965,13 @@ pub const EntityMap = struct {
     /// Consumes a set from takeAccessed, replacing any intervening frame.
     pub fn restoreAccessed(self: *EntityMap, entities: EntitySet) void {
         self.invalidateFrameCache();
-        self.accessed_entities.frame.deinit(self.allocator);
-        self.accessed_entities.frame = entities;
+        self.accessed_entities.frame.sparse.deinit(self.allocator);
+        // A restored set may contain arbitrary IDs, including IDs from
+        // generations that are not live in the map.
+        self.accessed_entities.frame = .{
+            .sparse = entities,
+            .sparse_ceiling = if (entities.count() == 0) 0 else std.math.maxInt(u64),
+        };
         self.accessed_entities.frame_removals = 0;
     }
 
@@ -948,7 +1053,7 @@ pub const EntityMap = struct {
             slot.generation +%= 1;
             slot.next = refs.first_free;
             refs.first_free = index;
-            if (self.accessed_entities.frame.remove(entry.id)) self.accessed_entities.frame_removals +|= 1;
+            if (self.accessed_entities.frame.removeSparseOrShrink(entry.id)) self.accessed_entities.frame_removals +|= 1;
             for (self.accessed_entities.scopes.items) |*scope| _ = scope.remove(entry.id);
             if (entry.state == .stored) {
                 items[written] = .{ .id = entry.id, .entity = entry.state.stored };
@@ -2428,5 +2533,108 @@ test "entity effect batches compact old generations without losing surviving dep
         try testing.expectEqual(1, map.accessed_entities.frame.count());
         try testing.expect(map.accessed_entities.frame.contains(survivor.entityId()));
         try testing.expectEqual(0, map.accessed_entities.frame_removals);
+    }
+}
+
+test "dense and sparse frame membership agrees with a flat model across generations" {
+    const a = testing.allocator;
+    var rng = std.Random.DefaultPrng.init(0x2947_d964_2a07_482c);
+    const random = rng.random();
+    var frame: FrameAccesses = .{};
+    defer frame.sparse.deinit(a);
+    var keys: [96]EntityId = undefined;
+    for (&keys, 0..) |*key, i| {
+        const index: u32 = @intCast(i % 32 + 1);
+        key.* = switch (i / 32) {
+            0 => EntityId.init(index, 1),
+            1 => EntityId.init(index, 3),
+            else => EntityId.init(std.math.maxInt(u32) - index, std.math.maxInt(u32)),
+        };
+    }
+    var present: [keys.len]bool = @splat(false);
+    for (0..2048) |_| {
+        const action = random.uintLessThan(u8, 16);
+        const first = random.uintLessThan(usize, keys.len);
+        const size = random.intRangeLessThan(usize, 1, @min(keys.len - first, 16) + 1);
+        if (action < 8) try frame.ensureUnusedCapacity(a, @intCast(size));
+        for (0..size) |i| {
+            const j = first + (if (action & 1 == 0) i else size - 1 - i);
+            if (action < 8) {
+                frame.putAssumeCapacity(keys[j], {});
+                present[j] = true;
+            } else {
+                _ = frame.removeSparseOrShrink(keys[j]);
+                present[j] = false;
+            }
+        }
+        if (action == 15) frame.materialize();
+        try testing.expect(frame.len <= frame.sparse.available);
+        if (frame.len != 0) try testing.expect(frame.first > frame.sparse_ceiling);
+        var expected: u32 = 0;
+        for (keys, present) |key, found| {
+            try testing.expectEqual(found, frame.contains(key));
+            expected += @intFromBool(found);
+        }
+        try testing.expectEqual(expected, frame.count());
+    }
+}
+
+test "frame ranges shrink from either end and split or transfer without allocating" {
+    var fail = testing.FailingAllocator.init(testing.allocator, .{});
+    const a = fail.allocator();
+    var map = try EntityMap.initWithOptions(a, testing.io, .{ .leak_detection = false });
+    defer map.deinit();
+    var handles: [73]Entity(usize) = undefined;
+    var live: [handles.len]bool = @splat(false);
+    defer for (&handles, live) |*handle, owned| {
+        if (owned) handle.deinit();
+    };
+    var storage: [handles.len]DroppedEntity = undefined;
+    for (0..3) |round| {
+        for (&handles, 0..) |*handle, i| {
+            handle.* = try map.create(usize, i);
+            live[i] = true;
+        }
+        const frame = &map.accessed_entities.frame;
+        try testing.expectEqual(handles.len, frame.len);
+        try testing.expectEqual(0, frame.sparse.count());
+        fail.fail_index = fail.alloc_index;
+        defer fail.fail_index = std.math.maxInt(usize);
+        if (round == 2) {
+            const middle = handles.len / 2;
+            const missing = handles[middle].entityId();
+            handles[middle].deinit();
+            live[middle] = false;
+            const one = try map.takeDroppedInto(&storage);
+            for (one) |*item| item.entity.deinit(a);
+            try testing.expectEqual(1, one.len);
+            try testing.expectEqual(0, frame.len);
+            try testing.expect(!frame.contains(missing));
+            // Add another live run alongside the sparse survivors.
+            map.clearAccessed();
+            for (&handles, live) |*handle, owned| {
+                if (owned) _ = try map.tryRead(handle);
+            }
+            try testing.expect(frame.len != 0 and frame.sparse.count() != 0);
+            var snapshot = map.takeAccessed();
+            defer snapshot.deinit(a);
+            try testing.expectEqual(handles.len - 1, snapshot.count());
+            try testing.expect(!snapshot.contains(missing));
+            for (&handles, live) |*handle, owned| {
+                if (owned) try testing.expect(snapshot.contains(handle.entityId()));
+            }
+        } else {
+            // Recycling a full batch reverses the next run's slot order.
+            for (&handles, 0..) |*handle, i| {
+                handle.deinit();
+                live[i] = false;
+                const one = try map.takeDroppedInto(&storage);
+                for (one) |*item| item.entity.deinit(a);
+                try testing.expectEqual(1, one.len);
+                try testing.expectEqual(handles.len - i - 1, frame.len);
+                try testing.expectEqual(0, frame.sparse.count());
+            }
+        }
+        try testing.expect(!fail.has_induced_failure);
     }
 }
