@@ -24,7 +24,7 @@ jobs:
           path: upstream
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal
-      - run: zig build install-bench -Doptimize=ReleaseFast --summary all
+      - run: zig build install-bench -Doptimize=ReleaseFast -Dbench-inspector=false --summary all
       - run: python3 tools/benchmarks/compare.py --checkout upstream --extended
       - if: always()
         run: |

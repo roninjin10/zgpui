@@ -190,6 +190,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const bench_options = b.addOptions();
+    bench_options.addOption(bool, "inspector", b.option(bool, "bench-inspector", "Include the inspector in release benchmarks") orelse true);
+    benchmarks.addOptions("bench_options", bench_options);
     configure(b, benchmarks, manifest);
     const program = b.addExecutable(.{ .name = "zgpui-bench", .root_module = benchmarks });
     const profile = b.addRunArtifact(program);

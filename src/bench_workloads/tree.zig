@@ -24,6 +24,7 @@ const String = []const u8;
 /// Scene-only mode still performs layout, paint and presentation callbacks.
 pub const Settings = struct {
     filter: ?String = null,
+    exact: bool = false,
     renderer: enum { platform, scene_only } = .platform,
     smoke: bool = false,
     list: ?*const fn (?*anyopaque, String) anyerror!void = null,
@@ -222,7 +223,9 @@ const Case = struct {
             try std.fmt.bufPrint(&full_buf, "{s}/{s}/seed-{d}", .{ b.group, name, b.seed })
         else
             try std.fmt.bufPrint(&full_buf, "{s}/{s}", .{ b.group, name });
-        if (self.suite.settings.filter) |filter| if (std.mem.indexOf(u8, full, filter) == null) return;
+        if (self.suite.settings.filter) |filter| {
+            if (!@import("filter.zig").matches(full, filter, self.suite.settings.exact)) return;
+        }
         self.suite.matches += 1;
         if (self.suite.settings.list) |visit| return visit(self.suite.settings.list_context, full);
         errdefer std.debug.print("tree benchmark failed at {s}\n", .{full});
@@ -245,7 +248,7 @@ const Case = struct {
                 // MetricReport.print always appends a seed, including for
                 // workloads that have no RNG parameter.
                 const n: f64 = @floatFromInt(sample.iterations);
-                std.debug.print("{s} sample {d} {d:.2} ns/iter", .{ full, i, @as(f64, @floatFromInt(sample.elapsed.nanoseconds)) / n });
+                std.debug.print("{s} sample {d} {d:.2} ns/iter {d} iterations", .{ full, i, @as(f64, @floatFromInt(sample.elapsed.nanoseconds)) / n, sample.iterations });
                 if (sample.mode != .default and sample.mode != .wall_time)
                     std.debug.print(" {d:.2} {s}/iter", .{ @as(f64, @floatFromInt(try sample.primary())) / n, sample.mode.label() });
                 std.debug.print("\n", .{});

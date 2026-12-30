@@ -64,16 +64,19 @@ def rust_samples(folder, label, count):
     times, counts = sample["times"], sample["iters"]
     validate(times, label, count)
     validate(counts, label, count)
-    return validate([time / count for time, count in zip(times, counts)], label, count)
+    return validate([time / count for time, count in zip(times, counts)], label, count), counts
 
 
 def zig_samples(log, label, count):
-    key = re.escape(label)
-    pattern = rf"^{key}(?:/seed-0)? sample (\d+) ([0-9.]+) ns/iter(?: |$)"
+    pattern = r"^(.+?) sample (\d+) ([0-9.]+) ns/iter (\d+) iterations(?: |$)"
     samples = re.findall(pattern, log, re.M)
-    if [int(i) for i, _ in samples] != list(range(count)):
+    if any(name not in (label, label + "/seed-0") for name, *_ in samples):
+        raise ValueError(f"unexpected workload while measuring {label}")
+    if [int(i) for _, i, _, _ in samples] != list(range(count)):
         raise ValueError(f"incomplete or repeated sample indices for {label}")
-    return validate([float(value) for _, value in samples], label, count)
+    times = validate([float(value) for _, _, value, _ in samples], label, count)
+    counts = validate([int(n) for _, _, _, n in samples], label, count)
+    return times, counts
 
 
 def revision(path):
@@ -92,10 +95,13 @@ def measure(args, bench, labels, env, folder):
     for name in labels:
         print("Running Zig", name, flush=True)
         renderer = "--cpu" if suite == "core" else "--require-gpu"
-        run = subprocess.run([args.exe, "--suite", suite, renderer, "--filter", name],
+        run = subprocess.run([args.exe, "--suite", suite, renderer, "--exact", name],
                              check=True, text=True, stderr=subprocess.PIPE, env=env)
         (folder / (name.replace("/", "_") + ".log")).write_text(run.stderr)
-        yield name, {"rust_ns": rust[name], "zig_ns": zig_samples(run.stderr, name, SAMPLES[bench])}
+        zig_times, zig_counts = zig_samples(run.stderr, name, SAMPLES[bench])
+        rust_times, rust_counts = rust[name]
+        yield name, {"rust_ns": rust_times, "zig_ns": zig_times,
+                     "rust_iterations": rust_counts, "zig_iterations": zig_counts}
 
 
 def main():
@@ -109,6 +115,9 @@ def main():
     if revision(args.checkout) != PIN:
         parser.error("the reference checkout does not match the pinned revision")
     subprocess.run(["git", "diff", "--exit-code", "HEAD", "--"], check=True, cwd=args.checkout)
+    info = subprocess.check_output([args.exe, "--build-info"], text=True).strip()
+    if info != "mode=fast inspector=false":
+        parser.error(f"expected ReleaseFast with -Dbench-inspector=false, got {info}")
     folder = args.out.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, BENCH_MEASUREMENT="wall-time", GITHUB_SHA=PIN)
@@ -127,7 +136,7 @@ def main():
             table.append(f"| {name} | {SAMPLES[bench]} | {rust:,.2f} | {zig:,.2f} | {zig / rust:.3f} |")
         (folder / "measurements.json").write_text(json.dumps({
             "rust": PIN, "zig": revision("."), "platform": platform.platform(),
-            "measurement": "wall-time", "results": results,
+            "measurement": "wall-time", "zig_build": info, "results": results,
         }, indent=2) + "\n")
         (folder / "report.md").write_text("\n".join(table) + "\n")
     print("\n".join(table))

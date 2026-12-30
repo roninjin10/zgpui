@@ -20,12 +20,13 @@ const desktop = @import("real/realistic_ui.zig");
 pub const Selection = struct {
     smoke: bool = false,
     filter: ?[]const u8 = null,
+    exact: bool = false,
     list: ?*const fn (?*anyopaque, []const u8) anyerror!void = null,
     list_context: ?*anyopaque = null,
 
     fn matches(self: Selection, entry: Entry) bool {
         if (self.filter) |needle| {
-            if (needle.len != 0) return std.mem.indexOf(u8, entry.path, needle) != null;
+            if (needle.len != 0 or self.exact) return @import("filter.zig").matches(entry.path, needle, self.exact);
         }
         return self.list != null or !self.smoke or entry.input.representative();
     }
@@ -259,6 +260,11 @@ test "real benchmark listing covers the upstream matrix before devices, seeds or
     try t.expectEqual(4, list.count);
     try t.expectEqualStrings("RealisticUi/frame/hover", list.paths[0]);
     try t.expectEqualStrings("DashboardTable/frame/hover-3000", list.paths[3]);
+    list.count = 0;
+    const hover = "DashboardTable/frame/hover-300";
+    try runSelected(t.io, options, .{ .filter = hover, .exact = true, .list = Listing.emit, .list_context = &list });
+    try t.expectEqual(1, list.count);
+    try t.expectEqualStrings(hover, list.paths[0]);
     list.count = 0;
     try runSelected(t.io, options, .{ .filter = "grid/case/100-nodes", .list = Listing.emit, .list_context = &list });
     try t.expectEqual(inspector.lifecycles.len, list.count);

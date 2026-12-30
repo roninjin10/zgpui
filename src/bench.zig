@@ -213,7 +213,7 @@ pub const MetricReport = struct {
         return @as(f64, @floatFromInt(total)) / @as(f64, @floatFromInt(self.iterations));
     }
     pub fn print(self: MetricReport) void {
-        std.debug.print("{s}/{s}/seed-{d} sample {d} {d:.2} ns/iter", .{ self.group, self.name, self.seed, self.sample, self.per(self.elapsed.nanoseconds) });
+        std.debug.print("{s}/{s}/seed-{d} sample {d} {d:.2} ns/iter {d} iterations", .{ self.group, self.name, self.seed, self.sample, self.per(self.elapsed.nanoseconds), self.iterations });
         if (self.mode != .default and self.mode != .wall_time) std.debug.print(" {d:.2} {s}/iter", .{ self.per(self.primary() catch unreachable), self.mode.label() });
         inline for (.{ "process", "foreground" }) |field| if (@field(self, field)) |hw| {
             std.debug.print(" {s} {d:.1} instructions, {d:.1} cycles, {?d:.2} IPC", .{ field, self.per(hw.instructions), self.per(hw.cycles), hw.ipc() });

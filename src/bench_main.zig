@@ -6,11 +6,11 @@ const core = @import("bench_workloads/core.zig");
 const tree = @import("bench_workloads/tree.zig");
 const real = @import("bench_workloads/real.zig");
 const String = []const u8;
-pub const gpui_inspector_enabled = true;
+pub const gpui_inspector_enabled = @import("bench_options").inspector;
 
 const usage =
     \\Usage: zig build bench -Doptimize=ReleaseFast -- --suite core|tree|real
-    \\       [--list | --smoke] [--filter SUBSTRING] [--cpu | --require-gpu]
+    \\       [--list | --smoke] [--filter SUBSTRING | --exact LABEL] [--cpu | --require-gpu]
     \\  core     primitives, focus cleanup, text layout, Metal atlas
     \\  tree     seeded element trees, controls, text panels and scrolling
     \\  real     workspaces, dashboard tables and inspector lifecycles
@@ -24,16 +24,17 @@ const Options = struct {
     operation: enum { run, list, smoke, help } = .run,
     renderer: enum { auto, cpu, required } = .auto,
     filter: ?String = null,
+    exact: bool = false,
 
     fn parse(args: []const String) !Options {
         var options = Options{};
         var has_suite = false;
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
-            const flag = std.meta.stringToEnum(enum { @"--suite", @"--list", @"--smoke", @"--cpu", @"--require-gpu", @"--filter", @"--help" }, args[i]) orelse return error.UnknownArgument;
+            const flag = std.meta.stringToEnum(enum { @"--suite", @"--list", @"--smoke", @"--cpu", @"--require-gpu", @"--filter", @"--exact", @"--help" }, args[i]) orelse return error.UnknownArgument;
             switch (flag) {
                 .@"--help" => return .{ .operation = .help },
-                .@"--suite", .@"--filter" => {
+                .@"--suite", .@"--filter", .@"--exact" => {
                     i += 1;
                     if (i == args.len or args[i].len == 0) return error.MissingValue;
                     if (flag == .@"--suite") {
@@ -43,6 +44,7 @@ const Options = struct {
                     } else {
                         if (options.filter != null) return error.DuplicateArgument;
                         options.filter = args[i];
+                        options.exact = flag == .@"--exact";
                     }
                 },
                 .@"--list", .@"--smoke" => {
@@ -68,6 +70,7 @@ const Options = struct {
             .core => try core.runWith(io, options, .{
                 .smoke = smoke,
                 .filter = self.filter,
+                .exact = self.exact,
                 .list = list,
                 .list_context = &output,
                 .renderer = switch (self.renderer) {
@@ -79,6 +82,7 @@ const Options = struct {
             .tree => try tree.runSelected(io, options, .{
                 .smoke = smoke,
                 .filter = self.filter,
+                .exact = self.exact,
                 .list = list,
                 .list_context = &output,
                 .renderer = if (self.renderer == .cpu) .scene_only else .platform,
@@ -86,6 +90,7 @@ const Options = struct {
             .real => try real.runSelected(io, options, .{
                 .smoke = smoke,
                 .filter = self.filter,
+                .exact = self.exact,
                 .list = list,
                 .list_context = &output,
             }),
@@ -101,6 +106,10 @@ fn printName(context: ?*anyopaque, name: String) !void {
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--build-info")) {
+        const info = "mode=" ++ @tagName(@import("builtin").mode) ++ " inspector=" ++ (if (@import("inspector.zig").enabled) "true" else "false") ++ "\n";
+        return std.Io.File.stdout().writeStreamingAll(init.io, info);
+    }
     const options = Options.parse(args[1..]) catch |err| {
         std.debug.print("{s}", .{usage});
         return err;
@@ -119,6 +128,12 @@ test "bench CLI checks argument combinations before opening devices" {
     const o = try Options.parse(&.{ "--smoke", "--filter", "scroll", "--suite", "tree", "--cpu" });
     try t.expect(o.suite == .tree and o.renderer == .cpu and o.operation == .smoke);
     try t.expectEqualStrings("scroll", o.filter.?);
+    try t.expect(!o.exact);
+    const exact = try Options.parse(&.{ "--exact", "name", "--suite", "real" });
+    try t.expect(exact.exact);
+    try t.expectEqualStrings("name", exact.filter.?);
+    try t.expectError(error.DuplicateArgument, Options.parse(&.{ "--filter", "abc", "--exact", "def" }));
+    try t.expectError(error.MissingValue, Options.parse(&.{"--exact"}));
     try t.expectError(error.ConflictingArguments, Options.parse(&.{ "--list", "--smoke" }));
     try t.expectError(error.UnknownSuite, Options.parse(&.{ "--suite", "typo" }));
     try t.expectError(error.NativeRendererRequired, Options.parse(&.{ "--suite", "real", "--cpu" }));

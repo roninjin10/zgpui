@@ -9,7 +9,7 @@ zig-out/bin/zgpui-bench --suite tree --list
 zig-out/bin/zgpui-bench --suite real --list
 ```
 
-With the default seeds these commands print 140 core, 313 tree and 41 workspace, dashboard and inspector cases on macOS. Labels include the group, input and parameters. Match a case-sensitive substring with `--filter`. No match is an error. Listing never creates a device. The tree suite uses a native text system. The real suite requires native offscreen rendering. Atlas uploads require Metal.
+With the default seeds these commands print 140 core, 313 tree and 41 workspace, dashboard and inspector cases on macOS. Labels include the group, input and parameters. Match a case-sensitive substring with `--filter` or select a single complete catalog label with `--exact`. No match is an error. Listing never creates a device. The tree suite uses a native text system. The real suite requires native offscreen rendering. Atlas uploads require Metal.
 
 ```sh
 BENCH_MEASUREMENT=wall-time zig-out/bin/zgpui-bench --suite core --cpu --filter Primitives/scene/grid-256
@@ -28,12 +28,13 @@ The core suite also runs the FreeType, HarfBuzz and FriBidi layout cases on Appl
 Use a clean checkout at the pinned revision with Rust 1.100.0 and Python 3.9 or newer. The [paired workflow](../../.github/workflows/performance.yml) builds the two implementations on one macOS runner.
 
 ```sh
+zig build install-bench -Doptimize=ReleaseFast -Dbench-inspector=false
 python3 -B tools/benchmarks/test_compare.py
 python3 tools/benchmarks/compare.py --checkout ../gpui --extended
 ```
 
-The tool checks the upstream revision, builds with Cargo's locked benchmark profile, and selects matching cases. It disables extra counters in both programs. Rust runs first in each group. For each case, the tool divides each of Criterion's measured times by its iteration count, reads Zig's measured per-iteration samples and compares the medians. A ratio above one means Zig took longer. Arguments, unmatched results and malformed or missing samples cause a failure.
+The paired runs disable the inspector in both release builds. Use `zig-out/bin/zgpui-bench --build-info` to confirm the Zig configuration. Exact labels keep the 3,000-row hover workload out of the 300-row run. The tool checks the upstream revision, builds with Cargo's locked benchmark profile, and selects matching cases. It disables extra counters in both programs. Rust runs first in each group. For each case, the tool divides each of Criterion's measured times by its iteration count, reads Zig's measured per-iteration samples and compares the medians. A ratio above one means Zig took longer. Arguments, unmatched results and malformed or missing samples cause a failure.
 
 The default covers seven cases with 20 samples per implementation. These exercise scene construction, sorting, line recording, typing and full refresh. The workflow uses `--extended` to run 16 cases. It adds a seeded random scene, editor scrolling and cursor blinking (20 samples), plain and wrapped layout cache hits and cold reflow of combining marks (100 samples), and focus cleanup for 10,000 handles, hover on a 300-row table and scrolling a 3,000-row table (10 samples). Add `--cpu-only` to either mode to omit workspace and dashboard frames.
 
-Read `target/performance/report.md` for the comparison and `measurements.json` in that directory for the individual observations. These workloads do not cover every interaction. Repeat on idle machines before drawing conclusions about regressions. Virtualized devices and temperature changes can affect results.
+Read `target/performance/report.md` for the comparison and `measurements.json` in that directory for the individual observations and iteration counts. Each harness calibrates its own iteration counts, so the proportion of events hitting a scroll boundary can vary between batches. These workloads do not cover every interaction. Repeat on idle machines before drawing conclusions about regressions. Virtualized devices and temperature changes can affect results.

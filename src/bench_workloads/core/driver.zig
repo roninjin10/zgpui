@@ -16,10 +16,11 @@ const os = builtin.os.tag;
 pub const NativeText = @import("../../gpui_platform.zig").NativeText;
 pub const initText = @import("../../gpui_platform.zig").currentTextSystem;
 
-/// A substring of the full Criterion label. Listing runs no fixture setup.
+/// A substring or the full Criterion label for exact selection. Listing runs no fixture setup.
 /// Smoke runs one real iteration, without calibration. A null filter selects all.
 pub const Selection = struct {
     filter: ?String = null,
+    exact: bool = false,
     smoke: bool = false,
     renderer: enum { auto, required, cpu } = .auto,
     /// Called with a borrowed label, in upstream iteration order.
@@ -129,7 +130,9 @@ pub const Runner = struct {
     pub fn selected(self: *Runner, name: String) !bool {
         const selection = self.suite.selection;
         const full = try self.fullName(name);
-        if (selection.filter) |filter| if (std.mem.indexOf(u8, full, filter) == null) return false;
+        if (selection.filter) |filter| {
+            if (!@import("../filter.zig").matches(full, filter, selection.exact)) return false;
+        }
         self.suite.matched += 1;
         if (selection.list) |visit| {
             try visit(selection.list_context, full);
@@ -200,7 +203,7 @@ pub const Runner = struct {
             } else {
                 const n: f64 = @floatFromInt(result.iterations);
                 const ns: f64 = @floatFromInt(result.elapsed.nanoseconds);
-                std.debug.print("{s} sample {d} {d:.2} {s}/iter", .{ label, i, @as(f64, @floatFromInt(try result.primary())) / n, if (result.mode == .default or result.mode == .wall_time) "ns" else result.mode.label() });
+                std.debug.print("{s} sample {d} {d:.2} {s}/iter {d} iterations", .{ label, i, @as(f64, @floatFromInt(try result.primary())) / n, if (result.mode == .default or result.mode == .wall_time) "ns" else result.mode.label(), result.iterations });
                 if (units > 1) std.debug.print(" {d:.2} lookups/s", .{n * @as(f64, @floatFromInt(units)) * 1e9 / ns});
                 std.debug.print("\n", .{});
             }
