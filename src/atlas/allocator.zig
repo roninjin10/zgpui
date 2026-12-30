@@ -289,6 +289,22 @@ pub const AtlasAllocator = struct {
         self.allocated_area = 0;
     }
 
+    /// Retain just the dense storage, shelf array and one gap buffer for
+    /// the next page. False leaves the allocator untouched. Call only
+    /// after retiring the entire page, including its deferred frees.
+    pub fn clearWithinBudget(self: *AtlasAllocator, budget: usize) bool {
+        if (self.allocations.capacity() != 0 or self.shelves.items.len == 0) return false;
+        var spare = self.shelves.items[0].gaps;
+        const bytes = self.dense.capacity *| @sizeOf(Record) +|
+            self.shelves.capacity *| @sizeOf(Shelf) +| spare.capacity *| @sizeOf(Span);
+        if (bytes > budget) return false;
+        self.shelves.items[0].gaps = .empty;
+        self.clear();
+        spare.clearRetainingCapacity();
+        self.shelves.appendAssumeCapacity(.{ .top = 0, .height = self.size.height.value, .gaps = spare });
+        return true;
+    }
+
     pub fn count(self: *const AtlasAllocator) usize {
         return self.dense_count + self.allocations.count();
     }

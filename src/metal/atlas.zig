@@ -126,6 +126,15 @@ pub const Layout = struct {
         self.rectangles.deinit();
     }
 
+    fn prepareForReuse(self: *Layout) bool {
+        std.debug.assert(self.live == 0);
+        const budget = 64 * 1024;
+        const reserved = self.pending.capacity *| @sizeOf(Pending);
+        if (reserved > budget or !self.rectangles.clearWithinBudget(budget - reserved)) return false;
+        self.pending.clearRetainingCapacity();
+        return true;
+    }
+
     fn allocate(self: *Layout, size: Size, last: u32) !?a.Allocation {
         const reserved = self.live + self.pending.items.len;
         if (reserved >= a.max_packed_tiles_per_texture) return null;
@@ -268,6 +277,10 @@ pub const Texture = struct {
 
     fn deinit(self: *Texture) void {
         self.layout.deinit();
+        self.releaseNative();
+    }
+
+    fn releaseNative(self: *Texture) void {
         m.release(self.handle);
         if (self.mapping) |mapped| m.release(mapped.buffer);
     }
@@ -287,6 +300,9 @@ pub const MetalAtlasTextures = struct {
     device: Id,
     storage: m.Storage,
     pages: [2]List = @splat(.{}),
+    // At most 64 KiB of empty CPU bookkeeping. Never pool textures,
+    // mappings or in-flight IDs. Both packed formats use the same size.
+    spare_layout: ?Layout = null,
     last_tile: u32 = 0,
     highest_retired: u32 = 0,
     frames: *Frames,
@@ -308,6 +324,8 @@ pub const MetalAtlasTextures = struct {
 
     pub fn reset(self: *MetalAtlasTextures) void {
         self.highest_retired = self.last_tile;
+        if (self.spare_layout) |*spare| spare.deinit();
+        self.spare_layout = null;
         for (&self.pages) |*list| {
             var it = list.iterMut();
             while (it.next()) |page| page.deinit();
@@ -374,7 +392,11 @@ pub const MetalAtlasTextures = struct {
             }
         }
         const extent = if (dedicated) size else dims(a.default_atlas_size, a.default_atlas_size);
-        var layout = try Layout.init(self.allocator, extent);
+        var layout = if (!dedicated and self.spare_layout != null) blk: {
+            const spare = self.spare_layout.?;
+            self.spare_layout = null;
+            break :blk spare;
+        } else try Layout.init(self.allocator, extent);
         errdefer layout.deinit();
         const allocation = (try layout.allocate(size, self.last_tile)) orelse return error.InvalidAtlasSize;
         const pool = m.objc_autoreleasePoolPush();
@@ -425,7 +447,11 @@ pub const MetalAtlasTextures = struct {
         if (page.layout.live == 0) {
             // Encoded commands retain the old texture independently.
             var dropped = self.pages[@backingInt(id.kind)].remove(id.index).?;
-            dropped.deinit();
+            if (!dropped.info.dedicated and dropped.layout.prepareForReuse()) {
+                if (self.spare_layout) |*spare| spare.deinit();
+                self.spare_layout = dropped.layout;
+                dropped.releaseNative();
+            } else dropped.deinit();
         } else if (newest != null) self.has_pending = true;
     }
 };
@@ -902,4 +928,52 @@ test "Metal cache checks retired IDs across out-of-order removals, live frames a
     const fresh = (try cache.getOrInsertWith(keys[0], .borrowed(&data))).?;
     try testing.expect(fresh.tile_id.value > b.highestRetiredId());
     try testing.expectEqual(fresh, (try cache.getOrInsertWith(keys[0], .none)).?);
+}
+
+test "Metal packed layouts reuse bounded CPU storage without inheriting pending frees" {
+    const pool = m.objc_autoreleasePoolPush();
+    defer m.objc_autoreleasePoolPop(pool);
+    const device = try m.testDevice();
+    defer m.release(device);
+    const atlas = try MetalAtlas.init(testing.allocator, device, m.ios or m.appleGpu(device));
+    defer atlas.deinit();
+    const b = &atlas.state.backend;
+    const pixels: [32 * 16 * 4]u8 = @splat(0x53);
+    var old: [40]Tile = undefined;
+    for (&old) |*tile| tile.* = try b.insert(.polychrome, true, dims(32, 16), &pixels);
+    const rects = b.texture(old[0].texture_id).?.layout.rectangles.dense.items.ptr;
+    var guard = try atlas.beginFrame();
+    defer guard.deinit();
+    for (old) |tile| b.remove(tile);
+    try testing.expectEqual(0, b.textureBytes(old[0].texture_id));
+    const spare = &b.spare_layout.?;
+    try testing.expectEqual(0, spare.rectangles.count());
+    try testing.expectEqual(0, spare.pending.items.len);
+    try testing.expectEqual(0, spare.rectangles.allocated_area);
+    const fresh = try b.insert(.monochrome, false, dims(23, 11), &pixels);
+    try testing.expect(b.spare_layout == null);
+    const page = b.texture(fresh.texture_id).?;
+    try testing.expect(rects == page.layout.rectangles.dense.items.ptr);
+    try testing.expectEqual(a.DevicePoint{}, fresh.bounds.origin.toGeometry());
+    try testing.expect(b.isTileLive(fresh) and fresh.tile_id.value > old[old.len - 1].tile_id.value);
+    for (old) |tile| try testing.expect(page.layout.lookup(tile.tile_id) == null);
+    b.remove(fresh);
+    try testing.expect(b.spare_layout != null);
+    atlas.handleDeviceLost();
+    try testing.expect(b.spare_layout == null);
+}
+
+test "Metal spare layout budget refuses a large page without mutating it" {
+    var layout = try Layout.init(testing.allocator, dims(1024, 1024));
+    defer layout.deinit();
+    const old = (try layout.allocate(dims(32, 27), 0)).?;
+    try testing.expect(!layout.rectangles.clearWithinBudget(1));
+    try testing.expectEqual(old.rectangle, layout.lookup(old.id).?);
+    layout.remove(old.id, 8);
+    try layout.pending.ensureTotalCapacity(testing.allocator, 8192);
+    try testing.expect(!layout.prepareForReuse());
+    try testing.expectEqual(1, layout.pending.items.len);
+    try testing.expectEqual(1, layout.rectangles.count());
+    layout.reclaim(null);
+    try testing.expectEqual(0, layout.rectangles.count());
 }
