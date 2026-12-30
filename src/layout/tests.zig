@@ -1080,3 +1080,42 @@ test "borrowed GPUI styles cache only the requested layout, including on measure
         engine.clear();
     }
 }
+
+test "default measured leaves retain exact invalidation across style, stretch and pooled slot changes" {
+    const defaults = Style.fromStyle(@import("../style.zig").Style{});
+    try t.expect(defaults.eql(&Style.fromStyle(struct {}{})));
+    var engine = Measured.init(t.allocator);
+    defer engine.deinit();
+    const Step = struct { explicit: bool = false, stretch: bool = false, width: f32 = 21, hit: bool = false, scale: f32 = 1 };
+    var previous: ?Id = null;
+    for ([_]Step{
+        .{},                                       .{ .hit = true }, .{ .explicit = true }, .{},                           .{ .hit = true },
+        .{ .stretch = true },                      .{},              .{ .width = 17 },      .{ .width = 17, .hit = true }, .{ .width = 17, .scale = 2 },
+        .{ .width = 17, .scale = 2, .hit = true },
+    }) |step| {
+        var counter = Counter{};
+        const key = Content{ .width = step.width, .height = 12 };
+        const id = if (step.explicit)
+            try engine.requestKeyedMeasure(1, .{ .padding = .all(.from(px(3))) }, rem, step.scale, key, Content.same, Content.measure)
+        else
+            try engine.requestDefaultKeyedMeasure(1, rem, step.scale, key, Content.same, Content.measure);
+        if (previous) |old| try t.expectEqual(old, id);
+        previous = id;
+        if (step.stretch) try engine.stretchAutoSizeToFill(id, size(77, 88), step.scale);
+        try engine.computeLayout(id, max_space, step.scale, &counter);
+        if (!step.stretch) try t.expectEqual(step.hit, counter.probes + counter.finals == 0);
+        const expected = if (step.stretch) size(77, 88) else if (step.explicit) size(step.width + 6, 18) else size(step.width, 12);
+        try t.expectEqual(expected, (try engine.layoutBounds(id, step.scale)).size);
+        engine.clear();
+    }
+    engine.clear();
+    engine.clear();
+    var counter = Counter{};
+    const id = try engine.requestLayout(9, fixed(90, 13), rem, 1, &.{});
+    try engine.computeLayout(id, max_space, 1, &counter);
+    try t.expectEqual(size(90, 13), (try engine.layoutBounds(id, 1)).size);
+    engine.clear();
+    const next = try engine.requestDefaultKeyedMeasure(9, rem, 1, Content{ .width = 11, .height = 19 }, Content.same, Content.measure);
+    try engine.computeLayout(next, max_space, 1, &counter);
+    try t.expectEqual(size(11, 19), (try engine.layoutBounds(next, 1)).size);
+}

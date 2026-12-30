@@ -825,6 +825,12 @@ pub const Window = struct {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
         return self.engine.requestStyledLayout(self.element_id_stack.hash().value, style, self.remSize(), self.scaleFactor(), children);
     }
+    /// Request a measured leaf whose layout style is always the default.
+    pub fn requestDefaultKeyedMeasure(self: *Window, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
+        const scope = self.element_id_stack.hash();
+        try self.rendered_frame.records.pushLayoutScope(scope);
+        return self.engine.requestDefaultKeyedMeasure(scope.value, self.remSize(), self.scaleFactor(), key, reuse, measure);
+    }
     pub fn requestKeyedMeasure(self: *Window, style: s.Style, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
         try self.rendered_frame.records.pushLayoutScope(self.element_id_stack.hash());
         return self.engine.requestStyledKeyedMeasure(self.element_id_stack.hash().value, &style, self.remSize(), self.scaleFactor(), key, reuse, measure);

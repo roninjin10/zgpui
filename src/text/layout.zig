@@ -133,7 +133,10 @@ pub const TextLayout = struct {
     fn requestSource(self: TextLayout, input: *const SharedString, source: RunSource, window: anytype) !lay.LayoutId {
         var key = try self.measurementFor(input, source, window);
         errdefer key.deinit();
-        return window.requestKeyedMeasure(style.Style{}, key, TextMeasure.reuseMeasurement, Callback{ .system = window.textSystem() });
+        const callback = Callback{ .system = window.textSystem() };
+        if (comptime std.meta.hasMethod(@TypeOf(window), "requestDefaultKeyedMeasure"))
+            return window.requestDefaultKeyedMeasure(key, TextMeasure.reuseMeasurement, callback);
+        return window.requestKeyedMeasure(style.Style{}, key, TextMeasure.reuseMeasurement, callback);
     }
 
     pub fn prepaint(self: TextLayout, rect: Bounds, alignment: f.TextAlign) !void {

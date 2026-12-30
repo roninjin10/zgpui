@@ -75,6 +75,11 @@ const AbsoluteLayout = struct {
     snapped: Bounds(f32),
 };
 
+// A fieldless record projects to the layout defaults. For measured leaves
+// like labels the caller always requests this exact style, even when the
+// inherited text style or the measurement key changes.
+const DefaultStyle = struct {};
+
 const CachedNode = struct {
     id: ?LayoutId = null,
     style: LayoutStyle = undefined,
@@ -83,11 +88,14 @@ const CachedNode = struct {
     templates: ?*styles.GridTemplates = null,
     frame: u64 = 0,
     stretched: bool = false,
+    default_style: bool = false,
     absolute_epoch: u64 = 0,
     absolute: AbsoluteLayout = undefined,
 
     fn matches(self: *const CachedNode, style: anytype, rem_size: Pixels, scale_factor: f32) bool {
-        return !self.stretched and self.scale_factor == scale_factor and self.rem_size.eql(rem_size) and self.style.matches(style);
+        if (self.stretched or self.scale_factor != scale_factor or !self.rem_size.eql(rem_size)) return false;
+        if (@TypeOf(style) == DefaultStyle) return self.default_style;
+        return self.style.matches(style);
     }
 
     fn releaseTemplates(self: *CachedNode, allocator: Allocator) void {
@@ -283,6 +291,12 @@ pub fn LayoutEngine(comptime Context: type) type {
             return self.requestMeasure(false, scope, &style, rem_size, scale_factor, key, reuse, measure);
         }
 
+        /// As requestKeyedMeasure for a leaf with no layout overrides.
+        /// Content, scale and constraints still determine measurement reuse.
+        pub fn requestDefaultKeyedMeasure(self: *Self, scope: PathHash, rem_size: Pixels, scale_factor: f32, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
+            return self.requestMeasure(false, scope, DefaultStyle{}, rem_size, scale_factor, key, reuse, measure);
+        }
+
         /// As requestKeyedMeasure, borrowing a resolved style as in requestStyledLayout.
         pub fn requestStyledKeyedMeasure(self: *Self, scope: PathHash, style: *const Style, rem_size: Pixels, scale_factor: f32, key: anytype, reuse: anytype, measure: anytype) !LayoutId {
             return self.requestMeasure(false, scope, style, rem_size, scale_factor, key, reuse, measure);
@@ -407,6 +421,9 @@ pub fn LayoutEngine(comptime Context: type) type {
             std.debug.assert(node.frame != self.frame);
             if (!node.matches(style, rem_size, scale_factor)) {
                 try self.replaceStyle(node, id, &LayoutStyle.fromStyle(style), rem_size, scale_factor, children, false, pending.replace_children);
+                // replaceStyle resets the entire snapshot, including this
+                // provenance bit, before a new source can claim the slot.
+                if (@TypeOf(style) == DefaultStyle) node.default_style = true;
             } else if (pending.replace_children) {
                 try self.tree.set_children(id, children);
             }
@@ -443,6 +460,7 @@ pub fn LayoutEngine(comptime Context: type) type {
                 _ = self.free_nodes.pop();
                 break :blk id;
             } else try self.createNode(&projected, rem_size, scale_factor, children);
+            if (@TypeOf(style) == DefaultStyle) self.nodeFor(id).default_style = true;
             scope.append(id);
             self.finishRequest(scope, pending.ordinal, hash, id);
             return id;
