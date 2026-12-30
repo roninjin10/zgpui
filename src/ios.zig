@@ -2,7 +2,9 @@
 //! crates/gpui_platform_ios/src/{gpui_platform_ios,ios}.rs and ios/*.rs
 //! at 8033604e6b36262fd4548998ff5d0091d824ff37.
 //!
-//! On the main thread, pass currentPlatform(a, io, false, .from(keychain))
+//! See examples/ios/README.md for the simulator app and integration check.
+//! Start a normal app with gpui.gpui_platform.application(a, io).
+//! To supply your own keychain, pass currentPlatform(a, io, false, .from(keychain))
 //! to Application.init. Both the caller and application own a platform handle.
 //! Release each with deinit. Keep the thread-safe allocator and Io alive
 //! until all Apple dispatcher tasks and GPU completions have finished.

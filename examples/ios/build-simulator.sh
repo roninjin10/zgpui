@@ -14,7 +14,7 @@ zig build ios-example -Dtarget=aarch64-ios.15.0-simulator -Doptimize=ReleaseSafe
     --sysroot "$sdk" --prefix "$stage" --summary all
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator \
     -isysroot "$sdk" -fobjc-arc -fblocks -Wall -Wextra \
-    examples/ios/host.m "$stage/lib/libzgpui_ios_example.a" \
+    examples/ios/host.m examples/ios/editor.m "$stage/lib/libzgpui_ios_example.a" \
     -framework UIKit -framework Foundation -framework QuartzCore \
     -framework CoreFoundation -framework CoreText -framework CoreGraphics \
     -framework CoreVideo -framework Metal -framework Security \

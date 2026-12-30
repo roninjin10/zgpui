@@ -174,6 +174,9 @@ pub const Responder = struct {
     pub fn setField(self: *Responder, field: ?FocusId) void {
         if (self.field == field) return;
         self.session = newSession();
+        // UIKit can query this synchronously before deferred reconciliation.
+        // The previous document's eligibility never authorizes a new field.
+        self.eligible = false;
         self.field = field;
         if (field != null) _ = self.changed(.focus_gained);
     }
@@ -187,6 +190,7 @@ pub const Responder = struct {
                 self.session = newSession();
                 self.field = null;
                 self.desired = false;
+                self.eligible = false;
             },
             .selection_changed, .content_changed => {
                 if (self.native_edit) return false;
@@ -398,6 +402,21 @@ test "ios.document no reads outside an editable range or adjusted UTF-16 results
     try testing.expect(!eligible(&h) and !canEdit(&h));
     h.editable = .init(13, 10);
     try testing.expectEqual(null, document(&h));
+}
+
+test "ios.document native eligibility lasts through a repaint but never crosses a field or blur" {
+    var state = Responder.init();
+    const field: FocusId = @fromBackingInt(5);
+    state.setField(field);
+    state.eligible = true;
+    state.setField(field);
+    try testing.expect(state.canBecome());
+    state.setField(@as(FocusId, @fromBackingInt(6)));
+    try testing.expect(state.desired and !state.canBecome());
+    state.eligible = true;
+    _ = state.changed(.focus_lost);
+    _ = state.changed(.focus_gained);
+    try testing.expect(state.desired and !state.canBecome());
 }
 
 test "ios.document stale native spans and their endpoints never enter an equally sized replacement document" {

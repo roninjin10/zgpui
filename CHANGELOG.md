@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Expose window listeners, focus and view operations. Keep the current root available during dispatch. Drain Win32 timers before destroying the dispatcher and propagate deferred presentation on desktop platforms.
+- Match script fallback, word breaks, baseline rounding and automatic hinting on Linux. Add path coverage and mask handling for SVG sprites.
+- Use browser font metadata and contextual shaping for installed fonts, render scene effects on WebGL2, and restore textures when the browser restores a context.
+- Package a UIKit simulator example and exercise scene startup, touch, rendering and text input.
+
 - Correct power and redraw decisions across updates, observer and scheduler lifetimes, GPU error handling and SVG text fallback across spans. Release stale glyph waits when a full queue closes.
 - Port the benchmark workloads, add a native CLI and compare calibrated wall times against the pinned Rust library on the same host.
 - Add asynchronous window creation, app diagnostic snapshots and safe provider replacement. Rebuild WebGPU pipelines transactionally and honor the acquired texture size.

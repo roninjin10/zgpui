@@ -68,14 +68,28 @@ fn didLayout(obj: Id, cmd: Sel) callconv(.c) void {
     defer guard.deinit();
     window.layout();
 }
+// NSNumber and values containing a point or range are NSValues too.
+// Calling CGRectValue on the wrong payload can raise an Objective-C
+// exception. Only pass a finite rectangle into UIKit's coordinate spaces.
+fn keyboardRect(value: Id) ?n.Rect {
+    if (!n.isKind(value, n.class("NSValue"))) return null;
+    const encoding = send(?[*:0]const u8, value, "objCType", .{}) orelse return null;
+    if (!std.mem.eql(u8, std.mem.span(encoding), n.Rect.encoding)) return null;
+    const rect = send(n.Rect, value, "CGRectValue", .{});
+    return if (validFrame(rect)) rect else null;
+}
+fn validFrame(rect: n.Rect) bool {
+    return rect.size.width >= 0 and rect.size.height >= 0 and
+        std.math.isFinite(rect.origin.x) and std.math.isFinite(rect.origin.y) and
+        std.math.isFinite(rect.origin.x + rect.size.width) and std.math.isFinite(rect.origin.y + rect.size.height);
+}
 fn keyboardFrame(obj: Id, _: Sel, notification: Id) callconv(.c) void {
     const window = Controller.state(obj).* orelse return;
     var guard = window.hold();
     defer guard.deinit();
     const info = n.get(notification, "userInfo") orelse return;
     const value = send(?Id, info, "objectForKey:", .{UIKeyboardFrameEndUserInfoKey}) orelse return;
-    if (!n.isKind(value, n.class("NSValue"))) return;
-    const screen_rect = send(n.Rect, value, "CGRectValue", .{});
+    const screen_rect = keyboardRect(value) orelse return;
     const window_rect = send(n.Rect, window.native, "convertRect:fromWindow:", .{ screen_rect, n.nil });
     const rect = send(n.Rect, window.view, "convertRect:fromView:", .{ window_rect, window.native });
     const frame = send(n.Rect, window.view, "bounds", .{});
@@ -651,6 +665,14 @@ test "ios.window back gesture requires default prevention and clears before comp
     try testing.expectEqualDeep(start, pointer.back_start.?);
     pointer.stepBack(&callbacks, .{ .phase = .committed, .start_position = start, .progress = 0.8 });
     try testing.expect(listener.cleared);
+}
+
+test "ios.window keyboard frames allow off-screen and hidden keyboards, rejecting invalid geometry" {
+    try testing.expect(validFrame(.{}));
+    try testing.expect(validFrame(.{ .origin = .{ .x = -8, .y = 640 }, .size = .{ .width = 390, .height = 300 } }));
+    try testing.expect(!validFrame(.{ .size = .{ .height = -8 } }));
+    try testing.expect(!validFrame(.{ .origin = .{ .y = std.math.nan(f64) } }));
+    try testing.expect(!validFrame(.{ .size = .{ .width = std.math.inf(f64) } }));
 }
 
 test "ios.window size and scale changes use logical points and truncate physical pixels" {

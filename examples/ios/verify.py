@@ -45,7 +45,16 @@ def verify(udid):
     simctl("install", udid, str(APP))
     container = Path(simctl("get_app_container", udid, BUNDLE, "data"))
     status = container / "Documents/zgpui.txt"
-    print(simctl("launch", udid, BUNDLE, "--verify"), flush=True)
+    launch(udid, status, "--verify")
+    check_pixels(udid)
+    # A fresh process also exercises the restored scene configuration.
+    simctl("terminate", udid, BUNDLE)
+    launch(udid, status, "--verify-input")
+
+
+def launch(udid, status, mode):
+    status.unlink(missing_ok=True)
+    print(mode, simctl("launch", udid, BUNDLE, mode), flush=True)
     start = time.monotonic()
     previous = None
     while time.monotonic() - start < 75:
@@ -55,12 +64,14 @@ def verify(udid):
             previous = state
         if state == "passed":
             break
-        if state not in {"waiting", "starting", "scene", "uikit"}:
+        if state not in {"waiting", "starting", "scene", "uikit", "editor", "edited", "refocused"}:
             raise SystemExit("iOS application reported " + state)
         time.sleep(0.2)
     else:
         raise SystemExit(f"iOS application stalled at {previous}")
 
+
+def check_pixels(udid):
     # A frame callback proves the scene exists. Check independently that
     # the actual display contains the app background, button and text.
     with tempfile.TemporaryDirectory() as tmp:

@@ -129,19 +129,21 @@ A stable ID lets `img(Window, allocator, source)` retain animation timing and sh
 
 Linux and FreeBSD text use Fontconfig, FreeType, HarfBuzz and FriBidi. The Linux test suite also uses DejaVu fonts. Windows text uses DirectWrite. The Windows renderer uses Direct3D 11 and compiles HLSL through D3DCompiler 47 unless the caller supplies a shader archive.
 
-On iOS, the [platform module](src/ios.zig) expects a single UIKit scene with `GPUIIosSceneDelegate`. The factory always uses UIKit on iOS, including when called through the headless entry point. Device execution still needs verification.
+On iOS, the [platform module](src/ios.zig) expects a single UIKit scene with `GPUIIosSceneDelegate`. The factory always uses UIKit on iOS, including when called through the headless entry point. Use [the iOS Simulator example](examples/ios/README.md) to exercise UIKit startup, Metal presentation, touch delivery and native text editing. The simulator cannot verify physical touch hardware.
 
 The [WebGPU backend](src/wgpu/README.md) supports offscreen readback, native surfaces and browser canvases. Native use needs the matching wgpu-native shared library. The linked guide includes checksums, ownership rules and optional GPU tests.
 
 On [FreeBSD](src/linux_native/README.md#freebsd) or Linux, install the [X11 and Wayland development packages](src/linux_native/README.md#build-requirements) before building. For a visible window install the matching WebGPU runtime. The native factory selects a display using the process environment. To run without a compositor pass `--headless`. The [isolated desktop test](src/linux_native/README.md#isolated-linux-ci) uses Xvfb and Weston.
 
-Run `zig build web` to create the [browser example](web/README.md). Run `zig build web-test` with Chrome available to exercise both browser renderers. The web build uses single-threaded WebAssembly. Contextual text shaping requires a supplied text backend. The WebGL2 backend approximates some shadows, borders and glyph coverage.
+Run `zig build web` to create the [browser example](web/README.md). Run `zig build web-test` with Chrome available to exercise both browser renderers. The web build uses single-threaded WebAssembly. The default browser host uses Canvas to shape text and FontFace to load installed fonts. OpenType feature support depends on the browser. WebGL2 uses grayscale glyph coverage and restores the atlas after context loss.
 
 ## Lifecycle and embedding
 
 Use `try cx.openWindowTask(options, builder)` for foreground submission with retained options. A successful submission owns the builder value. Keep pointer builders alive until completion. Dropping the task cancels pending work. Use `try cx.debugState(allocator)` for an owned JSON snapshot and free the returned bytes with the same allocator. Treat the snapshot as private, since it may include window titles.
 
 The application owns the host and its native callback registrations. Keep the subscription returned by `onAppLifecycle`, `observeDisplays`, `onWindowClosed` or another observer, or call `detach()` on it. Callback arguments are borrowed through the call. A window close handler can open a replacement before the last-window quit policy runs. Restart observers can change the path and arguments for one restart. The application copies those strings.
+
+During an event or update callback, call `try window.root(MyView)` to obtain an owned entity for the current root. Release it with `deinit()`. A missing root returns null and a type mismatch returns `error.TypeMismatch`. Outside a callback, use `try handle.read(app)` or `try handle.update(app, callback)`. The handle rejects access while the window is already being updated.
 
 To host GPUI from another event loop, call `try application.runEmbedded(launch)` on a platform that returns after launch. Success transfers ownership to the returned `ApplicationHandle`. Release the handle with `deinit()` and avoid reusing the original application. A handle can open a window between updates. Inside an update use the supplied `App` instead. Weak async handles report `error.Released` after the last owner goes away.
 

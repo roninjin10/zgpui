@@ -113,9 +113,13 @@ pub fn init(a: Allocator) !Id {
 
 pub fn detach(view: Id) void {
     const s = state(view);
+    // A delayed selector retains its target and can otherwise publish
+    // obsolete selection changes after the editor's window has closed.
+    send(void, n.class("NSObject"), "cancelPreviousPerformRequestsWithTarget:selector:object:", .{
+        view, n.sel("reconcileTextInput"), n.nil,
+    });
+    s.responder = .init();
     s.handler.deinit();
-    _ = s.responder.changed(.focus_lost);
-    s.responder.eligible = false;
     send(void, view, "removeFromSuperview", .{});
 }
 

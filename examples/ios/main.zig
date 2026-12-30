@@ -11,9 +11,38 @@ const button_color = gpui.rgb(0x246bfd);
 // The app and its views only run on the main thread.
 extern fn zgpui_status([*:0]const u8) void;
 extern fn zgpui_probe(*anyopaque, f64, f64, f64) bool;
+extern fn zgpui_keyboard(*anyopaque, c_int) void;
 var testing = false;
+var editor_mode = false;
 var tapped: usize = 0;
 var rendered: usize = 0;
+var foreground = false;
+var activated = false;
+var received_warning = false;
+var received_link = false;
+
+fn lifecycle(phase: gpui.AppLifecyclePhase, _: *App) void {
+    if (phase == .foreground) foreground = true;
+    if (phase == .active and foreground) activated = true;
+}
+fn warning(_: *App) void {
+    received_warning = true;
+}
+fn urls(values: []const []const u8) void {
+    received_link = values.len == 1 and std.mem.eql(u8, values[0], "https://example.com/thread/123?source=link#selection");
+}
+
+fn checkInsets(w: *Window, view: *anyopaque) !void {
+    const safe = w.insets().safe_area;
+    zgpui_keyboard(view, 1);
+    const docked = w.insets();
+    if (@abs(docked.ime.bottom.value - 62) > 0.5 or !std.meta.eql(docked.safe_area, safe))
+        return error.BadKeyboardInsets;
+    zgpui_keyboard(view, 2);
+    if (!std.meta.eql(w.insets(), docked)) return error.AcceptedMalformedKeyboardFrame;
+    zgpui_keyboard(view, 0);
+    if (w.insets().ime.bottom.value != 0) return error.KeyboardStillVisible;
+}
 
 const Counter = struct {
     taps: usize = 0,
@@ -67,10 +96,11 @@ const Probe = struct {
         try cx.checkEffects();
         self.frames += 1;
         if (self.frames > 300) return error.NoActiveFrame;
-        if (w.isWindowActive() and w.scene().monochrome_sprites.items.len > 0) {
+        if (activated and w.isWindowActive() and w.scene().monochrome_sprites.items.len > 0) {
             if (tapped > 1 or rendered > 1) return error.DuplicateTap;
             if (self.sent) {
                 if (tapped == 1 and rendered == 1) {
+                    if (!received_warning or !received_link) return error.MissingDelegateEvent;
                     zgpui_status("passed");
                     return;
                 }
@@ -80,6 +110,7 @@ const Probe = struct {
                     return error.WrongPlatform;
                 const native = try host.native.windowHandle();
                 if (native != .ui_kit or host.native.display() == null) return error.WrongDisplay;
+                try checkInsets(w, native.ui_kit);
                 const scale = w.scaleFactor();
                 if (!(scale > 0)) return error.InvalidScale;
                 for (w.scene().quads.items) |quad| {
@@ -106,9 +137,14 @@ fn launch(cx: *App) void {
 }
 fn open(cx: *App) !void {
     gpui.setStatusBarStyle(.light);
+    if (editor_mode) return @import("editor.zig").launch(cx);
     const handle = try cx.openWindow(.{}, Counter.make);
     cx.activate(true);
     if (testing) {
+        var phases = try cx.onAppLifecycle(lifecycle);
+        phases.detach();
+        var memory = try cx.onMemoryWarning(warning);
+        memory.detach();
         zgpui_status("scene");
         const host = try handle.erase().resolve(cx);
         try host.window.onNextFrame(Probe{});
@@ -120,11 +156,16 @@ fn run() !void {
     defer io.deinit();
     var application = try gpui.gpui_platform.application(a, io.io());
     defer application.deinit();
+    if (testing and !editor_mode) {
+        var links = try application.onOpenUrls(urls);
+        links.detach();
+    }
     try application.run(launch);
 }
 
-export fn zgpui_start(verify: bool) c_int {
+export fn zgpui_start(verify: bool, editor: bool) c_int {
     testing = verify;
+    editor_mode = editor;
     run() catch |err| {
         fail(err);
         return 1;
