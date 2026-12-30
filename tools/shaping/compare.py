@@ -80,8 +80,18 @@ def read_trace(path, cases):
     return rows
 
 
-def compare(output):
+def expected_cases(platform):
     cases = json.loads((HERE / "corpus.json").read_text(encoding="utf-8"))["cases"]
+    if platform == "darwin":
+        cases.extend(json.loads((HERE / "macos.json").read_text(encoding="utf-8")))
+    return cases
+
+
+def compare(output):
+    # Saved traces can be replayed on a different OS. Unmarked artifacts
+    # predate the platform-specific cases and contain only the shared set.
+    marker = output / "platform.txt"
+    cases = expected_cases(marker.read_text(encoding="utf-8").strip() if marker.is_file() else None)
     rust = read_trace(output / "rust.jsonl", cases)
     zig = read_trace(output / "zig.jsonl", cases)
     errors = []
@@ -116,6 +126,7 @@ def record(checkout, output):
     if git("rev-parse", "HEAD") != REVISION or git("status", "--porcelain", "--untracked-files=no"):
         raise SystemExit(f"Expected unmodified GPUI {REVISION}")
     output.mkdir(exist_ok=True, parents=True)
+    (output / "platform.txt").write_text(sys.platform + "\n", encoding="utf-8")
     with (output / "zig.jsonl").open("wb") as destination:
         subprocess.run(["zig", "build", "shaping-trace", "-j2"], cwd=ROOT, check=True, stdout=destination)
     # Cargo discovers the temporary bin without changes to GPUI or its lockfile.

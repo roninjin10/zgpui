@@ -660,17 +660,35 @@ test "Apple injected allocation failures release font state, cascades, layouts, 
     try t.checkAllAllocationFailures(a, allocationExercise, .{});
 }
 
-test "Apple UI named weights select distinct installed faces including Medium" {
+test "Apple UI uses font-kit weights and keeps distinct installed faces selectable" {
     var backend = Apple.init(a, t.io);
     defer backend.deinit();
-    var last: ?f.FontId = null;
-    for (f.FontWeight.ALL) |weight| {
-        const id = try backend.fontId(.{ .weight = weight });
-        const loaded = backend.state.fonts.items[id.value];
-        try t.expect(loaded.axis == null);
-        try t.expectApproxEqAbs(@as(f64, weight.value), loaded.properties.weight, 0.01);
-        if (last) |previous| try t.expect(!id.eql(previous));
-        last = id;
+    const api = backend.platform();
+    const normal = try api.fontId(.{});
+    const heavy = try api.fontId(.{ .weight = .BOLD });
+    try t.expect(!normal.eql(heavy));
+
+    // Request each non-italic face at its actual matching weight. SF may
+    // expose many named instances even though its weight axis has native
+    // coordinates, so GPUI must keep their underlying faces distinct.
+    var count: usize = 0;
+    var medium: ?f.FontId = null;
+    for (backend.state.fonts.items, 0..) |face, i| {
+        const props = face.properties;
+        if (props.style != .normal or props.width != 0) continue;
+        const id = try api.fontId(.{ .weight = .init(props.weight) });
+        try t.expect(face.axis == null);
+        try t.expectEqual(f.FontId.init(i), id);
+        count += 1;
+        if (std.mem.eql(u8, face.name, ".SFNS-Medium")) medium = id;
+    }
+    try t.expect(count >= 2);
+    if (medium) |id| {
+        // On macOS the named Medium face has trait 0.23. In the pinned
+        // font-kit table it maps to 530, while 500 still selects Regular.
+        try t.expectEqual(@as(f32, 530), backend.state.fonts.items[id.value].properties.weight);
+        try t.expectEqual(normal, try api.fontId(.{ .weight = .MEDIUM }));
+        try t.expectEqual(id, try api.fontId(.{ .weight = .init(500.25) }));
     }
 }
 

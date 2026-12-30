@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from compare import differences, read_trace, validate
+from compare import differences, expected_cases, read_trace, validate
 
 
 def diff(left, right):
@@ -38,6 +38,17 @@ class CompareTests(unittest.TestCase):
         changed["runs"].reverse()
         self.assertTrue(diff(original, changed))
         self.assertTrue(diff(original, {"runs": original["runs"][:-1]}))
+
+    def test_native_cases_extend_the_shared_trace(self):
+        shared = expected_cases(None)
+        self.assertEqual(expected_cases("linux"), shared)
+        self.assertEqual(expected_cases("win32"), shared)
+        mac = expected_cases("darwin")
+        self.assertEqual(mac[:len(shared)], shared)
+        self.assertEqual(len({case["name"] for case in mac}), len(mac))
+        weights = {span["weight"] for case in mac[len(shared):] for span in case["runs"]
+                   if span.get("family") == ".SystemUIFont"}
+        self.assertTrue({*range(100, 1000, 100), 450, 500.25} <= weights)
 
     def test_complete_utf8_trace(self):
         text = "é\u2028𝄞"

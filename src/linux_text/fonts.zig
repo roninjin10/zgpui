@@ -408,7 +408,7 @@ pub const State = struct {
         style: f.FontStyle,
         weight: u16,
         fn closer(self: Sort, lhs: *Face, rhs: *Face) bool {
-            return lhs.rank(self.weight, self.style, true) < rhs.rank(self.weight, self.style, true);
+            return lhs.rank(.{ .fallback = self.weight }, self.style) < rhs.rank(.{ .fallback = self.weight }, self.style);
         }
     };
 
@@ -464,7 +464,7 @@ pub const State = struct {
         var rank: u32 = std.math.maxInt(u32);
         for (candidates) |face| {
             if (!face.usable_primary) continue;
-            const score = face.rank(requested, descriptor.style, false);
+            const score = face.rank(.{ .primary = descriptor.weight.value }, descriptor.style);
             if (score < rank) {
                 best = face;
                 rank = score;

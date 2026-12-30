@@ -95,7 +95,7 @@ fn record(a: Allocator, io: std.Io, platform: Platform, faces: *Faces, fallbacks
             .weight = .init(span.weight),
             .style = if (span.italic) .italic else .normal,
             .features = if (span.disable_calt) .disableLigatures() else .{},
-            .fallbacks = .fromFonts(families),
+            .fallbacks = if (families.len == 0) null else .fromFonts(families),
         }) };
         face.* = try faces.get(a, platform, input.font_id);
     }
@@ -179,9 +179,15 @@ pub fn main(init: std.process.Init) !void {
     try platform.addFonts(files);
     var faces: Faces = .{};
     defer faces.entries.deinit(a);
-    for (corpus.cases) |sample|
-        record(a, io, platform, &faces, corpus.fallbacks, sample) catch |err| {
-            std.debug.print("shaping case {s} failed\n", .{sample.name});
-            return err;
-        };
+    const native_cases: []const Case = if (@import("builtin").os.tag == .macos) blk: {
+        const native = try cwd.readFileAlloc(io, "tools/shaping/macos.json", arena, .limited(1024 * 1024));
+        break :blk try std.json.parseFromSliceLeaky([]const Case, arena, native, .{});
+    } else &.{};
+    for ([_][]const Case{ corpus.cases, native_cases }, [_][]const Str{ corpus.fallbacks, &.{} }) |cases, fallbacks| {
+        for (cases) |sample|
+            record(a, io, platform, &faces, fallbacks, sample) catch |err| {
+                std.debug.print("shaping case {s} failed\n", .{sample.name});
+                return err;
+            };
+    }
 }

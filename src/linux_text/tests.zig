@@ -241,6 +241,14 @@ test "Linux variable instances, clamped IDs, intermediate weights, fallback coor
             previous = area;
         }
     }
+    // The original CSS query selects the primary face. The weight axis
+    // and any variable fallback still receive rounded coordinates.
+    for ([_]f32{ 500.25, 500.5, 500.75, 501 }, [_]f32{ 500, 501, 501, 501 }) |weight, expected| {
+        const direct = try api.fontId(.{ .family = "GpuiTestWeightAxis", .weight = .init(weight) });
+        const cascaded = try api.fontId(.{ .family = "GpuiTestColor", .weight = .init(weight), .fallbacks = .fromFonts(&.{"GpuiTestWeightAxis"}) });
+        try t.expectEqual(expected, (try backend.fontWeightAndStyle(direct)).weight.value);
+        try t.expectEqual(direct, (try api.fallbackFont(cascaded, 'l', &.{})).?);
+    }
     const thin = try api.fontId(.{ .family = "GpuiTestWeightAxis", .weight = .THIN });
     try t.expectEqual(thin, try api.fontId(.{ .family = "GpuiTestWeightAxis", .weight = .init(-1) }));
     const other = try api.fontId(.{ .family = "GpuiTestWeightAxis", .weight = .THIN, .features = .disableLigatures() });
@@ -1789,4 +1797,36 @@ test "Linux scaler keeps a usable format 4 mapping when the shaper prefers forma
     try t.expectEqualSlices(u8, cmap[0..12], filtered[0..12]);
     try t.expectEqual(0xffff, ot.be16(filtered, 12));
     try t.expectEqualSlices(u8, cmap[14..], filtered[14..]);
+}
+
+test "Linux fractional primary weights resolve before rounding across a font generation" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    var system = try ts.TextSystem.init(a, t.io, api);
+    defer system.deinit();
+    var window = ts.WindowTextSystem.init(a, &system);
+    defer window.deinit();
+
+    const family = "GpuiTestFallback";
+    const request = f.Font{ .family = family, .weight = .init(500.25) };
+    const runs = [_]f.TextRun{.{ .font = request, .len = 1 }};
+    try system.addFonts(&.{regular});
+    const normal = try api.fontId(font(family));
+    var before = try window.shapeLine("y", px(16), &runs, null);
+    defer before.deinit();
+    try t.expectEqual(normal, before.layout.fontIdForIndex(0).?);
+
+    // font-kit selects from the original f32. The split at 500 is
+    // observable even when both requests round to the same u16.
+    try system.addFonts(&.{bold});
+    const heavy = try api.fontId(font(family).bold());
+    try t.expect(!normal.eql(heavy));
+    for ([_]f32{ 499.75, 500, 500.25, 501, 500, 500.25 }, [_]Id{ normal, normal, heavy, heavy, normal, heavy }) |weight, expected| {
+        try t.expectEqual(expected, try window.resolveFont(.{ .family = family, .weight = .init(weight) }));
+    }
+    var after = try window.shapeLine("y", px(16), &runs, null);
+    defer after.deinit();
+    try t.expectEqual(heavy, after.layout.fontIdForIndex(0).?);
+    try t.expectEqual(normal, before.layout.fontIdForIndex(0).?);
 }

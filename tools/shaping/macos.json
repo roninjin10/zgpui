@@ -1,0 +1,19 @@
+[
+  {"name":"macos-system-100","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":100}]},
+  {"name":"macos-system-200","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":200}]},
+  {"name":"macos-system-300","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":300}]},
+  {"name":"macos-system-400","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":400}]},
+  {"name":"macos-system-425","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":425}]},
+  {"name":"macos-system-450","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":450}]},
+  {"name":"macos-system-475","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":475}]},
+  {"name":"macos-system-500","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":500}]},
+  {"name":"macos-system-500.25","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":500.25}]},
+  {"name":"macos-system-550","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":550}]},
+  {"name":"macos-system-600","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":600}]},
+  {"name":"macos-system-700","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":700}]},
+  {"name":"macos-system-800","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":800}]},
+  {"name":"macos-system-900","size":15.25,"runs":[{"text":"AV 0Oo mW é","family":".SystemUIFont","weight":900}]},
+  {"name":"macos-system-italic","size":16.5,"runs":[{"text":"abc ","family":".SystemUIFont","weight":500,"italic":true},{"text":"abc ","family":".SystemUIFont","weight":500.25,"italic":true},{"text":"AV","family":".SystemUIFont","weight":800,"italic":true}]},
+  {"name":"macos-installed-family","size":18,"runs":[{"text":"Wa ","family":"Helvetica Neue","weight":500},{"text":"Wa ","family":"Helvetica Neue","weight":500.25},{"text":"Wa","family":"Helvetica Neue","weight":550}]},
+  {"name":"macos-mixed-sources","size":14,"runs":[{"text":"Weight ","family":".SystemUIFont","weight":500.25},{"text":"500","family":"Lilex","weight":500},{"text":" → ","family":".SystemUIFont","weight":600},{"text":"next","family":"IBM Plex Sans","weight":600,"italic":true}]}
+]

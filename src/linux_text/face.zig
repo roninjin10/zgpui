@@ -1,19 +1,30 @@
 //! Face identity, variable coordinates and metrics for the Apache-2.0 Zig
 //! rewrite of crates/gpui_renderer_wgpu/src/cosmic_text_system.rs,
-//! zed-font-kit 0.3 src/matching.rs, cosmic-text 0.19 src/font/system.rs,
+//! zed-font-kit 94b0f28 src/matching.rs, cosmic-text 0.19 src/font/system.rs,
 //! and the metrics paths in swash and skrifa 0.40.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const n = @import("native.zig");
 const f = @import("../font.zig");
+const matching = @import("../font/matching.zig");
 const design = @import("metrics.zig");
 const ot = @import("../font/opentype.zig");
 const p = @import("../text_system/platform.zig");
 
-/// Normalize the request before using it as a cache key.
+/// Normalize variable coordinates and the explicit cascade's target weight.
 pub fn weightOf(value: f.FontWeight) u16 {
     if (std.math.isNan(value.value)) return 400;
     return @intFromFloat(std.math.clamp(@round(value.value), 1, 1000));
+}
+
+/// Font-kit matches integral face weights against the unrounded query.
+/// Preserve which side of the rounded value was requested, including exact
+/// equality, without caching a distinct selection for every fractional value.
+pub fn selectionWeight(weight: f.FontWeight) f.FontWeight {
+    const rounded: f32 = @floatFromInt(weightOf(weight));
+    if (weight.value < rounded) return .init(rounded - 0.25);
+    if (weight.value > rounded) return .init(rounded + 0.25);
+    return .init(rounded);
 }
 
 fn fixed(bytes: []const u8, offset: usize) u16 {
@@ -68,15 +79,27 @@ fn distance(x: u16, y: u16) u32 {
     return @max(x, y) - @min(x, y);
 }
 
-// Linux enables GPUI's font-kit feature. Its CSS Fonts 3 matcher has a
-// specific 450 cutoff for the special choice between regular and medium.
-fn weightRank(weight: u16, target: u16) u32 {
-    if (weight == target) return 0;
-    if ((target >= 400 and target < 450 and weight == 500) or
-        (target >= 450 and target <= 500 and weight == 400)) return 1;
-    const band: u32 = if ((target <= 500) == (weight < target)) 1 else 2;
-    return (band << 16) | distance(weight, target);
+fn weightRank(weight: u16, target: f32) u32 {
+    // Within each tier the nearest face is simply the heaviest below the
+    // request or the lightest above it. Keep the query fractional.
+    const candidate: f32 = @floatFromInt(weight);
+    const tier: u32 = matching.weightTier(candidate, target);
+    return (tier << 16) | (if (candidate < target) ~weight else weight);
 }
+
+// GPUI selects the primary face with the original font-kit query before
+// rounding for cosmic-text's variable coordinates and fallback cascade.
+const MatchWeight = union(enum) {
+    primary: f32,
+    fallback: u16,
+
+    fn score(self: MatchWeight, w: u16) u32 {
+        return switch (self) {
+            .primary => |target| weightRank(w, target),
+            .fallback => |target| distance(w, target),
+        };
+    }
+};
 
 /// The AutoFallback rule in Skrifa's glyf scaler. Instructed TrueType
 /// and PostScript outlines go through their own interpreters.
@@ -334,20 +357,21 @@ pub const Face = struct {
             (style << 20) | (@as(u64, self.weight) << 4) | self.width;
     }
 
-    pub fn rank(self: *const Face, target: u16, style: f.FontStyle, fallback: bool) u32 {
-        const style_rank: u32 = if (self.style == style) 0 else if (fallback or self.style == .oblique or (style == .oblique and self.style == .italic)) 1 else 2;
+    pub fn rank(self: *const Face, target: MatchWeight, style: f.FontStyle) u32 {
+        const fallback = target == .fallback;
+        const style_rank: u32 = if (fallback) @intFromBool(self.style != style) else matching.styleRank(self.style, style);
         const stretch: u32 = if (fallback) 0 else if (self.width <= 5) 5 - self.width else self.width - 1;
         var score: u32 = std.math.maxInt(u32);
         if (self.axis) |axis| {
             var bytes = axis.instances;
             while (bytes.len != 0) : (bytes = bytes[axis.stride..]) {
                 const w = axis.clamp(fixed(bytes, axis.offset));
-                score = @min(score, if (fallback) distance(w, target) else weightRank(w, target));
+                score = @min(score, target.score(w));
             }
         }
         if (score == std.math.maxInt(u32)) {
             const w = self.drawnWeight(self.weight);
-            score = if (fallback) distance(w, target) else weightRank(w, target);
+            score = target.score(w);
         }
         return (stretch << 21) | (style_rank << 18) | score;
     }
@@ -409,6 +433,11 @@ test "Linux OpenType weight normalization and malformed axes" {
     try t.expectEqual(551, weightOf(.init(550.5)));
     try t.expect(weightRank(500, 400) < weightRank(300, 400));
     try t.expect(weightRank(500, 449) < weightRank(400, 449));
+    try t.expect(weightRank(500, 400.25) < weightRank(400, 400.25));
+    try t.expect(weightRank(500, 449.75) < weightRank(400, 449.75));
+    try t.expect(weightRank(400, 499.75) < weightRank(500, 499.75));
+    try t.expect(weightRank(700, 500.25) < weightRank(500, 500.25));
+    try t.expect(weightRank(300, 399.75) < weightRank(400, 399.75));
     try t.expect(weightRank(400, 450) < weightRank(500, 450));
     try t.expect(weightRank(400, 499) < weightRank(498, 499));
     try t.expect(weightRank(499, 499) < weightRank(400, 499));

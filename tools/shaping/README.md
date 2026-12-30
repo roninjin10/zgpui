@@ -24,8 +24,18 @@ the GPUI copies. Each client uses the same fallback families and any per-span
 prefix. The script temporarily adds an exclusively created binary source file
 to `gpui_visual_tests` and removes it on exit.
 
+On macOS the clients also read [installed font cases](macos.json) after the
+shared corpus. These exercise the system UI family at all nine conventional
+weights, the 450 and 500 cutoffs, fractional weights, italic runs, Helvetica
+Neue and a mix of installed and bundled faces. These cases use native
+fallbacks. The selected weights come from GPUI's pinned
+[font-kit matcher](https://github.com/zed-industries/font-kit/blob/94b0f28166665e8fd2f53ff6d268a14955c82269/src/matching.rs).
+Two different requests can resolve to the same face. Keep the generated
+`platform.txt` alongside saved traces to replay the same cases on another OS.
+
 Each JSON line records a case in paint order. A collection index, byte count
-and FNV-1a fingerprint identify the selected face across processes. The traces
+and FNV-1a fingerprint identify the font data across processes. Instances of a
+variable font can share these bytes even when their advances differ. The traces
 include line dimensions, native font metrics per run, glyph IDs and positions,
 UTF-8 cluster offsets, emoji flags, and unscaled glyph advances where available.
 Each UTF-8 scalar boundary records its selected face, x coordinate and both hit

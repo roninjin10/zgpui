@@ -6,6 +6,7 @@ const cf = @import("native.zig");
 const Ref = cf.Ref;
 const ot = @import("open_type.zig");
 const f = @import("../font.zig");
+const matching = @import("../font/matching.zig");
 const g = @import("../geometry.zig");
 const FontId = f.FontId;
 const eql = std.mem.eql;
@@ -22,7 +23,7 @@ const Family = struct { first: usize, count: usize };
 const Variation = struct { source: FontId, coordinate: u64 };
 
 const Properties = struct {
-    weight: f64 = 400,
+    weight: f32 = 400,
     width: f64 = 0,
     style: f.FontStyle = .normal,
 
@@ -34,41 +35,26 @@ const Properties = struct {
         return .{
             .weight = cssWeight(cf.numeric(traits, cf.kCTFontWeightTrait).?),
             .width = cf.numeric(traits, cf.kCTFontWidthTrait).?,
-            .style = if (ot.isItalic(native)) .italic else if (slant != 0) .oblique else .normal,
+            .style = if (ot.isItalic(native)) .italic else if (slant > 0) .oblique else .normal,
         };
     }
 
-    // Interpolate Apple's normalized trait on the CSS weight scale. Core
-    // Text's named weights are not equally spaced around regular.
-    fn cssWeight(value: f64) f64 {
-        // Core Text stores these coordinates as single-precision values.
-        // Comparing a widened 0.23f to 0.23 would put Medium above 500
-        // and select Regular at the discontinuity in CSS weight matching.
+    // GPUI selects with zed-font-kit's src/loaders/core_text.rs
+    // conversion. These anchors differ from AppKit's named SF weights.
+    fn cssWeight(value: f64) f32 {
         const trait: f32 = @floatCast(value);
-        const anchors = [_]f32{ -0.8, -0.6, -0.4, 0, 0.23, 0.3, 0.4, 0.56, 0.62 };
+        const anchors = [_]f32{ -0.7, -0.5, -0.23, 0, 0.2, 0.3, 0.4, 0.6, 0.8 };
         if (trait <= anchors[0]) return 100;
         for (anchors[1..], 1..) |upper, i| {
             if (trait <= upper) {
                 const fraction = (trait - anchors[i - 1]) / (upper - anchors[i - 1]);
-                return 100 * (@as(f32, @floatFromInt(i)) + fraction);
+                const index = @as(f32, @floatFromInt(i - 1)) + fraction;
+                return index * 100 + 100;
             }
         }
-        return 900;
-    }
-
-    fn styleRank(self: Properties, target: f.FontStyle) u8 {
-        if (self.style == target) return 0;
-        return switch (target) {
-            .normal, .italic => if (self.style == .oblique) 1 else 2,
-            .oblique => if (self.style == .italic) 1 else 2,
-        };
-    }
-
-    fn weightRank(self: Properties, target: f64) u8 {
-        if (target < 400) return @intFromBool(self.weight > target);
-        if (target > 500) return @intFromBool(self.weight < target);
-        if (self.weight >= target and self.weight <= 500) return 0;
-        return if (self.weight < target) 1 else 2;
+        // piecewise_linear_find_index returns the insertion index above
+        // the last anchor, i.e. one past its index.
+        return 1000;
     }
 
     /// CSS matching filters on stretch, then style, then weight. For normal
@@ -78,12 +64,12 @@ const Properties = struct {
             if ((x.width > 0) != (y.width > 0)) return x.width <= 0;
             return @abs(x.width) < @abs(y.width);
         }
-        const xs = x.styleRank(request.style);
-        const ys = y.styleRank(request.style);
+        const xs = matching.styleRank(x.style, request.style);
+        const ys = matching.styleRank(y.style, request.style);
         if (xs != ys) return xs < ys;
-        const target: f64 = if (std.math.isFinite(request.weight.value)) request.weight.value else 400;
-        const xw = x.weightRank(target);
-        const yw = y.weightRank(target);
+        const target: f32 = if (std.math.isFinite(request.weight.value)) request.weight.value else 400;
+        const xw = matching.weightTier(x.weight, target);
+        const yw = matching.weightTier(y.weight, target);
         if (xw != yw) return xw < yw;
         return @abs(x.weight - target) < @abs(y.weight - target);
     }

@@ -152,7 +152,7 @@ pub const LinuxTextSystem = struct {
 
     pub fn fontId(self: *LinuxTextSystem, descriptor: f.Font) !f.FontId {
         var normalized = descriptor;
-        normalized.weight = .init(@floatFromInt(@import("linux_text/face.zig").weightOf(descriptor.weight)));
+        normalized.weight = @import("linux_text/face.zig").selectionWeight(descriptor.weight);
         if (self.state.cached(normalized)) |id| return id orelse error.FontNotFound;
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);

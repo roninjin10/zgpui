@@ -68,7 +68,7 @@ impl Trace<'_> {
         Ok(face)
     }
 
-    fn record(&mut self, case: &Case) -> Result<Value> {
+    fn record(&mut self, case: &Case, gallery_fallbacks: bool) -> Result<Value> {
         let mut text = String::new();
         let mut inputs = Vec::new();
         let mut requested = Vec::new();
@@ -87,7 +87,7 @@ impl Trace<'_> {
                 } else {
                     FontFeatures::default()
                 },
-                fallbacks: Some(fallback_fonts(&prefix)),
+                fallbacks: gallery_fallbacks.then(|| fallback_fonts(&prefix)),
                 ..font(
                     span.family
                         .clone()
@@ -184,11 +184,18 @@ fn main() -> Result<()> {
         platform: platform.as_ref(),
         faces: HashMap::new(),
     };
-    for case in &corpus.cases {
-        let row = trace
-            .record(case)
-            .with_context(|| format!("shaping {}", case.name))?;
-        println!("{row}");
+    let native_cases: Vec<Case> = if cfg!(target_os = "macos") {
+        serde_json::from_slice(&fs::read(root.join("tools/shaping/macos.json"))?)?
+    } else {
+        Vec::new()
+    };
+    for (cases, gallery_fallbacks) in [(&corpus.cases, true), (&native_cases, false)] {
+        for case in cases {
+            let row = trace
+                .record(case, gallery_fallbacks)
+                .with_context(|| format!("shaping {}", case.name))?;
+            println!("{row}");
+        }
     }
     Ok(())
 }
