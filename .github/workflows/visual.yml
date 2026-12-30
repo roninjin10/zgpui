@@ -1,7 +1,7 @@
 name: Visual comparison with Rust GPUI
 on:
   push:
-    branches: ['ci/full-*', 'ci/visual-*']
+    branches: [main, 'ci/full-*', 'ci/visual-*']
   workflow_dispatch:
     inputs:
       report_only:
@@ -70,7 +70,7 @@ jobs:
           GITHUB_SHA="$GPUI_REVISION" cargo +1.100.0 run --locked -p gpui_visual_tests --features test-support --bin render_scenes -- --out "../target/reference/$RUNNER_OS"
       - name: Compare all images
         env:
-          REPORT_ONLY: ${{ github.event_name == 'push' || inputs.report_only }}
+          REPORT_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.report_only }}
         run: |
           status=0
           zig-out/bin/compare_scenes --baseline target/reference --current target/current --out target/report || status=$?

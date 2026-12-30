@@ -129,6 +129,11 @@ pub const ShapeTextOptions = struct {
     /// Defines where the vertical origin is placed when tracing paths.
     glyph_orientation: GlyphOrientation = .top,
 
+    /// Round the glyph-local scale and baseline origin to f32, matching
+    /// renderers which store outline transforms at that precision. The
+    /// caller's transformation and the layout measurements stay in Float.
+    f32_glyph_transform: bool = false,
+
     /// Can be used to denote the default option set.
     pub const default: ShapeTextOptions = .{};
 };
@@ -335,11 +340,12 @@ pub fn shape(
                 else
                     0.0;
 
-                // Set up our translate for the single glyph, then scale
-                path.transformation = path.transformation.translate(
-                    x + advance + pp1,
-                    y,
-                ).scale(scale, scale);
+                // Apply the glyph transform before the outer device matrix.
+                const origin = x + advance + pp1;
+                const glyph_x: Float = if (opts.f32_glyph_transform) @as(f32, @floatCast(origin)) else origin;
+                const glyph_y: Float = if (opts.f32_glyph_transform) @as(f32, @floatCast(y)) else y;
+                const glyph_scale: Float = if (opts.f32_glyph_transform) @as(f32, @floatCast(scale)) else scale;
+                path.transformation = path.transformation.translate(glyph_x, glyph_y).scale(glyph_scale, glyph_scale);
 
                 // Append the glyph to the path now
                 try path.appendPath(alloc, &outline.path);

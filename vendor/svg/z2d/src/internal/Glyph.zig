@@ -793,23 +793,17 @@ pub const Outline = struct {
                                 path,
                                 points.items[i - 1].x,
                                 points.items[i - 1].y,
-                                points.items[i].x,
-                                points.items[i].y,
+                                @floatFromInt(points.items[i].x),
+                                @floatFromInt(points.items[i].y),
                             );
                             state = .on_curve;
                             break :sw;
                         }
-                        // We can handle cubic beziers (actually that's what we
-                        // technically handle as can be seen by above, but it's
-                        // actually more worthwhile for simplicity's sake to just
-                        // sub-divide (lerp) the midpoint between our last
-                        // off-curve point and this one, and plot a quadratic. This
-                        // is also more correct for the TT/OT domain technically,
-                        // as all curves are technically quadratic; it's just some
-                        // fonts skip the endpoints that can be lerped from
-                        // successive control points.
-                        const end_x = (points.items[i].x + points.items[i - 1].x) >> 1;
-                        const end_y = (points.items[i].y + points.items[i - 1].y) >> 1;
+                        // Consecutive controls have an implicit on-curve
+                        // point halfway between them. It can lie on a half
+                        // font unit on either axis, even in an unscaled font.
+                        const end_x = midpoint(points.items[i].x, points.items[i - 1].x);
+                        const end_y = midpoint(points.items[i].y, points.items[i - 1].y);
                         try quadCurveTo(
                             alloc,
                             path,
@@ -828,8 +822,8 @@ pub const Outline = struct {
                             path,
                             points.items[i].x,
                             points.items[i].y,
-                            points.items[j].x,
-                            points.items[j].y,
+                            @floatFromInt(points.items[j].x),
+                            @floatFromInt(points.items[j].y),
                         );
                     }
                     try path.close(alloc);
@@ -844,13 +838,18 @@ pub const Outline = struct {
         self.* = undefined;
     }
 
+    fn midpoint(a: i16, b: i16) Float {
+        // Widen before adding, then average without truncating odd sums.
+        return @as(Float, @floatFromInt(@as(i32, a) + b)) * 0.5;
+    }
+
     fn quadCurveTo(
         alloc: std.mem.Allocator,
         path: *Path,
         control_x: i16,
         control_y: i16,
-        to_x: i16,
-        to_y: i16,
+        x3: Float,
+        y3: Float,
     ) (error{MalformedGlyph} || Path.Error || std.mem.Allocator.Error)!void {
         // NOTE: We take the current point here directly as we don't have a call to
         // do it right now. We also need to apply the inverse of the transformation
@@ -859,8 +858,6 @@ pub const Outline = struct {
         var x0 = (path.current_point orelse return error.MalformedGlyph).x;
         var y0 = (path.current_point orelse return error.MalformedGlyph).y;
         try path.transformation.deviceToUser(&x0, &y0);
-        const x3: Float = @floatFromInt(to_x);
-        const y3: Float = @floatFromInt(to_y);
 
         const x1 = x0 + 2.0 / 3.0 * (@as(Float, @floatFromInt(control_x)) - x0);
         const y1 = y0 + 2.0 / 3.0 * (@as(Float, @floatFromInt(control_y)) - y0);

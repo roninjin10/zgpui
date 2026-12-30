@@ -404,6 +404,34 @@ const SvgFontFixture = struct {
     }
 };
 
+test "SVG TrueType outlines preserve half-unit points at fractional device scales" {
+    var noop: ts.NoopTextSystem = .{};
+    var api: ts.PlatformTextSystem = .init(&noop);
+    var table = api.vtable.*;
+    table.fontId = SvgFontFixture.select;
+    table.fontData = SvgFontFixture.data;
+    api.vtable = &table;
+    var system = try ts.TextSystem.init(a, t.io, api);
+    defer system.deinit();
+    var renderer = s.SvgRenderer.init(a, .empty, &system);
+    defer renderer.deinit();
+    var parsed = try renderer.parseSvg(
+        \\<svg width="80" height="16" font-family="IBM Plex Sans" font-size="16">
+        \\<text x="40" y="13" text-anchor="middle">WiMi 012</text></svg>
+    );
+    defer parsed.deinit();
+
+    // Unpadded alpha CRCs for the embedded IBM Plex Sans Regular. The
+    // reference draws read-fonts 0.47.0 unscaled quadratic outlines with
+    // tiny-skia 0.12.0, winding fill, at 2x the four device scale factors.
+    const checksums = [_]u32{ 0x9d67314e, 0x4557e148, 0xd5bb8fc9, 0x817f8e79 };
+    for ([_]i32{ 160, 200, 240, 320 }, checksums) |width, expected| {
+        const mask = try parsed.renderAlphaMask(size(width, @divExact(width, 5)), .init(512));
+        defer mask.deinit();
+        try t.expectEqual(expected, std.hash.Crc32.hash(mask.bytes));
+    }
+}
+
 test "SVG chunk fallback selects a complete face across tspan boundaries and measures the resulting advances" {
     const fixture = SvgFontFixture;
     var noop: ts.NoopTextSystem = .{};

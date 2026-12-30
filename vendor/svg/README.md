@@ -44,6 +44,10 @@ Trailing whitespace in license files has been normalized.
   case the SVG backend performs the operation.
 * `z2d/src/text.zig` exposes character coverage from the retained
   font file for SVG font selection and preserves zero-width advances.
+  Platform SVG text uses the optional single-precision glyph transform
+  to match usvg placement before the outer SVG transform. TrueType
+  outlines in `z2d/src/internal/Glyph.zig` retain half-unit coordinates
+  between adjacent quadratic controls, as in read-fonts 0.47.0.
 * `z2d/src/font.zig` and `z2d/src/internal/Glyph.zig` add the Unicode
   many-to-one encoding and format 13 character map lookup. Format 4 applies
   the glyph delta modulo 65536 in both addressing modes. All three modified

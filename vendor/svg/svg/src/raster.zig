@@ -4704,6 +4704,10 @@ fn buildText(
 
     if (place.count == 0) return;
 
+    // usvg stores each outline's scale and baseline origin in a float
+    // transform before applying the enclosing SVG transform. Rounding
+    // only after device placement can move antialiasing samples.
+    const float_outline = opts.platform_fonts != null;
     const glyphs = layout.glyphs.items[place.first..][0..place.count];
     if (place.whole) {
         if (glyphs[0].face) |chosen| font = chosen.*;
@@ -4717,6 +4721,7 @@ fn buildText(
             .size = size,
             .transformation = ctm,
             .glyph_orientation = .baseline,
+            .f32_glyph_transform = float_outline,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Every other way this fails is the font or the string being
@@ -4738,7 +4743,9 @@ fn buildText(
         // Each glyph is turned about its own origin, which is where it sits
         // on the baseline rather than the corner of its ink, and stretched
         // along the line from there.
-        var placement = ctm.translate(g.x, g.y);
+        const x: f64 = if (float_outline) @as(f32, @floatCast(g.x)) else g.x;
+        const y: f64 = if (float_outline) @as(f32, @floatCast(g.y)) else g.y;
+        var placement = ctm.translate(x, y);
         if (g.rotate != 0) placement = placement.rotate(g.rotate * std.math.pi / 180.0);
         if (g.scale != 1) placement = placement.scale(g.scale, 1);
         const glyph = collapsed[g.start..g.end];
@@ -4748,6 +4755,7 @@ fn buildText(
             .size = size,
             .transformation = placement,
             .glyph_orientation = .baseline,
+            .f32_glyph_transform = float_outline,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.BadFont,
