@@ -562,6 +562,7 @@ test "windows.dispatcher randomized priorities advance during resize and restart
 }
 
 test "windows.dispatcher shutdown joins racing timers and cancels distant deadlines" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const t = std.testing;
     var queue = try ForegroundQueue.init(t.allocator, t.io, 0, 0);
     var executor = queue.executor().clone();
