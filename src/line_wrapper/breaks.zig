@@ -33,8 +33,27 @@ const fast_property: [fast_limit]u8 = blk: {
     break :blk table;
 };
 
+// A page with no internal range start has one class for all 256
+// scalars. Mixed pages keep the original search. Generate this from
+// the pinned data so future Unicode changes do not need new fast paths.
+const mixed = 255;
+const uniform_pages = blk: {
+    @setEvalBranchQuota(200_000);
+    var pages: [0x1100]u8 = @splat(mixed);
+    var index: usize = 0;
+    for (1..pages.len) |page| {
+        const low = page << 8;
+        while (index + 1 < data.ranges.len and data.ranges[index + 1] >> 8 <= low) index += 1;
+        if (index + 1 == data.ranges.len or data.ranges[index + 1] >> 8 >= low + 256)
+            pages[page] = @truncate(data.ranges[index]);
+    }
+    break :blk pages;
+};
+
 inline fn property(cp: u21) u8 {
     if (cp < fast_limit) return fast_property[cp];
+    const value = uniform_pages[cp >> 8];
+    if (value != mixed) return value;
     return searchProperty(cp);
 }
 
@@ -92,6 +111,11 @@ const Cursor = struct {
             const b1 = self.iter.bytes[offset + 1];
             self.iter.i = offset + 2;
             break :blk (@as(u21, b0 & 0x1f) << 6) | @as(u21, b1 & 0x3f);
+        } else if (b0 < 0xf0) blk: {
+            // init validates the complete string before iteration.
+            const bytes = self.iter.bytes[offset..][0..3];
+            self.iter.i = offset + 3;
+            break :blk (@as(u21, b0 & 0xf) << 12) | (@as(u21, bytes[1] & 0x3f) << 6) | (bytes[2] & 0x3f);
         } else self.iter.nextCodepoint().?;
         self.current = .{ .offset = offset, .cp = cp, .class = property(cp) };
         return self.current;
@@ -185,6 +209,25 @@ pub const BreakIterator = struct {
         return null;
     }
 };
+
+test "line break cursor and uniform pages agree with the range search for every Unicode scalar" {
+    const t = std.testing;
+    var bytes: [5]u8 = undefined;
+    bytes[0] = 'a';
+    for (0..0x110000) |value| {
+        if (value >= 0xd800 and value < 0xe000) continue;
+        const cp: u21 = @intCast(value);
+        const len = try std.unicode.utf8Encode(cp, bytes[1..]);
+        var cursor = BreakIterator.initUnchecked(bytes[0 .. 1 + @as(usize, len)]).cursor;
+        cursor.iter.i = 1;
+        const symbol = cursor.advance().?;
+        try t.expectEqual(1, symbol.offset);
+        try t.expectEqual(cp, symbol.cp);
+        try t.expectEqual(searchProperty(cp), symbol.class);
+        try t.expectEqual(cursor.iter.bytes.len, cursor.iter.i);
+        try t.expect(cursor.advance() == null);
+    }
+}
 
 test "strict line breaking, complex runs, regional indicators, joiners and mandatory boundaries" {
     const Case = struct { []const u8, []const usize };

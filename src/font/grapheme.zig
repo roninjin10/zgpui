@@ -144,8 +144,17 @@ pub const GraphemeIterator = struct {
             return bytes[start..self.utf8.i];
         }
         const first = nextCp(&self.utf8) orelse return null;
+        const initial = category(first);
+        // GB999 breaks between two ordinary scalars without consulting
+        // the Indic, emoji or regional-indicator state. Always inspect the
+        // next category, including at an ASCII / non-ASCII boundary.
+        if (initial == .any) {
+            var lookahead = self.utf8;
+            const cp = nextCp(&lookahead) orelse return bytes[start..self.utf8.i];
+            if (category(cp) == .any) return bytes[start..self.utf8.i];
+        }
         var boundary: Boundary = .{};
-        boundary.consume(first, category(first));
+        boundary.consume(first, initial);
         while (self.utf8.i < self.utf8.bytes.len) {
             var lookahead = self.utf8;
             const cp = nextCp(&lookahead).?;
@@ -208,5 +217,37 @@ test "grapheme page summary matches the full Unicode classifier and every three-
         try t.expectEqual(cp, nextCp(&iter).?);
         try t.expectEqual(3, iter.i);
         try t.expect(nextCp(&iter) == null);
+    }
+}
+
+test "grapheme iterator agrees with the full boundary state across mixed UTF-8 encodings" {
+    const alphabet = [_]u21{ 'A', 'z', ' ', '\r', '\n', 0x301, 0x94d, 0x915, 0x93e, 0x600, 0x200c, 0x200d, 0x1f600, 0x1f1e7, 0xfe0f, 0x65e5, 0x3105, 0x20001, 0x1100, 0x1161, 0x11a8, 0xac00 };
+    var rng = std.Random.DefaultPrng.init(0xb3b0_1489);
+    const random = rng.random();
+    var bytes: [1024]u8 = undefined;
+    for (0..256) |_| {
+        var len: usize = 0;
+        while (bytes.len - len >= 4) {
+            len += try std.unicode.utf8Encode(alphabet[random.uintLessThan(usize, alphabet.len)], bytes[len..]);
+        }
+        var reference = std.unicode.Utf8View.initUnchecked(bytes[0..len]).iterator();
+        var actual = GraphemeIterator.initUnchecked(bytes[0..len]);
+        while (reference.i < len) {
+            const start = reference.i;
+            const first = reference.nextCodepoint().?;
+            var state: Boundary = .{};
+            state.consume(first, searchCategory(first));
+            while (reference.i < len) {
+                var ahead = reference;
+                const cp = ahead.nextCodepoint().?;
+                const cat = searchCategory(cp);
+                if (!state.joins(cat)) break;
+                state.consume(cp, cat);
+                reference = ahead;
+            }
+            try std.testing.expectEqualStrings(bytes[start..reference.i], actual.next() orelse return error.MissingCluster);
+        }
+        try std.testing.expectEqual(len, actual.offset());
+        try std.testing.expect(actual.next() == null);
     }
 }
