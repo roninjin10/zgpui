@@ -227,16 +227,19 @@ pub const AtlasKey = union(enum) {
     }
 
     pub fn hash(self: AtlasKey) u64 {
-        var hasher = std.hash.Wyhash.init(@backingInt(self));
-        switch (self) {
-            .glyph => |p| std.hash.autoHash(&hasher, p.hash()),
-            .svg => |p| {
+        return switch (self) {
+            .glyph => |p| p.hash(),
+            .svg => |p| blk: {
+                var hasher = std.hash.Wyhash.init(1);
                 std.hash.autoHash(&hasher, p.size);
                 hasher.update(p.path);
+                break :blk hasher.final();
             },
-            .image => |p| std.hash.autoHash(&hasher, p),
-        }
-        return hasher.final();
+            .image => |p| blk: {
+                const words = [2]u64{ @backingInt(p.image_id), @as(u64, p.frame_index) };
+                break :blk std.hash.Wyhash.hash(2, std.mem.asBytes(&words));
+            },
+        };
     }
 };
 

@@ -129,7 +129,12 @@ const NodeBounds = struct {
         return .{ .min_x = keys[0], .min_y = keys[1], .max_x = keys[2], .max_y = keys[3] };
     }
 
-    fn halfPerimeter(self: NodeBounds) f32 {
+    inline fn halfPerimeter(self: NodeBounds) f32 {
+        if ((self.min_x | self.min_y | self.max_x | self.max_y) >= 0) {
+            const w = @as(f32, @bitCast(self.max_x)) - @as(f32, @bitCast(self.min_x));
+            const h = @as(f32, @bitCast(self.max_y)) - @as(f32, @bitCast(self.min_y));
+            return (if (w > 0) w else 0) + (if (h > 0) h else 0);
+        }
         return heuristicExtent(self.min_x, self.max_x) + heuristicExtent(self.min_y, self.max_y);
     }
 
@@ -171,11 +176,11 @@ inline fn decodeLanes(keys: IntLanes) FloatLanes {
     return @bitCast(totalOrderLanes(keys));
 }
 
-inline fn extentLanes(low: IntLanes, high: IntLanes, has_negative: bool) FloatLanes {
-    const length = if (has_negative) blk: {
-        @branchHint(.unlikely);
-        break :blk decodeLanes(high) - decodeLanes(low);
-    } else @as(FloatLanes, @bitCast(high)) - @as(FloatLanes, @bitCast(low));
+inline fn extentLanes(low: IntLanes, high: IntLanes, comptime has_negative: bool) FloatLanes {
+    const length = if (has_negative)
+        decodeLanes(high) - decodeLanes(low)
+    else
+        @as(FloatLanes, @bitCast(high)) - @as(FloatLanes, @bitCast(low));
     const zero: FloatLanes = @splat(0);
     return @select(f32, length > zero, length, zero);
 }
@@ -323,12 +328,15 @@ fn Page(comptime Child: type) type {
             self.putSorted(slot, .{ .bounds = b, .key = key, .child = self.children[slot] });
         }
 
-        fn push(self: *Self, item: Entry) void {
+        inline fn push(self: *Self, item: Entry) void {
             assert(!self.isFull());
-            const slot = self.len;
+            var slot: usize = self.len;
             self.len += 1;
             self.used_mask = (self.used_mask << 1) | 1;
-            self.putSorted(slot, item);
+            while (slot > 0 and self.keys[slot - 1] > item.key) : (slot -= 1) {
+                self.set(slot, self.entry(slot - 1));
+            }
+            self.set(slot, item);
         }
 
         /// Split nine entries by center on the longer axis. The caller
@@ -433,7 +441,33 @@ fn chooseSubtree(page: *const InternalPage, b: NodeBounds) u3 {
     // bit pattern. Check all signs together, including inverted extents,
     // before reinterpreting the common positive-only page as floats.
     const signs = min_x | min_y | max_x | max_y;
-    const has_negative = (@reduce(.Min, signs) | b.min_x | b.min_y | b.max_x | b.max_y) < 0;
+    if ((@reduce(.Min, signs) | b.min_x | b.min_y | b.max_x | b.max_y) < 0) {
+        @branchHint(.unlikely);
+        return chooseSubtreeSigned(page.len, b, min_x, min_y, max_x, max_y);
+    }
+    return chooseSubtreeImpl(page.len, b, min_x, min_y, max_x, max_y, false);
+}
+
+noinline fn chooseSubtreeSigned(
+    len: u8,
+    b: NodeBounds,
+    min_x: IntLanes,
+    min_y: IntLanes,
+    max_x: IntLanes,
+    max_y: IntLanes,
+) u3 {
+    return chooseSubtreeImpl(len, b, min_x, min_y, max_x, max_y, true);
+}
+
+inline fn chooseSubtreeImpl(
+    len: u8,
+    b: NodeBounds,
+    min_x: IntLanes,
+    min_y: IntLanes,
+    max_x: IntLanes,
+    max_y: IntLanes,
+    comptime has_negative: bool,
+) u3 {
     const perimeters = extentLanes(min_x, max_x, has_negative) + extentLanes(min_y, max_y, has_negative);
     const widths = extentLanes(@min(min_x, broadcast(b.min_x)), @max(max_x, broadcast(b.max_x)), has_negative);
     const heights = extentLanes(@min(min_y, broadcast(b.min_y)), @max(max_y, broadcast(b.max_y)), has_negative);
@@ -443,7 +477,7 @@ fn chooseSubtree(page: *const InternalPage, b: NodeBounds) u3 {
     // Constant candidate indices let the compiler keep the scores in
     // registers. Stop at len even when inactive lanes contain old values.
     inline for (1..page_capacity) |slot| {
-        if (slot >= page.len) return @intCast(best);
+        if (slot >= len) return @intCast(best);
         if (growth[slot] < growth[best] or
             (growth[slot] == growth[best] and sizes[slot] < sizes[best]))
         {
@@ -513,8 +547,9 @@ const PageTree = struct {
                 if (child.leaf) {
                     scanLeaf(&self.leaf_pages.items[child.index], query, best);
                 } else {
-                    // Save one mask per branch, skipping single-child paths.
-                    if (mask != 0) {
+                    // Save one mask per branch, skipping single-child paths
+                    // and remaining siblings already bounded by best.key.
+                    if (mask != 0 and page.keys[highestSlot(mask)] > best.key) {
                         stack[depth] = .{ .page_index = index, .mask = mask };
                         depth += 1;
                     }
@@ -600,8 +635,12 @@ const PageTree = struct {
                 // Redistribution below this point adds only b and its key.
                 // If both are already covered, all ancestors are up to date.
                 const previous = page.lanes.get(slot);
-                if (key <= page.keys[slot] and previous.contains(b)) break;
-                page.update(slot, previous.unite(b), @max(page.keys[slot], key));
+                if (key <= page.keys[slot]) {
+                    if (previous.contains(b)) break;
+                    page.lanes.set(slot, previous.unite(b));
+                } else {
+                    page.update(slot, previous.unite(b), key);
+                }
             }
         }
 
@@ -626,6 +665,8 @@ pub const BoundsTree = struct {
     allocator: Allocator,
     tiers: [tier_count]PageTree = @splat(.{}),
     scene_bounds: ?NodeBounds = null,
+    large_threshold: f32 = 0,
+    medium_threshold: f32 = 0,
     max_leaf: ?struct { bounds: NodeBounds, key: Key } = null,
 
     pub const InsertError = Allocator.Error || error{ DrawOrderOverflow, PageLimitExceeded };
@@ -645,6 +686,8 @@ pub const BoundsTree = struct {
     pub fn clear(self: *BoundsTree) void {
         for (&self.tiers) |*tier| tier.clear();
         self.scene_bounds = null;
+        self.large_threshold = 0;
+        self.medium_threshold = 0;
         self.max_leaf = null;
     }
 
@@ -681,20 +724,34 @@ pub const BoundsTree = struct {
     /// Keep page traversal and allocation off the cached containment path.
     /// Publish both summaries only after the selected tier has committed.
     fn store(self: *BoundsTree, b: NodeBounds, key: Key) InsertError!void {
-        const scene = if (self.scene_bounds) |old| old.unite(b) else b;
-        try self.tiers[tierFor(b, scene)].insert(self.allocator, b, key);
+        const scene, const large, const medium = if (self.scene_bounds) |old| blk: {
+            if (old.contains(b)) break :blk .{ old, self.large_threshold, self.medium_threshold };
+            const united = old.unite(b);
+            const total = united.halfPerimeter();
+            break :blk .{ united, total * large_tier_min_fraction, total * medium_tier_min_fraction };
+        } else blk: {
+            const total = b.halfPerimeter();
+            break :blk .{ b, total * large_tier_min_fraction, total * medium_tier_min_fraction };
+        };
+        try self.tiers[tierForThresholds(b, large, medium)].insert(self.allocator, b, key);
         self.scene_bounds = scene;
+        self.large_threshold = large;
+        self.medium_threshold = medium;
         if (self.max_leaf == null or key >= self.max_leaf.?.key) {
             self.max_leaf = .{ .bounds = b, .key = key };
         }
     }
 
-    fn tierFor(b: NodeBounds, scene: NodeBounds) usize {
+    inline fn tierForThresholds(b: NodeBounds, large: f32, medium: f32) usize {
         const size = b.halfPerimeter();
-        const total = scene.halfPerimeter();
-        if (size > total * large_tier_min_fraction) return 0;
-        if (size > total * medium_tier_min_fraction) return 1;
+        if (size > large) return 0;
+        if (size > medium) return 1;
         return 2;
+    }
+
+    fn tierFor(b: NodeBounds, scene: NodeBounds) usize {
+        const total = scene.halfPerimeter();
+        return tierForThresholds(b, total * large_tier_min_fraction, total * medium_tier_min_fraction);
     }
 
     inline fn findMaxKeyAbove(self: *const BoundsTree, query: NodeBounds, floor: Key) SearchResult {
@@ -706,7 +763,15 @@ pub const BoundsTree = struct {
 
     fn searchTiers(self: *const BoundsTree, query: NodeBounds, floor: Key, upper_bound: Key) SearchResult {
         var best: SearchResult = .{ .key = floor };
-        for (&self.tiers) |*tier| {
+        // Search the highest-key tier first to prune lower tiers immediately,
+        // breaking ties in tier order (large -> medium -> small) to favor subsumption.
+        var order = [tier_count]usize{ 0, 1, 2 };
+        if (self.tiers[order[0]].root_max_key < self.tiers[order[1]].root_max_key) std.mem.swap(usize, &order[0], &order[1]);
+        if (self.tiers[order[1]].root_max_key < self.tiers[order[2]].root_max_key) std.mem.swap(usize, &order[1], &order[2]);
+        if (self.tiers[order[0]].root_max_key < self.tiers[order[1]].root_max_key) std.mem.swap(usize, &order[0], &order[1]);
+        for (order) |tier_ix| {
+            const tier = &self.tiers[tier_ix];
+            if (tier.root_max_key <= best.key) break;
             tier.search(query, &best);
             if (best.key == upper_bound) break;
         }
@@ -1465,4 +1530,33 @@ test "page splits match scalar stable sorts for exceptional coordinates, ties an
             for (part, 0..) |entry, slot| try testing.expectEqual(entry, page.entry(slot));
         }
     }
+}
+
+test "cached tier thresholds stay exact across expansion, clear and allocation failure" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .resize_fail_index = 0 });
+    var tree = BoundsTree.init(failing.allocator());
+    defer tree.deinit();
+    _ = try tree.insert(rect(0, 0, 100, 100), .quad, .quad);
+    try testing.expectEqual(@as(f32, 200 * large_tier_min_fraction), tree.large_threshold);
+    try testing.expectEqual(@as(f32, 200 * medium_tier_min_fraction), tree.medium_threshold);
+    // Inserting a contained rectangle keeps the thresholds unchanged.
+    _ = try tree.insert(rect(10, 10, 4, 4), .monochrome_sprite, .underline);
+    try testing.expectEqual(@as(f32, 200 * large_tier_min_fraction), tree.large_threshold);
+    // Expanding to 115 by 115 gives a half-perimeter of 230. The new
+    // rectangle has 40, between 230/16 and 230/4, in the empty middle tier.
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, tree.insert(rect(95, 95, 20, 20), .underline, .underline));
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectEqual(@as(f32, 200), tree.scene_bounds.?.halfPerimeter());
+    try testing.expectEqual(@as(f32, 200 * medium_tier_min_fraction), tree.medium_threshold);
+    try testing.expectEqual(@as(f32, 200 * large_tier_min_fraction), tree.large_threshold);
+    failing.fail_index = std.math.maxInt(usize);
+    // Expand scene bounds and verify cached thresholds match recomputed scene bounds.
+    _ = try tree.insert(rect(0, 0, 400, 400), .shadow, .shadow);
+    const total = tree.scene_bounds.?.halfPerimeter();
+    try testing.expectEqual(total * large_tier_min_fraction, tree.large_threshold);
+    try testing.expectEqual(total * medium_tier_min_fraction, tree.medium_threshold);
+    tree.clear();
+    try testing.expectEqual(@as(f32, 0), tree.large_threshold);
+    try testing.expectEqual(@as(f32, 0), tree.medium_threshold);
 }

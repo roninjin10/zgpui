@@ -285,6 +285,69 @@ pub const SpritePainter = struct {
         try self.scene.insertPrimitive(sprite.primitive());
     }
 
+    /// Paint a uniformly styled span of shaped glyphs, hoisting paint checks,
+    /// journal dispatch, baseline Y quantization, and invariant glyph key fields.
+    pub fn paintGlyphSpan(
+        self: *SpritePainter,
+        run: *const PreparedGlyphRun,
+        state: *const GlyphPaintState,
+        origin_x: P,
+        start_x: P,
+        row_y: f32,
+        glyphs: []const @import("line_layout.zig").ShapedGlyph,
+    ) !void {
+        try self.checkPaint();
+        const scale = self.scale_factor;
+        const records = self.journal();
+        const prepared = WindowGlyphCache.PreparedKey.init(run, scale);
+        const default_y, const default_dy = glyph.Baseline.axisY((row_y + 0.0) * scale);
+        const mask = run.content_mask.bounds;
+        const subpixel = run.subpixel_rendering;
+        const RecordsGlyph = @import("window_sprites/records.zig").Glyph;
+        for (glyphs) |*item| {
+            const x_px = origin_x.value + (item.position.x.value - start_x.value);
+            if (item.is_emoji) {
+                @branchHint(.unlikely);
+                try self.paintEmojiWithState(state, .init(g.px(x_px), g.px(row_y + item.position.y.value)), run.font_id, item.id, run.font_size);
+                continue;
+            }
+            const bx, const dx = glyph.Baseline.axisX(x_px * scale);
+            const by, const dy = if (item.position.y.value == 0)
+                .{ default_y, default_dy }
+            else
+                glyph.Baseline.axisY((row_y + item.position.y.value) * scale);
+            const resolved = try @call(.always_inline, WindowGlyphCache.resolvePreparedGlyph, .{
+                &self.glyph_cache, prepared, run, scale, item.id, g.Point(S).init(bx, by), g.Point(u8).init(dx, dy), mask, self.text_system, self.sprite_atlas,
+            }) orelse continue;
+            if (records) |rec| {
+                const sprite = RecordsGlyph{
+                    .bounds = resolved.bounds,
+                    .content_mask = run.content_mask,
+                    .color = run.color,
+                    .tile = resolved.tile,
+                    .subpixel = subpixel,
+                };
+                try rec.paintGlyph(&sprite);
+            } else if (subpixel) {
+                const sprite = sc.SubpixelSprite{
+                    .bounds = resolved.bounds,
+                    .content_mask = run.content_mask,
+                    .color = run.color,
+                    .tile = resolved.tile,
+                };
+                try self.scene.insertPrimitive(&sprite);
+            } else {
+                const sprite = sc.MonochromeSprite{
+                    .bounds = resolved.bounds,
+                    .content_mask = run.content_mask,
+                    .color = run.color,
+                    .tile = resolved.tile,
+                };
+                try self.scene.insertPrimitive(&sprite);
+            }
+        }
+    }
+
     /// Emoji are untinted color bitmaps, always on whole device pixels.
     pub fn paintEmoji(self: *SpritePainter, origin: Point, font_id: f.FontId, glyph_id: f.GlyphId, font_size: P) !void {
         self.assertPainting();

@@ -115,6 +115,9 @@ noinline fn paintSpan(placed: l.PlacedRow, baseline: Pixels, glyphs: []const l.S
     const painter = if (comptime std.meta.hasMethod(@TypeOf(window), "spritePainter")) window.spritePainter() else window;
     const run = try painter.prepareGlyphRun(state, font_id, size, color);
     const y = placed.origin.y.value + baseline.value;
+    if (comptime @TypeOf(painter) == *@import("../window_sprites.zig").SpritePainter) {
+        return painter.paintGlyphSpan(&run, state, placed.origin.x, placed.start_x, y, glyphs);
+    }
     for (glyphs) |*glyph| {
         // Anchor every position to the row to avoid drift on long lines.
         const origin = point(placed.glyphX(glyph), px(y + glyph.position.y.value));

@@ -6,7 +6,8 @@ const color = @import("../color.zig");
 const m = @import("native.zig");
 const pipelines = @import("pipelines.zig");
 const buffers = @import("buffers.zig");
-const Pass = @import("pass.zig").Pass;
+const pass_mod = @import("pass.zig");
+const Pass = pass_mod.Pass;
 const MetalAtlas = @import("atlas.zig").MetalAtlas;
 const Frame = buffers.Frame;
 const Allocator = std.mem.Allocator;
@@ -114,10 +115,13 @@ pub const MetalRenderer = struct {
     display_p3: bool,
     command_queue: Id,
     states: pipelines.Pipelines,
+    render_pass: pass_mod.RenderPass,
     atlas: *MetalAtlas,
     video_cache: Id,
     depth_texture: ?Id = null,
+    depth_size: Size = .{},
     headless_target: ?Id = null,
+    headless_size: Size = .{},
 
     /// Creates an unattached CAMetalLayer. The caller manages view attachment.
     pub fn init(context: Context, transparent: bool, display_p3: bool) !MetalRenderer {
@@ -151,6 +155,8 @@ pub const MetalRenderer = struct {
         const apple = m.appleGpu(device);
         var states = try pipelines.Pipelines.init(device);
         errdefer states.deinit();
+        var render_pass = try pass_mod.RenderPass.init(!transparent);
+        errdefer render_pass.deinit();
         const queue = send(?Id, device, "newCommandQueue", .{}) orelse return error.CommandQueueCreationFailed;
         errdefer m.release(queue);
         const atlas = try MetalAtlas.init(context.allocator, device, m.ios or apple);
@@ -168,6 +174,7 @@ pub const MetalRenderer = struct {
             .context = context.retain(),
             .command_queue = queue,
             .states = states,
+            .render_pass = render_pass,
             .atlas = atlas,
             .is_opaque = !transparent,
             .display_p3 = display_p3,
@@ -182,6 +189,7 @@ pub const MetalRenderer = struct {
         releaseTexture(&self.headless_target);
         m.CFRelease(self.video_cache);
         self.atlas.deinit();
+        self.render_pass.deinit();
         self.states.deinit();
         m.release(self.command_queue);
         if (self.metal_layer) |obj| m.release(obj);
@@ -315,8 +323,9 @@ pub const MetalRenderer = struct {
 
     fn cachedTexture(self: *MetalRenderer, size: Size, depth: bool) !Id {
         const slot = if (depth) &self.depth_texture else &self.headless_target;
+        const cached_size = if (depth) &self.depth_size else &self.headless_size;
         if (slot.*) |texture| {
-            if (m.textureSize(texture).eql(size)) return texture;
+            if (cached_size.eql(size)) return texture;
         }
         const fresh = if (depth)
             try m.newTexture(self.device, size, .depth32, .target, if (self.apple_gpu) .memoryless else .private)
@@ -324,6 +333,7 @@ pub const MetalRenderer = struct {
             try m.newTexture(self.device, size, .bgra8, .read_target, .private);
         releaseTexture(slot);
         slot.* = fresh;
+        cached_size.* = size;
         return fresh;
     }
 
@@ -342,6 +352,10 @@ pub const MetalRenderer = struct {
         try m.checkSize(size);
         const pool = m.objc_autoreleasePoolPush();
         defer m.objc_autoreleasePoolPop(pool);
+        return self.prepareValidatedFrame(scene, target, size);
+    }
+
+    fn prepareValidatedFrame(self: *MetalRenderer, scene: anytype, target: Id, size: Size) !Frame {
         var writer = try buffers.Writer.init(self.context, self.device, self.unified_memory);
         defer writer.deinit();
         const bindings = try writer.writeInstances(scene);
@@ -356,6 +370,7 @@ pub const MetalRenderer = struct {
             .bindings = &bindings,
             .pipelines = &self.states,
             .planes = &planes,
+            .render_pass = &self.render_pass,
         };
         try pass.encode(command, target, depth, size, self.is_opaque, scene);
         return Frame.init(command, &writer, self.atlas, &planes);
@@ -368,7 +383,7 @@ pub const MetalRenderer = struct {
         const pool = m.objc_autoreleasePoolPush();
         defer m.objc_autoreleasePoolPop(pool);
         const target = try self.cachedTexture(size, false);
-        var frame = try self.prepareFrame(scene, target);
+        var frame = try self.prepareValidatedFrame(scene, target, size);
         frame.commit();
         return frame;
     }
@@ -390,7 +405,7 @@ pub const MetalRenderer = struct {
         const shared = m.ios or self.apple_gpu;
         const target = try m.newTexture(self.device, size, .bgra8, .read_target, if (shared) .shared else .managed);
         defer m.release(target);
-        var frame = try self.prepareFrame(scene, target);
+        var frame = try self.prepareValidatedFrame(scene, target, size);
         defer frame.deinit();
         if (!shared) try synchronize(frame.command, target);
         frame.commit();

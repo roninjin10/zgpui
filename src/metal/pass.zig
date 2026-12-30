@@ -76,21 +76,93 @@ fn setViewport(encoder: Id, size: Size, near: f64, far: f64) void {
     send(void, encoder, "setViewport:", .{v});
 }
 
-fn newEncoder(command: Id, target: Id, depth: Id, is_opaque: bool) !Id {
-    const desc = try m.new("MTLRenderPassDescriptor");
-    defer m.release(desc);
-    const color = pipelines.colorAttachment(desc);
-    send(void, color, "setTexture:", .{target});
-    send(void, color, "setStoreAction:", .{1}); // Store
-    send(void, color, "setLoadAction:", .{2}); // Clear
-    send(void, color, "setClearColor:", .{ClearColor{ .a = if (is_opaque) 1 else 0 }});
-    const z = send(Id, desc, "depthAttachment", .{});
-    send(void, z, "setTexture:", .{depth});
-    send(void, z, "setLoadAction:", .{2});
-    send(void, z, "setClearDepth:", .{0.0});
-    send(void, z, "setStoreAction:", .{0}); // DontCare, including memoryless textures.
-    return send(?Id, command, "renderCommandEncoderWithDescriptor:", .{desc}) orelse error.RenderEncoderCreationFailed;
-}
+/// Reusable MTLRenderPassDescriptor with fixed load/store actions.
+/// Texture attachments are detached immediately after creating the encoder
+/// so drawables and transient offscreen targets are never retained past encoding.
+pub const RenderPass = struct {
+    descriptor: Id,
+    color: Id,
+    depth: Id,
+    is_opaque: bool,
+
+    pub fn init(is_opaque: bool) !RenderPass {
+        const desc = try m.new("MTLRenderPassDescriptor");
+        errdefer m.release(desc);
+        const color = pipelines.colorAttachment(desc);
+        send(void, color, "setStoreAction:", .{1}); // Store
+        send(void, color, "setLoadAction:", .{2}); // Clear
+        send(void, color, "setClearColor:", .{ClearColor{ .a = if (is_opaque) 1 else 0 }});
+        const z = send(Id, desc, "depthAttachment", .{});
+        send(void, z, "setLoadAction:", .{2});
+        send(void, z, "setClearDepth:", .{0.0});
+        send(void, z, "setStoreAction:", .{0}); // DontCare, including memoryless textures.
+        return .{ .descriptor = desc, .color = color, .depth = z, .is_opaque = is_opaque };
+    }
+
+    pub fn deinit(self: *RenderPass) void {
+        m.release(self.descriptor);
+        self.* = undefined;
+    }
+
+    fn newEncoder(self: *RenderPass, command: Id, target: Id, depth: Id, is_opaque: bool) !Id {
+        if (self.is_opaque != is_opaque) {
+            send(void, self.color, "setClearColor:", .{ClearColor{ .a = if (is_opaque) 1 else 0 }});
+            self.is_opaque = is_opaque;
+        }
+        send(void, self.color, "setTexture:", .{target});
+        defer send(void, self.color, "setTexture:", .{null});
+        send(void, self.depth, "setTexture:", .{depth});
+        defer send(void, self.depth, "setTexture:", .{null});
+        return send(?Id, command, "renderCommandEncoderWithDescriptor:", .{self.descriptor}) orelse error.RenderEncoderCreationFailed;
+    }
+};
+
+const EncoderState = struct {
+    encoder: Id,
+    pipelines: *const pipelines.Pipelines,
+    size: Size,
+    near: f64 = 0,
+    far: f64 = 1,
+    pipeline: ?Pipeline = null,
+    vertex2: ?buffers.Binding = null,
+    fragment2: ?buffers.Binding = null,
+    sprite_size: ?Size = null,
+    fragment_tex4: ?Id = null,
+
+    inline fn bindPipeline(self: *EncoderState, kind: Pipeline) void {
+        if (self.pipeline == kind) return;
+        self.pipelines.bind(self.encoder, kind);
+        self.pipeline = kind;
+    }
+
+    inline fn setViewportIfNeeded(self: *EncoderState, near: f64, far: f64) void {
+        if (self.near == near and self.far == far) return;
+        setViewport(self.encoder, self.size, near, far);
+        self.near = near;
+        self.far = far;
+    }
+
+    inline fn bindVertex2(self: *EncoderState, binding: buffers.Binding) void {
+        if (self.vertex2) |current| {
+            if (current.eql(binding)) return;
+        }
+        binding.vertex(self.encoder, 2);
+        self.vertex2 = binding;
+    }
+
+    inline fn bindFragment2(self: *EncoderState, binding: buffers.Binding) void {
+        if (self.fragment2) |current| {
+            if (current.eql(binding)) return;
+        }
+        binding.fragment(self.encoder, 2);
+        self.fragment2 = binding;
+    }
+
+    inline fn bindBoth2(self: *EncoderState, binding: buffers.Binding) void {
+        self.bindVertex2(binding);
+        self.bindFragment2(binding);
+    }
+};
 
 fn vertexBytes(encoder: Id, index: usize, value: anytype) void {
     send(void, encoder, "setVertexBytes:length:atIndex:", .{ &value, @as(usize, @sizeOf(@TypeOf(value))), index });
@@ -118,9 +190,10 @@ pub const Pass = struct {
     atlas: *MetalAtlas,
     cache: Id,
     planes: *buffers.Planes,
+    render_pass: *RenderPass,
 
     pub fn encode(self: Pass, command: Id, target: Id, depth: Id, size: Size, is_opaque: bool, scene: anytype) !void {
-        const encoder = try newEncoder(command, target, depth, is_opaque);
+        const encoder = try self.render_pass.newEncoder(command, target, depth, is_opaque);
         defer send(void, encoder, "endEncoding", .{});
         const count: u32 = @intCast(scene.quads.items.len);
         var cursor = Cursor{ .scale = depthScale(count) };
@@ -128,11 +201,12 @@ pub const Pass = struct {
         vertexBytes(encoder, 0, size);
         vertexBytes(encoder, 1, cursor.scale);
 
+        var state = EncoderState{ .encoder = encoder, .pipelines = self.pipelines, .size = size };
         const b = self.bindings;
         if (count > 0) {
-            self.pipelines.bind(encoder, .opaque_quad);
+            state.bindPipeline(.opaque_quad);
             send(void, encoder, "setDepthStencilState:", .{self.pipelines.depth_write});
-            b.quads.vertex(encoder, 2);
+            state.bindVertex2(b.quads);
             vertexBytes(encoder, 3, count);
             strip(encoder, .{ .start = 0, .end = count });
         }
@@ -142,50 +216,67 @@ pub const Pass = struct {
             const draw = cursor.advance(scene, batch);
             const r = draw.range;
             if (r.start == r.end) continue;
-            setViewport(encoder, size, draw.near, draw.far);
+            state.setViewportIfNeeded(draw.near, draw.far);
             switch (batch) {
-                .shadows => self.basic(encoder, .shadow, b.shadows, r),
-                .quads => self.basic(encoder, .quad, b.quads, r),
-                .underlines => self.basic(encoder, .underline, b.underlines, r),
+                .shadows => self.basic(&state, .shadow, b.shadows, r),
+                .quads => self.basic(&state, .quad, b.quads, r),
+                .underlines => self.basic(&state, .underline, b.underlines, r),
                 .paths => {
-                    self.pipelines.bind(encoder, .path_tile);
-                    b.path_tiles.both(encoder, 2);
+                    state.bindPipeline(.path_tile);
+                    state.bindBoth2(b.path_tiles);
                     b.path_curves.fragment(encoder, 3);
                     b.path_paints.both(encoder, 4);
                     strip(encoder, r);
                 },
-                .monochrome_sprites => |s| self.sprites(encoder, .monochrome_sprite, b.monochrome_sprites, s.texture_id, r, scene.monochrome_sprites.items),
-                .polychrome_sprites => |s| self.sprites(encoder, .polychrome_sprite, b.polychrome_sprites, s.texture_id, r, scene.polychrome_sprites.items),
+                .monochrome_sprites => |s| self.sprites(&state, .monochrome_sprite, b.monochrome_sprites, s.texture_id, r, scene.monochrome_sprites.items),
+                .polychrome_sprites => |s| self.sprites(&state, .polychrome_sprite, b.polychrome_sprites, s.texture_id, r, scene.polychrome_sprites.items),
                 .subpixel_sprites => return error.UnsupportedSubpixelRendering,
                 .surfaces => {
-                    self.pipelines.bind(encoder, .surface);
-                    b.surfaces.vertex(encoder, 2);
+                    state.bindPipeline(.surface);
+                    state.bindVertex2(b.surfaces);
+                    state.sprite_size = null;
+                    state.fragment_tex4 = null;
                     for (scene.surfaces.items[r.start..r.end], r.start..) |item, index|
                         try self.surface(encoder, item.image_buffer.ptr, index);
                 },
                 .native_views => {
-                    self.pipelines.bind(encoder, .native_view);
-                    b.native_views.vertex(encoder, 2);
+                    state.bindPipeline(.native_view);
+                    state.bindVertex2(b.native_views);
                     strip(encoder, r);
                 },
             }
         }
     }
 
-    fn basic(self: Pass, encoder: Id, kind: Pipeline, binding: buffers.Binding, r: Range) void {
-        self.pipelines.bind(encoder, kind);
-        binding.both(encoder, 2);
-        strip(encoder, r);
+    fn basic(_: Pass, state: *EncoderState, kind: Pipeline, binding: buffers.Binding, r: Range) void {
+        state.bindPipeline(kind);
+        state.bindBoth2(binding);
+        strip(state.encoder, r);
     }
 
-    fn sprites(self: Pass, encoder: Id, kind: Pipeline, binding: buffers.Binding, id: a.AtlasTextureId, r: Range, items: anytype) void {
-        const texture = self.atlas.metalTexture(id) orelse return;
-        self.pipelines.bind(encoder, kind);
-        binding.both(encoder, 2);
-        vertexBytes(encoder, 3, m.textureSize(texture));
-        send(void, encoder, "setFragmentTexture:atIndex:", .{ texture, 4 });
-        var runs = SpriteRuns{ .next_index = r.start, .end = r.end };
-        while (runs.next(self.atlas, items)) |run| strip(encoder, run);
+    fn sprites(self: Pass, state: *EncoderState, kind: Pipeline, binding: buffers.Binding, id: a.AtlasTextureId, r: Range, items: anytype) void {
+        const page = self.atlas.texturePage(id) orelse return;
+        state.bindPipeline(kind);
+        state.bindBoth2(binding);
+        const tex_size = page.info.size;
+        if (state.sprite_size == null or !state.sprite_size.?.eql(tex_size)) {
+            vertexBytes(state.encoder, 3, tex_size);
+            state.sprite_size = tex_size;
+        }
+        if (state.fragment_tex4 != page.handle) {
+            send(void, state.encoder, "setFragmentTexture:atIndex:", .{ page.handle, 4 });
+            state.fragment_tex4 = page.handle;
+        }
+        const layout = &page.layout;
+        var i = r.start;
+        while (i < r.end) {
+            while (i < r.end and !layout.accepts(items[i].tile)) i += 1;
+            if (i == r.end) break;
+            const run_start = i;
+            i += 1;
+            while (i < r.end and layout.accepts(items[i].tile)) i += 1;
+            strip(state.encoder, .{ .start = run_start, .end = i });
+        }
     }
 
     fn surface(self: Pass, encoder: Id, image: Id, index: usize) !void {

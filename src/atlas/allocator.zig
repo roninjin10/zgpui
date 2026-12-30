@@ -120,6 +120,21 @@ const Shelf = struct {
     }
 
     fn take(self: *Shelf, width: i32, gpu: bool) Span {
+        if (self.gaps.items.len == 1) {
+            const gap = &self.gaps.items[0];
+            const x = gap.left;
+            const span_w = gap.width();
+            const reserved = if (gpu and span_w - width <= 8) span_w else width;
+            gap.left += reserved;
+            if (gap.left == gap.right) {
+                self.gaps.items.len = 0;
+                self.max_gap = 0;
+            } else {
+                self.max_gap = gap.width();
+            }
+            self.live += 1;
+            return .{ .left = x, .right = x + reserved };
+        }
         var best: ?usize = null;
         for (self.gaps.items, 0..) |span, i| {
             if (span.width() < width) continue;

@@ -230,6 +230,59 @@ test "wrapped shaping uses a common layer, whole-pixel emoji and opacity-adjuste
     }
 }
 
+test "prepared glyph spans agree with individual painting across cache collisions and clipped emoji" {
+    var scalar: Fixture = .{};
+    try scalar.init(t.allocator);
+    defer scalar.deinit();
+    var spans: Fixture = .{};
+    try spans.init(t.allocator);
+    defer spans.deinit();
+    var rng = std.Random.DefaultPrng.init(0x3a5117);
+    const rand = rng.random();
+    var glyphs: [96]layout.ShapedGlyph = undefined;
+    for ([_]f32{ 1, 1.25, 1.5, 2 }) |scale| {
+        for ([_]bool{ true, false }) |subpixel| {
+            for (&glyphs, 0..) |*gph, i| {
+                gph.* = .{
+                    .index = i,
+                    .id = .init(@as(u32, rand.int(u3)) + (if (i % 3 == 1) @as(u32, 1024) else 0)),
+                    .position = point(@as(f32, @floatFromInt(rand.int(u8))) / 4, if (i % 5 == 0) -0.75 else 0),
+                    .is_emoji = i % 7 == 0,
+                };
+            }
+            // Paint the same input twice so resident and cold glyphs take
+            // the same path through the atlas and the same clipping rules.
+            for (0..2) |pass| {
+                for ([_]*Fixture{ &scalar, &spans }) |fx| {
+                    fx.scene.clear();
+                    const painter = &fx.painter;
+                    painter.content_mask.bounds = box(-5, 0, 38, 14);
+                    painter.beginFrame(.{ .scale_factor = scale, .full_refresh = pass == 0, .subpixel_supported = subpixel });
+                    var state = painter.glyphPaintState();
+                    const run = try painter.prepareGlyphRun(&state, .init(2), px(14), black);
+                    if (fx == &spans) {
+                        try painter.paintGlyphSpan(&run, &state, px(-3.5), px(8.75), 5.125, &glyphs);
+                    } else for (&glyphs) |*item| {
+                        const pos = point(-3.5 + (item.position.x.value - 8.75), 5.125 + item.position.y.value);
+                        if (item.is_emoji)
+                            try painter.paintEmojiWithState(&state, pos, run.font_id, item.id, run.font_size)
+                        else
+                            try painter.paintGlyphWithState(&run, pos, item.id);
+                    }
+                }
+                try eq(scalar.backend.raster_calls, spans.backend.raster_calls);
+                try eq(scalar.backend.bounds_calls, spans.backend.bounds_calls);
+                inline for (.{ "subpixel_sprites", "monochrome_sprites", "polychrome_sprites" }) |name| {
+                    const expected = @field(scalar.scene, name).items;
+                    const actual = @field(spans.scene, name).items;
+                    try eq(expected.len, actual.len);
+                    for (expected, actual) |a, b| try eq(a, b);
+                }
+            }
+        }
+    }
+}
+
 test "run state resolves font, mode, color and clip independently at fractional scale" {
     var fx: Fixture = .{};
     try fx.init(t.allocator);

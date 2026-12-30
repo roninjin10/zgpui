@@ -24,6 +24,7 @@ comptime {
 
 const Buffer = struct {
     handle: Id,
+    contents: [*]u8,
     device: Id,
     generation: u64,
     size: usize,
@@ -117,7 +118,9 @@ pub const InstanceBufferPool = struct {
         // Shared/write-combined or managed/default-cache.
         const options: usize = if (unified) 1 else 1 << 4;
         const handle = send(?Id, device, "newBufferWithLength:options:", .{ self.buffer_size, options }) orelse return error.BufferAllocationFailed;
-        buffer.* = .{ .device = device, .handle = handle, .generation = self.generation, .size = self.buffer_size };
+        errdefer m.release(handle);
+        const contents = send(?[*]u8, handle, "contents", .{}) orelse return error.UnmappedBuffer;
+        buffer.* = .{ .device = device, .handle = handle, .contents = contents, .generation = self.generation, .size = self.buffer_size };
         return buffer;
     }
 
@@ -133,6 +136,10 @@ pub const InstanceBufferPool = struct {
 pub const Binding = struct {
     buffer: Id,
     offset: usize,
+
+    pub inline fn eql(self: Binding, other: Binding) bool {
+        return self.buffer == other.buffer and self.offset == other.offset;
+    }
 
     pub fn vertex(self: Binding, encoder: Id, index: usize) void {
         send(void, encoder, "setVertexBuffer:offset:atIndex:", .{ self.buffer, self.offset, index });
@@ -196,19 +203,24 @@ pub const Writer = struct {
             offset = 0;
         }
         buffer.written = offset + length;
-        const contents = send(?[*]u8, buffer.handle, "contents", .{}) orelse return error.UnmappedBuffer;
-        return .{ .binding = .{ .buffer = buffer.handle, .offset = offset }, .bytes = contents[offset..][0..length] };
+        return .{ .binding = .{ .buffer = buffer.handle, .offset = offset }, .bytes = buffer.contents[offset..][0..length] };
+    }
+
+    inline fn emptyBinding(self: *const Writer) Binding {
+        return .{ .buffer = self.current.?.handle, .offset = 0 };
     }
 
     fn write(self: *Writer, values: anytype, comptime stride: usize) !Binding {
         const Value = @TypeOf(values[0]);
         if (@sizeOf(Value) != stride or @alignOf(Value) > alignment) @compileError("Metal shader stride mismatch for " ++ @typeName(Value));
+        if (values.len == 0) return self.emptyBinding();
         const reservation = try self.allocate(stride, values.len);
         @memcpy(reservation.bytes, std.mem.sliceAsBytes(values));
         return reservation.binding;
     }
 
     fn writeBounds(self: *Writer, values: anytype) !Binding {
+        if (values.len == 0) return self.emptyBinding();
         const reservation = try self.allocate(@sizeOf(SurfaceBounds), values.len);
         const dest: [*]SurfaceBounds = @ptrCast(@alignCast(reservation.bytes.ptr));
         for (values, 0..) |value, i| dest[i] = .{ .bounds = value.bounds, .content_mask = value.content_mask };
@@ -216,25 +228,33 @@ pub const Writer = struct {
     }
 
     pub fn writeInstances(self: *Writer, scene: anytype) !Bindings {
-        const allocator = self.pool.allocator;
-        const Paint = @TypeOf(scene.paths.items[0].paint);
-        var paints: std.ArrayList(Paint) = .empty;
-        defer paints.deinit(allocator);
-        var curves: std.ArrayList(path.PathCurve) = .empty;
-        defer curves.deinit(allocator);
-        var tiles: std.ArrayList(path.PathTile) = .empty;
-        defer tiles.deinit(allocator);
-        _ = try byteCount(@sizeOf(Paint), scene.paths.items.len);
-        try paints.ensureTotalCapacity(allocator, scene.paths.items.len);
-        for (scene.paths.items) |item| try item.appendTo(allocator, &paints, &curves, &tiles);
-        // A solid interior tile may reference zero curves. Its buffer binding
-        // still has to point inside an allocation, even at a page boundary.
-        if (tiles.items.len != 0 and curves.items.len == 0) try curves.append(allocator, .line(.{}, .{}));
+        var path_tiles = self.emptyBinding();
+        var path_curves = self.emptyBinding();
+        var path_paints = self.emptyBinding();
+        if (scene.paths.items.len != 0) {
+            const allocator = self.pool.allocator;
+            const Paint = @TypeOf(scene.paths.items[0].paint);
+            var paints: std.ArrayList(Paint) = .empty;
+            defer paints.deinit(allocator);
+            var curves: std.ArrayList(path.PathCurve) = .empty;
+            defer curves.deinit(allocator);
+            var tiles: std.ArrayList(path.PathTile) = .empty;
+            defer tiles.deinit(allocator);
+            _ = try byteCount(@sizeOf(Paint), scene.paths.items.len);
+            try paints.ensureTotalCapacity(allocator, scene.paths.items.len);
+            for (scene.paths.items) |item| try item.appendTo(allocator, &paints, &curves, &tiles);
+            // A solid interior tile may reference zero curves. Its buffer binding
+            // still has to point inside an allocation, even at a page boundary.
+            if (tiles.items.len != 0 and curves.items.len == 0) try curves.append(allocator, .line(.{}, .{}));
+            path_tiles = try self.write(tiles.items, 56);
+            path_curves = try self.write(curves.items, 40);
+            path_paints = try self.write(paints.items, 112);
+        }
         return .{
             .quads = try self.write(scene.quads.items, 160),
-            .path_tiles = try self.write(tiles.items, 56),
-            .path_curves = try self.write(curves.items, 40),
-            .path_paints = try self.write(paints.items, 112),
+            .path_tiles = path_tiles,
+            .path_curves = path_curves,
+            .path_paints = path_paints,
             .shadows = try self.write(scene.shadows.items, 112),
             .underlines = try self.write(scene.underlines.items, 64),
             .monochrome_sprites = try self.write(scene.monochrome_sprites.items, 112),

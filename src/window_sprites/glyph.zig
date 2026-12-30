@@ -50,6 +50,14 @@ pub const Baseline = struct {
         return .{ .init(integer), if (fraction > 0) @intFromFloat(fraction * n) else 0 };
     }
 
+    pub inline fn axisX(coordinate: f32) struct { g.ScaledPixels, u8 } {
+        return axis(coordinate, f.SUBPIXEL_VARIANTS_X);
+    }
+
+    pub inline fn axisY(coordinate: f32) struct { g.ScaledPixels, u8 } {
+        return axis(coordinate, f.SUBPIXEL_VARIANTS_Y);
+    }
+
     pub fn quantize(scaled: Point) Baseline {
         const x, const dx = axis(scaled.x.value, f.SUBPIXEL_VARIANTS_X);
         const y, const dy = axis(scaled.y.value, f.SUBPIXEL_VARIANTS_Y);
@@ -61,6 +69,8 @@ pub const MAX_GLYPH_CACHE_ENTRIES = 16_384;
 
 const CachedGlyph = struct {
     raster_bounds: a.DeviceBounds,
+    origin_f: Point,
+    tile_size_f: g.Size(g.ScaledPixels) = .{},
     tile: ?a.AtlasTile = null,
 };
 
@@ -153,11 +163,82 @@ pub const WindowGlyphCache = struct {
             if (self.entries.count() >= MAX_GLYPH_CACHE_ENTRIES) self.clear();
             const bounds = try system.rasterBounds(params);
             const next = self.entries.count();
-            try self.entries.putNoClobber(self.allocator, key, .{ .raster_bounds = bounds });
+            try self.entries.putNoClobber(self.allocator, key, .{
+                .raster_bounds = bounds,
+                .origin_f = bounds.origin.map(g.ScaledPixels.from),
+            });
             break :blk next;
         };
         self.recent[slot] = @intCast(index);
         return &self.entries.values()[index];
+    }
+
+    /// Loop-invariant glyph lookup fields for a homogeneously styled span.
+    pub const PreparedKey = struct {
+        face: usize,
+        size_scale: u64,
+        face_mix: usize,
+        dilation: u8,
+        mode: u8,
+
+        pub inline fn init(run: *const PreparedGlyphRun, scale_factor: f32) PreparedKey {
+            return .{
+                .face = run.font_id.value,
+                .size_scale = run.font_size.bits() | (@as(u64, g.canonicalFloatBits(scale_factor)) << 32),
+                .face_mix = run.font_id.value *% 131 +% @as(usize, run.dilation) *% 73,
+                .dilation = run.dilation,
+                .mode = @as(u8, @intFromBool(run.subpixel_rendering)) << 1,
+            };
+        }
+    };
+
+    pub inline fn resolvePreparedGlyph(
+        self: *WindowGlyphCache,
+        prepared: PreparedKey,
+        run: *const PreparedGlyphRun,
+        scale_factor: f32,
+        glyph_id: f.GlyphId,
+        baseline: Point,
+        variant: g.Point(u8),
+        mask: Rect,
+        window_text: *text.WindowTextSystem,
+        atlas: a.PlatformAtlas,
+    ) !?ResolvedGlyph {
+        const flags: u32 = @bitCast([4]u8{ variant.x, variant.y, prepared.dilation, prepared.mode });
+        const key = GlyphKey{
+            .face = prepared.face,
+            .glyph = glyph_id.value | (@as(u64, flags) << 32),
+            .size_scale = prepared.size_scale,
+        };
+        const slot = (glyph_id.value +% prepared.face_mix +% @as(usize, variant.x) *% 257) & (recent_count - 1);
+        const index = self.recent[slot];
+        const entry = if (index != empty and key.eql(self.entries.keys()[index]))
+            &self.entries.values()[index]
+        else
+            try self.lookupSlow(slot, key, .{
+                .font_id = run.font_id,
+                .glyph_id = glyph_id,
+                .font_size = run.font_size,
+                .subpixel_variant = variant,
+                .scale_factor = scale_factor,
+                .subpixel_rendering = run.subpixel_rendering,
+                .dilation = run.dilation,
+            }, window_text.text_system);
+        const origin = Point.init(.init(baseline.x.value + entry.origin_f.x.value), .init(baseline.y.value + entry.origin_f.y.value));
+        if (entry.tile) |tile| {
+            const hit = ResolvedGlyph{ .bounds = .init(origin, entry.tile_size_f), .tile = tile };
+            return if (intersects(hit.bounds, mask)) hit else null;
+        }
+        if (entry.raster_bounds.isZero()) return null;
+        return self.upload(entry, .{
+            .font_id = run.font_id,
+            .glyph_id = glyph_id,
+            .font_size = run.font_size,
+            .subpixel_variant = variant,
+            .scale_factor = scale_factor,
+            .subpixel_rendering = run.subpixel_rendering,
+            .dilation = run.dilation,
+        }, origin, mask, window_text.text_system, atlas);
     }
 
     /// Cache empty ink and offscreen metrics. A rejected upload leaves the
@@ -172,13 +253,12 @@ pub const WindowGlyphCache = struct {
     ) !?ResolvedGlyph {
         const system = window_text.text_system;
         const entry = try self.lookup(params, system);
-        const raster = entry.raster_bounds;
-        const origin = baseline.add(raster.origin.map(g.ScaledPixels.from));
+        const origin = Point.init(.init(baseline.x.value + entry.origin_f.x.value), .init(baseline.y.value + entry.origin_f.y.value));
         if (entry.tile) |tile| {
-            const hit = ResolvedGlyph.init(origin, tile);
+            const hit = ResolvedGlyph{ .bounds = .init(origin, entry.tile_size_f), .tile = tile };
             return if (intersects(hit.bounds, mask)) hit else null;
         }
-        if (raster.isZero()) return null;
+        if (entry.raster_bounds.isZero()) return null;
         return self.upload(entry, params, origin, mask, system, atlas);
     }
 
@@ -222,7 +302,8 @@ pub const WindowGlyphCache = struct {
         const tile = try atlas.getOrInsertWith(.{ .glyph = params }, .init(&source, Raster.build)) orelse
             return error.MissingGlyphTile;
         entry.tile = tile;
-        return ResolvedGlyph.init(origin, tile);
+        entry.tile_size_f = tile.bounds.size.toGeometry().map(g.ScaledPixels.from);
+        return .{ .bounds = .init(origin, entry.tile_size_f), .tile = tile };
     }
 };
 

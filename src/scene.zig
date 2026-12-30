@@ -354,6 +354,8 @@ pub const Scene = struct {
     /// The first part of the outermost layer always draws first. Its values
     /// live just past each output list's visible end until the tree commits.
     staged_counts: PrimitiveCounts = .{},
+    /// Bitmask of primitive kinds with non-zero entries in staged_counts.
+    staged_mask: u16 = 0,
     /// Additional slots reserved for the index chains.
     pending_counts: PrimitiveCounts = .{},
     native_view_paint_order: std.ArrayList(Placement) = .empty,
@@ -411,6 +413,7 @@ pub const Scene = struct {
         self.paths.items.len += self.staged_counts.paths;
         self.surfaces.items.len += self.staged_counts.surfaces;
         self.staged_counts = .{};
+        self.staged_mask = 0;
         self.native_view_paint_order.clearRetainingCapacity();
         self.primitive_bounds.clear();
         for (self.paths.items) |*p| p.deinit();
@@ -466,7 +469,7 @@ pub const Scene = struct {
     pub fn popLayer(self: *Scene) InsertError!void {
         if (self.layer_stack.items.len == 0) return;
         if (self.layer_stack.items.len == 1) {
-            if (self.staged_counts.total() != 0) try self.commitStaged(self.layers.items[0].summary);
+            if (self.staged_mask != 0) try self.commitStaged(self.layers.items[0].summary);
             for (self.layers.items) |*layer| {
                 while (layer.first != null) try self.insertLayerPart(layer);
             }
@@ -481,25 +484,54 @@ pub const Scene = struct {
     /// hidden and owned by the layer. A retry after a later failure skips them.
     fn commitStaged(self: *Scene, summary: Summary) InsertError!void {
         const order = try self.primitive_bounds.insert(summary.bounds, summary.max_kind, summary.max_shared_kind);
+        const mask = self.staged_mask;
         inline for (kinds) |k| {
-            const count = @field(self.staged_counts, listName(k));
-            if (count != 0) {
+            if ((mask & (@as(u16, 1) << @backingInt(k))) != 0) {
+                const count = @field(self.staged_counts, listName(k));
                 const list = &@field(self, listName(k));
                 const start = list.items.len;
                 list.items.len += count;
                 const prefix = &self.sorted_prefix[@backingInt(k)];
-                var sorted = prefix.*;
-                var previous = if (start == 0) 0 else sortKey(k, &list.items[start - 1]);
-                for (list.items[start..], start..) |*p, i| {
-                    p.order = order;
-                    const key = sortKey(k, p);
-                    if (sorted == i and previous <= key) sorted += 1;
-                    previous = key;
+                const slice = list.items[start..];
+                if (comptime !isSprite(k)) {
+                    for (slice) |*p| p.order = order;
+                    if (prefix.* == start and (start == 0 or list.items[start - 1].order <= order)) {
+                        prefix.* = start + count;
+                    }
+                } else {
+                    var sorted_live = prefix.* == start;
+                    var prev_tex: u32 = 0;
+                    if (sorted_live and start != 0) {
+                        const prev = &list.items[start - 1];
+                        if (prev.order > order) {
+                            sorted_live = false;
+                        } else if (prev.order == order) {
+                            prev_tex = prev.tile.texture_id.index;
+                        }
+                    }
+                    if (!sorted_live) {
+                        for (slice) |*p| p.order = order;
+                    } else {
+                        var sorted = start;
+                        for (slice) |*p| {
+                            p.order = order;
+                            if (sorted_live) {
+                                const tex = p.tile.texture_id.index;
+                                if (tex >= prev_tex) {
+                                    prev_tex = tex;
+                                    sorted += 1;
+                                } else {
+                                    sorted_live = false;
+                                }
+                            }
+                        }
+                        prefix.* = sorted;
+                    }
                 }
-                prefix.* = sorted;
             }
         }
         self.staged_counts = .{};
+        self.staged_mask = 0;
     }
 
     /// A native view erases everything below it. Insert it alone, with
@@ -532,12 +564,18 @@ pub const Scene = struct {
     /// Insert a borrowed Primitive or concrete instance. A clipped instance
     /// neither affects the draw order nor retains any resources.
     pub inline fn insertPrimitive(self: *Scene, input: anytype) InsertError!void {
-        const value = if (@typeInfo(@TypeOf(input)) == .pointer) input.* else input;
-        const T = @TypeOf(value);
-        if (T == Primitive or @typeInfo(T) == .pointer) {
-            _ = try self.tryInsertPrimitive(.from(value));
+        const T = @TypeOf(input);
+        if (@typeInfo(T) == .pointer) {
+            const Child = @typeInfo(T).pointer.child;
+            if (Child == Primitive or @typeInfo(Child) == .pointer) {
+                _ = try self.tryInsertPrimitive(.from(input.*));
+            } else {
+                _ = try self.insertInstance(comptime instanceKind(Child), input);
+            }
+        } else if (T == Primitive) {
+            _ = try self.tryInsertPrimitive(input);
         } else {
-            _ = try self.insertInstance(comptime instanceKind(T), &value);
+            _ = try self.insertInstance(comptime instanceKind(T), &input);
         }
     }
 
@@ -595,6 +633,7 @@ pub const Scene = struct {
             const list = &@field(self, listName(kind));
             list.unusedCapacitySlice()[staged.*] = retainInstance(kind, source);
             staged.* += 1;
+            self.staged_mask |= @as(u16, 1) << @backingInt(kind);
         } else {
             try self.queuePrimitive(layer, .from(source.*), clipped);
             pending.* += 1;
@@ -700,15 +739,50 @@ pub const Scene = struct {
                         return error.InvalidFlatLayer;
                     if (header.len != 0) {
                         const order = try self.primitive_bounds.insert(header.bounds, header.max_kind, header.max_shared_kind);
-                        for (operations[index..][0..header.len]) |*body| {
+                        const body_ops = operations[index..][0..header.len];
+                        var j: usize = 0;
+                        while (j < body_ops.len) {
+                            const body = &body_ops[j];
                             if (body.* != .primitive) return error.InvalidFlatLayer;
                             // Reserve before retaining, then copy just the
                             // active payload into its final scene buffer.
                             switch (body.primitive) {
                                 .native_view => return error.InvalidFlatLayer,
+                                .monochrome_sprite => {
+                                    const list = &self.monochrome_sprites;
+                                    const prefix = &self.sorted_prefix[@backingInt(PrimitiveKind.monochrome_sprite)];
+                                    var sorted_live = prefix.* == list.items.len;
+                                    var prev_tex: u32 = 0;
+                                    if (sorted_live and list.items.len != 0) {
+                                        const prev = &list.items[list.items.len - 1];
+                                        if (prev.order > order) {
+                                            sorted_live = false;
+                                        } else if (prev.order == order) {
+                                            prev_tex = prev.tile.texture_id.index;
+                                        }
+                                    }
+                                    while (j < body_ops.len and body_ops[j] == .primitive and body_ops[j].primitive == .monochrome_sprite) : (j += 1) {
+                                        if (list.items.len == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
+                                        const src = &body_ops[j].primitive.monochrome_sprite;
+                                        const dst = list.addOneAssumeCapacity();
+                                        dst.* = src.*;
+                                        dst.order = order;
+                                        if (sorted_live) {
+                                            const tex = dst.tile.texture_id.index;
+                                            if (tex >= prev_tex) {
+                                                prev_tex = tex;
+                                                prefix.* = list.items.len;
+                                            } else {
+                                                sorted_live = false;
+                                            }
+                                        }
+                                    }
+                                },
                                 inline else => |*p, k| {
-                                    try @field(self, listName(k)).ensureUnusedCapacity(self.allocator, 1);
+                                    const list = &@field(self, listName(k));
+                                    if (list.items.len == list.capacity) try list.ensureUnusedCapacity(self.allocator, 1);
                                     self.appendOwned(k, retainInstance(k, p), order);
+                                    j += 1;
                                 },
                             }
                         }
@@ -780,8 +854,11 @@ fn sortKey(comptime kind: PrimitiveKind, instance: anytype) u64 {
 /// A small range of draw orders and textures can be sorted in one stable
 /// counting pass. Drop bits identical across the whole list and concatenate
 /// the two remaining low fields, keeping order more significant than texture.
-/// Wide keys use the full comparison with insertion index as the tie breaker.
+/// Medium-width keys (up to 16 varying bits) use an in-place two-pass 8-bit
+/// LSB radix sort reusing the SortKey buffer. Wider keys fall back to the
+/// full comparison with insertion index as the tie breaker.
 fn orderIndices(keys: []SortKey, varying: u64) void {
+    if (varying == 0) return;
     const texture_bits = 32 - @clz(@as(u32, @truncate(varying)));
     const order_bits = 32 - @clz(@as(u32, @truncate(varying >> 32)));
     const width = @as(u7, texture_bits) + order_bits;
@@ -796,8 +873,70 @@ fn orderIndices(keys: []SortKey, varying: u64) void {
         {
             return countIndices(u16, 11, keys, varying, width, texture_bits);
         }
+        if (width <= 16 and keys.len >= 64 and keys.len <= (1 << 24)) {
+            return radix2Indices(keys, varying, texture_bits);
+        }
     }
     std.mem.sortUnstable(SortKey, keys, {}, SortKey.less);
+}
+
+/// Stable two-pass 8-bit LSB radix sort for compacted keys up to 16 bits.
+/// Stores the 16-bit bucket in the low 32 bits of SortKey.key on pass 0,
+/// scatters (high_byte, source_index) into the upper 32 bits on pass 1
+/// without clobbering unread low halves, then scatters final source indices
+/// into SortKey.index on pass 2.
+fn radix2Indices(
+    keys: []SortKey,
+    varying: u64,
+    texture_bits: u6,
+) void {
+    var hist0: [256]u32 = @splat(0);
+    var hist1: [256]u32 = @splat(0);
+    for (keys) |*item| {
+        const bits = item.key & varying;
+        const bucket: u32 = @intCast(((bits >> 32) << texture_bits) | @as(u32, @truncate(bits)));
+        item.key = bucket;
+        hist0[bucket & 0xff] += 1;
+        hist1[bucket >> 8] += 1;
+    }
+    const first_bucket: u32 = @truncate(keys[0].key);
+    if (hist0[first_bucket & 0xff] == keys.len) {
+        var start: u32 = 0;
+        for (&hist1) |*offset| {
+            const count = offset.*;
+            offset.* = start;
+            start += count;
+        }
+        for (keys, 0..) |item, source| {
+            const offset = &hist1[@intCast(item.key >> 8)];
+            keys[offset.*].index = source;
+            offset.* += 1;
+        }
+        return;
+    }
+    var start0: u32 = 0;
+    var start1: u32 = 0;
+    for (&hist0, &hist1) |*o0, *o1| {
+        const c0 = o0.*;
+        o0.* = start0;
+        start0 += c0;
+        const c1 = o1.*;
+        o1.* = start1;
+        start1 += c1;
+    }
+    for (keys, 0..) |item, source| {
+        const bucket: u32 = @truncate(item.key);
+        const offset = &hist0[bucket & 0xff];
+        const packed_high: u64 = (@as(u64, bucket >> 8) << 24) | @as(u64, @intCast(source));
+        keys[offset.*].key |= packed_high << 32;
+        offset.* += 1;
+    }
+    for (keys) |item| {
+        const entry: u32 = @intCast(item.key >> 32);
+        const offset = &hist1[entry >> 24];
+        keys[offset.*].index = entry & 0xff_ffff;
+        offset.* += 1;
+    }
 }
 
 fn countIndices(
@@ -970,11 +1109,25 @@ pub const BatchIterator = struct {
                 const start = cursor.*;
                 const textured = comptime isSprite(k);
                 const texture = if (textured) items[start].tile.texture_id else {};
-                cursor.* += 1;
-                while (cursor.* < items.len) : (cursor.* += 1) {
-                    const item = &items[cursor.*];
-                    if (key(item.order, k) >= second) break;
-                    if (textured and !item.tile.texture_id.eql(texture)) break;
+                const limit: u64 = (second >> 8) + @as(u64, @intFromBool(@backingInt(k) < @as(u8, @truncate(second))));
+                if (limit > std.math.maxInt(u32)) {
+                    if (!textured) {
+                        cursor.* = items.len;
+                    } else {
+                        cursor.* += 1;
+                        while (cursor.* < items.len and items[cursor.*].tile.texture_id.eql(texture)) : (cursor.* += 1) {}
+                    }
+                } else {
+                    const order_limit: u32 = @intCast(limit);
+                    cursor.* += 1;
+                    if (!textured) {
+                        while (cursor.* < items.len and items[cursor.*].order < order_limit) : (cursor.* += 1) {}
+                    } else {
+                        while (cursor.* < items.len) : (cursor.* += 1) {
+                            const item = &items[cursor.*];
+                            if (item.order >= order_limit or !item.tile.texture_id.eql(texture)) break;
+                        }
+                    }
                 }
                 const range = Range{ .start = start, .end = cursor.* };
                 const payload = if (textured) SpriteBatch{ .texture_id = texture, .range = range } else range;
@@ -2078,4 +2231,41 @@ test "scene typed path insert retains only after reservation and survives borrow
     }
     scene.clear();
     try testing.expectEqual(1, path.shared.refs);
+}
+
+test "scene two-pass radix sort matches stable comparison sort across widths 9 to 16 and sparse inputs" {
+    var generator = std.Random.DefaultPrng.init(0x5a17_c301);
+    const rng = generator.random();
+    var keys: [1025]SortKey = undefined;
+    var expected: [keys.len]SortKey = undefined;
+    for ([_]usize{ 63, 64, 65, 256, 1025 }) |len| {
+        for ([_]struct { order_mask: u32, tex_mask: u32 }{
+            .{ .order_mask = 0x1ff, .tex_mask = 0 },
+            .{ .order_mask = 0xfff, .tex_mask = 0x7 },
+            .{ .order_mask = 0x3fff, .tex_mask = 0x3 },
+            .{ .order_mask = 0xff00, .tex_mask = 0 },
+            .{ .order_mask = 0x0f00, .tex_mask = 0x000f },
+            .{ .order_mask = 0xffff, .tex_mask = 0 },
+        }) |spec| {
+            const mask: u64 = (@as(u64, spec.order_mask) << 32) | spec.tex_mask;
+            for (keys[0..len], 0..) |*k, i| {
+                const bits = switch (i) {
+                    0 => mask,
+                    1 => 0,
+                    else => rng.int(u64) & mask,
+                };
+                k.* = .{ .key = ~mask | bits, .index = i };
+            }
+            @memcpy(expected[0..len], keys[0..len]);
+            std.mem.sort(SortKey, expected[0..len], {}, SortKey.less);
+            orderIndices(keys[0..len], mask);
+            for (keys[0..len], expected[0..len]) |actual, reference| {
+                try testing.expectEqual(reference.index, actual.index);
+            }
+        }
+    }
+    // Zero varying bits preserves original indices without touching order.
+    for (keys[0..64], 0..) |*k, i| k.* = .{ .key = 0xdead_beef_cafe_babe, .index = i };
+    orderIndices(keys[0..64], 0);
+    for (keys[0..64], 0..) |k, i| try testing.expectEqual(i, k.index);
 }

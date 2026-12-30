@@ -111,17 +111,27 @@ const Upload = struct {
 
 /// Pending frees belong to a single physical texture. Dropping that page
 /// drops its entire queue, so recycled slots cannot inherit old frees.
-const Layout = struct {
+pub const Layout = struct {
     const Pending = struct { frame: u64, tile: a.TileId };
     rectangles: a.AtlasAllocator,
     pending: std.ArrayList(Pending) = .empty,
+    // Direct-indexed prefix cache mapping (tile_id - first_id) -> live bounds.
+    // Avoids hashing on every sprite draw while preserving exact tile bounds checks.
+    first_id: u32 = 0,
+    fast_covered: bool = true,
+    fast_rects: std.ArrayList(?a.DeviceBounds) = .empty,
     live: usize = 0,
+
+    // A page can keep one permanent tile while recycling millions of
+    // others. Bound the prefix independently of the number of live tiles.
+    const prefix_limit = 4096;
 
     fn init(allocator: Allocator, size: Size) !Layout {
         return .{ .rectangles = try .initGpu(allocator, size) };
     }
 
     fn deinit(self: *Layout) void {
+        self.fast_rects.deinit(self.rectangles.allocator);
         self.pending.deinit(self.rectangles.allocator);
         self.rectangles.deinit();
     }
@@ -130,14 +140,33 @@ const Layout = struct {
         if (self.rectangles.count() >= a.max_packed_tiles_per_texture) return null;
         // Reserve before mutating the allocator so remove never needs to allocate.
         try self.pending.ensureTotalCapacity(self.rectangles.allocator, self.rectangles.count() + 1);
+        const next_id = last +| 1;
+        const extends_fast = self.first_id == 0 or
+            (self.fast_covered and self.fast_rects.items.len < prefix_limit and
+                next_id >= self.first_id and next_id - self.first_id == self.fast_rects.items.len);
+        if (extends_fast) try self.fast_rects.ensureUnusedCapacity(self.rectangles.allocator, 1);
         self.rectangles.last_id = last;
         const allocation = try self.rectangles.allocate(size) orelse return null;
+        if (self.first_id == 0) {
+            self.first_id = allocation.id.value;
+            self.fast_rects.appendAssumeCapacity(allocation.rectangle);
+        } else if (extends_fast and allocation.id.value >= self.first_id and
+            allocation.id.value - self.first_id == self.fast_rects.items.len)
+        {
+            self.fast_rects.appendAssumeCapacity(allocation.rectangle);
+        } else {
+            self.fast_covered = false;
+        }
         self.live += 1;
         return allocation;
     }
 
     fn remove(self: *Layout, tile: a.TileId, newest: ?u64) void {
         if (!self.rectangles.retire(tile)) return;
+        if (self.first_id != 0 and tile.value >= self.first_id) {
+            const offset = tile.value - self.first_id;
+            if (offset < self.fast_rects.items.len) self.fast_rects.items[offset] = null;
+        }
         self.live -= 1;
         if (newest) |frame| {
             self.pending.appendAssumeCapacity(.{ .frame = frame, .tile = tile });
@@ -159,16 +188,34 @@ const Layout = struct {
         self.pending.shrinkRetainingCapacity(count);
     }
 
-    fn accepts(self: *const Layout, tile: Tile) bool {
-        const rect = self.rectangles.lookup(tile.tile_id) orelse return false;
-        const b = tile.bounds.toGeometry();
-        return !b.isEmpty() and b.left().value >= rect.left().value and b.top().value >= rect.top().value and
-            b.left().value <= rect.right().value - b.size.width.value and
-            b.top().value <= rect.bottom().value - b.size.height.value;
+    inline fn lookup(self: *const Layout, id: a.TileId) ?a.DeviceBounds {
+        if (self.first_id != 0) {
+            if (id.value < self.first_id) return if (self.fast_covered) null else self.rectangles.lookup(id);
+            const offset = id.value - self.first_id;
+            if (offset < self.fast_rects.items.len) return self.fast_rects.items[offset];
+            if (self.fast_covered) return null;
+        }
+        return self.rectangles.lookup(id);
+    }
+
+    pub inline fn accepts(self: *const Layout, tile: Tile) bool {
+        const rect = self.lookup(tile.tile_id) orelse return false;
+        const b = tile.bounds;
+        if (b.origin.x.value == rect.origin.x.value and
+            b.origin.y.value == rect.origin.y.value and
+            b.size.width.value == rect.size.width.value and
+            b.size.height.value == rect.size.height.value)
+        {
+            return true;
+        }
+        const bounds = b.toGeometry();
+        return !bounds.isEmpty() and bounds.left().value >= rect.left().value and bounds.top().value >= rect.top().value and
+            bounds.left().value <= rect.right().value - bounds.size.width.value and
+            bounds.top().value <= rect.bottom().value - bounds.size.height.value;
     }
 };
 
-const Texture = struct {
+pub const Texture = struct {
     info: a.TextureInfo,
     handle: Id,
     layout: Layout,
@@ -362,6 +409,11 @@ pub const MetalAtlas = struct {
     /// Borrowed until the page's last key is removed or the device is lost.
     pub fn metalTexture(self: *const MetalAtlas, id: TextureId) ?Id {
         return (self.state.backend.texture(id) orelse return null).handle;
+    }
+
+    /// Borrowed page metadata and tile layout for batched sprite validation.
+    pub fn texturePage(self: *const MetalAtlas, id: TextureId) ?*const Texture {
+        return self.state.backend.texture(id);
     }
 
     pub fn isTileLive(self: *const MetalAtlas, tile: Tile) bool {
@@ -559,4 +611,49 @@ test "Metal frame guards complete on another thread, report loss, and outlive th
     };
     late.release(null);
     final.deinit();
+}
+
+test "Metal layout bounds the dense prefix on long-lived pages with continuous churn" {
+    var layout = try Layout.init(testing.allocator, dims(128, 128));
+    defer layout.deinit();
+    const persistent = (try layout.allocate(dims(8, 8), 0)).?;
+    for (1..Layout.prefix_limit + 32) |last| {
+        const fresh = (try layout.allocate(dims(8, 8), @intCast(last))).?;
+        try testing.expectEqual(fresh.rectangle, layout.lookup(fresh.id).?);
+        layout.remove(fresh.id, null);
+        try testing.expect(layout.lookup(fresh.id) == null);
+    }
+    try testing.expectEqual(Layout.prefix_limit, layout.fast_rects.items.len);
+    try testing.expectEqual(persistent.rectangle, layout.lookup(persistent.id).?);
+}
+
+test "Metal layout direct-index lookup matches hash map across interleaved gaps, crops and retirements" {
+    var layout = try Layout.init(testing.allocator, dims(128, 128));
+    defer layout.deinit();
+    const a1 = (try layout.allocate(dims(8, 8), 10)).?;
+    const a2 = (try layout.allocate(dims(8, 8), 11)).?;
+    // Introduce a tile ID gap as happens when another texture allocates in between.
+    const a3 = (try layout.allocate(dims(8, 8), 20)).?;
+    try testing.expect(!layout.fast_covered);
+    const id = TextureId{ .kind = .monochrome, .index = 0 };
+    const t1 = Tile{ .texture_id = id, .tile_id = a1.id, .bounds = .fromGeometry(a1.rectangle) };
+    const t2 = Tile{ .texture_id = id, .tile_id = a2.id, .bounds = .fromGeometry(a2.rectangle) };
+    const t3 = Tile{ .texture_id = id, .tile_id = a3.id, .bounds = .fromGeometry(a3.rectangle) };
+    try testing.expect(layout.accepts(t1) and layout.accepts(t2) and layout.accepts(t3));
+    // Stale ID below first_id and gap ID between a2 and a3 must be rejected.
+    var bogus = t1;
+    bogus.tile_id = .deserialize(5);
+    try testing.expect(!layout.accepts(bogus));
+    bogus.tile_id = .deserialize(15);
+    try testing.expect(!layout.accepts(bogus));
+    // Valid crop inside a1 is accepted; out-of-bounds crop is rejected.
+    var crop = t1;
+    crop.bounds.size.width = .init(4);
+    try testing.expect(layout.accepts(crop));
+    crop.bounds.size.width = .init(9);
+    try testing.expect(!layout.accepts(crop));
+    // Retiring updates both direct table and backing allocator.
+    layout.remove(a1.id, null);
+    layout.remove(a3.id, null);
+    try testing.expect(!layout.accepts(t1) and layout.accepts(t2) and !layout.accepts(t3));
 }

@@ -364,20 +364,29 @@ pub const RenderGlyphParams = struct {
     dilation: u8 = 0,
 
     pub const Context = HashContext(RenderGlyphParams);
-    const Key = struct { usize, u32, u32, u8, u8, u32, bool, bool, u8 };
 
-    fn key(self: RenderGlyphParams) Key {
-        return .{ self.font_id.value, self.glyph_id.value, self.font_size.bits(), self.subpixel_variant.x, self.subpixel_variant.y, geometry.canonicalFloatBits(self.scale_factor), self.is_emoji, self.subpixel_rendering, self.dilation };
+    inline fn packedWords(self: RenderGlyphParams) [3]u64 {
+        return .{
+            @as(u64, self.font_id.value),
+            (@as(u64, self.glyph_id.value) << 32) | self.font_size.bits(),
+            (@as(u64, geometry.canonicalFloatBits(self.scale_factor)) << 32) |
+                (@as(u64, self.subpixel_variant.x) << 24) |
+                (@as(u64, self.subpixel_variant.y) << 16) |
+                (@as(u64, self.dilation) << 8) |
+                (@as(u64, @intFromBool(self.is_emoji)) << 1) |
+                @intFromBool(self.subpixel_rendering),
+        };
     }
 
     pub fn eql(self: RenderGlyphParams, other: RenderGlyphParams) bool {
-        return std.meta.eql(self.key(), other.key());
+        const a = self.packedWords();
+        const b = other.packedWords();
+        return a[0] == b[0] and a[1] == b[1] and a[2] == b[2];
     }
 
     pub fn hash(self: RenderGlyphParams) u64 {
-        var hasher = std.hash.Wyhash.init(0);
-        std.hash.autoHash(&hasher, self.key());
-        return hasher.final();
+        const words = self.packedWords();
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&words));
     }
 };
 
