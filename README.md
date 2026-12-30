@@ -302,10 +302,11 @@ Open [Actions](https://github.com/roninjin10/zgpui/actions) and select the run f
 
 | Workflow | Coverage |
 | --- | --- |
-| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean proofs for hit testing, draw order, glyph substitution and row overflow search, Zig comparisons with the models, fixed and scheduled scroll campaigns |
+| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean proofs for hit testing, draw order, glyph substitution, placement, caret lookup and row overflow search, Zig comparisons with the models, fixed and scheduled scroll campaigns |
 | [CI](.github/workflows/ci.yml) | Desktop tests, reference fixtures, packaged consumers, examples, API docs, native window and accessibility checks, Chrome with WebGL2 and WebGPU, single-threaded and threaded Wasm |
 | [Visual comparison](.github/workflows/visual.yml) | Rendered scenes and native text shaping on macOS, Windows and Linux, plus application and input callback traces on Linux |
 | [Benchmark comparison](.github/workflows/performance.yml) | Paired Zig and Rust workloads on the same macOS runner. Read the measured times in the artifact to evaluate performance for your use case. |
+| [Packaged starter rollback](.github/workflows/rollback.yml) | Install, upgrade and restore a macOS starter with shared caches, executable hash checks and launch deadlines |
 | [FreeBSD](.github/workflows/freebsd.yml) | Native FreeBSD tests and X11 with Vulkan in a virtual machine |
 | [illumos](.github/workflows/illumos.yml) | Headless applications on OmniOS |
 | [iOS](.github/workflows/ios.yml) | UIKit, touch, keyboard and frame capture in the simulator |

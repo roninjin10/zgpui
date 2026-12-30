@@ -14,6 +14,18 @@ The consumer imports `b.dependency("zgpui", .{ .target = target, .optimize = opt
 
 The starter runs once each in Debug and ReleaseSafe. Each launch gets 30 seconds after compilation. On macOS the harness attempts to sample a stalled child before terminating it. A timeout always fails, even if sampling fails or the child subsequently exits.
 
+### Test an upgrade and rollback
+
+The [macOS workflow](../../.github/workflows/rollback.yml) checks an upgrade from the pinned starter, followed by a rollback in the same consumer directory. To reproduce it locally with two trusted source archives, run
+
+```sh
+git archive --prefix=zgpui/ -o previous.tar 3ffc6bcf6914536ad95639953b438a26ccc5fedd
+git archive --prefix=zgpui/ -o current.tar HEAD
+python3 -B tools/package/rollback.py previous.tar current.tar
+```
+
+Choose revisions that build **different starter executables** with Zig 0.17.1. The probe verifies the installed files from each archive and removes the archives from its temporary directory before building. It retains both package installations and build caches. It deletes the installed binary before each build, restores the first manifest byte for byte and checks that the first and last ReleaseSafe binaries have identical SHA-256 hashes. It prints the hashes and launches each starter with the same 30-second deadline as the package check.
+
 ### Diagnose a rollback
 
 Keep the old manifest and executable alongside the updated copy. Record their hashes. After restoring the old manifest, run `zig build -Doptimize=ReleaseSafe` in the starter project. Run the following from the package checkout with the actual path to the installed application.

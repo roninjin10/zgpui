@@ -29,6 +29,7 @@ jobs:
           echo "$PWD/lean-4.35.0-linux/bin" >> "$GITHUB_PATH"
       - run: python3 -B tools/verify/test_hits.py
       - run: python3 -B tools/package/test_smoke.py
+      - run: python3 -B tools/package/test_rollback.py
       - run: zig build verify-lean verify-fuzz -Doptimize=ReleaseSafe --summary all
       - name: Exercise a new reproducible seed
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
