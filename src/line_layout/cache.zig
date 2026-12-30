@@ -183,6 +183,9 @@ fn Store(comptime Entry: type) type {
         const Self = @This();
         const Map = std.HashMapUnmanaged(Key, *Entry, Key.Context, std.hash_map.default_max_load_percentage);
         entries: Map = .empty,
+        // Use only the map's owned key. Client buffers can change between
+        // consecutive calls, even when their addresses remain identical.
+        recent_entry: ?Map.Entry = null,
         previous: std.ArrayList(*Entry) = .empty,
         current: std.ArrayList(*Entry) = .empty,
 
@@ -202,20 +205,34 @@ fn Store(comptime Entry: type) type {
 
         fn prepare(self: *Self, allocator: Allocator, key: Key) !?*Entry {
             try self.current.ensureUnusedCapacity(allocator, 1);
-            if (self.entries.get(key)) |entry| {
-                self.record(entry);
-                return entry;
+            if (self.recent_entry) |entry| {
+                if (Key.eql(.{}, entry.key_ptr.*, key)) {
+                    self.record(entry.value_ptr.*);
+                    return entry.value_ptr.*;
+                }
             }
+            if (self.entries.getEntry(key)) |entry| {
+                self.recent_entry = entry;
+                self.record(entry.value_ptr.*);
+                return entry.value_ptr.*;
+            }
+            // Any growth can move both pointers, including a reservation
+            // followed by an unsuccessful layout.
+            self.recent_entry = null;
             try self.entries.ensureUnusedCapacity(allocator, 1);
             return null;
         }
 
         fn insert(self: *Self, key: Key, entry: *Entry) void {
-            self.entries.putAssumeCapacityNoClobber(key, entry);
+            const slot = self.entries.getOrPutAssumeCapacity(key);
+            std.debug.assert(!slot.found_existing);
+            slot.value_ptr.* = entry;
+            self.recent_entry = .{ .key_ptr = slot.key_ptr, .value_ptr = slot.value_ptr };
             self.record(entry);
         }
 
         fn finish(self: *Self, allocator: Allocator) void {
+            self.recent_entry = null;
             var it = self.entries.iterator();
             while (it.next()) |entry| {
                 const value = entry.value_ptr.*;

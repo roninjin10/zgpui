@@ -75,6 +75,35 @@ test "layout word wrapping, placement and row metrics" {
     try t.expectEqual(px(35), rows.next().?.origin.x);
 }
 
+test "successive layout lookups compare owned text and runs through mutation, frame eviction and generation changes" {
+    var gen = std.atomic.Value(usize).init(0);
+    var platform: Platform = .{};
+    var cache = l.LineLayoutCache.init(a, &platform, &gen);
+    defer cache.deinit();
+    var bytes = "label".*;
+    var runs = [_]l.FontRun{.{ .font_id = .init(1), .len = bytes.len }};
+    const w = px(24);
+    for (0..2) |_| {
+        const line = try cache.layoutWrappedLine(&bytes, px(14), &runs, w, null);
+        line.release();
+    }
+    try t.expectEqual(1, platform.calls);
+    try t.expectEqual(2, cache.layoutIndex().wrapped_lines_index);
+    bytes[0] = 'L';
+    (try cache.layoutWrappedLine(&bytes, px(14), &runs, w, null)).release();
+    try t.expectEqual(2, platform.calls);
+    runs[0].font_id = .init(2);
+    (try cache.layoutWrappedLine(&bytes, px(14), &runs, w, null)).release();
+    try t.expectEqual(3, platform.calls);
+    cache.finishFrame();
+    cache.finishFrame();
+    (try cache.layoutWrappedLine(&bytes, px(14), &runs, w, null)).release();
+    try t.expectEqual(4, platform.calls);
+    gen.store(1, .release);
+    (try cache.layoutWrappedLine(&bytes, px(14), &runs, w, null)).release();
+    try t.expectEqual(5, platform.calls);
+}
+
 test "layout lazy cache and generation" {
     var gen = std.atomic.Value(usize).init(0);
     var platform: Platform = .{};
