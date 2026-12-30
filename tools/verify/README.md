@@ -51,6 +51,12 @@ The caret theorem in [Reflow.lean](Reflow.lean) proves that checking a candidate
 
 The verifier also interprets all 15,370 suffixes as repeated byte offsets and as quarter-pixel advances. It checks the production byte lookup, rightmost hit and closest caret against the linear cut. The [row tests](../../src/line_layout/tests.zig) exercise both wrap affinities, tied positions, changing advances, mixed directions and non-finite queries. The theorem covers partition selection. The rendering and rounding checks are bounded comparisons.
 
+## Signed glyph placement
+
+[GlyphGrid.lean](GlyphGrid.lean) proves that rounding a signed integer number of sixteenths to the nearest quarter pixel minimizes distance, with ties toward zero. It proves that the resulting step has a unique representation as a whole pixel and a shift in 0 through 3. Taking the two low bits of its 32-bit representation gives that same shift for negative steps.
+
+The verifier checks the production `Baseline.axisX` at all 16,385 sixteenth-pixel coordinates from −512 through 512. It rejects duplicate, missing and reordered rows. The proof is over integers. Separate Zig tests compare raw floating-point inputs, including signed zeros, infinities and NaNs, against the previous fractional calculation.
+
 ## Stateful list testing
 
 [scroll.zig](../../src/verification/scroll.zig) compares the production list and its persistent tree with an independent flat array using integer quarter-pixels. Operations edit, measure, invalidate, resize, navigate, scroll, drag, follow and reset state through shared handles. The checks include retained snapshots, invalid ranges, anchor offsets, scrollbar extent, bounds, visibility and end detection. The fixture supplies measurements. The [dashboard tests](../../src/bench_workloads/real/dashboard_table.zig) exercise public input, layout, hit testing and scene generation separately in a virtual window. Native GPU rendering is covered by the visual workflow.

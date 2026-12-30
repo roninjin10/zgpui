@@ -41,10 +41,23 @@ pub const Baseline = struct {
     inline fn axis(coordinate: f32, comptime variants: u8) struct { g.ScaledPixels, u8 } {
         if (variants == 1) return .{ .init(grid.roundHalfTowardZero(coordinate)), 0 };
         const n: f32 = @floatFromInt(variants);
-        const quantized = grid.roundHalfTowardZero(coordinate * n) / n;
+        const steps = grid.roundHalfTowardZero(coordinate * n);
+        const quantized = steps / n;
         // Raster variants only translate right and down, including to the
         // left of zero. Truncating the integer part would lose the shift.
         const integer = @floor(quantized);
+        if (variants == 4) {
+            // Signed quarter steps modulo four select the raster variant
+            // independently of the floating-point floor. At 2^25 and
+            // beyond an f32 already has spacing of at least four steps.
+            // The ordered test also excludes NaN and infinities from the
+            // integer conversion. Keep the floating floor for signed zero.
+            const variant: u8 = if (@abs(steps) < 0x1p25)
+                @intCast(@as(u32, @bitCast(@as(i32, @intFromFloat(steps)))) & 3)
+            else
+                0;
+            return .{ .init(integer), variant };
+        }
         // The fractional part is in [0, 1) or NaN for non-finite input.
         const fraction = quantized - integer;
         return .{ .init(integer), if (fraction > 0) @intFromFloat(fraction * n) else 0 };
@@ -353,6 +366,25 @@ test "subpixel placement agrees with a signed integer grid including midpoint ti
     // Like a saturating float cast, non-finite inputs cannot trap.
     const invalid = Baseline.quantize(.init(.init(std.math.inf(f32)), .init(std.math.nan(f32))));
     try t.expectEqual(g.Point(u8){}, invalid.variant);
+}
+
+test "glyph raster variants match fractional placement over all f32 exponents and both signs" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0xff00_d414);
+    const random = prng.random();
+    for (0..65536) |i| {
+        const exp: u32 = @intCast(i >> 7);
+        const bits = (exp << 23) | (if (i & 127 == 0) @as(u32, 0) else random.int(u23));
+        const coordinate: f32 = @bitCast(bits);
+        const origin, const variant = Baseline.axisX(coordinate);
+        const snapped = grid.roundHalfTowardZero(coordinate * 4) / 4;
+        const expected = @floor(snapped);
+        if (std.math.isNan(expected)) {
+            try t.expect(std.math.isNan(origin.value));
+        } else try t.expectEqual(@as(u32, @bitCast(expected)), @as(u32, @bitCast(origin.value)));
+        const delta = snapped - expected;
+        try t.expectEqual(if (delta > 0) @as(u8, @intFromFloat(delta * 4)) else 0, variant);
+    }
 }
 
 test "resident glyph clipping and quantization retain strict edges and total float ordering" {

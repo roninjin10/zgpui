@@ -52,6 +52,27 @@ def check_reflow(rows):
             raise ValueError(f"Invalid long reflow length at {i}")
 
 
+def check_grid(binary, grid):
+    def verify(data, expected=None):
+        result = subprocess.run([binary, "grid"], input=data, text=True, timeout=60,
+                                stderr=subprocess.PIPE)
+        if expected is None:
+            if result.returncode:
+                raise ValueError(f"Glyph grid comparison failed: {result.stderr}")
+        elif result.returncode <= 0 or f"error: {expected}" not in result.stderr:
+            raise ValueError(f"Expected {expected} from a mutated glyph grid, got {result.stderr}")
+
+    verify(grid)
+    lines = grid.splitlines(keepends=True)
+    if len(lines) != 16385 or lines[8192] != "0,0,0\n":
+        raise ValueError("Invalid glyph grid size or origin")
+    verify("".join(lines[:-1]), "IncompleteGridTrace")
+    verify(lines[0] + grid, "InvalidGridTrace")
+    for shift, expected in ((1, "GridMismatch"), (4, "InvalidGridTrace")):
+        lines[8192] = f"0,0,{shift}\n"
+        verify("".join(lines), expected)
+
+
 def check(binary):
     for line in (HERE / "hits.sha256").read_text().splitlines():
         digest, path = line.split("  ")
@@ -81,6 +102,9 @@ def check(binary):
     check_reflow(reflow.splitlines())
     subprocess.run([binary, "reflow"], input=reflow, text=True, timeout=60, check=True)
     print(f"Lean 4.35.0 and Zig agree on {REFLOW_CASES} reflow searches in both coordinate modes and three caret queries per suffix")
+    grid = vectors(HERE / "GlyphGrid.lean")
+    check_grid(binary, grid)
+    print("Lean 4.35.0 and Zig agree on 16385 signed glyph placements")
 
 
 if __name__ == "__main__":

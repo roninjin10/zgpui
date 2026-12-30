@@ -269,12 +269,33 @@ fn campaign(seed: u64, traces: usize) !void {
     std.debug.print("scroll seed {d}, {d} traces, {d} transitions, all 16 opcodes\n", .{ seed, traces, traces * ((bytes.len - 1) / 4) });
 }
 
+fn verifyGrid(init: std.process.Init) !void {
+    const Baseline = @import("window_sprites/glyph.zig").Baseline;
+    var buffer: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(init.io, &buffer);
+    var x: i32 = -8192;
+    while (try input.interface.takeDelimiter('\n')) |line| : (x += 1) {
+        var fields = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), ',');
+        const coord = try std.fmt.parseInt(i32, fields.next() orelse return error.ShortRow, 10);
+        const pixel = try std.fmt.parseInt(i32, fields.next() orelse return error.ShortRow, 10);
+        const shift = try std.fmt.parseInt(u8, fields.next() orelse return error.ShortRow, 10);
+        if (fields.next() != null or coord != x or x > 8192 or shift >= 4) return error.InvalidGridTrace;
+        const point, const variant = Baseline.axisX(@as(f32, @floatFromInt(x)) / 16);
+        if (point.value != @as(f32, @floatFromInt(pixel)) or shift != variant) {
+            std.debug.print("x = {d}/16, Lean ({d}, {d}), Zig ({d}, {d})\n", .{ x, pixel, shift, point.value, variant });
+            return error.GridMismatch;
+        }
+    }
+    if (x != 8193) return error.IncompleteGridTrace;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "hits")) return verifyHits(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "orders")) return verifyOrders(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "fixed-latin")) return verifyFixedLatin(init);
     if (args.len == 2 and std.mem.eql(u8, args[1], "reflow")) return verifyReflow(init);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "grid")) return verifyGrid(init);
     if (args.len == 4 and std.mem.eql(u8, args[1], "campaign"))
         return campaign(try std.fmt.parseInt(u64, args[2], 0), try std.fmt.parseInt(usize, args[3], 0));
     if (args.len == 3 and std.mem.eql(u8, args[1], "replay")) {
@@ -282,5 +303,5 @@ pub fn main(init: std.process.Init) !void {
         if (args[2].len > 2 * bytes.len) return error.TraceTooLong;
         return scroll.replay(try std.fmt.hexToBytes(&bytes, args[2]));
     }
-    return error.ExpectedHitsOrdersFixedLatinReflowCampaignOrReplay;
+    return error.ExpectedHitsOrdersFixedLatinReflowGridCampaignOrReplay;
 }
