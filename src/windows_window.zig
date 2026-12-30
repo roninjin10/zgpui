@@ -1328,3 +1328,61 @@ test "Windows Unicode IME and supplementary characters commit through AnyInputHa
     try std.testing.expectEqualStrings("é😀", handler.get(Editor).?.commits.items);
     try std.testing.expect(handle.takeInputHandler() == null);
 }
+
+test "Windows WM_GETOBJECT balances activation when nested destruction closes the HWND" {
+    if (!w.windows) return error.SkipZigTest;
+    try w.check(w.OleInitialize(null));
+    defer w.OleUninitialize();
+    const a = std.testing.allocator;
+    var registry = WindowRegistry.init(a, std.testing.io, 0xcafe);
+    defer registry.deinit();
+    var params = hiddenParams();
+    defer params.deinit();
+    var builder = a11y.A11yNodeBuilder.init(a);
+    defer builder.deinit();
+    try builder.beginFrame("nested activation", null);
+    var tree = try builder.finalize();
+    defer tree.deinit();
+
+    const Probe = struct {
+        hwnd: H,
+        result: ?*const a11y.TreeUpdate,
+        starts: usize = 0,
+        stops: usize = 0,
+        releases: usize = 0,
+        destroyed: bool = false,
+        fn get(raw: H) *@This() {
+            return @ptrCast(@alignCast(raw));
+        }
+        fn activate(raw: H) ?a11y.TreeUpdate {
+            const self = get(raw);
+            self.starts += 1;
+            self.destroyed = w.DestroyWindow(self.hwnd) != 0;
+            return if (self.result) |initial| initial.clone() else null;
+        }
+        fn deactivate(raw: H) void {
+            get(raw).stops += 1;
+        }
+        fn action(_: H, _: a11y.ActionRequest) void {}
+        fn drop(raw: H) void {
+            get(raw).releases += 1;
+        }
+    };
+    for ([_]bool{ true, false }) |accepted| {
+        var probe: Probe = undefined;
+        var native_window = try create(a, @fromBackingInt(57), params, .{ .registry = &registry }, true);
+        defer native_window.deinit();
+        const hwnd = (try native_window.windowHandle()).win32.hwnd;
+        probe = .{ .hwnd = hwnd, .result = if (accepted) &tree else null };
+        native_window.a11yInit(.{ .context = &probe, .activation = Probe.activate, .deactivation = Probe.deactivate, .action = Probe.action, .destroy = Probe.drop });
+        const result = w.SendMessageW(hwnd, 0x3d, 0, -25); // WM_GETOBJECT, UiaRootObjectId
+        try std.testing.expectEqual(0, result);
+        try std.testing.expect(probe.destroyed);
+        try std.testing.expectEqual(1, probe.starts);
+        try std.testing.expectEqual(@as(usize, @intFromBool(accepted)), probe.stops);
+        try std.testing.expectEqual(1, probe.releases);
+        try std.testing.expectEqual(0, registry.live_hwnds);
+        try std.testing.expectError(error.HandleUnavailable, native_window.windowHandle());
+        try std.testing.expect(native_window.getRawHandle() == null);
+    }
+}

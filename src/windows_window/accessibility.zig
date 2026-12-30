@@ -192,14 +192,25 @@ pub const Bridge = struct {
     }
     pub fn getObject(self: *Bridge, wp: usize, lp: isize) ?isize {
         const object: i32 = @truncate(lp);
-        if ((object != -25 and object != -4) or self.activating) return null;
+        if ((object != -25 and object != -4) or self.activating or self.hwnd == null) return null;
         self.retain();
         defer self.release();
         if (self.tree == null) {
             self.activating = true;
-            self.tree = self.callbacks.activation(self.callbacks.context);
-            if (self.tree) |tree| self.privacy = .init(self.allocator, tree);
+            const initial = self.callbacks.activation(self.callbacks.context);
             self.activating = false;
+            // Activation may pump WM_DESTROY or replace the adapter. In that
+            // case disconnect saw no tree yet. Balance successful activation
+            // before releasing its capture, without publishing a dead root.
+            if (self.hwnd == null) {
+                if (initial) |tree| {
+                    p.discard(tree);
+                    self.callbacks.deactivation(self.callbacks.context);
+                }
+                return null;
+            }
+            self.tree = initial;
+            if (self.tree) |tree| self.privacy = .init(self.allocator, tree);
             if (self.pending_focus) |focused| {
                 self.pending_focus = null;
                 self.focus(focused);
