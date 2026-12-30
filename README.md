@@ -213,6 +213,8 @@ python3 tools/keyboard/check.py ../gpui
 python3 tools/line_wrapper/compare.py --checkout ../gpui
 ```
 
+The [runtime comparison](tools/runtime/README.md) drives two independent public clients through the same entity transactions and window inputs. Use `python3 tools/runtime/compare.py --checkout ../gpui` to compare the complete callback trace.
+
 The [Rust to Zig guide](docs/rust-api.md) records each spelling difference and points to downstream tests. The inventory checks names only. A complete port requires behavioral comparisons against the reference, including errors and lifecycle, layout and text metrics, keyboard and pointer routing, accessibility, rendered frames and cache invalidation, and performance under load. Each supported backend must run real-window tests on its platform. macOS, Linux, FreeBSD, Windows, the browser, and experimental iOS are in scope. A successful package build alone establishes none of these guarantees.
 
 ## License

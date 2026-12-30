@@ -1,0 +1,14 @@
+# Public runtime comparison
+
+Use Zig 0.17.1, Rust 1.100.0, Python 3.9 or later and a clean checkout of GPUI at `8033604e6b36262fd4548998ff5d0091d824ff37`.
+
+```sh
+zig build runtime-trace
+python3 tools/runtime/compare.py --checkout ../gpui
+```
+
+The [Zig client](../../examples/runtime_trace.zig) imports the public package. The [Rust client](runtime_trace.rs) builds with the reference checkout's Cargo.lock and test-support features. The script temporarily adds a new binary source under gpui_visual_tests, refuses to overwrite an existing file and removes its source on exit. The clients use deterministic test windows and the same inputs.
+
+Each client performs 129 batches of zero to eight writes. Each write queues duplicate notifications around a typed event. The trace records delivery order, the state observed from each callback, deferred work, a final batch after cancelling the event subscription and the state at release. Twelve input sequences exercise resizing, display scale changes, mouse motion, Unicode scalar input, whitespace in shortcut sequences, modified Tab, click delivery, keyboard modality, hover and a close request.
+
+The script compares all output bytes, checks for missing sections and retains both traces in `target/runtime`. Whitespace typed into a window is significant. The Linux visual job uploads the traces with the desktop captures.

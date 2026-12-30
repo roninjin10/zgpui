@@ -80,6 +80,9 @@ jobs:
             echo "::warning::Zig images differ from Rust GPUI"
             test "$REPORT_ONLY" = true || exit "$status"
           fi
+      - name: Compare runtime traces from independent Rust and Zig consumers
+        if: runner.os == 'Linux' && !cancelled() && always()
+        run: python3 tools/runtime/compare.py --checkout upstream
       - name: Verify readback invariants
         if: always() && !cancelled()
         run: zig build visual-test -j2 --summary all
@@ -89,6 +92,7 @@ jobs:
           name: visual-${{ runner.os }}
           path: |
             target/report
+            target/runtime
             target/tmp/visual_invariants
             target/reference
             target/current

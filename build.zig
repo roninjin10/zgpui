@@ -105,6 +105,17 @@ pub fn build(b: *std.Build) void {
     b.step("consumer-test", "Check public interfaces from a downstream module").dependOn(&run_consumer.step);
     tests.dependOn(&run_consumer.step);
 
+    const runtime_trace = b.addExecutable(.{
+        .name = "runtime-trace",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/runtime_trace.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zgpui", .module = gpui }},
+        }),
+    });
+    b.step("runtime-trace", "Record the public GPUI runtime comparison").dependOn(&b.addRunArtifact(runtime_trace).step);
+
     @import("build/web.zig").add(b);
     const check = b.step("check", "Check library, examples, and formatting");
     const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("web/example.zig"), b.path("examples"), b.path("build"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });

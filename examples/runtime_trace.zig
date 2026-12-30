@@ -1,0 +1,127 @@
+//! Public API trace for tools/runtime. Keep this consumer independent of
+//! private modules so a missing dispatch path cannot be hidden by a fixture.
+const std = @import("std");
+const ui = @import("zgpui");
+const App = ui.App;
+const Window = ui.Window;
+
+var output: std.Io = undefined;
+fn trace(comptime fmt: []const u8, args: anytype) void {
+    var buf: [256]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch @panic("trace overflow");
+    std.Io.File.stdout().writeStreamingAll(output, line) catch @panic("trace write failed");
+}
+
+const Counter = struct {
+    value: u32 = 0,
+    const E = ui.Entity(Counter);
+
+    fn create(cx: *App) !E {
+        return cx.create(Counter{});
+    }
+
+    fn increment(self: *Counter, cx: *ui.Context(Counter)) !void {
+        self.value += 1;
+        cx.notify();
+        try cx.emit(self.value);
+        cx.notify();
+    }
+
+    fn observe(value: *const E, cx: *App) void {
+        trace("notify {d}", .{value.read(cx).value});
+    }
+
+    fn event(value: *const E, number: *const u32, cx: *App) void {
+        trace("event {d} {d}", .{ number.*, value.read(cx).value });
+    }
+
+    fn release(value: *Counter, _: *App) void {
+        trace("release {d}", .{value.value});
+    }
+
+    fn deferred(_: *App) void {
+        trace("deferred", .{});
+    }
+
+    const Install = struct {
+        value: *const E,
+
+        pub fn call(self: Install, cx: *App) !ui.Subscription {
+            var changes = try cx.observe(self.value, observe);
+            changes.detach();
+            var on_drop = try cx.observeRelease(self.value, release);
+            on_drop.detach();
+            return cx.subscribe(self.value, u32, event);
+        }
+    };
+
+    const Batch = struct {
+        value: *const E,
+        n: u32,
+        pub fn call(self: Batch, cx: *App) !void {
+            trace("begin {d}", .{self.n});
+            for (0..self.n) |_| try self.value.update(cx, increment);
+            try cx.deferCallback(deferred);
+            trace("end {d}", .{self.value.read(cx).value});
+        }
+    };
+};
+
+fn input(event: *const ui.KeystrokeEvent, _: *Window, _: *App) void {
+    trace("key {s}", .{event.keystroke.key_char orelse event.keystroke.key});
+}
+
+fn subscribe(cx: *App) !ui.Subscription {
+    return cx.observeKeystrokes(input);
+}
+
+fn snapshot(w: *Window, _: *App) void {
+    const pos = w.mousePosition();
+    const viewport = w.viewportSize();
+    trace("window {d} {d} {d} {d} {d} {d} {d}", .{
+        viewport.width.value,              viewport.height.value, w.scaleFactor(),
+        pos.x.value,                       pos.y.value,           @intFromBool(w.lastInputWasKeyboard()),
+        @intFromBool(w.isWindowHovered()),
+    });
+}
+
+fn tick(_: *App) void {}
+
+pub fn main(init: std.process.Init) !void {
+    output = init.io;
+    var cx = try ui.TestAppContext.single(init.gpa, init.io);
+    defer cx.deinit();
+    {
+        var value = try cx.update(Counter.create);
+        defer value.deinit();
+        {
+            var events = try cx.update(Counter.Install{ .value = &value });
+            defer events.deinit();
+            for (0..128) |i| {
+                const n: u32 = @intCast((i * 17 + 13) % 9);
+                try cx.update(Counter.Batch{ .value = &value, .n = n });
+            }
+        }
+        try cx.update(Counter.Batch{ .value = &value, .n = 2 });
+    }
+    try cx.update(tick);
+    var visual = try cx.addEmptyWindow();
+    defer visual.deinit();
+    var listener = try cx.update(subscribe);
+    defer listener.deinit();
+    for (0..12) |i| {
+        const n: f32 = @floatFromInt(i);
+        try visual.simulateResize(.init(ui.px(300 + 31 * n), ui.px(240 + 17 * n)));
+        try visual.simulateScaleFactorChange(if (i % 2 == 0) 1 else 2);
+        try visual.simulateMouseMove(.init(ui.px(n + 10), ui.px(n + 15)), null, .{});
+        try visual.update(snapshot);
+        try visual.simulateInput("A -é界🌍");
+        try visual.simulateKeystrokes("  left\t  right   shift-tab  ");
+        try visual.update(snapshot);
+        try visual.simulateClick(.init(ui.px(13), ui.px(27)), .{});
+        try visual.runUntilParkedWithFrame();
+        try visual.update(snapshot);
+    }
+    trace("close {d}", .{@intFromBool(try visual.simulateClose())});
+    try cx.runUntilParked();
+}
