@@ -1475,5 +1475,7 @@ test {
     _ = action_registry;
     _ = util;
     _ = bench;
+    _ = @import("bench_workloads/real/dashboard_table.zig");
+    _ = @import("verification/scroll.zig");
     _ = property_test;
 }

@@ -1,0 +1,50 @@
+"""Check Lean proofs and compare the executable specification to production Zig."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+LEAN = "eb6cafb7290e8bd5f2937522d8d804f58f02bafc"
+CASES = sum(6 ** n for n in range(6))
+
+
+def compare(expected, actual):
+    for name, rows in (("Lean", expected), ("Zig", actual)):
+        if len(rows) != CASES + 1 or rows[0] != "length,pattern,ids,hover":
+            raise ValueError(f"Malformed {name} trace, got {len(rows)} lines")
+    index = 1
+    for size in range(6):
+        for pattern in range(6 ** size):
+            row = expected[index]
+            if not row.startswith(f"{size},{pattern},"):
+                raise ValueError(f"Missing vector {size},{pattern}")
+            if actual[index] != row:
+                raise ValueError(f"Hit test mismatch at row {index}, expected {row}, got {actual[index]}")
+            index += 1
+
+
+def check(binary):
+    for line in (HERE / "hits.sha256").read_text().splitlines():
+        digest, path = line.split("  ")
+        if hashlib.sha256((ROOT / path).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"{path} changed. Review proof correspondence before updating hits.sha256")
+    lean = os.environ.get("LEAN", "lean")
+    version = subprocess.check_output([lean, "--version"], text=True)
+    if LEAN not in version or "version 4.35.0," not in version:
+        raise ValueError(f"Expected Lean 4.35.0 at {LEAN}, got {version}")
+    source = HERE / "HitTest.lean"
+    if re.search(r"\b(sorry|admit|axiom|unsafe|native_decide)\b", source.read_text()):
+        raise ValueError("Proof contains a forbidden escape or additional assumption")
+    spec = subprocess.check_output([lean, "-DwarningAsError=true", "--run", source],
+                                   text=True, timeout=120).splitlines()
+    actual = subprocess.check_output([binary, "hits"], text=True, timeout=60).splitlines()
+    compare(spec, actual)
+    print(f"Lean 4.35.0 and Zig agree on all {CASES} hit stacks")
+
+
+if __name__ == "__main__":
+    check(sys.argv[1])

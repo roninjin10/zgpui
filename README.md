@@ -296,10 +296,13 @@ The [Rust to Zig guide](docs/rust-api.md) records spelling differences and point
 
 ## Verification matrix
 
+Run [the formal and stateful checks](tools/verify/README.md) with `zig build verify`. The [packaged starter harness](tools/package/README.md#diagnose-a-rollback) bounds the first-frame check independently of compilation in Debug and ReleaseSafe.
+
 Open [Actions](https://github.com/roninjin10/zgpui/actions) and select the run for your pinned commit. The workflows exercise different parts of the library.
 
 | Workflow | Coverage |
 | --- | --- |
+| [Formal checks and stateful testing](.github/workflows/verify.yml) | Lean hit-test proofs, Zig vector comparisons, fixed and scheduled stateful scroll campaigns |
 | [CI](.github/workflows/ci.yml) | Desktop tests, reference fixtures, packaged consumers, examples, API docs, native window and accessibility checks, Chrome with WebGL2 and WebGPU, single-threaded and threaded Wasm |
 | [Visual comparison](.github/workflows/visual.yml) | Rendered scenes and native text shaping on macOS, Windows and Linux, plus application and input callback traces on Linux |
 | [Benchmark comparison](.github/workflows/performance.yml) | Paired Zig and Rust workloads on the same macOS runner. Read the measured times in the artifact to evaluate performance for your use case. |

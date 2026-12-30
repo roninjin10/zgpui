@@ -319,3 +319,171 @@ test "real benchmark dashboard generated values repeat at independent periods" {
         try t.expectEqual(10000 + index, try std.fmt.parseInt(usize, row.number.asStr()[1..], 10));
     }
 }
+
+const DashboardTest = struct {
+    const test_context = @import("../../test_context.zig");
+    const Root = test_context.WindowView(Table);
+    const State = struct { clicked: ?usize, sorted: bool, renders: usize };
+
+    fn build(_: *Window, cx: *Context(Table)) !Table {
+        return Table.init(cx.app.allocator, 30);
+    }
+    fn open(cx: *const test_context.TestAppContext) !Root {
+        var root = try cx.addWindowView(build);
+        errdefer root.deinit();
+        // A header and three full rows. Scrolling one row clips the first.
+        try root.cx.simulateResize(.init(px(1280), px(172)));
+        try root.cx.simulateScaleFactorChange(1);
+        return root;
+    }
+    fn snapshot(table: *const Table, _: *const App) State {
+        return .{ .clicked = table.clicked, .sorted = table.sorted, .renders = table.renders };
+    }
+    fn state(root: *const Root) !State {
+        return root.view.readWith(&root.cx, snapshot);
+    }
+
+    // The test platform needs no GPU. Inspect the actual submitted row quads
+    // in device pixels and the independent logical hit test used by input.
+    const Expected = struct {
+        rows: usize,
+        header: bool = false,
+        hovered_y: ?f32 = null,
+        height: f32 = 172,
+        scale: f32 = 1,
+
+        pub fn call(self: *const @This(), w: *Window, _: *App) !void {
+            const t = std.testing;
+            const viewport = ui.Size.init(px(1280), px(self.height));
+            try t.expectEqual(viewport, w.viewportSize());
+            try t.expectEqual(self.scale, w.scaleFactor());
+            var visible: usize = 0;
+            var headers: usize = 0;
+            var highlighted: ?scene.Quad = null;
+            for (w.scene().quads.items) |q| {
+                if (q.background.eql(.from(rgb(0xf1f5f9)))) headers += 1;
+                if (q.background.eql(.from(rgb(hover_color)))) {
+                    try t.expect(highlighted == null);
+                    highlighted = q;
+                    visible += 1;
+                } else if (q.background.eql(.from(rgb(0xffffff)))) visible += 1;
+            }
+            try t.expectEqual(self.rows, visible);
+            try t.expectEqual(@as(usize, @intFromBool(self.header)), headers);
+            var hit: ?ui.Bounds = null;
+            for (w.pointer.recordedHitboxes()) |box| {
+                if (box.bounds.size.height.value != row_height or !box.isHovered(&w.pointer)) continue;
+                try t.expect(hit == null);
+                hit = box.bounds;
+            }
+            if (self.hovered_y) |y| {
+                const row = ui.Bounds.init(.init(px(0), px(y)), .init(px(1280), px(44)));
+                try t.expectEqual(row, hit orelse return error.MissingRowHitbox);
+                const q = highlighted orelse return error.MissingRowHighlight;
+                try t.expectEqual(row.scale(self.scale), q.bounds);
+                const clipped = row.intersect(.init(.{}, viewport));
+                try t.expectEqual(clipped.scale(self.scale), q.bounds.intersect(q.content_mask.bounds));
+            } else {
+                try t.expect(highlighted == null);
+                try t.expect(hit == null);
+            }
+        }
+    };
+
+    fn check(win: *const test_context.VisualTestContext, expected: Expected) !void {
+        try win.runUntilParkedWithFrame();
+        try win.update(&expected);
+    }
+};
+
+test "real benchmark dashboard retargets a stationary pointer on scroll without transferring the press" {
+    const t = std.testing;
+    const D = DashboardTest;
+    var cx = try D.test_context.TestAppContext.single(t.allocator, t.io);
+    defer cx.deinit();
+    var root = try D.open(&cx);
+    defer root.deinit();
+    const win = &root.cx;
+    try D.check(win, .{ .rows = 3, .header = true });
+    try win.simulateMouseMove(rowPosition(0), null, .{});
+    try D.check(win, .{ .rows = 3, .header = true, .hovered_y = 40 });
+    try win.simulateClick(rowPosition(0), .{});
+    try t.expectEqual(@as(?usize, 0), (try D.state(&root)).clicked);
+
+    const pos = rowPosition(1);
+    try win.simulateMouseMove(pos, null, .{});
+    try win.simulateMouseDown(pos, .left, .{});
+    try D.check(win, .{ .rows = 3, .header = true, .hovered_y = 84 });
+    const before = (try D.state(&root)).renders;
+    try win.simulateScroll(pos, .init(px(0), px(-44)));
+    try D.check(win, .{ .rows = 4, .hovered_y = 84 });
+    try t.expect((try D.state(&root)).renders > before);
+    // Row 1 received the down, row 2 is now under the cursor. Neither
+    // may receive a click until the next complete down/up pair.
+    try win.simulateMouseUp(pos, .left, .{});
+    try t.expectEqual(@as(?usize, 0), (try D.state(&root)).clicked);
+    try win.simulateClick(pos, .{});
+    try t.expectEqual(@as(?usize, 2), (try D.state(&root)).clicked);
+
+    try win.simulateScroll(pos, .init(px(0), px(44)));
+    const header = point(px(400), px(20));
+    try win.simulateMouseMove(header, null, .{});
+    try D.check(win, .{ .rows = 3, .header = true });
+    try t.expect(!(try D.state(&root)).sorted);
+    for ([_]bool{ true, false }) |sorted| {
+        try win.simulateClick(header, .{});
+        try D.check(win, .{ .rows = 3, .header = true });
+        const after = try D.state(&root);
+        try t.expectEqual(sorted, after.sorted);
+        try t.expectEqual(@as(?usize, 2), after.clicked);
+    }
+}
+
+test "real benchmark dashboard clamps scrolling and clips both ends after resize at double scale" {
+    const t = std.testing;
+    const D = DashboardTest;
+    var cx = try D.test_context.TestAppContext.single(t.allocator, t.io);
+    defer cx.deinit();
+    var root = try D.open(&cx);
+    defer root.deinit();
+    const win = &root.cx;
+    const pos = rowPosition(2);
+    try win.simulateMouseMove(pos, null, .{});
+    try win.simulateScroll(pos, .init(px(0), px(-10000)));
+    try D.check(win, .{ .rows = 4, .hovered_y = 128 });
+    try win.simulateClick(pos, .{});
+    try D.check(win, .{ .rows = 4, .hovered_y = 128 });
+    const bottom = try D.state(&root);
+    try t.expectEqual(@as(?usize, 29), bottom.clicked);
+    try win.simulateScroll(pos, .init(px(0), px(-44)));
+    try D.check(win, .{ .rows = 4, .hovered_y = 128 });
+    try t.expectEqual(bottom.renders, (try D.state(&root)).renders);
+
+    // Growing the viewport must reclamp the offset by exactly one row.
+    try win.simulateResize(.init(px(1280), px(216)));
+    try win.simulateScaleFactorChange(2);
+    try D.check(win, .{ .height = 216, .scale = 2, .rows = 5, .hovered_y = 128 });
+    try win.simulateClick(pos, .{});
+    try t.expectEqual(@as(?usize, 28), (try D.state(&root)).clicked);
+
+    const tail = point(px(400), px(204));
+    const outside = point(px(400), px(230));
+    try win.simulateMouseMove(tail, null, .{});
+    try win.simulateScroll(tail, .init(px(0), px(22)));
+    try D.check(win, .{ .height = 216, .scale = 2, .rows = 6, .hovered_y = 194 });
+    // The last row extends to 238, but only its first 22 pixels are visible.
+    try win.simulateMouseMove(outside, null, .{});
+    try win.simulateClick(outside, .{});
+    try D.check(win, .{ .height = 216, .scale = 2, .rows = 6 });
+    try t.expectEqual(@as(?usize, 28), (try D.state(&root)).clicked);
+    try win.simulateMouseMove(tail, null, .{});
+    try win.simulateClick(tail, .{});
+    try t.expectEqual(@as(?usize, 29), (try D.state(&root)).clicked);
+    const head = point(px(400), px(10));
+    try win.simulateMouseMove(head, null, .{});
+    try win.simulateClick(head, .{});
+    try D.check(win, .{ .height = 216, .scale = 2, .rows = 6, .hovered_y = -26 });
+    try t.expectEqual(@as(?usize, 24), (try D.state(&root)).clicked);
+    try win.update(ui.refresh);
+    try D.check(win, .{ .height = 216, .scale = 2, .rows = 6, .hovered_y = -26 });
+}
