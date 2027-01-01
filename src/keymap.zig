@@ -207,7 +207,7 @@ pub const Keymap = struct {
         var resolver: Resolver = .{ .allocator = allocator };
         defer resolver.deinit();
         while (candidates.next()) |candidate| {
-            if (!try resolver.reachable(self, candidate.keystrokes, stack, 0)) continue;
+            if (!try resolver.reachable(self, candidate.keystrokes, stack, 0, null)) continue;
             try resolver.resolve(self, candidate.keystrokes, stack, null, false);
             for (resolver.winners.items) |winner| {
                 if (winner.item.action.eql(action)) {
@@ -251,33 +251,30 @@ pub const Keymap = struct {
     /// Return longer shortcuts that would dispatch if completed. Caller frees
     /// the returned pointer slice with allocator.free.
     pub fn possibleNextBindingsForInput(self: *const Keymap, allocator: Allocator, input: []const Keystroke, stack: []const KeyContext) ![]*const KeyBinding {
-        var extensions: std.ArrayList(Ranked) = .empty;
-        defer extensions.deinit(allocator);
-        for (self.entries.items, 0..) |*item, i| {
-            if (item.matchKeystrokes(input) != true) continue;
-            const depth = bindingEnabled(item, stack) orelse continue;
-            try extensions.append(allocator, .{ .index = i, .depth = depth, .item = item });
-        }
-        var resolver: Resolver = .{ .allocator = allocator };
-        defer resolver.deinit();
+        // Resolve the typed prefix once. Its longer matches already carry the
+        // context depths and disablers needed by every possible continuation.
+        var prefix: Resolver = .{ .allocator = allocator };
+        defer prefix.deinit();
+        try prefix.resolve(self, input, stack, null, true);
+        if (!prefix.pending) return &.{};
+
+        var scratch: Resolver = .{ .allocator = allocator };
+        defer scratch.deinit();
         var full: std.ArrayList(Keystroke) = .empty;
         defer full.deinit(allocator);
         var candidates: std.ArrayList(Ranked) = .empty;
         defer candidates.deinit(allocator);
-        // Keep the original typed prefix. Option-S can match both alt-s and ß.
-        try full.appendSlice(allocator, input);
-        for (extensions.items) |candidate| {
-            if (isDisabled(candidate.item)) continue;
-            full.items.len = input.len;
-            for (candidate.item.keystrokes[input.len..]) |stroke| try full.append(allocator, stroke.inner);
-            if (!try resolver.reachable(self, full.items, stack, input.len)) continue;
-            try resolver.resolve(self, full.items, stack, extensions.items, false);
-            for (resolver.winners.items) |winner| {
-                if (winner.index == candidate.index) {
-                    try candidates.append(allocator, candidate);
-                    break;
-                }
+        for (prefix.longer.items) |candidate| {
+            if (!prefix.enabledExtension(candidate, input.len)) continue;
+            const suffix = candidate.item.keystrokes[input.len..];
+            if (suffix.len > 1) {
+                // Keep actual events, since Option-S can match both alt-s and ß.
+                full.clearRetainingCapacity();
+                try full.appendSlice(allocator, input);
+                for (suffix) |stroke| try full.append(allocator, stroke.inner);
+                if (!try scratch.reachable(self, full.items, stack, input.len, prefix.longer.items)) continue;
             }
+            try candidates.append(allocator, candidate);
         }
         std.mem.sortUnstable(Ranked, candidates.items, {}, Ranked.before);
         return collect(allocator, candidates.items);
@@ -365,8 +362,7 @@ const Resolver = struct {
     }
 
     fn hasPending(self: *Resolver, policy: KeySequencePrecedence, typed: usize) bool {
-        candidates: for (self.longer.items) |candidate| {
-            if (isDisabled(candidate.item)) continue;
+        for (self.longer.items) |candidate| {
             if (self.winners.items.len != 0) {
                 const first = self.winners.items[0];
                 const wait = switch (policy) {
@@ -375,26 +371,31 @@ const Resolver = struct {
                 };
                 if (!wait) continue;
             }
-            // Both already match the typed prefix, which can differ from the binding.
-            for (self.longer.items) |other| {
-                if (!Ranked.before({}, other, candidate)) continue;
-                const mask = other.item;
-                if ((mask.meta orelse 0) > (candidate.item.meta orelse 0)) continue;
-                if (unbinds(mask, candidate.item)) continue :candidates;
-                if (!mask.action.isNoAction() or mask.keystrokes.len != candidate.item.keystrokes.len) continue;
-                for (candidate.item.keystrokes[typed..], mask.keystrokes[typed..]) |key, target| {
-                    if (!key.inner.shouldMatch(target)) break;
-                } else continue :candidates;
-            }
-            return true;
+            if (self.enabledExtension(candidate, typed)) return true;
         }
         return false;
     }
 
-    fn reachable(self: *Resolver, map: *const Keymap, keys: anytype, stack: []const KeyContext, typed: usize) !bool {
-        var n = @max(typed, 1);
+    fn enabledExtension(self: *const Resolver, candidate: Ranked, typed: usize) bool {
+        if (isDisabled(candidate.item)) return false;
+        // Both already match the typed prefix, which can differ from the binding.
+        for (self.longer.items) |other| {
+            if (!Ranked.before({}, other, candidate)) continue;
+            const mask = other.item;
+            if ((mask.meta orelse 0) > (candidate.item.meta orelse 0)) continue;
+            if (unbinds(mask, candidate.item)) return false;
+            if (!mask.action.isNoAction() or mask.keystrokes.len != candidate.item.keystrokes.len) continue;
+            for (candidate.item.keystrokes[typed..], mask.keystrokes[typed..]) |key, target| {
+                if (!key.inner.shouldMatch(target)) break;
+            } else return false;
+        }
+        return true;
+    }
+
+    fn reachable(self: *Resolver, map: *const Keymap, keys: anytype, stack: []const KeyContext, typed: usize, subset: ?[]const Ranked) !bool {
+        var n = typed + 1;
         while (n < keys.len) : (n += 1) {
-            try self.resolve(map, keys[0..n], stack, null, true);
+            try self.resolve(map, keys[0..n], stack, subset, true);
             if (!self.pending) return false;
         }
         return true;
@@ -672,4 +673,81 @@ fn exerciseOwnership(gpa: Allocator) !void {
 
 test "allocation failures preserve keymap and release partial parses, clones and results" {
     try testing.checkAllAllocationFailures(alloc, exerciseOwnership, .{});
+}
+
+test "completion results agree with dispatch at every remaining prefix" {
+    // Check discovery against actual dispatch, independently of how it reuses
+    // matches. A typed event can activate two different physical sequences.
+    const chords = [_][]const u8{ "alt-s", "ß", "alt-s x", "ß x", "alt-s x y", "ß x y", "alt-s x y z", "ß x y z", "ß z", "alt-s w" };
+    const contexts = [_]?[]const u8{ null, "Editor", "Pane", "Pane>Editor", "!Editor" };
+    const commands = [_]Action{ alpha, beta, gamma, no_action, .unbind(alpha.name()) };
+    var rng = std.Random.DefaultPrng.init(0x4b455953);
+    const random = rng.random();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (0..128) |sample| {
+        _ = arena.reset(.retain_capacity);
+        const stack = [_]KeyContext{ try .parse(a, "Pane"), try .parse(a, "Editor") };
+        const strokes = [_]Keystroke{ try .parse(a, "alt-s->ß"), try .parse(a, "x"), try .parse(a, "y") };
+        var map = Keymap.init(a);
+        defer map.deinit();
+        for (0..20) |_| {
+            const chord = chords[random.uintLessThan(usize, chords.len)];
+            const context_name = contexts[random.uintLessThan(usize, contexts.len)];
+            const command = commands[random.uintLessThan(usize, commands.len)];
+            const b = try KeyBinding.init(a, chord, command, context_name);
+            try map.addBindings(&.{b.withMeta(random.uintLessThan(u32, 3))});
+        }
+        for ([_]KeySequencePrecedence{ .deeper_or_later, .deepest_then_latest }) |policy| {
+            map.setKeySequencePrecedence(policy);
+            for (0..strokes.len + 1) |typed| {
+                errdefer std.debug.print("case {d}, policy {s}, typed {d}\n", .{ sample, @tagName(policy), typed });
+                const input = strokes[0..typed];
+                const possible = try map.possibleNextBindingsForInput(a, input, &stack);
+                var count: usize = 0;
+                for (map.bindings()) |*binding_item| {
+                    if (binding_item.matchKeystrokes(input) != true) continue;
+                    var full: [4]Keystroke = undefined;
+                    @memcpy(full[0..typed], input);
+                    for (binding_item.keystrokes[typed..], typed..) |stroke, i| full[i] = stroke.inner;
+                    const length = binding_item.keystrokes.len;
+                    for (typed..length) |n| {
+                        const prefix = try map.bindingsForInput(a, full[0..n], &stack);
+                        if (!prefix.pending) break;
+                    } else {
+                        const result = try map.bindingsForInput(a, full[0..length], &stack);
+                        for (result.bindings) |winner| if (winner == binding_item) {
+                            try testing.expect(std.mem.findScalar(*const KeyBinding, possible, winner) != null);
+                            count += 1;
+                            break;
+                        };
+                    }
+                }
+                try testing.expectEqual(count, possible.len);
+            }
+        }
+    }
+}
+
+test "shortcut completion unwinds partial allocations while checking intermediate prefixes" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stack = [_]KeyContext{try .parse(a, "Editor")};
+    var map = try Keymap.initWithBindings(a, &.{
+        try KeyBinding.init(a, "ctrl-k x", alpha, "Editor"),
+        try KeyBinding.init(a, "ctrl-k x y", beta, "Editor"),
+        try KeyBinding.init(a, "ctrl-k x y z", gamma, "Editor"),
+    });
+    defer map.deinit();
+    const Check = struct {
+        fn run(gpa: Allocator, source: *const Keymap, contexts: []const KeyContext) !void {
+            const first = Keystroke{ .key = "k", .modifiers = .controlKey() };
+            const result = try source.possibleNextBindingsForInput(gpa, &.{first}, contexts);
+            defer gpa.free(result);
+            try expectActions(result, &.{ gamma, beta, alpha });
+        }
+    };
+    try testing.checkAllAllocationFailures(alloc, Check.run, .{ &map, &stack });
 }

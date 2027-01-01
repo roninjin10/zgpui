@@ -58,3 +58,18 @@ python3 tools/benchmarks/compare.py --checkout ../gpui --extended --panel
 ```
 
 Read `target/performance/report.md` for the comparison and `measurements.json` in that directory for the individual observations and iteration counts. Each harness calibrates its own iteration counts, so the proportion of events hitting a scroll boundary can vary between batches. These workloads do not cover every interaction. Repeat on idle machines before drawing conclusions about regressions. Virtualized devices and temperature changes can affect results.
+
+## Shortcut completion
+
+Run the standalone CPU benchmark from the repository root with Zig 0.17.1.
+
+```sh
+zig run -j1 -O ReleaseFast --dep keymap -Mroot=tools/benchmarks/shortcuts.zig -O ReleaseFast -Mkeymap=src/keymap.zig
+```
+
+Each row reports the number of chords starting with Ctrl-K, whether a later
+single-stroke binding blocks the prefix, the number of returned bindings and
+nanoseconds per query. The map also contains 256 unrelated shortcuts and
+disables every fourth chord. Each query checks both count and order. Setup
+and a warm-up pass are excluded. For comparisons, alternate the two builds
+on the same machine and compare medians across multiple runs.

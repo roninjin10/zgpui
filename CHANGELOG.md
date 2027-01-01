@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Shortcut completion reuses the typed prefix and context matches across all candidate chords. A single-stroke shortcut that blocks every continuation now stops the search early.
+
 - Compact keybinding selectors such as `Pane>Editor` now match their spaced equivalents. A standalone `>` remains valid as a Vim operator value.
 
 - Deliver the first missing-glyph batch without allocating queue storage. Repeated flushes no longer release the same sink twice.
