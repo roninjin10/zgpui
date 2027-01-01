@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hand-built keybinding predicates using `not_equal` now check the same context stack as parsed `!=` expressions, including inside descendant selectors.
+
 - Use `Menu.role(.window)` and `Menu.role(.services)` for localized macOS menus. Key sequences now respect context depth and reachable actions.
 - Upload premultiplied color sprites and deliver missing-glyph reports after releasing font backend locks.
 

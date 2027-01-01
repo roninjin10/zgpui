@@ -203,6 +203,12 @@ pub const KeyBindingContextPredicate = struct {
 
         pub fn eql(self: *const Node, other: *const Node) bool {
             if (self == other) return true;
+            // GPUI parses "a != b" as !(a == b). Callers can also use
+            // the public shorthand when building nodes directly.
+            if (self.* == .not_equal and other.* == .negate)
+                return other.negate.eql(&.{ .equal = self.not_equal });
+            if (other.* == .not_equal and self.* == .negate)
+                return self.negate.eql(&.{ .equal = other.not_equal });
             if (std.meta.activeTag(self.*) != std.meta.activeTag(other.*)) return false;
             return switch (self.*) {
                 .identifier => |id| same(id, other.identifier),
@@ -241,7 +247,10 @@ pub const KeyBindingContextPredicate = struct {
             return switch (self.*) {
                 .identifier => |id| current.contains(id),
                 .equal => |comp| same(current.get(comp.key) orelse return false, comp.value),
-                .not_equal => |comp| !same(current.get(comp.key) orelse return true, comp.value),
+                .not_equal => |comp| blk: {
+                    const expanded = Node{ .negate = &.{ .equal = comp } };
+                    break :blk expanded.evalInner(contexts, all);
+                },
                 .both => |pair| pair.left.evalInner(contexts, all) and pair.right.evalInner(contexts, all),
                 .either => |pair| pair.left.evalInner(contexts, all) or pair.right.evalInner(contexts, all),
                 .negate => |sub| blk: {
@@ -264,7 +273,7 @@ pub const KeyBindingContextPredicate = struct {
 
         fn dependsOnOuter(self: *const Node) bool {
             return switch (self.*) {
-                .negate => true,
+                .negate, .not_equal => true,
                 .descendant => |pair| pair.left.dependsOnOuter(),
                 .both, .either => |pair| pair.left.dependsOnOuter() or pair.right.dependsOnOuter(),
                 else => false,
@@ -572,4 +581,29 @@ test "descendants use proper ancestors and negation sees the relevant stack" {
         try testing.expectEqual(case[2], predicate.eval(case[1]));
         try testing.expectEqual(case[3], predicate.depthOf(case[1]));
     }
+}
+
+test "constructed inequalities use the same stack, depth and coverage as parsed predicates" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mini = try KeyContext.parse(a, "Workspace mode=mini");
+    const pane = try KeyContext.parse(a, "Pane mode=full");
+    const editor = try KeyContext.parse(a, "Editor");
+    const node = Predicate.Node{ .not_equal = .{ .key = "mode", .value = "mini" } };
+    const built = try Predicate.fromNode(a, &node);
+    const parsed = try Predicate.parse(a, "mode != mini");
+    const nested = try Predicate.parse(a, "Pane > mode != mini");
+    const stack = [_]KeyContext{ mini, pane, editor };
+    try testing.expect(!node.evalInner(&stack, &stack));
+    try testing.expect(!built.eval(&stack));
+    try testing.expectEqual(@as(?usize, null), built.depthOf(&stack));
+    try testing.expect(built.eval(stack[1..]));
+    const deeper = [_]KeyContext{ pane, mini };
+    try testing.expect(!built.evalInner(deeper[0..1], &deeper));
+    try testing.expect(built.eql(parsed) and parsed.eql(built));
+    try testing.expect(built.isSuperset(parsed) and parsed.isSuperset(built));
+    try testing.expect(nested.eval(&stack));
+    try testing.expect(!built.isSuperset(nested));
+    try testing.expect(!built.eval(&.{}));
 }
