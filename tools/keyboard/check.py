@@ -29,6 +29,21 @@ def run_rust(work, name):
     return output(exe)
 
 
+def prepare(work, checkout):
+    def upstream(filename):
+        path = f"{REVISION}:crates/gpui/src/platform/{filename}.rs"
+        return output("git", "-C", checkout, "show", path)
+
+    (work / "host.rs").write_text(upstream("platform_info"), encoding="utf-8")
+    # Keep the reference parser and IME unchanged. Drop only serde and
+    # schemars imports, attributes and derives so rustc can run standalone.
+    keyboard = upstream("keystroke")
+    keyboard = re.sub(r"^use (schemars|serde)::.*\n", "", keyboard, flags=re.M)
+    keyboard = re.sub(r", (Deserialize|Serialize|JsonSchema)", "", keyboard)
+    keyboard = keyboard.replace("#[serde(default)]", "")
+    (work / "keyboard.rs").write_text(keyboard, encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
@@ -39,20 +54,9 @@ def main():
     if output("zig", "version").strip() != "0.17.1":
         parser.error("the keyboard tests require Zig 0.17.1")
 
-    def upstream(filename):
-        path = f"{REVISION}:crates/gpui/src/platform/{filename}.rs"
-        return output("git", "-C", args.upstream, "show", path)
-
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        (work / "host.rs").write_text(upstream("platform_info"), encoding="utf-8")
-        # Keep the reference parser and IME unchanged. Drop only serde and
-        # schemars imports, attributes and derives so rustc can run standalone.
-        keyboard = upstream("keystroke")
-        keyboard = re.sub(r"^use (schemars|serde)::.*\n", "", keyboard, flags=re.M)
-        keyboard = re.sub(r", (Deserialize|Serialize|JsonSchema)", "", keyboard)
-        keyboard = keyboard.replace("#[serde(default)]", "")
-        (work / "keyboard.rs").write_text(keyboard, encoding="utf-8")
+        prepare(work, args.upstream)
         result = run_rust(work, "reference")
         print(result, end="", flush=True)
         for name, file in (("scalar", "keymap/unicode.zig"), ("keys", "keystroke.zig")):

@@ -273,8 +273,8 @@ The reference is [zed-industries/gpui at 941d56e](https://github.com/zed-industr
 ```sh
 zig build consumer-test
 python3 tools/reference.py --missing --require-mapping
-# To verify the inventory with a checkout at the exact revision
-python3 tools/reference.py --checkout ../gpui
+# Check the inventory and extract comparison sources using only Python and Git
+python3 tools/reference.py --checkout ../gpui --check-sources
 python3 tools/methods/check.py --checkout ../gpui
 ```
 

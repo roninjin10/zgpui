@@ -5,7 +5,9 @@ import collections
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
+import tempfile
 
 PIN = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +57,24 @@ def source_tree(repo):
     }
 
 
+def check_sources(checkout):
+    """Reuse the comparisons' source guards and extraction without running compilers."""
+    for name in ("geometry", "color", "keyboard", "layout", "line_wrapper"):
+        script = "check.py" if name == "keyboard" else "compare.py"
+        harness = runpy.run_path(str(ROOT / "tools" / name / script))
+        if harness.get("PIN", harness.get("REVISION")) != PIN:
+            raise SystemExit(f"{name} comparison does not target {PIN}")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            if name == "color":
+                harness["extract"](harness["upstream_sources"](checkout), work)
+            elif name in ("geometry", "keyboard"):
+                harness["prepare"](work, checkout)
+            else:
+                harness["reference"](checkout)
+        print(f"Verified {name} comparison sources")
+
+
 def target_names(item):
     symbol = item.split()[-1].split("::")[-1]
     yield symbol
@@ -90,7 +110,10 @@ def main():
     parser.add_argument("--missing", action="store_true", help="list facade names with no matching Zig export")
     parser.add_argument("--require-names", action="store_true", help="fail when facade names are missing")
     parser.add_argument("--require-mapping", action="store_true", help="check migration entries and consumer test names")
+    parser.add_argument("--check-sources", action="store_true", help="verify comparison inputs without Rust or Zig")
     args = parser.parse_args()
+    if args.check_sources and not args.checkout:
+        parser.error("--check-sources requires --checkout")
     if args.write and not args.checkout:
         parser.error("--write requires --checkout")
     if args.checkout:
@@ -102,6 +125,8 @@ def main():
     data = json.loads(MANIFEST.read_text())
     if data["revision"] != PIN:
         raise SystemExit("The inventory revision differs from the reference pin")
+    if args.check_sources:
+        check_sources(args.checkout)
     zig = (ROOT / "src/root.zig").read_text()
     names = set(re.findall(r"^pub (?:const|fn|var) (\w+)", zig, re.M))
     missing = [item for item in data["facade"] if names.isdisjoint(target_names(item))]
