@@ -355,6 +355,7 @@ const Editor = struct {
     replacement: ?Range = null,
     selection: ?Range = null,
     copied: [32]u8 = undefined,
+    edits: usize = 0,
     length: usize = 0,
     released: *usize,
     view: Id,
@@ -382,6 +383,7 @@ const Editor = struct {
     pub fn replaceTextInRange(self: *Editor, r: ?Range, v: []const u8) !void {
         self.marked = null;
         self.replacement = r;
+        self.edits += 1;
         @memcpy(self.copied[0..v.len], v);
         self.length = v.len;
     }
@@ -773,6 +775,41 @@ test "macwindow synthetic key equivalents, command overrides and repeat insertio
     try t.expectEqualStrings("\n", editor.copied[0..editor.length]);
     try t.expectEqual(1, probe.ime_count);
     try t.expectEqual(4, probe.received);
+}
+
+test "macwindow Control+Option dispatches bindings before inserting layout text exactly once" {
+    const pool = n.pool.init();
+    defer pool.deinit();
+    var probe: Probe = .{};
+    var released: usize = 0;
+    const w = try Host.init(&probe);
+    defer Host.teardown(w);
+    const flags = (1 << 18) | (1 << 19);
+    for ([_]struct { text: []const u8, bound: bool = false, insert: bool = false, held: bool = false }{
+        .{ .text = ",", .insert = true },
+        .{ .text = "a\u{301}", .insert = true, .held = true },
+        .{ .text = ",", .bound = true },
+        .{ .text = "a\x00b" },
+    }) |case| {
+        w.setInputHandler(try .init(a, Editor{ .released = &released, .view = w.view }));
+        probe.prefer_input = !case.bound;
+        const before = probe.received;
+        const event = try fixture.keyWithText(10, flags, try n.ns(case.text), case.held, 0);
+        const consumed = send(n.Bool, w.view, "performKeyEquivalent:", .{event});
+        try t.expectEqual(n.boolean(case.bound or case.insert), consumed);
+        send(void, w.view, "keyDown:", .{event});
+        try t.expectEqual(before + 1, probe.received);
+        try t.expectEqual(0, probe.ime_count);
+        var handler = w.takeInputHandler().?;
+        var editor = handler.take(Editor).?;
+        defer editor.deinit();
+        try t.expectEqual(@as(usize, @intFromBool(case.insert)), editor.edits);
+        if (case.insert) {
+            try t.expect(editor.replacement == null);
+            try t.expectEqualStrings(case.text, editor.copied[0..editor.length]);
+        }
+    }
+    try t.expectEqual(4, released);
 }
 
 extern fn class_getInstanceMethod(c: Id, selector: n.Sel) ?Id;
