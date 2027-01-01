@@ -72,7 +72,7 @@ JPEG, PNG, WebP and TIFF images when orientation is available.
 | ICO | Highest-ranked embedded PNG or DIB image | One embedded PNG |
 | BMP | Windows and OS/2 bitmaps supported by z2dimg | Windows bitmap |
 | TIFF | First page, classic TIFF or declared BigTIFF with 32-bit-addressable fields, tiles or strips, chunky or planar | Little-endian classic TIFF, straight RGBA8, one or more pages |
-| TGA | Declared true-color, indexed and grayscale, raw and RLE | Top-down uncompressed BGRA32 |
+| TGA | Declared RGB555, BGR24, BGRA32, grayscale with optional alpha, 8/16-bit palette indices, raw and RLE | Top-down uncompressed BGRA32 |
 | PNM | P1–P7, ASCII and binary, packed bits and 8/16-bit samples | RGBA PAM |
 | farbfeld | RGBA16 big endian | RGBA16 big endian |
 | OpenEXR | First flat RGB or RGBA part, UINT, HALF and FLOAT, scanlines or full-resolution tiles, NONE, RLE, ZIPS, ZIP, PIZ, PXR24, B44, B44A, DWAA and DWAB | Uncompressed RGBA FLOAT scanlines |

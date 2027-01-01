@@ -50,6 +50,20 @@ def check_shortcuts(lines):
 
 
 def check_images(lines):
+    tga = iter(line for line in lines if line.startswith(b"tga "))
+    for kind in (2, 3):
+        for x in range(256):
+            if kind == 2:
+                channel = round((x % 32) * 255 / 31)
+                pixel = bytes([channel, 255 - channel, channel, 255])
+            else:
+                pixel = bytes([255 - x] * 3 + [x])
+            expected = f"tga {kind} {x} {int.from_bytes(pixel, 'big')}".encode()
+            if next(tga, None) != expected:
+                raise SystemExit(f"Expected TGA sample {expected!r}")
+    if next(tga, None) is not None:
+        raise SystemExit("Extra TGA observations")
+
     records = iter(line for line in lines if line.startswith(b"image "))
     for label, count in (("still", 1), ("legacy", 1), ("gif", 4), ("animation", 256)):
         for index in range(count + 1):

@@ -66,6 +66,26 @@ fn images() {
         .unwrap()
         .unwrap();
     record("gif", recovered);
+    for (kind, attributes, mime) in [(2, 1, "image/x-targa"), (3, 8, "image/x-tga")] {
+        let mut data = vec![0, 0, kind, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 16, attributes];
+        for x in 0..256u16 {
+            let sample = if kind == 2 {
+                (x & 31) | ((31 - (x & 31)) << 5) | ((x & 31) << 10) | ((x & 1) << 15)
+            } else {
+                (255 - x) | (x << 8)
+            };
+            data.extend(sample.to_le_bytes());
+        }
+        let format = gpui::ImageFormat::from_mime_type(mime).unwrap();
+        let image = DefaultImageDecoder
+            .decode(&data, Some(&format), Default::default())
+            .unwrap()
+            .unwrap();
+        for (x, pixel) in image.as_bytes(0).unwrap().chunks_exact(4).enumerate() {
+            let value = u32::from_be_bytes(pixel.try_into().unwrap());
+            println!("tga {kind} {x} {value}");
+        }
+    }
     let frames = (0..256u64).map(|i| {
         let alpha = i as u8;
         let pixels = RgbaImage::from_raw(1, 1, vec![alpha, 47, 255 - alpha, alpha]).unwrap();

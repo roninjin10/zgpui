@@ -24,12 +24,9 @@ pub fn decode(a: Allocator, bytes: []const u8, fmt: t.Format, limits: t.Limits) 
     };
     if (fmt == .pnm or fmt == .tga) {
         const portable = @import("portable.zig");
-        const direct = if (fmt == .pnm) try portable.pnm(a, bytes, limits, cap) else try portable.tga32(a, bytes, limits);
-        if (direct) |bitmap| {
-            var frame: assets.ImageFrame = .{ .image = bitmap, .delay = .zero };
-            errdefer frame.deinit();
-            return RenderImage.fromFrames(a, &.{frame});
-        }
+        var bitmap = if (fmt == .pnm) try portable.pnm(a, bytes, limits, cap) else try portable.tga(a, bytes, limits);
+        errdefer bitmap.deinit();
+        return RenderImage.fromFrames(a, &.{.{ .image = bitmap, .delay = .zero }});
     }
     var header: Reader = .fixed(bytes);
     var input: Reader = .fixed(bytes);
@@ -40,7 +37,6 @@ pub fn decode(a: Allocator, bytes: []const u8, fmt: t.Format, limits: t.Limits) 
         .gif => .gif,
         .bmp => .bmp,
         .ico => .ico,
-        .tga => .tga,
         else => unreachable,
     };
     const info = switch (kind) {
@@ -50,7 +46,6 @@ pub fn decode(a: Allocator, bytes: []const u8, fmt: t.Format, limits: t.Limits) 
         .webp => try lib.webp.probe(&header, cap),
         .bmp => try lib.bmp.probe(&header, cap),
         .ico => try lib.ico.probe(&header, cap),
-        .tga => try lib.tga.probe(&header, cap),
         else => unreachable,
     };
     if (kind == .gif or (kind == .webp and info.animation == .declared)) {

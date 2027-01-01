@@ -1,5 +1,5 @@
-//! Preserve straight alpha and reject incomplete pixel payloads. Use
-//! z2dimg's header readers so probing and conversion agree on dimensions.
+//! Preserve straight alpha and reject incomplete pixel payloads. Netpbm
+//! uses the z2dimg header reader. TGA uses its declared sample layout.
 const std = @import("std");
 const t = @import("types.zig");
 const lib = @import("image_backend");
@@ -58,32 +58,97 @@ fn decimal(r: *t.Reader, single: bool) !u32 {
     return value;
 }
 
-/// Targa Truevision files with explicit eight-bit alpha can be entirely
-/// transparent. Treat the declared alpha as meaningful even in this case.
-pub fn tga32(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits) !?t.Bitmap {
-    if (bytes.len < 18 or bytes[1] != 0 or (bytes[2] != 2 and bytes[2] != 10) or bytes[16] != 32 or (bytes[17] & 15) != 8) return null;
+const TgaSamples = struct {
+    gray: bool,
+    stride: usize,
+    palette: ?[]const u8,
+    first: usize,
+    entry_size: usize,
+
+    fn read(self: TgaSamples, r: *t.Reader) !t.Pixel {
+        var data = try r.take(self.stride);
+        if (self.palette) |table| {
+            const index: usize = if (self.stride == 1) data[0] else std.mem.readInt(u16, data[0..2], .little);
+            if (index < self.first) return error.InvalidImageData;
+            const start = (index - self.first) * self.entry_size;
+            if (start >= table.len) return error.InvalidImageData;
+            data = table[start..][0..self.entry_size];
+        }
+        if (self.gray) return .{ data[0], data[0], data[0], if (data.len == 2) data[1] else 255 };
+        if (data.len == 2) {
+            // RGB555's high attribute bit is not an alpha channel.
+            const word = std.mem.readInt(u16, data[0..2], .little);
+            return .{ expand(word), expand(word >> 5), expand(word >> 10), 255 };
+        }
+        return .{ data[0], data[1], data[2], if (data.len == 4) data[3] else 255 };
+    }
+
+    fn expand(value: u16) u8 {
+        return @intCast(((value & 31) * 255 + 15) / 31);
+    }
+};
+
+/// Decode directly to straight BGRA, preserving the fourth byte even
+/// when the descriptor declares no alpha bits or every alpha is zero.
+pub fn tga(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits) !t.Bitmap {
+    if (bytes.len < 18 or bytes[1] > 1) return error.InvalidImageData;
+    const mapped = switch (bytes[2]) {
+        1, 9 => true,
+        2, 3, 10, 11 => false,
+        else => return error.InvalidImageData,
+    };
+    const gray = bytes[2] == 3 or bytes[2] == 11;
+    const bits = bytes[16];
+    const attrs = bytes[17] & 15;
+    const color_bits = if (mapped) bytes[7] else bits;
+    if (mapped and (bytes[1] != 1 or (bits != 8 and bits != 16) or bits > color_bits)) return error.InvalidImageData;
+    const valid = if (gray) switch (bits) {
+        8 => attrs == 0 or attrs == 8,
+        16 => attrs == 8,
+        else => false,
+    } else switch (color_bits) {
+        15, 24 => attrs == 0,
+        16 => attrs == 0 or attrs == 1,
+        32 => attrs == 0 or attrs == 8,
+        else => false,
+    };
+    if (!valid) return error.InvalidImageData;
     const width = std.mem.readInt(u16, bytes[12..14], .little);
     const height = std.mem.readInt(u16, bytes[14..16], .little);
     const count = try limits.checkImage(width, height, 0);
     var r: t.Reader = .{ .buf = bytes[18..] };
     _ = try r.take(bytes[0]);
-    const rle = bytes[2] == 10;
-    if (!rle and r.buf.len < count) return error.InvalidImageData;
+    const entry_size = (@as(usize, bytes[7]) + 7) / 8;
+    const table = if (bytes[1] == 1) blk: {
+        switch (bytes[7]) {
+            15, 16, 24, 32 => {},
+            else => return error.InvalidImageData,
+        }
+        break :blk try r.take(@as(usize, std.mem.readInt(u16, bytes[5..7], .little)) * entry_size);
+    } else &.{};
+    const samples: TgaSamples = .{
+        .gray = gray,
+        .stride = (@as(usize, bits) + 7) / 8,
+        .palette = if (mapped) table else null,
+        .first = std.mem.readInt(u16, bytes[3..5], .little),
+        .entry_size = entry_size,
+    };
+    const rle = bytes[2] >= 9;
+    if (!rle and r.buf.len < count / 4 * samples.stride) return error.InvalidImageData;
     var out = try t.alloc(a, width, height, 4, limits);
     errdefer out.deinit();
     const pixels = t.pixels(&out);
     var i: usize = 0;
     while (i < pixels.len) {
         const tag = if (rle) try r.byte() else 0;
-        const n: usize = (tag & 127) + 1;
-        if (n > pixels.len - i) return error.InvalidImageData;
-        const repeated = if (tag > 127) (try r.take(4))[0..4].* else null;
+        const n = if (rle) @min(pixels.len - i, @as(usize, tag & 127) + 1) else pixels.len;
+        const repeated = if (tag > 127) try samples.read(&r) else null;
         for (i..i + n) |index| {
             const x = index % width;
             const y = index / width;
             const dest_x = if (bytes[17] & 16 == 0) x else width - 1 - x;
             const dest_y = if (bytes[17] & 32 != 0) y else height - 1 - y;
-            pixels[dest_y * width + dest_x] = repeated orelse (try r.take(4))[0..4].*;
+            pixels[dest_y * width + dest_x] = repeated orelse try samples.read(&r);
         }
         i += n;
     }

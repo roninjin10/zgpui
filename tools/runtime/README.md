@@ -9,7 +9,7 @@ python3 tools/runtime/compare.py --checkout ../gpui
 
 The [Zig client](../../examples/runtime_trace.zig) imports the public package. The [Rust client](runtime_trace.rs) builds with the reference checkout's Cargo.lock and the test-support and gpui/image features. The script temporarily adds a new binary source under gpui_visual_tests, refuses to overwrite an existing file and removes its source on exit. The clients use deterministic test windows and the same inputs.
 
-The 266 image records cover a padded RGBA still, legacy BGRA with zero-area frames, GIF recovery and palette switching, a 256-frame animation spanning every alpha value, and a missing frame after each image. Python independently checks packed pixels, dimensions, nanoseconds and the legacy delay ratio using bounded fractions.
+The 266 image records cover a padded RGBA still, legacy BGRA with zero-area frames, GIF recovery and palette switching, a 256-frame animation spanning every alpha value, and a missing frame after each image. Python independently checks packed pixels, dimensions, nanoseconds and the legacy delay ratio using bounded fractions. Another 512 TGA samples verify both MIME aliases, RGB555 expansion and grayscale alpha.
 
 Both clients construct 64 keymaps with 36 bindings each. They use identical deterministic choices of three commands, targeted unbinding, disabled bindings, four source priorities and nine context predicates per map. The first 32 maps exercise ordinary shortcuts and multi-stroke chords. The other 32 exercise Option and AltGr input, nested panes and negated contexts.
 

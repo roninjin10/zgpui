@@ -127,6 +127,26 @@ fn images(a: std.mem.Allocator) !void {
         "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x80\x00\xff\x00\xff\xff\xff\x02\x02\x44\x01\x00" ++
         "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b";
     recordImage("gif", (try ui.ImageCodec.init(a).decode(gif, null, .{})).?);
+    for ([_]u8{ 2, 3 }, [_]u8{ 1, 8 }, [_][]const u8{ "image/x-targa", "image/x-tga" }) |kind, attributes, mime| {
+        var data: [18 + 512]u8 = @splat(0);
+        data[2] = kind;
+        data[13] = 1;
+        data[14] = 1;
+        data[16] = 16;
+        data[17] = attributes;
+        for (0..256) |index| {
+            const x: u16 = @intCast(index);
+            const sample = if (kind == 2) (x & 31) | ((31 - (x & 31)) << 5) | ((x & 31) << 10) | ((x & 1) << 15) else (255 - x) | (x << 8);
+            std.mem.writeInt(u16, data[18 + index * 2 ..][0..2], sample, .little);
+        }
+        var format = (try ui.ImageFormat.fromMimeType(a, mime)).?;
+        defer format.deinit();
+        var image = (try ui.ImageCodec.init(a).decode(&data, &format, .{})).?;
+        defer image.deinit();
+        for (std.mem.bytesAsSlice([4]u8, image.asBytes(0).?), 0..) |pixel, x| {
+            trace("tga {d} {d} {d}", .{ kind, x, std.mem.readInt(u32, &pixel, .big) });
+        }
+    }
     var frames: [256]ui.ImageFrame = undefined;
     var initialized: usize = 0;
     errdefer for (frames[0..initialized]) |*item| item.deinit();

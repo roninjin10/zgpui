@@ -517,3 +517,45 @@ test "ImageCodec GIF requires a palette and preserves transparency past the last
     try testing.expectEqual(2, result.frameCount());
     try testing.expectEqualSlices(u8, &red, result.asBytes(1).?);
 }
+
+test "ImageCodec TGA retains alpha, grayscale and RGB555 attributes for both packet encodings" {
+    const cases = [_]struct { kind: u8, bits: u8, attributes: u8, input: []const u8, expected: [4]u8 }{
+        .{ .kind = 2, .bits = 32, .attributes = 0, .input = &.{ 1, 2, 3, 0 }, .expected = .{ 1, 2, 3, 0 } },
+        .{ .kind = 2, .bits = 32, .attributes = 8, .input = &.{ 1, 2, 3, 127 }, .expected = .{ 1, 2, 3, 127 } },
+        .{ .kind = 2, .bits = 24, .attributes = 0, .input = &.{ 1, 2, 3 }, .expected = .{ 1, 2, 3, 255 } },
+        .{ .kind = 2, .bits = 16, .attributes = 1, .input = &.{ 3, 124 }, .expected = .{ 25, 0, 255, 255 } },
+        .{ .kind = 2, .bits = 15, .attributes = 0, .input = &.{ 3, 124 }, .expected = .{ 25, 0, 255, 255 } },
+        .{ .kind = 3, .bits = 16, .attributes = 8, .input = &.{ 21, 7 }, .expected = .{ 21, 21, 21, 7 } },
+        .{ .kind = 3, .bits = 8, .attributes = 8, .input = &.{21}, .expected = .{ 21, 21, 21, 255 } },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |rle| {
+        var data: [28]u8 = @splat(0);
+        data[2] = case.kind + @as(u8, if (rle) 8 else 0);
+        data[12] = 2;
+        data[14] = 1;
+        data[16] = case.bits;
+        data[17] = case.attributes;
+        var stream = std.Io.Writer.fixed(data[18..]);
+        if (rle) try stream.writeByte(0x81) else try stream.writeAll(case.input);
+        try stream.writeAll(case.input);
+        const bytes = data[0 .. 18 + stream.buffered().len];
+        var image = (try codec.decode(bytes, &c.TGA, .{})).?;
+        defer image.deinit();
+        try testing.expectEqualSlices(u8, &(case.expected ++ case.expected), image.asBytes(0).?);
+        try testing.expectError(error.InvalidImageData, codec.decode(bytes[0 .. bytes.len - 1], &c.TGA, .{}));
+    };
+}
+
+test "ImageCodec TGA nonzero palette origins and wide indices respect both orientation bits" {
+    var bytes = [_]u8{ 1, 1, 9, 0, 1, 2, 0, 32, 0, 0, 0, 0, 2, 0, 2, 0, 16, 8, 99, 1, 2, 3, 0, 4, 5, 6, 7, 3, 0, 1, 1, 1, 1, 1, 1, 1 };
+    for (0..4) |origin| {
+        bytes[17] = @intCast(8 + 16 * origin);
+        var image = (try codec.decode(&bytes, &c.TGA, .{ .max_image_bytes = 16 })).?;
+        defer image.deinit();
+        const pixels = image.asBytes(0).?;
+        for (0..4) |index| try testing.expectEqualSlices(u8, if (index == (origin ^ 2)) bytes[19..23] else bytes[23..27], pixels[index * 4 ..][0..4]);
+    }
+    try testing.expectError(error.ImageTooLarge, codec.decode(&bytes, &c.TGA, .{ .max_image_bytes = 15 }));
+    bytes[29] = 0;
+    try testing.expectError(error.InvalidImageData, codec.decode(&bytes, &c.TGA, .{}));
+}
