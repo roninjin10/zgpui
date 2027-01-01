@@ -222,6 +222,7 @@ pub const WindowsDispatcher = struct {
     failed: std.DoublyLinkedList = .{},
     timers: std.DoublyLinkedList = .{},
     wake_posted: bool = false,
+    wake_lost: std.atomic.Value(bool) = .init(false),
     closed: bool = false,
     parked: core.Parked = .{},
     counter: *profiler.journal.ForegroundRunnableCounter,
@@ -297,7 +298,29 @@ pub const WindowsDispatcher = struct {
             error.OutOfMemory => self.failed.append(&r.header.queue_node),
         };
         if (profiler.enabled) self.counter.queued();
-        if (!self.wake_posted) self.wake_posted = self.post_wake(self.hwnd, self.token);
+        if (!self.wake_posted) self.postWakeLocked();
+    }
+
+    // Retry once while holding the queue lock. If both posts fail because
+    // the native queue is full, its next message gives the UI a chance to
+    // recover before blocking. A later successful post supersedes the loss.
+    fn postWakeLocked(self: *WindowsDispatcher) void {
+        self.wake_posted = self.post_wake(self.hwnd, self.token);
+        if (!self.wake_posted) {
+            // Publish before retrying so the UI cannot miss both the flag and the wake.
+            self.wake_lost.store(true, .seq_cst);
+            self.wake_posted = self.post_wake(self.hwnd, self.token);
+        }
+        if (self.wake_posted) self.wake_lost.store(false, .seq_cst);
+    }
+
+    fn recoverLostWake(self: *WindowsDispatcher, budget: Io.Duration, pump: anytype) void {
+        if (!self.wake_lost.load(.seq_cst)) return;
+        self.mutex.lockUncancelable(self.io);
+        const lost = self.wake_lost.swap(false, .seq_cst) and !self.closed;
+        if (lost) self.wake_posted = true;
+        self.mutex.unlock(self.io);
+        if (lost) self.handle(budget, pump, NoHook{});
     }
 
     const Next = struct { runnable: Runnable, failed: bool = false };
@@ -330,12 +353,16 @@ pub const WindowsDispatcher = struct {
         self.parked.run(r, &self.closed) catch {};
     }
 
-    fn drain(self: *WindowsDispatcher) void {
+    fn drain(self: *WindowsDispatcher, budget: Io.Duration) void {
         std.debug.assert(isMain(self));
         // One receiver per resize drain advances the weighted priority stream.
         var receiver = self.queue.receiver.clone();
         defer receiver.deinit();
-        while (self.popFrom(&receiver, false)) |next| self.execute(next);
+        // The size/move timer borrows the queue without consuming its posted wake.
+        const start = s.Instant.now(self.io, .awake);
+        while (start.durationTo(.now(self.io, .awake)).nanoseconds < budget.nanoseconds) {
+            self.execute(self.popFrom(&receiver, false) orelse return);
+        }
     }
 
     fn handle(self: *WindowsDispatcher, budget: Io.Duration, pump: anytype, idle_hook: anytype) void {
@@ -355,7 +382,7 @@ pub const WindowsDispatcher = struct {
         pump.run();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (!self.closed) self.wake_posted = self.post_wake(self.hwnd, self.token);
+        if (!self.closed) self.postWakeLocked();
     }
 
     fn close(self: *WindowsDispatcher) void {
@@ -406,6 +433,7 @@ const NoHook = struct {
 
 /// UI-thread owner of the task receiver and a retained foreground executor.
 pub const ForegroundQueue = struct {
+    pub const slice_budget: Io.Duration = .fromMilliseconds(10);
     dispatcher: *WindowsDispatcher,
     foreground: exec.ForegroundExecutor,
 
@@ -427,7 +455,10 @@ pub const ForegroundQueue = struct {
         self.dispatcher.handle(budget, pump, NoHook{});
     }
     pub fn drainDuringResize(self: ForegroundQueue) void {
-        self.dispatcher.drain();
+        self.dispatcher.drain(slice_budget);
+    }
+    pub fn recoverLostWake(self: ForegroundQueue, pump: anytype) void {
+        self.dispatcher.recoverLostWake(slice_budget, pump);
     }
 };
 
@@ -483,7 +514,7 @@ test "windows.dispatcher wake coalescing, resize, producer at idle, yield and re
     probe.d = d;
     probe.run();
     probe.run();
-    d.drain();
+    d.drain(.max);
     probe.run();
     try std.testing.expectEqual(1, probe.posts);
     try std.testing.expectEqual(2, probe.polls);
@@ -494,12 +525,18 @@ test "windows.dispatcher wake coalescing, resize, producer at idle, yield and re
     try std.testing.expectEqual(2, probe.posts);
     probe.fail = true;
     probe.run();
-    probe.fail = false;
-    probe.run();
     try std.testing.expectEqual(4, probe.posts);
+    try std.testing.expect(d.wake_lost.load(.seq_cst));
+    probe.fail = false;
+    d.recoverLostWake(.max, NoHook{});
+    try std.testing.expectEqual(6, probe.polls);
+    try std.testing.expect(!d.wake_lost.load(.seq_cst) and !d.wake_posted);
+    probe.run();
+    try std.testing.expectEqual(5, probe.posts);
+    d.recoverLostWake(.max, NoHook{});
     d.close();
     try std.testing.expectEqual(7, probe.drops);
-    try std.testing.expectEqual(5, probe.polls);
+    try std.testing.expectEqual(6, probe.polls);
 }
 
 test "windows.dispatcher releases failed submissions and parked captures on the UI thread" {
@@ -537,14 +574,14 @@ test "windows.dispatcher releases failed submissions and parked captures on the 
     producer.join();
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expectEqual(0, drops);
-    d.drain();
+    d.drain(.max);
     try std.testing.expectEqual(error.OutOfMemory, failed.task.poll(.noop).failed);
     try std.testing.expectEqual(1, drops);
     failing.fail_index = std.math.maxInt(usize);
     var pending = try builder.spawn(future, .{ .context = d, .enqueue = Probe.enqueue });
     defer pending.task.deinit();
     pending.runnable.schedule();
-    d.drain();
+    d.drain(.max);
     try std.testing.expect(!pending.task.isReady());
     d.close();
     closed = true;
@@ -595,7 +632,7 @@ test "windows.dispatcher randomized priorities advance during resize and restart
             job.task.detach();
             job.runnable.schedule();
         }
-        if (resize) d.drain() else d.handle(.fromSeconds(10), NoHook{}, NoHook{});
+        if (resize) d.drain(.max) else d.handle(.fromSeconds(10), NoHook{}, NoHook{});
         try std.testing.expectEqual(trace.items.len, trace.count);
         for (trace.items) |actual| {
             var fresh = reference.receiver.clone();
@@ -762,4 +799,37 @@ test "windows.dispatcher a worker waking itself across closure is cancelled exac
     try t.expect(task.poll(.noop) == .cancelled);
     try t.expectEqual(1, state.polls.load(.acquire));
     try t.expectEqual(1, state.drops.load(.acquire));
+}
+
+test "Windows resize returns to native messages before a yielding task finishes" {
+    const Job = struct {
+        pub const Output = void;
+        polls: *usize,
+        fn postWake(_: SafeHwnd, _: usize) bool {
+            return true;
+        }
+        fn enqueue(ctx: *anyopaque, runnable: Runnable, _: s.ScheduleInfo) void {
+            WindowsDispatcher.sendMain(ctx, runnable, .medium);
+        }
+        pub fn poll(job: *@This(), waker: s.Waker) s.Poll(void) {
+            job.polls.* += 1;
+            if (job.polls.* == 2) return .{ .ready = {} };
+            Io.sleep(std.testing.io, .fromMilliseconds(15), .awake) catch unreachable;
+            waker.wakeByRef();
+            return .pending;
+        }
+    };
+    const d = try WindowsDispatcher.create(std.testing.allocator, std.testing.io, 1, 0, Job.postWake);
+    defer d.close();
+    var polls: usize = 0;
+    var job = try s.RunnableBuilder.init(std.testing.allocator, std.testing.io).spawn(Job{ .polls = &polls }, .{ .context = d, .enqueue = Job.enqueue });
+    defer job.task.deinit();
+    job.runnable.schedule();
+    d.drain(.zero);
+    try std.testing.expectEqual(0, polls);
+    d.drain(ForegroundQueue.slice_budget);
+    try std.testing.expectEqual(1, polls);
+    try std.testing.expect(d.wake_posted and !job.task.isReady());
+    d.handle(.max, NoHook{}, NoHook{});
+    try std.testing.expect(job.task.isReady() and !d.wake_posted);
 }

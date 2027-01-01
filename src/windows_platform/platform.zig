@@ -716,6 +716,7 @@ pub const WindowsPlatform = struct {
 
     fn dispatchNextMessage(self: *WindowsPlatform) !bool {
         var message: w.Message = undefined;
+        self.foreground.recoverLostWake(Pump{ .host = self });
         const result = w.GetMessageW(&message, 0, 0, 0);
         if (result < 0) return error.GetMessageFailed;
         if (result == 0) return false;
@@ -800,7 +801,7 @@ pub const WindowsPlatform = struct {
         if (wp != self.validation_number) return null;
         switch (message) {
             msg.WM_GPUI_REFRESH_CURSOR => self.refreshCursor(),
-            msg.WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.foreground.handleWake(.fromMilliseconds(10), Pump{ .host = self }),
+            msg.WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.foreground.handleWake(ForegroundQueue.slice_budget, Pump{ .host = self }),
             msg.WM_GPUI_DOCK_MENU_ACTION => {
                 const action = self.services.?.call("dockAction", .{ self.allocator, @bitCast(lp) }) orelse return 1;
                 defer action.deinit(self.allocator);

@@ -1,6 +1,6 @@
 # Line wrapping comparison
 
-Run this optional check from the zgpui root with Python 3.9+, Zig 0.17.1, Cargo and a Rust compiler supporting the 2024 edition on `PATH`. Give it a local [GPUI source tree at revision 5a09cf5](https://github.com/zed-industries/gpui/tree/382e75c69b01a2f2b61de72a81195227dd617765).
+Run this optional check from the zgpui root with Python 3.9+, Zig 0.17.1, Cargo and a Rust compiler supporting the 2024 edition on `PATH`. Give it a local [GPUI source tree at revision 5a09cf5](https://github.com/zed-industries/gpui/tree/8a0c8c4296a9b58729b9fa4b2e1d485615d8672e).
 
 ```sh
 python3 tools/line_wrapper/compare.py --checkout ../gpui

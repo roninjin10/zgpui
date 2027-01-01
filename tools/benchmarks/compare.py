@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import tempfile
 
-PIN = "382e75c69b01a2f2b61de72a81195227dd617765"
+PIN = "8a0c8c4296a9b58729b9fa4b2e1d485615d8672e"
 CASES = {
     "primitives": (
         "Primitives/scene/grid-256",

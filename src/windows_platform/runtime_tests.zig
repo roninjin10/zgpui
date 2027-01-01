@@ -136,6 +136,41 @@ fn close(hwnd: H) !void {
     _ = msg.DispatchMessageW(&event);
 }
 
+fn checkResizeTimer(owner: *platform.WindowsPlatform, hwnd: H) !void {
+    const Job = struct {
+        const scheduler = @import("../scheduler.zig");
+        pub const Output = void;
+        polls: *usize,
+        pub fn poll(job: *@This(), waker: scheduler.Waker) scheduler.Poll(void) {
+            job.polls.* += 1;
+            if (job.polls.* > 1) return .{ .ready = {} };
+            std.Io.sleep(t.io, .fromMilliseconds(15), .awake) catch unreachable;
+            waker.wakeByRef();
+            return .pending;
+        }
+    };
+    var polls: usize = 0;
+    var task = try owner.foreground.executor().spawn(Job{ .polls = &polls });
+    defer task.deinit();
+    _ = win.SendMessageW(hwnd, 0x231, 0, 0); // WM_ENTERSIZEMOVE
+    defer _ = win.SendMessageW(hwnd, 0x232, 0, 0);
+    // Filter for this window's WM_TIMER so the normal posted wake stays queued.
+    const start = std.Io.Timestamp.now(t.io, .awake);
+    while (start.durationTo(.now(t.io, .awake)).toMilliseconds() < 5000) {
+        var message: msg.Message = undefined;
+        if (msg.PeekMessageW(&message, @intFromPtr(hwnd), 0x113, 0x113, 1) == 0) {
+            try std.Io.sleep(t.io, .fromMilliseconds(1), .awake);
+            continue;
+        }
+        _ = msg.DispatchMessageW(&message);
+        if (polls == 0) continue;
+        try t.expectEqual(1, polls);
+        try t.expect(!task.isReady());
+        return;
+    }
+    return error.ResizeTimerTimeout;
+}
+
 pub fn run() !void {
     const Native = platform.Native(W, @import("../windows_services.zig"), @import("../windows_text.zig"), @import("../d3d11.zig"));
     const input = W.InputMethods.forHandler(Window.PlatformInputHandler);
@@ -191,6 +226,7 @@ pub fn run() !void {
         } else _ = msg.MsgWaitForMultipleObjectsEx(0, null, 10, 0x04ff, 4);
     }
     try t.expectEqual(1, cx.global(Probe).invocations);
+    try checkResizeTimer(owner, hwnd);
     try close(hwnd);
     try t.expect(handle.isOpen(cx));
     try t.expectEqual(1, cx.global(Probe).closes);

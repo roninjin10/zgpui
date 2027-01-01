@@ -11,7 +11,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PIN = "382e75c69b01a2f2b61de72a81195227dd617765"
+PIN = "8a0c8c4296a9b58729b9fa4b2e1d485615d8672e"
 DIGESTS = {
     "Cargo.lock": "67b595ce65797ac2792b0db1fd5282eea7797850169811c94eb3f0a0384c05cb",
     "crates/gpui/src/geometry.rs": "d76f4f1361b1ceec9f884def198026d155bc60eb7cddf2e983a0cc540b951a3e",
