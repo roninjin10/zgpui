@@ -115,7 +115,7 @@ pub const DirectWriteTextSystem = struct {
 
     fn cached(self: *Backend, key: fonts.FileKey, index: u32) ?p.FontData {
         const entry = self.files.get(key) orelse return null;
-        var data = entry.clone();
+        var data = entry.get() orelse return null;
         data.index = index;
         return data;
     }
@@ -148,10 +148,13 @@ pub const DirectWriteTextSystem = struct {
             data.deinit();
             return winner;
         }
-        if (data.data.len <= self.remaining) {
+        if (self.files.getPtr(key)) |entry| {
+            const next = try p.FontData.Cached.init(a, &data, &self.remaining);
+            entry.deinit();
+            entry.* = next;
+        } else {
             try self.files.ensureUnusedCapacity(a, 1);
-            self.files.putAssumeCapacityNoClobber(key, data.clone());
-            self.remaining -= data.data.len;
+            self.files.putAssumeCapacityNoClobber(key, try .init(a, &data, &self.remaining));
             published = true;
         }
         return data;

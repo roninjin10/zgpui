@@ -37,9 +37,10 @@ fn copyLabel(allocator: Allocator, name: anytype) SharedString.Error!SharedStrin
     return SharedString.from(allocator, name);
 }
 
-/// A top-level menu or a submenu. A zero-length slice needs no allocation.
+/// AppKit menu assignment independent of the localized title.
 pub const MenuRole = enum { window, services };
 
+/// A top-level menu or a submenu. A zero-length slice needs no allocation.
 pub const Menu = struct {
     menu_role: ?MenuRole = null,
     name: SharedString,
@@ -299,6 +300,18 @@ pub fn AppMenuCallbacks(comptime Weak: type) type {
             app.dispatchAction(action);
         }
     };
+}
+
+test "localized menu roles survive disabled snapshots" {
+    const a = testing.allocator;
+    for ([_]MenuRole{ .window, .services }) |role| {
+        var original = (try Menu.init(a, "Fenêtre")).role(role).withDisabled(true);
+        defer original.deinit(a);
+        var copy = try original.clone(a);
+        defer copy.deinit(a);
+        try testing.expectEqual(role, copy.menu_role.?);
+        try testing.expect(copy.disabled);
+    }
 }
 
 test "menu builders respect each item's supported state and snapshot independently" {

@@ -586,7 +586,14 @@ pub fn Bindings(comptime W: type) type {
                     }
                 }
             }
-            if (changed) self.cx.notify(self.current_view);
+            if (changed) {
+                self.cx.notify(self.current_view);
+                // Normal notifications during publication only invalidate the
+                // cache. A changed hit target also needs a frame to lay out
+                // inherited text styles under the stationary pointer.
+                if (@hasDecl(W, "markViewDirty") and self.window.phase == .publishing)
+                    self.window.markViewDirty(self.current_view) catch |err| self.window.interactions.report(err);
+            }
             return settled and !changed;
         }
 

@@ -37,7 +37,7 @@ pub const AppleTextSystem = struct {
     tabs: shape.Tabs = .empty,
     short_lines: shape.ShortLines = .{},
     sink: ?f.MissingGlyphSink = null,
-    serialized: std.AutoHashMapUnmanaged(f.FontId, p.FontData) = .empty,
+    serialized: std.AutoHashMapUnmanaged(f.FontId, p.FontData.Cached) = .empty,
     remaining: usize = 64 * 1024 * 1024,
 
     pub fn init(allocator: Allocator, io: std.Io) AppleTextSystem {
@@ -128,7 +128,7 @@ pub const AppleTextSystem = struct {
         const native = blk: {
             self.lock.lockSharedUncancelable(self.io);
             defer self.lock.unlockShared(self.io);
-            if (self.serialized.get(id)) |file| return file.clone();
+            if (self.serialized.get(id)) |entry| if (entry.get()) |file| return file;
             break :blk (self.state.get(id) catch return null).native;
         };
         const pool = cf.objc_autoreleasePoolPush();
@@ -139,14 +139,17 @@ pub const AppleTextSystem = struct {
         errdefer file.deinit();
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        if (self.serialized.get(id)) |cached| {
-            file.deinit();
-            return cached.clone();
-        }
-        if (file.mapping != null or file.data.len <= self.remaining) {
+        if (self.serialized.getPtr(id)) |entry| {
+            if (entry.get()) |winner| {
+                file.deinit();
+                return winner;
+            }
+            const next = try p.FontData.Cached.init(self.allocator, &file, &self.remaining);
+            entry.deinit();
+            entry.* = next;
+        } else {
             try self.serialized.ensureUnusedCapacity(self.allocator, 1);
-            self.serialized.putAssumeCapacityNoClobber(id, file.clone());
-            if (file.mapping == null) self.remaining -= file.data.len;
+            self.serialized.putAssumeCapacityNoClobber(id, try .init(self.allocator, &file, &self.remaining));
         }
         return file;
     }

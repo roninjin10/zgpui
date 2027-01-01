@@ -171,7 +171,10 @@ test "Windows DirectWrite transactional custom fonts, feature overrides and glyp
     var file = (try api.fontData(plain)).?;
     defer file.deinit();
     try t.expectEqualSlices(u8, features, file.data);
-    try t.expectEqual(0, backend.files.count());
+    try t.expectEqual(1, backend.files.count());
+    var shared = (try api.fontData(plain)).?;
+    defer shared.deinit();
+    try t.expectEqual(file.data.ptr, shared.data.ptr);
     try t.expectEqual(1, backend.remaining);
 }
 

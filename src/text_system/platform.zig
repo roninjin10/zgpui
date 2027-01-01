@@ -14,7 +14,63 @@ pub const FontData = struct {
     data: []const u8,
     index: u32 = 0,
     owner: ?Bytes = null,
+    lease: ?*Lease = null,
     mapping: ?@import("../arc_cow.zig").Arc(Mapping) = null,
+
+    // A file larger than the remaining budget lives only while a client
+    // has it open. The cache and the live client group each hold one ref.
+    const Lease = struct {
+        allocator: Allocator,
+        refs: std.atomic.Value(usize) = .init(2),
+        users: std.atomic.Value(usize) = .init(1),
+        bytes: Bytes,
+        index: u32,
+
+        fn release(self: *Lease) void {
+            if (self.refs.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
+        }
+
+        fn acquire(self: *Lease) ?FontData {
+            var count = self.users.load(.acquire);
+            while (count != 0) {
+                if (self.users.cmpxchgWeak(count, count + 1, .acq_rel, .acquire)) |actual| {
+                    count = actual;
+                } else return .{ .lease = self, .index = self.index, .data = self.bytes.asRef() };
+            }
+            return null;
+        }
+    };
+
+    pub const Cached = union(enum) {
+        retained: FontData,
+        in_use: *Lease,
+
+        /// Publish once under the backend lock after checking for a racing load.
+        pub fn init(a: Allocator, file: *FontData, remaining: *usize) !Cached {
+            if (file.mapping != null or file.data.len <= remaining.*) {
+                if (file.mapping == null) remaining.* -= file.data.len;
+                return .{ .retained = file.clone() };
+            }
+            const lease = try a.create(Lease);
+            lease.* = .{ .allocator = a, .bytes = file.owner.?, .index = file.index };
+            file.owner = null;
+            file.lease = lease;
+            return .{ .in_use = lease };
+        }
+        pub fn get(self: Cached) ?FontData {
+            return switch (self) {
+                .retained => |data| data.clone(),
+                .in_use => |lease| lease.acquire(),
+            };
+        }
+        pub fn deinit(self: *Cached) void {
+            switch (self.*) {
+                .retained => |*data| data.deinit(),
+                .in_use => |lease| lease.release(),
+            }
+            self.* = undefined;
+        }
+    };
 
     const Mapping = struct {
         map: std.Io.File.MemoryMap,
@@ -35,10 +91,20 @@ pub const FontData = struct {
     }
 
     pub fn clone(self: FontData) FontData {
+        if (self.lease) |lease| {
+            _ = lease.users.fetchAdd(1, .monotonic);
+            return self;
+        }
         return .{ .data = self.data, .index = self.index, .mapping = if (self.mapping) |m| m.clone() else null, .owner = if (self.owner) |bytes| bytes.clone() else null };
     }
 
     pub fn deinit(self: *FontData) void {
+        if (self.lease) |lease| {
+            if (lease.users.fetchSub(1, .acq_rel) == 1) {
+                lease.bytes.deinit();
+                lease.release();
+            }
+        }
         if (self.mapping) |*m| m.deinit();
         if (self.owner) |*bytes| bytes.deinit();
         self.* = undefined;
@@ -352,4 +418,27 @@ pub fn getGammaCorrectionRatios(gamma: f32) [4]f32 {
     const index: usize = @intFromFloat(@min(22, @max(10, @round(gamma * 10))));
     const r = targets[index - 10];
     return .{ r[0] / 4 * norm13, r[1] / 4 * norm24, r[2] / 4 * norm13, r[3] / 4 * norm24 };
+}
+
+test "font cache shares an oversized file only while used and clients can outlive the cache" {
+    const t = std.testing;
+    var budget: usize = 1;
+    var file = try FontData.init(t.allocator, "large", 5);
+    var entry = try FontData.Cached.init(t.allocator, &file, &budget);
+    defer entry.deinit();
+    var second = entry.get().?;
+    try t.expectEqual(file.data.ptr, second.data.ptr);
+    try t.expectEqual(5, second.index);
+    file.deinit();
+    var last = second.clone();
+    second.deinit();
+    try t.expectEqualStrings("large", last.data);
+    last.deinit();
+    try t.expect(entry.get() == null);
+    try t.expectEqual(1, budget);
+    var survivor = try FontData.init(t.allocator, "oversize", 0);
+    defer survivor.deinit();
+    var temporary = try FontData.Cached.init(t.allocator, &survivor, &budget);
+    temporary.deinit();
+    try t.expectEqualStrings("oversize", survivor.data);
 }

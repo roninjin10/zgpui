@@ -499,7 +499,7 @@ pub const FileKey = struct {
     }
 };
 
-pub const Files = std.HashMapUnmanaged(FileKey, p.FontData, f.HashContext(FileKey), 80);
+pub const Files = std.HashMapUnmanaged(FileKey, p.FontData.Cached, f.HashContext(FileKey), 80);
 
 test "negative bearings and vertical origin are in design units" {
     const b = bounds(.{ .left = -12, .width = 512, .right = -5, .top = 18, .height = 1024, .bottom = 64, .vertical_origin = 800 });

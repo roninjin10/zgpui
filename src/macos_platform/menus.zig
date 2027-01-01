@@ -83,6 +83,13 @@ pub const Menus = struct {
             }
             self.main.deinit(a);
             self.main = tree.table;
+            if (tree.windows == null and fallback != null) {
+                const Warning = struct {
+                    var issued = std.atomic.Value(bool).init(false);
+                };
+                if (!Warning.issued.swap(true, .monotonic))
+                    std.log.warn("Selecting the Window menu by title is deprecated. Set Menu.role(.window) instead.", .{});
+            }
             send(void, app, "setWindowsMenu:", .{tree.windows orelse fallback});
         } else {
             try tree.addItems(menu, configs);

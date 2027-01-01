@@ -120,7 +120,10 @@ test "Apple selects a system collection face and shares its mapping outside the 
     other.remaining = 1;
     var oversize = (try other.fontData(reopened)).?;
     defer oversize.deinit();
-    try t.expectEqual(0, other.serialized.count());
+    try t.expectEqual(1, other.serialized.count());
+    var shared = (try other.fontData(reopened)).?;
+    defer shared.deinit();
+    try t.expectEqual(oversize.data.ptr, shared.data.ptr);
     try t.expectEqual(1, other.remaining);
 }
 
@@ -826,7 +829,7 @@ test "Apple concurrent serialization, fallback layout, cache eviction and drawin
         }
     }
     for (workers) |worker| if (worker.failure) |err| return err;
-    const file = backend.serialized.get(id).?;
+    const file = backend.serialized.get(id).?.retained;
     for (workers) |worker| try t.expectEqual(file.data.ptr, worker.bytes.?);
     try t.expectEqual(64 * 1024 * 1024 - file.data.len, backend.remaining);
     try t.expect(backend.sized.fonts.count() <= raster.max_sized_fonts);
