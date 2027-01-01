@@ -222,6 +222,7 @@ pub const WindowsDispatcher = struct {
     failed: std.DoublyLinkedList = .{},
     timers: std.DoublyLinkedList = .{},
     wake_posted: bool = false,
+    quit_posted: bool = false,
     wake_lost: std.atomic.Value(bool) = .init(false),
     closed: bool = false,
     parked: core.Parked = .{},
@@ -298,7 +299,7 @@ pub const WindowsDispatcher = struct {
             error.OutOfMemory => self.failed.append(&r.header.queue_node),
         };
         if (profiler.enabled) self.counter.queued();
-        if (!self.wake_posted) self.postWakeLocked();
+        if (!self.wake_posted and !self.quit_posted) self.postWakeLocked();
     }
 
     // Retry once while holding the queue lock. If both posts fail because
@@ -382,7 +383,26 @@ pub const WindowsDispatcher = struct {
         pump.run();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (!self.closed) self.postWakeLocked();
+        // WM_QUIT has lower priority than posted messages. A task that
+        // wakes itself must not keep a fresh wake ahead of it forever.
+        if (!self.closed and !self.quit_posted) self.postWakeLocked();
+    }
+
+    fn beginQuit(self: *WindowsDispatcher) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.quit_posted = true;
+    }
+
+    fn resumeAfterQuit(self: *WindowsDispatcher) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.quit_posted) return;
+        self.quit_posted = false;
+        if (self.closed) return;
+        // Re-arm once, including cleanup queued by the quit callback.
+        self.wake_posted = false;
+        if (self.failed.first != null or !self.queue.receiver.isEmpty()) self.postWakeLocked();
     }
 
     fn close(self: *WindowsDispatcher) void {
@@ -453,6 +473,17 @@ pub const ForegroundQueue = struct {
     }
     pub fn handleWake(self: ForegroundQueue, budget: Io.Duration, pump: anytype) void {
         self.dispatcher.handle(budget, pump, NoHook{});
+    }
+    pub fn postQuit(self: ForegroundQueue) void {
+        self.dispatcher.beginQuit();
+        w.PostQuitMessage(0);
+    }
+    pub fn repeatQuit(self: ForegroundQueue) void {
+        // A native modal loop may have removed this thread's only WM_QUIT.
+        if (self.dispatcher.quit_posted) w.PostQuitMessage(0);
+    }
+    pub fn resumeAfterQuit(self: ForegroundQueue) void {
+        self.dispatcher.resumeAfterQuit();
     }
     pub fn drainDuringResize(self: ForegroundQueue) void {
         self.dispatcher.drain(slice_budget);
@@ -832,4 +863,50 @@ test "Windows resize returns to native messages before a yielding task finishes"
     try std.testing.expect(d.wake_posted and !job.task.isReady());
     d.handle(.max, NoHook{}, NoHook{});
     try std.testing.expect(job.task.isReady() and !d.wake_posted);
+}
+
+test "Windows quit holds back foreground reposts and resumes pending cleanup once" {
+    const Probe = struct {
+        posts: usize = 0,
+        polls: usize = 0,
+        dispatcher: *WindowsDispatcher = undefined,
+        fn postWake(hwnd: SafeHwnd, _: usize) bool {
+            const probe: *@This() = @ptrFromInt(hwnd.raw);
+            probe.posts += 1;
+            return true;
+        }
+        fn enqueue(ctx: *anyopaque, runnable: Runnable, _: s.ScheduleInfo) void {
+            WindowsDispatcher.sendMain(ctx, runnable, .medium);
+        }
+        pub fn run(self: *@This()) void {
+            // Quit can be requested by native input while yielding to the pump.
+            self.dispatcher.beginQuit();
+        }
+    };
+    const Job = struct {
+        pub const Output = void;
+        probe: *Probe,
+        pub fn poll(self: *@This(), _: s.Waker) s.Poll(void) {
+            self.probe.polls += 1;
+            return .{ .ready = {} };
+        }
+    };
+    var probe: Probe = .{};
+    const d = try WindowsDispatcher.create(std.testing.allocator, std.testing.io, @intFromPtr(&probe), 0, Probe.postWake);
+    defer d.close();
+    probe.dispatcher = d;
+    var job = try s.RunnableBuilder.init(std.testing.allocator, std.testing.io).spawn(Job{ .probe = &probe }, .{ .context = d, .enqueue = Probe.enqueue });
+    defer job.task.deinit();
+    job.runnable.schedule();
+    d.handle(.zero, &probe, NoHook{});
+    try std.testing.expectEqual(1, probe.posts);
+    try std.testing.expectEqual(0, probe.polls);
+    d.resumeAfterQuit();
+    d.resumeAfterQuit();
+    try std.testing.expectEqual(2, probe.posts);
+    d.handle(.max, NoHook{}, NoHook{});
+    try std.testing.expectEqual(1, probe.polls);
+    d.beginQuit();
+    d.resumeAfterQuit();
+    try std.testing.expectEqual(2, probe.posts);
 }

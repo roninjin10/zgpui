@@ -116,7 +116,7 @@ const Event = union(enum) {
     fn deliver(event: Event, self: *WindowsPlatform) void {
         const callbacks = &self.callbacks;
         switch (event) {
-            .quit => w.PostQuitMessage(0),
+            .quit => self.foreground.postQuit(),
             .displays => _ = callbacks.displays.invoke(.{}),
             .sleep => _ = callbacks.sleep.invoke(.{}),
             .wake => _ = callbacks.wake.invoke(.{}),
@@ -343,7 +343,7 @@ pub const WindowsPlatform = struct {
 
     fn enqueue(self: *WindowsPlatform, event: Event) void {
         var task = self.foreground.executor().spawn(Delivery{ .host = self, .event = event }) catch |err| {
-            if (event == .quit) w.PostQuitMessage(0);
+            if (event == .quit) self.foreground.postQuit();
             std.log.warn("Could not queue Windows event ({s})", .{@errorName(err)});
             return;
         };
@@ -379,6 +379,7 @@ pub const WindowsPlatform = struct {
         defer {
             self.shutting_down = true;
             _ = self.callbacks.quit.invoke(.{});
+            self.foreground.resumeAfterQuit();
             self.finishClosures();
         }
         while (try self.dispatchNextMessage()) {}
@@ -419,7 +420,7 @@ pub const WindowsPlatform = struct {
         return if (self.windowing.windowed) .{ .session_id = sessionId() } else null;
     }
     pub fn restart(self: *WindowsPlatform, path: ?[]const u8, args: []const []const u8) void {
-        shell.restart(self.allocator, self.io, self.foreground.executor(), path, args) catch |err|
+        shell.restart(self.allocator, self.io, &self.foreground, path, args) catch |err|
             std.log.warn("Could not schedule restart ({s})", .{@errorName(err)});
     }
     pub fn activate(self: *WindowsPlatform, _: bool) void {
@@ -717,6 +718,7 @@ pub const WindowsPlatform = struct {
     fn dispatchNextMessage(self: *WindowsPlatform) !bool {
         var message: w.Message = undefined;
         self.foreground.recoverLostWake(Pump{ .host = self });
+        self.foreground.repeatQuit();
         const result = w.GetMessageW(&message, 0, 0, 0);
         if (result < 0) return error.GetMessageFailed;
         if (result == 0) return false;
@@ -791,7 +793,7 @@ pub const WindowsPlatform = struct {
             0x16 => {
                 if (wp == 0) return null;
                 if (self.callbacks.quit.invoke(.{}) orelse false) std.process.exit(0);
-                w.PostQuitMessage(0);
+                self.foreground.postQuit();
                 return 0;
             },
             else => {},
@@ -1164,4 +1166,46 @@ test "windows.windowing nested close pump delivers pending work and preserves th
         try testing.expect(host.done);
         try testing.expectEqual(@as(?i32, if (shutting_down) null else -17), host.posted);
     }
+}
+
+test "windows.native busy foreground cannot starve quit or shutdown cleanup" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const Job = struct {
+        pub const Output = void;
+        const limit = 128;
+        polls: *usize,
+        pub fn poll(job: *@This(), waker: s.Waker) s.Poll(void) {
+            job.polls.* += 1;
+            if (job.polls.* == limit) return .{ .ready = {} };
+            std.Io.sleep(testing.io, .fromMilliseconds(2), .awake) catch unreachable;
+            waker.wakeByRef();
+            return .pending;
+        }
+    };
+    var polls: usize = 0;
+    const host = try WindowsPlatform.createHost(testing.allocator, testing.io, true);
+    defer host.deinit();
+    var probe: NativeProbe = .{ .host = host };
+    host.platform().onQuit(.init(&probe, NativeProbe.quit));
+    var job = try host.foreground.executor().spawn(Job{ .polls = &polls });
+    defer job.deinit();
+    try host.runChecked(.init(&probe, NativeProbe.launch));
+    try testing.expect(polls > 0 and polls < Job.limit);
+    try testing.expectEqualStrings("rqc", probe.events[0..probe.n]);
+}
+
+test "windows.native repeat quit after a modal loop removes WM_QUIT" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const host = try WindowsPlatform.createHost(testing.allocator, testing.io, true);
+    defer host.deinit();
+    host.foreground.postQuit();
+    defer host.foreground.resumeAfterQuit();
+    var message: w.Message = undefined;
+    try testing.expect(w.PeekMessageW(&message, 0, 0x12, 0x12, 1) != 0);
+    try testing.expect(WindowsPlatform.quitCode(&message) != null);
+    // WM_NULL guarantees dispatchNextMessage returns even if quit was lost.
+    try testing.expect(w.PostMessageW(host.hwnd, 0, 0, 0) != 0);
+    try testing.expect(try host.dispatchNextMessage());
+    try testing.expect(w.PeekMessageW(&message, 0, 0x12, 0x12, 1) != 0);
+    try testing.expect(WindowsPlatform.quitCode(&message) != null);
 }

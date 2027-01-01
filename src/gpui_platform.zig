@@ -413,3 +413,62 @@ test "platform headless renderer retains Metal after the factory and first owner
     defer image.deinit();
     try std.testing.expectEqual(6 * 7 * 4, image.asBytes().len);
 }
+
+test "ApplicationSession native quit takes effect while a foreground task keeps yielding" {
+    switch (@import("builtin").os.tag) {
+        .macos, .windows, .linux, .freebsd, .illumos => {},
+        else => return error.SkipZigTest,
+    }
+    const t = std.testing;
+    const App = @import("app.zig").App;
+    const scheduler = @import("scheduler.zig");
+    const profiler = @import("profiler.zig");
+    try profiler.initThread(t.allocator, "busy-quit", profiler.systemClock(t.io));
+    defer profiler.deinitThread();
+    const Busy = struct {
+        pub const Output = void;
+        const limit = 100000;
+        polls: *usize,
+        pub fn poll(self: *@This(), waker: scheduler.Waker) scheduler.Poll(void) {
+            if (self.polls.* == limit) return .{ .ready = {} };
+            self.polls.* += 1;
+            waker.wakeByRef();
+            return .pending;
+        }
+    };
+    const Quit = struct {
+        completed: bool = false,
+        polls: usize = 0,
+        at_quit: ?usize = null,
+        const Cleanup = struct {
+            pub const Output = void;
+            completed: *bool,
+            pub fn poll(self: *@This(), _: scheduler.Waker) scheduler.Poll(void) {
+                self.completed.* = true;
+                return .{ .ready = {} };
+            }
+        };
+        pub fn call(self: *@This(), _: *App) Cleanup {
+            self.at_quit = self.polls;
+            return .{ .completed = &self.completed };
+        }
+    };
+    const Launch = struct {
+        quit: *Quit,
+        pub fn call(self: *@This(), cx: *App) !void {
+            var hook = try cx.onAppQuit(self.quit);
+            hook.detach();
+            var task = try cx.foregroundExecutor().spawn(Busy{ .polls = &self.quit.polls });
+            task.detach();
+            cx.quit();
+        }
+    };
+    var quit: Quit = .{};
+    var launch: Launch = .{ .quit = &quit };
+    var app = try init(t.allocator, t.io, true, .{ .quit_mode = .explicit });
+    defer app.deinit();
+    try app.run(&launch);
+    try app.check();
+    try t.expect(quit.completed);
+    try t.expect(quit.at_quit.? < Busy.limit);
+}

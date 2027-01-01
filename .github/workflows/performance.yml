@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: zed-industries/gpui
-          ref: 8a0c8c4296a9b58729b9fa4b2e1d485615d8672e
+          ref: 42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612
           path: upstream
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal

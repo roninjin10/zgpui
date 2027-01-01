@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/zed-industries/gpui",
-  "revision": "8a0c8c4296a9b58729b9fa4b2e1d485615d8672e",
+  "revision": "42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612",
   "facade": [
     "GlobalContext as BorrowAppContext",
     "accesskit",
@@ -1071,6 +1071,7 @@
       "tests/desktop/mod.rs",
       "tests/desktop/window_options.rs",
       "tests/lifecycle/awaiters.rs",
+      "tests/lifecycle/busy_quit.rs",
       "tests/lifecycle/foreground.rs",
       "tests/lifecycle/headless.rs",
       "tests/lifecycle/main.rs",

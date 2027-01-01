@@ -10,7 +10,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-REVISION = "8a0c8c4296a9b58729b9fa4b2e1d485615d8672e"
+REVISION = "42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612"
 FLOATS = {
     "size", "width", "ascent", "descent", "line_gap", "underline_position",
     "underline_thickness", "cap_height", "x_height", "bounds", "x", "y", "advance",

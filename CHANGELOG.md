@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [GPUI 42cd2bb4](https://github.com/zed-industries/gpui/commit/42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612) lets Windows quit while foreground tasks keep yielding. The event loop repeats quit requests consumed by modal dialogs and resumes pending shutdown work.
+
 - [GPUI 8a0c8c42](https://github.com/zed-industries/gpui/commit/8a0c8c4296a9b58729b9fa4b2e1d485615d8672e) limits foreground work during Windows moves and resizes. The UI checks its 10 ms budget between tasks and recovers failed wake posts before waiting for messages.
 
 - [GPUI 382e75c6](https://github.com/zed-industries/gpui/commit/382e75c69b01a2f2b61de72a81195227dd617765) paces Windows frames on slower monitors using each display’s vertical blank or refresh interval. Moving a window preserves pending frame requests. The intervening upstream commit only changes website tests.

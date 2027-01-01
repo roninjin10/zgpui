@@ -209,8 +209,10 @@ const Lookup = struct {
     }
 };
 
+const ForegroundQueue = @import("dispatcher.zig").ForegroundQueue;
 const Restart = struct {
     pub const Output = void;
+    foreground: *ForegroundQueue,
     a: Allocator,
     io: Io,
     path: p.Path,
@@ -246,7 +248,7 @@ const Restart = struct {
         // The child waits for our process, so release both handles without waiting.
         _ = w.CloseHandle(@intFromPtr(child.thread_handle));
         _ = w.CloseHandle(@intFromPtr(child.id.?));
-        w.PostQuitMessage(0);
+        self.foreground.postQuit();
     }
     pub fn poll(self: *Restart, _: s.Waker) s.Poll(void) {
         self.start() catch |err| std.log.warn("Could not restart ({s})", .{@errorName(err)});
@@ -260,13 +262,13 @@ const Restart = struct {
 
 /// Defer process creation so any synchronous Win32 messages run after the
 /// current application borrow ends. A spawn failure leaves this process alive.
-pub fn restart(a: Allocator, io: Io, fg: exec.ForegroundExecutor, binary: ?[]const u8, arguments: []const []const u8) !void {
+pub fn restart(a: Allocator, io: Io, fg: *ForegroundQueue, binary: ?[]const u8, arguments: []const []const u8) !void {
     var path = if (binary) |name| try p.Path.init(a, name) else try appPath(a, io);
     errdefer path.deinit();
     if (path.bytes.len == 0 or std.mem.findScalar(u8, path.bytes, 0) != null) return error.InvalidExecutableName;
     const args = try encodeArguments(a, arguments);
     errdefer a.free(args);
-    var task = try fg.spawn(Restart{ .a = a, .io = io, .path = path, .args = args });
+    var task = try fg.executor().spawn(Restart{ .foreground = fg, .a = a, .io = io, .path = path, .args = args });
     task.detach();
 }
 
