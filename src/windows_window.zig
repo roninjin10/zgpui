@@ -334,7 +334,10 @@ pub const Window = struct {
         const monitor = geometry.Monitor.fromHandle(h) orelse return;
         const changed = self.monitor.handle != h;
         self.monitor = monitor;
-        if (changed or always) self.enqueue(.display, 0);
+        if (changed or always) {
+            self.services.registry.worker.wake();
+            self.enqueue(.display, 0);
+        }
     }
     pub fn outer(self: *Window, r: w.Rect) w.Rect {
         return self.border.windowRect(r, geometry.thickness(self.hwnd) orelse 1);
@@ -1021,6 +1024,9 @@ test "Windows hidden HWND routes key, title, size, hit, paint and close through 
     try std.testing.expect(registry.translateAccelerator(@intFromPtr(h), 0x100, 116, 0));
     _ = w.SendMessageW(h, 0x101, 116, 0);
     try std.testing.expectEqual(2, listener.keys_seen);
+    const generation = registry.worker.snapshot();
+    _ = w.SendMessageW(h, 0x7e, 0, 0);
+    try std.testing.expect(registry.worker.snapshot() != generation);
     var mm = std.mem.zeroes(w.MinMax);
     _ = w.SendMessageW(h, 0x24, 0, w.address(&mm));
     try std.testing.expect(mm.min_track.x >= 220 and mm.min_track.y >= 120);

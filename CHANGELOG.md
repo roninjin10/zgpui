@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [GPUI 382e75c6](https://github.com/zed-industries/gpui/commit/382e75c69b01a2f2b61de72a81195227dd617765) paces Windows frames on slower monitors using each display’s vertical blank or refresh interval. Moving a window preserves pending frame requests. The intervening upstream commit only changes website tests.
+
 - Cancelling Wayland text composition now clears the marked text without reporting a document deletion. An empty preedit leaves an ordinary selection intact and lets the next frame apply updated input hints.
 - Linux pipe reads now share one timeout across all chunks. Wayland sends regular-file clipboard writes to the blocking pool even on filesystems that accept them for polling.
 

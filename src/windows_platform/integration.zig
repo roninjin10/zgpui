@@ -126,6 +126,9 @@ pub fn Native(comptime W: type, comptime Services: type, comptime Text: type, co
         pub fn vsyncRunning(self: *Self) bool {
             return !self.registry().worker.isStopped();
         }
+        pub fn refreshDisplays(self: *Self) void {
+            self.registry().refreshDisplays();
+        }
         pub fn wakeVsync(self: *Self) void {
             self.registry().worker.wake();
         }

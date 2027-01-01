@@ -9,7 +9,7 @@ content mask and testing the point. IDs need not be distinct.
 
 `update` models the successful scan in src/window_pointer/frame.zig.
 `alternate` models the first optional cutoff in src/native_view.zig,
-src/frame_records/frame.zig and GPUI window.rs at 83aa0dee. The two
+src/frame_records/frame.zig and GPUI window.rs at 382e75c6. The two
 implementations are checked against independent rules for whether an
 occurrence of an ID is reachable through the layers in front of it.
 

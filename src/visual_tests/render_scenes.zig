@@ -120,7 +120,7 @@ test "visual render CLI repeatable filters intersect the catalog" {
     try t.expectError(error.MissingValue, Options.parse(t.allocator, &.{"--out"}));
 }
 
-test "visual render plan matches all filenames and device extents at GPUI 83aa0deeee72" {
+test "visual render plan matches all filenames and device extents at GPUI 382e75c69b01" {
     const t = std.testing;
     var opts = try Options.parse(t.allocator, &.{});
     defer opts.deinit(t.allocator);

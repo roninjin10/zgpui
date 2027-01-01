@@ -4,7 +4,7 @@ The package root is `@import("zgpui")`. Import `gpui.prelude` for the smaller se
 
 ## Language and tooling differences
 
-The pinned [Rust facade](https://github.com/zed-industries/gpui/blob/83aa0deeee72712eb20a3a063d6817a65fffef11/crates/gpui/src/gpui.rs) re-exports macros, private derive dependencies and several third-party crates. The table records every entry without a spelling match in Zig. The last column identifies the downstream test exercising each adaptation. `python3 tools/reference.py --require-mapping` checks the table against the raw inventory. Run `zig build consumer-test` to compile every export and run those tests.
+The pinned [Rust facade](https://github.com/zed-industries/gpui/blob/382e75c69b01a2f2b61de72a81195227dd617765/crates/gpui/src/gpui.rs) re-exports macros, private derive dependencies and several third-party crates. The table records every entry without a spelling match in Zig. The last column identifies the downstream test exercising each adaptation. `python3 tools/reference.py --require-mapping` checks the table against the raw inventory. Run `zig build consumer-test` to compile every export and run those tests.
 
 | Rust entry | Zig interface | Consumer test |
 |---|---|---|

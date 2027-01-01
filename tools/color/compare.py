@@ -12,7 +12,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PIN = "83aa0deeee72712eb20a3a063d6817a65fffef11"
+PIN = "382e75c69b01a2f2b61de72a81195227dd617765"
 DIGESTS = {
     "color": "596902e94513114e194dffecea7d680d142186a2637d85153005b12f2b4131c9",
     "colors": "94b3e7a49d181ad1a2d4cd750ec06de6c773da0cd7ca7ad5e5681798846bafaf",

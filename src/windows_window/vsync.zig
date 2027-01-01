@@ -20,9 +20,60 @@ const Timing = extern struct { size: u32 = 292, num: u32 = 0, den: u32 = 0, peri
 extern "dwmapi" fn DwmGetCompositionTimingInfo(?w.Handle, *Timing) callconv(w.cc) i32;
 extern "dwmapi" fn DwmFlush() callconv(w.cc) i32;
 extern "kernel32" fn QueryPerformanceFrequency(*i64) callconv(w.cc) i32;
+const dxgi = @import("../d3d11/native.zig");
+
+pub const Display = struct {
+    handle: w.Handle,
+    period: ?Duration,
+
+    pub fn fastest(displays: []const Display) ?Duration {
+        var best: ?Duration = null;
+        for (displays) |display| {
+            const period = display.period orelse continue;
+            if (best == null or period.toNanoseconds() < best.?.toNanoseconds()) best = period;
+        }
+        return best;
+    }
+
+    pub fn needsClock(self: Display, best: Duration) bool {
+        const period = self.period orelse return false;
+        return period.toNanoseconds() * 10 > best.toNanoseconds() * 11;
+    }
+};
+
+fn findOutput(handle: w.Handle) ?*dxgi.Output {
+    var factory: ?*dxgi.Factory = null;
+    if (dxgi.CreateDXGIFactory2(0, &dxgi.iid_factory, &factory) < 0) return null;
+    defer factory.?.release();
+    var i: u32 = 0;
+    while (true) : (i += 1) {
+        var adapter: ?*dxgi.Adapter = null;
+        if (factory.?.v.enum_adapters1(factory.?, i, &adapter) < 0) return null;
+        defer adapter.?.release();
+        var j: u32 = 0;
+        while (true) : (j += 1) {
+            var output: ?*dxgi.Output = null;
+            if (adapter.?.v.enum_outputs(adapter.?, j, &output) < 0) break;
+            var desc: dxgi.OutputDesc = undefined;
+            if (output.?.v.get_desc(output.?, &desc) >= 0 and desc.monitor == handle) return output;
+            output.?.release();
+        }
+    }
+}
+
 pub const VSyncProvider = struct {
     io: std.Io,
     duration: Duration = fallback,
+    dedicated: bool = false,
+    output: ?*dxgi.Output = null,
+
+    pub fn forDisplay(io: std.Io, display: Display) VSyncProvider {
+        return .{ .io = io, .duration = display.period.?, .dedicated = true, .output = if (w.windows) findOutput(display.handle) else null };
+    }
+    pub fn deinit(self: VSyncProvider) void {
+        if (self.output) |output| output.release();
+    }
+
     pub fn init(io: std.Io) VSyncProvider {
         var self: VSyncProvider = .{ .io = io };
         if (w.windows) {
@@ -38,7 +89,7 @@ pub const VSyncProvider = struct {
     }
     pub fn waitForVsync(self: VSyncProvider) Source {
         const start = Instant.now(self.io, .awake);
-        const ok = w.windows and DwmFlush() >= 0;
+        const ok = if (self.output) |output| output.v.wait_for_vblank(output) >= 0 else w.windows and !self.dedicated and DwmFlush() >= 0;
         const source = classify(ok, start.durationTo(.now(self.io, .awake)));
         if (source == .local_schedule) std.Io.sleep(self.io, self.duration, .awake) catch {};
         return source;
@@ -60,7 +111,7 @@ pub const VsyncWorker = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.generation +%= 1;
-        self.changed.signal(self.io);
+        self.changed.broadcast(self.io);
     }
     pub fn stop(self: *VsyncWorker) void {
         self.stopped.store(true, .release);
@@ -231,4 +282,21 @@ test "frame request arriving during invalidation survives and coalesces" {
     try std.testing.expect(state.scan(true, false, null, .local_schedule, Notify{ .state = &state }));
     try std.testing.expect(!state.request());
     try std.testing.expect(state.requested.load(.acquire));
+}
+
+test "Windows display clocks tolerate near-equal rates and skip unknown modes" {
+    const displays = [_]Display{
+        .{ .handle = @ptrFromInt(1), .period = .fromMicroseconds(16667) },
+        .{ .handle = @ptrFromInt(2), .period = .fromMicroseconds(6944) },
+        .{ .handle = @ptrFromInt(3), .period = .fromMicroseconds(8333) },
+        .{ .handle = @ptrFromInt(4), .period = null },
+    };
+    const best = Display.fastest(&displays).?;
+    for (displays, [_]bool{ true, false, true, false }) |display, expected| try std.testing.expectEqual(expected, display.needsClock(best));
+    try std.testing.expect(Display.fastest(displays[3..]) == null);
+    try std.testing.expect(!displays[0].needsClock(.fromMicroseconds(16393)));
+    var boundary = displays[0];
+    boundary.period = .fromMicroseconds(11000);
+    try std.testing.expect(!boundary.needsClock(.fromMicroseconds(10000)));
+    try std.testing.expect(boundary.needsClock(.fromMicroseconds(9999)));
 }

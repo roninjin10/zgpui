@@ -29,7 +29,7 @@ Create, run and release the application on the main thread. The launch callback 
 | Configure a platform before launching | `gpui.currentPlatform(allocator, io, without_display)` returns an owned handle. Pair it with `deinit()`. [`gpui.Application.init`](../src/application.zig) retains its own reference. |
 | Drive focus, clicks and timers deterministically | Use [`TestAppContext` and `VisualTestContext`](application.md#go-beyond-buttons) with a test window. |
 
-The headless flag controls display use on desktop. The browser host still uses a canvas and the [iOS host](../src/ios.zig#L33-L39) still uses UIKit. As in the [pinned Rust factory](https://github.com/zed-industries/gpui/blob/83aa0deeee72712eb20a3a063d6817a65fffef11/crates/gpui_platform/src/gpui_platform.rs), illumos is headless-only.
+The headless flag controls display use on desktop. The browser host still uses a canvas and the [iOS host](../src/ios.zig#L33-L39) still uses UIKit. As in the [pinned Rust factory](https://github.com/zed-industries/gpui/blob/382e75c69b01a2f2b61de72a81195227dd617765/crates/gpui_platform/src/gpui_platform.rs), illumos is headless-only.
 
 ### Use one service independently
 
@@ -65,6 +65,8 @@ The [capture path](../examples/hello_world.zig#L49-L78) writes a 1000 × 1000 PN
 ## Windows
 
 Use a native Windows Zig installation and a driver that supports Direct3D 11. The [native window](../src/windows_window.zig) uses Win32, [DirectWrite](../src/windows_text.zig) provides text and [Direct3D 11](../src/d3d11.zig) renders the scene. The [Windows CI job](../.github/workflows/ci.yml) runs the native suite on x86-64.
+
+On mixed-refresh desktops, windows follow the compositor unless their display’s refresh interval exceeds the fastest known interval by more than 10%. Each slower display uses its own DXGI vertical blank signal, with a timer fallback if the signal is unavailable. Dragging a window between monitors transfers pending frames to the new clock. Windows reports mode and topology changes through `WM_DISPLAYCHANGE`, which rebuilds the display clocks.
 
 ### Windows application manifest
 

@@ -7,6 +7,65 @@ const root = @import("../windows_window.zig");
 const t = @import("../platform_types.zig");
 const Allocator = std.mem.Allocator;
 const Window = root.Window;
+const Display = @import("vsync.zig").Display;
+const Monitor = @import("geometry.zig").Monitor;
+const pages = std.heap.page_allocator;
+
+const Modes = struct {
+    items: std.ArrayList(Display) = .empty,
+    fn collect(handle: w.Handle, _: ?w.Handle, _: *w.Rect, lp: isize) callconv(w.cc) i32 {
+        w.ptr(Modes, lp).items.append(pages, .{ .handle = handle, .period = Monitor.intervalForHandle(handle) }) catch return 0;
+        return 1;
+    }
+};
+
+const DisplayWorker = struct {
+    display: Display,
+    next: ?*DisplayWorker,
+    thread: std.Thread,
+    retired: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *DisplayWorker, registry: *WindowRegistry, graphics: root.Graphics) void {
+        var driver: Driver = .{ .registry = registry, .graphics = graphics, .clock = self, .provider = .forDisplay(registry.io, self.display) };
+        defer driver.provider.deinit();
+        while (!self.retired.load(.acquire) and !registry.worker.isStopped()) {
+            registry.worker.run(&driver) catch {
+                std.Io.sleep(registry.io, .fromMilliseconds(100), .awake) catch {};
+                continue;
+            };
+            break;
+        }
+    }
+};
+
+const Driver = struct {
+    registry: *WindowRegistry,
+    graphics: root.Graphics,
+    clock: ?*DisplayWorker = null,
+    provider: root.VSyncProvider,
+
+    pub fn waitForVsync(d: *Driver) t.FrameRequestSource {
+        return d.provider.waitForVsync();
+    }
+    pub fn checkDevice(d: *Driver) !void {
+        const registry = d.registry;
+        if (d.graphics.check_device) |check| {
+            // Recovery sends a synchronous message to the UI. Never hold the scan lock here.
+            registry.device_lock.lockUncancelable(registry.io);
+            defer registry.device_lock.unlock(registry.io);
+            if (registry.worker.isStopped() or (d.clock != null and d.clock.?.retired.load(.acquire))) return;
+            try check(d.graphics.context);
+        }
+        if (d.clock == null and registry.refresh_needed.swap(false, .acq_rel)) {
+            registry.rebuildClocks(d.graphics);
+            d.provider = .init(registry.io);
+        }
+    }
+    pub fn requestFrames(d: *Driver, at: ?std.Io.Timestamp, source: t.FrameRequestSource) ?bool {
+        return d.registry.scan(d.clock, at, source);
+    }
+};
+
 pub const WindowRegistry = struct {
     allocator: Allocator,
     io: std.Io,
@@ -15,6 +74,9 @@ pub const WindowRegistry = struct {
     windows: std.ArrayList(*Window) = .empty,
     lock: std.Io.Mutex = .init,
     worker: root.VsyncWorker,
+    device_lock: std.Io.Mutex = .init,
+    refresh_needed: std.atomic.Value(bool) = .init(true),
+    clocks: ?*DisplayWorker = null,
     drawing: bool = false,
     profile_frames: bool = false,
     live_hwnds: usize = 0,
@@ -134,33 +196,129 @@ pub const WindowRegistry = struct {
         }
     };
     pub fn requestFrames(self: *WindowRegistry, at: ?std.Io.Timestamp, source: t.FrameRequestSource) bool {
+        return self.scan(null, at, source) orelse false;
+    }
+    fn clockFor(self: *WindowRegistry, handle: ?w.Handle) ?*DisplayWorker {
+        var next = self.clocks;
+        while (next) |clock| : (next = clock.next) {
+            if (clock.display.handle == handle) return clock;
+        }
+        return null;
+    }
+    fn scan(self: *WindowRegistry, clock: ?*DisplayWorker, at: ?std.Io.Timestamp, source: t.FrameRequestSource) ?bool {
+        return self.scanWith(clock, at, source, Native{ .token = self.validation_number });
+    }
+    const Native = struct {
+        token: usize,
+        fn monitor(_: Native, hwnd: w.Handle) ?w.Handle {
+            return w.MonitorFromWindow(hwnd, 2);
+        }
+        fn dispatch(n: Native, win: *Window, at: ?std.Io.Timestamp, source: t.FrameRequestSource) bool {
+            const shown = w.shown(win.hwnd);
+            const notify: Notify = .{ .hwnd = win.hwnd, .token = n.token };
+            return win.frames.scan(shown, shown and w.cloaked(win.hwnd), at, source, notify);
+        }
+    };
+    fn scanWith(self: *WindowRegistry, clock: ?*DisplayWorker, at: ?std.Io.Timestamp, source: t.FrameRequestSource, backend: anytype) ?bool {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        if (self.worker.isStopped()) return false;
+        if (self.worker.isStopped() or (clock != null and clock.?.retired.load(.acquire))) return null;
         var active = false;
         for (self.windows.items) |win| {
-            const shown = w.shown(win.hwnd);
-            const notify: Notify = .{ .hwnd = win.hwnd, .token = self.validation_number };
-            if (win.frames.scan(shown, shown and w.cloaked(win.hwnd), if (self.profile_frames) at else null, source, notify)) active = true;
+            if (self.clocks != null and self.clockFor(backend.monitor(win.hwnd)) != clock) continue;
+            if (backend.dispatch(win, if (self.profile_frames) at else null, source)) active = true;
         }
         return active;
     }
-    /// Entry point for the platform's compositor thread. Stop with worker.stop().
+    pub fn refreshDisplays(self: *WindowRegistry) void {
+        self.refresh_needed.store(true, .release);
+        self.worker.wake();
+    }
+
+    // Only the compositor mutates the list. Detach under the scan lock,
+    // then let retired workers finish any pending scan before joining.
+    fn stopClocks(self: *WindowRegistry) void {
+        self.lock.lockUncancelable(self.io);
+        var next = self.clocks;
+        self.clocks = null;
+        var cursor = next;
+        while (cursor) |clock| : (cursor = clock.next) clock.retired.store(true, .release);
+        self.lock.unlock(self.io);
+        if (next != null) self.worker.wake();
+        while (next) |clock| {
+            next = clock.next;
+            clock.thread.join();
+            pages.destroy(clock);
+        }
+    }
+    fn rebuildClocks(self: *WindowRegistry, graphics: root.Graphics) void {
+        self.stopClocks();
+        var modes: Modes = .{};
+        defer modes.items.deinit(pages);
+        if (w.EnumDisplayMonitors(null, null, Modes.collect, w.address(&modes)) == 0) return;
+        const best = Display.fastest(modes.items.items) orelse return;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        for (modes.items.items) |display| {
+            if (self.worker.isStopped()) break;
+            if (!display.needsClock(best)) continue;
+            const clock = pages.create(DisplayWorker) catch continue;
+            clock.* = .{ .display = display, .next = self.clocks, .thread = undefined };
+            clock.thread = std.Thread.spawn(.{}, DisplayWorker.run, .{ clock, self, graphics }) catch {
+                pages.destroy(clock);
+                continue;
+            };
+            self.clocks = clock;
+        }
+    }
     pub fn runVsync(self: *WindowRegistry, graphics: root.Graphics) !void {
-        var driver = struct {
-            registry: *WindowRegistry,
-            graphics: root.Graphics,
-            provider: root.VSyncProvider,
-            pub fn waitForVsync(d: *@This()) t.FrameRequestSource {
-                return d.provider.waitForVsync();
-            }
-            pub fn checkDevice(d: *@This()) !void {
-                if (d.graphics.check_device) |check| try check(d.graphics.context);
-            }
-            pub fn requestFrames(d: *@This(), at: ?std.Io.Timestamp, source: t.FrameRequestSource) ?bool {
-                return d.registry.requestFrames(at, source);
-            }
-        }{ .registry = self, .graphics = graphics, .provider = .init(self.io) };
+        self.refresh_needed.store(true, .release);
+        defer self.stopClocks();
+        var driver: Driver = .{ .registry = self, .graphics = graphics, .provider = .init(self.io) };
         try self.worker.run(&driver);
     }
 };
+
+test "Windows pending frames follow the window across clocks without being drained by another tick" {
+    const Probe = struct {
+        handle: ?w.Handle,
+        queries: usize = 0,
+        paints: usize = 0,
+        fn monitor(self: *@This(), _: w.Handle) ?w.Handle {
+            self.queries += 1;
+            return self.handle;
+        }
+        fn dispatch(self: *@This(), win: *Window, at: ?std.Io.Timestamp, source: t.FrameRequestSource) bool {
+            return win.frames.scan(true, false, at, source, self);
+        }
+        pub fn changed(_: *@This()) void {}
+        pub fn invalidate(self: *@This()) bool {
+            self.paints += 1;
+            return true;
+        }
+    };
+    var registry = WindowRegistry.init(std.testing.allocator, std.testing.io, 1);
+    defer registry.deinit();
+    var win: Window = undefined;
+    win.hwnd = @ptrFromInt(1);
+    win.frames = .{};
+    try registry.windows.append(registry.allocator, &win);
+    defer registry.windows.clearRetainingCapacity();
+    var slow: DisplayWorker = .{ .display = .{ .handle = @ptrFromInt(2), .period = .fromMilliseconds(16) }, .next = null, .thread = undefined };
+    var probe: Probe = .{ .handle = slow.display.handle };
+    const expect = std.testing.expect;
+    try expect(registry.scanWith(null, null, .local_schedule, &probe).?);
+    try expect(probe.queries == 0);
+    registry.clocks = &slow;
+    try expect(win.frames.request());
+    try expect(!registry.scanWith(null, null, .native_callback, &probe).?);
+    try expect(registry.scanWith(&slow, null, .native_callback, &probe).?);
+    try expect(win.frames.request());
+    probe.handle = @ptrFromInt(3);
+    try expect(!registry.scanWith(&slow, null, .native_callback, &probe).?);
+    try expect(registry.scanWith(null, null, .native_callback, &probe).?);
+    try expect(probe.paints == 3);
+    slow.retired.store(true, .release);
+    registry.clocks = null;
+    try expect(registry.scanWith(&slow, null, .native_callback, &probe) == null);
+}

@@ -99,9 +99,26 @@ pub const AdapterDesc = extern struct {
     luid: [2]u32,
     flags: u32,
 };
+pub const OutputDesc = extern struct {
+    device_name: [32]u16,
+    coordinates: [4]i32,
+    attached: i32,
+    rotation: u32,
+    monitor: ?This,
+};
+pub const Output = Interface(extern struct {
+    base: Unknown,
+    unused3: [4]usize,
+    get_desc: *const fn (This, *OutputDesc) callconv(cc) Hr,
+    unused8: [2]usize,
+    wait_for_vblank: *const fn (This) callconv(cc) Hr,
+});
+
 pub const Adapter = Interface(extern struct {
     base: Unknown,
-    unused3: [6]usize,
+    unused3: [4]usize,
+    enum_outputs: *const fn (This, u32, *?*Output) callconv(cc) Hr,
+    unused8: usize,
     check_interface_support: *const fn (This, Id, *i64) callconv(cc) Hr,
     get_desc1: *const fn (This, *AdapterDesc) callconv(cc) Hr,
 });

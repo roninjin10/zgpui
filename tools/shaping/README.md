@@ -7,7 +7,7 @@ runs this check separately on all three systems.
 
 Use Zig 0.17.1, Rust 1.100.0 and the visual workflow’s platform prerequisites.
 From the Zig repository root, with an unmodified checkout of
-[GPUI 5a09cf5](https://github.com/zed-industries/gpui/tree/83aa0deeee72712eb20a3a063d6817a65fffef11)
+[GPUI 5a09cf5](https://github.com/zed-industries/gpui/tree/382e75c69b01a2f2b61de72a81195227dd617765)
 at `upstream/`, run
 
 ```sh

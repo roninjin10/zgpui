@@ -120,9 +120,12 @@ pub const Monitor = struct {
         return digest[0..16].*;
     }
     pub fn refreshInterval(self: Monitor) ?std.Io.Duration {
+        return intervalForHandle(self.handle);
+    }
+    pub fn intervalForHandle(handle: w.Handle) ?std.Io.Duration {
         const Extended = extern struct { info: w.MonitorInfo = .{ .size = @sizeOf(@This()) }, device: [32]u16 = @splat(0) };
         var info: Extended = .{};
-        if (w.GetMonitorInfoW(self.handle, &info.info) == 0) return null;
+        if (w.GetMonitorInfoW(handle, &info.info) == 0) return null;
         // DEVMODEW includes the two 32-WCHAR names, dmSize at 68 and dmDisplayFrequency at 184.
         var mode: [220]u8 align(4) = @splat(0);
         std.mem.writeInt(u16, mode[68..70], mode.len, .little);

@@ -57,6 +57,7 @@ pub const Bridge = binding.Binding(struct {
     usesDirectComposition: fn () bool,
     vsyncRunning: fn () bool,
     wakeVsync: fn () void,
+    refreshDisplays: fn () void,
     installRecovery: fn (*anyopaque) bool,
     broadcastRecovery: fn (u32, isize) void,
     openWindow: fn (t.WindowId, t.WindowParams) anyerror!p.PlatformWindow,
@@ -781,7 +782,7 @@ pub const WindowsPlatform = struct {
                 return 1;
             },
             0x7e => {
-                self.wakeVsync();
+                if (self.windowing.windowed) self.services.?.call("refreshDisplays", .{});
                 self.enqueue(.displays);
                 return 0;
             },
