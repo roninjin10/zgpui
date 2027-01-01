@@ -1,7 +1,7 @@
 //! GPUI keyboard shortcut registration, dispatch and shortcut discovery.
 //!
-//! A Keymap owns copies of its bindings, including action payloads. Iterators
-//! and query results borrow bindings until the next mutation. Clone a binding
+//! A Keymap owns copies of its bindings, including action payloads. Query
+//! results borrow bindings until the next mutation. Clone a binding
 //! before dispatch if the command might change the keymap.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -49,10 +49,21 @@ pub fn bindingEnabled(item: *const KeyBinding, stack: []const KeyContext) ?usize
 }
 
 /// An allocation-free, double-ended view of all visible shortcuts for an action.
+/// The map and action must outlive the iterator. Version changes end
+/// iteration. Failed registrations preserve the cursor in both directions.
 pub const ActionBindings = struct {
     map: *const Keymap,
     action: Action,
-    remaining: []const usize,
+    generation: usize,
+    front: usize = 0,
+    end: usize,
+
+    // A failed batch can grow the index list before rolling back its length.
+    // Store offsets and reacquire the slice instead of retaining its address.
+    fn indices(self: *const ActionBindings) ?[]const usize {
+        if (self.front == self.end or self.generation != self.map.generation) return null;
+        return self.map.action_indices.get(self.action.definition).?.items;
+    }
 
     fn visible(self: ActionBindings, index: usize) ?*const KeyBinding {
         const item = &self.map.entries.items[index];
@@ -68,9 +79,10 @@ pub const ActionBindings = struct {
     }
 
     pub fn next(self: *ActionBindings) ?*const KeyBinding {
-        while (self.remaining.len != 0) {
-            const i = self.remaining[0];
-            self.remaining = self.remaining[1..];
+        const list = self.indices() orelse return null;
+        while (self.front < self.end) {
+            const i = list[self.front];
+            self.front += 1;
             if (self.visible(i)) |item| return item;
         }
         return null;
@@ -78,9 +90,10 @@ pub const ActionBindings = struct {
 
     /// The most recently registered shortcut takes display precedence.
     pub fn nextBack(self: *ActionBindings) ?*const KeyBinding {
-        while (self.remaining.len != 0) {
-            self.remaining.len -= 1;
-            const i = self.remaining.ptr[self.remaining.len];
+        const list = self.indices() orelse return null;
+        while (self.front < self.end) {
+            self.end -= 1;
+            const i = list[self.end];
             if (self.visible(i)) |item| return item;
         }
         return null;
@@ -189,7 +202,7 @@ pub const Keymap = struct {
 
     pub fn bindingsForAction(self: *const Keymap, action: Action) ActionBindings {
         const indices = self.action_indices.get(action.definition);
-        return .{ .map = self, .action = action, .remaining = if (indices) |list| list.items else &.{} };
+        return .{ .map = self, .action = action, .generation = self.generation, .end = if (indices) |list| list.items.len else 0 };
     }
 
     /// Return shortcuts whose first dispatch winner equals this action.
@@ -750,4 +763,60 @@ test "shortcut completion unwinds partial allocations while checking intermediat
         }
     };
     try testing.checkAllAllocationFailures(alloc, Check.run, .{ &map, &stack });
+}
+
+test "action iterators stop on keymap version changes in both directions" {
+    var item = try KeyBinding.init(alloc, "ctrl-a", alpha, null);
+    defer item.deinit(alloc);
+    var map = try Keymap.initWithBindings(alloc, &.{item});
+    defer map.deinit();
+    var forward = map.bindingsForAction(alpha);
+    var backward = forward;
+    try map.addBindings(&.{item});
+    try testing.expect(forward.next() == null);
+    try testing.expect(backward.nextBack() == null);
+    var stale = map.bindingsForAction(alpha);
+    try testing.expect(stale.next() != null);
+    map.clear();
+    try testing.expect(stale.nextBack() == null);
+}
+
+test "failed mixed batches preserve partially consumed action iterators" {
+    const Check = struct {
+        fn run(gpa: Allocator, items: []const KeyBinding) !void {
+            var map = try Keymap.initWithBindings(gpa, items[0..4]);
+            defer map.deinit();
+            var iter = map.bindingsForAction(alpha);
+            try testing.expect(iter.next().? == &map.bindings()[0]);
+            try testing.expect(iter.nextBack().? == &map.bindings()[3]);
+            var batch: [20]KeyBinding = @splat(items[0]);
+            batch[0] = items[4];
+            batch[1] = items[5];
+            const version = map.version();
+            map.addBindings(&batch) catch |err| {
+                try testing.expectEqual(version, map.version());
+                try testing.expectEqual(4, map.bindings().len);
+                try testing.expectEqual(0, map.disabled.items.len);
+                try testing.expect(!map.action_indices.contains(beta.definition));
+                try testing.expect(iter.nextBack().? == &map.bindings()[2]);
+                try testing.expect(iter.next().? == &map.bindings()[1]);
+                try testing.expect(iter.nextBack() == null);
+                return err;
+            };
+            try testing.expect(iter.next() == null);
+            try testing.expectEqual(24, map.bindings().len);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = [_]KeyBinding{
+        try KeyBinding.init(a, "a", alpha, null),
+        try KeyBinding.init(a, "b", alpha, null),
+        try KeyBinding.init(a, "c", alpha, null),
+        try KeyBinding.init(a, "d", alpha, null),
+        try KeyBinding.init(a, "e", beta, null),
+        try KeyBinding.init(a, "f", no_action, null),
+    };
+    try testing.checkAllAllocationFailures(alloc, Check.run, .{&items});
 }
