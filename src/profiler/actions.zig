@@ -59,17 +59,13 @@ pub const ActionStatistics = struct {
         if (ns < self.runtime_to_beat.nanoseconds) return;
         var index = self.count;
         if (index == self.timings.len) {
-            // Preserve the source's boolean min_by_key: false sorts before
-            // true, ties select the first element.
             index = 0;
             for (self.timings, 0..) |old, i| {
-                if (ns < old.runtime().nanoseconds) {
-                    index = i;
-                    break;
-                }
+                if (less({}, old, self.timings[index])) index = i;
             }
         } else self.count += 1;
         self.timings[index] = timing;
+        if (self.count < self.timings.len) return;
         self.runtime_to_beat = timing.runtime();
         for (self.timings[0..self.count]) |t|
             self.runtime_to_beat.nanoseconds = @min(self.runtime_to_beat.nanoseconds, t.runtime().nanoseconds);
@@ -125,7 +121,7 @@ pub fn takeActionStats() ActionStatistics {
     return statistics.take();
 }
 
-test "legacy action threshold, boolean replacement and running snapshot" {
+test "action threshold, shortest replacement and running snapshot" {
     var stats: ActionStatistics = .{};
     stats.saveActionTiming(.zero);
     for ([_]i96{ 99, 100, 400, 500, 600, 700, 300 }) |us| {
@@ -133,7 +129,7 @@ test "legacy action threshold, boolean replacement and running snapshot" {
         stats.saveActionTiming(.fromNanoseconds(us * 1000));
     }
     try testing.expectEqual(5, stats.count);
-    try testing.expectEqual(300, stats.timings[1].runtime().toMicroseconds());
+    try testing.expectEqual(300, stats.timings[0].runtime().toMicroseconds());
     stats.updateRunningAction("pending", .zero);
     const taken = stats.take();
     try testing.expect(stats.isEmpty());
@@ -147,4 +143,40 @@ test "legacy action threshold, boolean replacement and running snapshot" {
     const formatted = try std.fmt.allocPrint(testing.allocator, "{f}", .{stats});
     defer testing.allocator.free(formatted);
     try testing.expect(std.mem.endsWith(u8, formatted, "pending\n"));
+}
+
+test "profiler keeps five longest actions even when the first one is slow" {
+    var stats: ActionStatistics = .{};
+    for ([_]i64{ 100, 1, 4, 3, 2, 5, 110 }) |ms| {
+        stats.updateRunningAction("edit", .zero);
+        stats.saveActionTiming(.fromNanoseconds(ms * 1_000_000));
+    }
+    var saved = stats.longestRuntimes(false);
+    try testing.expectEqual(5, saved.len);
+    var times: [5]i64 = undefined;
+    for (&times) |*ms| ms.* = saved.next().?.runtime().toMilliseconds();
+    std.mem.sort(i64, &times, {}, std.sort.asc(i64));
+    try testing.expectEqualSlices(i64, &.{ 3, 4, 5, 100, 110 }, &times);
+    try testing.expectEqual(3, stats.runtime_to_beat.toMilliseconds());
+}
+
+test "profiler action ranking matches sorting across tied durations and arrival orders" {
+    var rng = std.Random.DefaultPrng.init(0xaa8d29b8);
+    for (0..128) |_| {
+        var stats: ActionStatistics = .{};
+        var input: [32]i64 = undefined;
+        for (&input) |*us| {
+            us.* = rng.random().intRangeAtMost(i64, 95, 110);
+            stats.updateRunningAction("edit", .zero);
+            stats.saveActionTiming(.fromNanoseconds(us.* * 1000));
+        }
+        std.mem.sort(i64, &input, {}, std.sort.desc(i64));
+        var saved = stats.longestRuntimes(false);
+        var actual: [5]i64 = undefined;
+        for (actual[0..saved.len]) |*us| us.* = saved.next().?.runtime().toMicroseconds();
+        std.mem.sort(i64, actual[0..saved.len], {}, std.sort.desc(i64));
+        var count: usize = 0;
+        while (count < 5 and input[count] >= 100) count += 1;
+        try testing.expectEqualSlices(i64, input[0..count], actual[0..saved.len]);
+    }
 }

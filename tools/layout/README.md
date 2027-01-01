@@ -1,6 +1,6 @@
 # Layout comparison
 
-Compare Zig layouts with [GPUI at 5a09cf5](https://github.com/zed-industries/gpui/tree/42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612) from the zgpui repository root. Put Python 3.9+, Zig 0.17.1, Cargo and a Rust compiler supporting let chains in the 2024 edition on `PATH`.
+Compare Zig layouts with [GPUI at 5a09cf5](https://github.com/zed-industries/gpui/tree/aa8d29b82113de65e4460696637b1679405d89bb) from the zgpui repository root. Put Python 3.9+, Zig 0.17.1, Cargo and a Rust compiler supporting let chains in the 2024 edition on `PATH`.
 
 ```sh
 python3 tools/layout/compare.py --checkout ../gpui

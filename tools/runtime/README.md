@@ -1,6 +1,6 @@
 # Public runtime comparison
 
-Use Zig 0.17.1, Rust 1.100.0, Python 3.9 or later and a clean checkout of GPUI at `42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612`.
+Use Zig 0.17.1, Rust 1.100.0, Python 3.9 or later and a clean checkout of GPUI at `aa8d29b82113de65e4460696637b1679405d89bb`.
 
 ```sh
 zig build runtime-trace

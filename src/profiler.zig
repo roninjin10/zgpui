@@ -113,21 +113,19 @@ pub const TaskStatistics = struct {
 
     pub fn record(self: *TaskStatistics, timing: TaskTiming, kind: TaskKind) void {
         if (timing.sinceSpawn().nanoseconds >= self.runtime_to_beat.nanoseconds)
-            self.runtime_to_beat = replace(&self.longest_runtimes, timing);
+            self.runtime_to_beat = replace(&self.longest_runtimes, timing, TaskTiming.sinceSpawn);
         if (kind == .cooperative and timing.pollDuration().nanoseconds >= self.poll_time_to_beat.nanoseconds)
-            self.poll_time_to_beat = replace(&self.longest_poll_times, timing);
+            self.poll_time_to_beat = replace(&self.longest_poll_times, timing, TaskTiming.pollDuration);
     }
 
-    // Upstream tests the poll duration for admission, but ranks BOTH
-    // tables and computes both subsequent floors by time since spawn.
-    fn replace(table: *[5]TaskTiming, timing: TaskTiming) Duration {
+    fn replace(table: *[5]TaskTiming, timing: TaskTiming, comptime measure: fn (TaskTiming) Duration) Duration {
         var slot: usize = 0;
         for (table, 0..) |old, i| {
-            if (old.sinceSpawn().nanoseconds < table[slot].sinceSpawn().nanoseconds) slot = i;
+            if (measure(old).nanoseconds < measure(table[slot]).nanoseconds) slot = i;
         }
         table[slot] = timing;
-        var floor = timing.sinceSpawn();
-        for (table) |entry| floor.nanoseconds = @min(floor.nanoseconds, entry.sinceSpawn().nanoseconds);
+        var floor = measure(timing);
+        for (table) |entry| floor.nanoseconds = @min(floor.nanoseconds, measure(entry).nanoseconds);
         return floor;
     }
 
@@ -140,7 +138,7 @@ pub const TaskStatistics = struct {
     fn printTiming(writer: *std.Io.Writer, loc: SerializedLocation, d: Duration) !void {
         var buf: [80]u8 = undefined;
         const formatted = std.fmt.bufPrint(&buf, "{f}", .{d}) catch unreachable;
-        try writer.print("{s:<20} - {s}:{d}\n", .{ formatted, loc.file, loc.column });
+        try writer.print("{s:<20} - {s}:{d}\n", .{ formatted, loc.file, loc.line });
     }
 };
 
@@ -733,7 +731,7 @@ test "nested cooperative and blocking dispatch, runtime sampling, stats reset an
     try testing.expect(std.mem.indexOf(u8, report, loc.file) != null);
 }
 
-test "task thresholds use spawn time for subsequent floors and first-minimum replacement" {
+test "task thresholds track poll duration separately from total runtime" {
     var stats: TaskStatistics = .{};
     var timing = TaskTiming.placeholderAt(.zero);
     timing.end = .fromNanoseconds(99_999);
@@ -744,12 +742,40 @@ test "task thresholds use spawn time for subsequent floors and first-minimum rep
         timing.end = timing.start.addDuration(.fromMicroseconds(100));
         stats.record(timing, .cooperative);
     }
-    try testing.expectEqual(1100, stats.poll_time_to_beat.toMicroseconds());
+    try testing.expectEqual(100, stats.poll_time_to_beat.toMicroseconds());
     timing.start = .fromNanoseconds(20_000_000);
     timing.end = timing.start.addDuration(.fromMilliseconds(1));
     stats.record(timing, .cooperative);
-    try testing.expectEqual(1100, stats.poll_time_to_beat.toMicroseconds());
+    try testing.expectEqual(100, stats.poll_time_to_beat.toMicroseconds());
     try testing.expectEqual(2100, stats.runtime_to_beat.toMicroseconds());
+}
+
+test "profiler retains the five longest polls independent of queue time and reports source lines" {
+    var stats: TaskStatistics = .{};
+    for (0..6) |i| {
+        const wait = Duration.fromMilliseconds(@intCast(100 * (5 - i)));
+        const poll = Duration.fromMilliseconds(@intCast(i + 1));
+        const start = Instant.zero.addDuration(wait);
+        stats.record(.{
+            .location = .{ .file = "worker.zig", .line = 42, .column = 7 },
+            .spawned = .zero,
+            .start = start,
+            .end = start.addDuration(poll),
+        }, .cooperative);
+    }
+    var polls: [5]i64 = undefined;
+    var runtimes: [5]i64 = undefined;
+    for (0..5) |i| {
+        polls[i] = stats.longest_poll_times[i].pollDuration().toMilliseconds();
+        runtimes[i] = stats.longest_runtimes[i].sinceSpawn().toMilliseconds();
+    }
+    std.mem.sort(i64, &polls, {}, std.sort.asc(i64));
+    std.mem.sort(i64, &runtimes, {}, std.sort.asc(i64));
+    try testing.expectEqualSlices(i64, &.{ 2, 3, 4, 5, 6 }, &polls);
+    try testing.expectEqualSlices(i64, &.{ 105, 204, 303, 402, 501 }, &runtimes);
+    const report = try std.fmt.allocPrint(testing.allocator, "{f}", .{stats});
+    defer testing.allocator.free(report);
+    try testing.expectEqual(10, std.mem.count(u8, report, "worker.zig:42\n"));
 }
 
 test "overlapping trace scopes, explicit setting and frame collection on two threads" {

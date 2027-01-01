@@ -9,7 +9,7 @@ import runpy
 import subprocess
 import tempfile
 
-PIN = "42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612"
+PIN = "aa8d29b82113de65e4460696637b1679405d89bb"
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "reference.json"
 
