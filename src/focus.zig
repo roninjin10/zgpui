@@ -778,6 +778,7 @@ fn exerciseFocus(gpa: Allocator) !void {
         defer handle.deinit();
         try tabs.beginGroup(-1);
         try tabs.insert(handle);
+        try tabs.insert(handle);
     }
     try tabs.endGroup();
     tabs.clear();

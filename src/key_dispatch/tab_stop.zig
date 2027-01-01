@@ -65,13 +65,22 @@ pub const TabStopMap = struct {
     pub fn insert(self: *TabStopMap, handle: FocusHandle) !void {
         const a = self.allocator;
         try self.history.ensureUnusedCapacity(a, 1);
-        try self.nodes.ensureUnusedCapacity(a, 1);
+        const previous = self.by_id.get(handle.id);
+        if (previous == null) try self.nodes.ensureUnusedCapacity(a, 1);
         const path = try a.alloc(isize, self.path.items.len + 1);
         errdefer a.free(path);
         @memcpy(path[0..self.path.items.len], self.path.items);
         path[path.len - 1] = handle.tab_index;
-        try self.by_id.put(a, handle.id, self.nodes.items.len);
-        self.nodes.appendAssumeCapacity(.{ .path = path, .insertion = self.history.items.len, .tab_stop = handle.tab_stop });
+        // Several elements can track one handle. Keep every operation for
+        // subtree replay, but only the latest position for navigation.
+        const node = Node{ .path = path, .insertion = self.history.items.len, .tab_stop = handle.tab_stop };
+        if (previous) |index| {
+            a.free(self.nodes.items[index].path);
+            self.nodes.items[index] = node;
+        } else {
+            try self.by_id.put(a, handle.id, self.nodes.items.len);
+            self.nodes.appendAssumeCapacity(node);
+        }
         var retained = handle.clone();
         retained.tab_stop = handle.tab_stop;
         retained.tab_index = handle.tab_index;
@@ -125,19 +134,16 @@ pub const TabStopMap = struct {
 
     pub fn tabStopCount(self: *const TabStopMap) usize {
         var count: usize = 0;
-        var it = self.by_id.valueIterator();
-        while (it.next()) |index| count += @intFromBool(self.nodes.items[index.*].tab_stop);
+        for (self.nodes.items) |node| count += @intFromBool(node.tab_stop);
         return count;
     }
 
     fn ensureSorted(self: *TabStopMap) void {
         if (self.sorted) return;
         std.mem.sortUnstable(Node, self.nodes.items, {}, Node.before);
-        self.by_id.clearRetainingCapacity();
         for (self.nodes.items, 0..) |node, i| {
             const id = self.history.items[node.insertion].insert.id;
-            const entry = self.by_id.getOrPutAssumeCapacity(id);
-            if (!entry.found_existing or self.nodes.items[entry.value_ptr.*].insertion < node.insertion) entry.value_ptr.* = i;
+            self.by_id.getPtr(id).?.* = i;
         }
         self.sorted = true;
     }
@@ -254,6 +260,7 @@ test "latest insertion defines duplicate ID position and recording keeps earlier
     defer after.deinit();
     try testing.expectEqual(last.id, after.id);
     try testing.expectEqual(1, tabs.tabStopCount());
+    try expectOrder(&tabs, &.{last.id});
     const Index = struct {
         fn find(ids: []const FocusId, id: FocusId) ?usize {
             return std.mem.findScalar(FocusId, ids, id);
@@ -263,4 +270,33 @@ test "latest insertion defines duplicate ID position and recording keeps earlier
     defer alloc.free(trace);
     try testing.expect(trace[0].insert.focus_index == 0 and trace[0].insert.tab_index == 4 and trace[0].insert.tab_stop);
     try testing.expect(trace[2].insert.focus_index == 0 and trace[2].insert.tab_index == -1 and !trace[2].insert.tab_stop);
+}
+
+test "shared tab stops move to their last group and replay without trapping focus" {
+    var registry = try focus.FocusRegistry.init(alloc, testing.io);
+    defer registry.deinit();
+    var shared = (try registry.allocate()).tabStop(true);
+    defer shared.deinit();
+    var peer = (try registry.allocate()).tabStop(true);
+    defer peer.deinit();
+    var tabs = TabStopMap.init(alloc);
+    defer tabs.deinit();
+    try tabs.insert(shared);
+    try tabs.insert(shared);
+    try tabs.insert(peer);
+    try expectOrder(&tabs, &.{ shared.id, peer.id });
+
+    // Reinsert after sorting, first at an equal index and then in a group.
+    try tabs.insert(shared);
+    try expectOrder(&tabs, &.{ peer.id, shared.id });
+    try tabs.beginGroup(-1);
+    try tabs.insert(shared);
+    try tabs.endGroup();
+    try expectOrder(&tabs, &.{ shared.id, peer.id });
+
+    var replay = TabStopMap.init(alloc);
+    defer replay.deinit();
+    for (tabs.operations()) |op| try replay.apply(op);
+    try testing.expectEqual(7, replay.operations().len);
+    try expectOrder(&replay, &.{ shared.id, peer.id });
 }

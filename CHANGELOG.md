@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Tab and Shift-Tab now visit a shared focus handle once, using the last registered index, group and enabled state. Cached subtrees still replay every registration. This backports [GPUI #906](https://github.com/zed-industries/gpui/pull/906).
+
 - Advance the Rust comparison target to [941d56ef](https://github.com/zed-industries/gpui/commit/941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f). Hosts can drive local tasks with `ForegroundSession` or `scheduler.LocalSession`. See [session ownership](docs/runtime.md#driving-local-tasks) for notification and shutdown rules.
 - Reconcile hover styles after input and drawing, including cached listeners and identified elements that move beneath a resting pointer.
 
