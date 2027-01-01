@@ -772,3 +772,51 @@ test "ImageCodec ICO requires embedded PNG to expand to eight-bit RGBA" {
         } else |err| try testing.expectEqual(error.InvalidImageData, err);
     }
 }
+
+test "ImageCodec ICO zero directory sides saturate without truncating pixels or bypassing limits" {
+    inline for (.{ .{ 256, 1 }, .{ 257, 1 }, .{ 1, 259 }, .{ 255, 1 } }) |dims| {
+        const w, const h = dims;
+        const size = w * h * 4;
+        var pixels: [size]u8 = @splat(77);
+        pixels[size - 1] = 128;
+        var source = try c.fromLegacyFrames(a, &.{.{ .width = w, .height = h, .bgra = &pixels }});
+        defer source.deinit();
+        var png = try c.encode(a, &source, .PNG, .{});
+        defer png.deinit();
+        var dib: [40 + size]u8 = @splat(0);
+        dib[0] = 40;
+        std.mem.writeInt(u32, dib[4..8], w, .little);
+        std.mem.writeInt(u32, dib[8..12], 2 * h, .little);
+        dib[12] = 1;
+        dib[14] = 32;
+        // DIB rows run bottom to top, unlike the source and PNG.
+        const stride = w * 4;
+        for (0..h) |y| @memcpy(dib[40 + (h - 1 - y) * stride ..][0..stride], pixels[y * stride ..][0..stride]);
+        for ([_][]const u8{ &dib, png.bytes() }) |payload| {
+            const icon = try a.alloc(u8, 22 + payload.len);
+            defer a.free(icon);
+            @memset(icon[0..22], 0);
+            icon[2] = 1;
+            icon[4] = 1;
+            icon[6] = if (w == 1) 1 else 0;
+            icon[7] = if (h == 1) 1 else 0;
+            icon[10] = 1;
+            icon[12] = 32;
+            std.mem.writeInt(u32, icon[14..18], @intCast(payload.len), .little);
+            icon[18] = 22;
+            @memcpy(icon[22..], payload);
+            if (w == 255) {
+                try testing.expectError(error.InvalidImageData, codec.decode(icon, null, .{}));
+                continue;
+            }
+            var decoded = (try codec.decode(icon, null, .{ .max_image_bytes = size })).?;
+            defer decoded.deinit();
+            try testing.expectEqual(w, decoded.size(0).width.value);
+            try testing.expectEqual(h, decoded.size(0).height.value);
+            try testing.expectEqualSlices(u8, &pixels, decoded.asBytes(0).?);
+            try testing.expectError(error.ImageTooLarge, codec.decode(icon, null, .{ .max_image_bytes = size - 1 }));
+            icon[if (w == 1) 7 else 6] = 255;
+            try testing.expectError(error.InvalidImageData, codec.decode(icon, null, .{}));
+        }
+    }
+}

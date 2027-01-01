@@ -125,21 +125,15 @@ pub const Entry = struct {
         return area > other or (area == other and self.bits > current.bits);
     }
 
-    /// That the image really is the size the directory said it was.
-    ///
-    /// They are written by the same encoder out of the same surface, so in
-    /// any real icon they agree --- but the entry is all `probe` can see and
-    /// the image is what `decode` returns, and a file where the two differ
-    /// would have one of this library's entry points contradicting the other.
-    /// It is rejected rather than picked between, and rejected *before* the
-    /// image is decoded, so that a directory promising something small cannot
-    /// be a way to ask for something large.
-    ///
-    /// The one shape this refuses that a renderer might not: an image bigger
-    /// than 256, which the entry's one-byte fields cannot describe and which
-    /// therefore cannot agree with anything.
-    fn agreesWith(self: Entry, width: u64, height: u64) error{InvalidData}!void {
-        if (width != self.width or height != self.height) return error.InvalidData;
+    /// GPUI compares each side after saturating at the largest directory
+    /// value. Check the actual dimensions against limits before rebuilding
+    /// a bitmap or decoding pixels. SVG expects an exact directory match.
+    fn agreesWith(self: Entry, width: u64, height: u64, limits: Limits) DecodeError!void {
+        if (gpui_ico) {
+            if (@min(width, max_side) != self.width or @min(height, max_side) != self.height)
+                return error.InvalidData;
+            try limits.check(width, height);
+        } else if (width != self.width or height != self.height) return error.InvalidData;
     }
 };
 
@@ -291,6 +285,7 @@ pub const Decoder = struct {
                 try entry.agreesWith(
                     mem.readInt(u32, bytes[16..20], .big),
                     mem.readInt(u32, bytes[20..24], .big),
+                    self.limits,
                 );
             }
             var inner: Io.Reader = .fixed(bytes);
@@ -308,7 +303,7 @@ pub const Decoder = struct {
         opts: DecodeOptions,
     ) DecodeError!z2d.Surface {
         const shape = try Dib.parse(bytes);
-        try entry.agreesWith(shape.width, shape.height);
+        try entry.agreesWith(shape.width, shape.height, self.limits);
 
         const rebuilt = try shape.rebuild(gpa, bytes);
         defer gpa.free(rebuilt);
