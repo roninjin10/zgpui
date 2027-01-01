@@ -623,3 +623,58 @@ test "ImageCodec PAM black and white channels reject nonbinary values independen
     defer gray.deinit();
     try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, gray.asBytes(0).?);
 }
+
+// Three single-row DIBs with distinct blue channels. The directory's
+// advertised depth determines selection independently of the pixel data.
+fn iconDirectory(widths: [3]u8, depths: [3]u16) [210]u8 {
+    var bytes: [210]u8 = @splat(0);
+    bytes[2] = 1;
+    bytes[4] = 3;
+    var offset: usize = 54;
+    for (widths, depths, 0..) |width, depth, i| {
+        const entry = bytes[6 + i * 16 ..][0..16];
+        entry[0] = width;
+        entry[1] = 1;
+        entry[4] = 1;
+        std.mem.writeInt(u16, entry[6..8], depth, .little);
+        entry[8] = 44 + width * 4;
+        entry[12] = @intCast(offset);
+        const dib = bytes[offset..];
+        dib[0] = 40;
+        dib[4] = width;
+        dib[8] = 2;
+        dib[12] = 1;
+        dib[14] = 32;
+        for (0..width) |x| dib[40 + x * 4 ..][0..4].* = .{ @intCast(i + 1), 2, 3, 255 };
+        offset += entry[8];
+    }
+    return bytes;
+}
+
+test "ImageCodec ICO probe and decode agree on depth, area and directory ties" {
+    const Case = struct { widths: [3]u8, depths: [3]u16, selected: usize };
+    for ([_]Case{
+        .{ .widths = .{ 1, 2, 1 }, .depths = .{ 32, 8, 16 }, .selected = 0 },
+        .{ .widths = .{ 1, 2, 1 }, .depths = .{ 32, 32, 32 }, .selected = 1 },
+        .{ .widths = .{ 1, 1, 1 }, .depths = .{ 32, 32, 32 }, .selected = 2 },
+        .{ .widths = .{ 1, 1, 1 }, .depths = .{ 32, 32, 8 }, .selected = 0 },
+        .{ .widths = .{ 1, 2, 1 }, .depths = .{ 32, 8, 32 }, .selected = 2 },
+    }) |case| {
+        const data = iconDirectory(case.widths, case.depths);
+        const size = case.widths[case.selected] * 4;
+        var image = (try codec.decode(&data, null, .{ .max_image_bytes = size })).?;
+        defer image.deinit();
+        try testing.expectEqual(size, image.asBytes(0).?.len);
+        try testing.expectEqual(case.selected + 1, image.asBytes(0).?[0]);
+        try testing.expectError(error.ImageTooLarge, codec.decode(&data, null, .{ .max_image_bytes = size - 1 }));
+    }
+}
+
+test "ImageCodec ICO validates planes and depth even on unselected entries" {
+    var data = iconDirectory(.{ 1, 1, 1 }, .{ 32, 257, 32 });
+    try testing.expectError(error.InvalidImageData, codec.decode(&data, null, .{}));
+    data[29] = 0;
+    data[26] = 1;
+    data[27] = 1;
+    try testing.expectError(error.InvalidImageData, codec.decode(&data, null, .{}));
+}

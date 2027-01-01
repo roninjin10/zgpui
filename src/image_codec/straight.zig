@@ -9,6 +9,9 @@ const Surface = @import("z2d").Surface;
 /// module only. SVG's premultiplied z2dimg module keeps its own decoder.
 pub const gpui_jpeg = true;
 
+/// Select ICO entries by depth before area, as in image-rs.
+pub const gpui_ico = true;
+
 /// Require the unclipped GIF descriptor's full pixel count.
 pub const gpui_gif = true;
 

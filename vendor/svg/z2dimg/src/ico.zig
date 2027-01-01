@@ -64,6 +64,7 @@ const EncodeError = common.EncodeError;
 const Info = common.Info;
 const Limits = common.Limits;
 const pixels = @import("pixels.zig");
+const gpui_ico = @hasDecl(pixels, "gpui_ico") and pixels.gpui_ico;
 const png = @import("png.zig");
 const Rgba8 = pixels.Rgba8;
 
@@ -92,10 +93,36 @@ pub const Entry = struct {
     len: u32,
     offset: u32,
 
-    /// How good an image this is, for choosing between them: pixels first,
-    /// then depth.
-    fn rank(self: Entry) u64 {
-        return (@as(u64, self.width) * self.height) << 16 | self.bits;
+    fn read(r: *Io.Reader) DecodeError!Entry {
+        var buf: [16]u8 = undefined;
+        r.readSliceAll(&buf) catch |err| switch (err) {
+            error.EndOfStream => return error.InvalidData,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const planes = mem.readInt(u16, buf[4..6], .little);
+        const bits = mem.readInt(u16, buf[6..8], .little);
+        if (gpui_ico and (planes > 256 or bits > 256)) return error.InvalidData;
+        return .{
+            .width = if (buf[0] == 0) max_side else buf[0],
+            .height = if (buf[1] == 0) max_side else buf[1],
+            .colours = buf[2],
+            .planes = planes,
+            .bits = bits,
+            .len = mem.readInt(u32, buf[8..12], .little),
+            .offset = mem.readInt(u32, buf[12..16], .little),
+        };
+    }
+
+    fn preferred(self: Entry, current: Entry, last: bool) bool {
+        const area = self.width * self.height;
+        const other = current.width * current.height;
+        if (gpui_ico) {
+            // image-rs seeds its search with the last entry, then visits
+            // the others in order, replacing only on a strict improvement.
+            if (self.bits != current.bits) return self.bits > current.bits;
+            return area > other or (last and area == other);
+        }
+        return area > other or (area == other and self.bits > current.bits);
     }
 
     /// That the image really is the size the directory said it was.
@@ -186,24 +213,7 @@ pub const Decoder = struct {
         const entries = try gpa.alloc(Entry, count);
         errdefer gpa.free(entries);
 
-        for (entries) |*entry| {
-            var buf: [16]u8 = undefined;
-            r.readSliceAll(&buf) catch |err| switch (err) {
-                error.EndOfStream => return error.InvalidData,
-                error.ReadFailed => |e| return e,
-            };
-            entry.* = .{
-                // Zero means 256. The field is a byte and the format wanted a
-                // size that does not fit one.
-                .width = if (buf[0] == 0) max_side else buf[0],
-                .height = if (buf[1] == 0) max_side else buf[1],
-                .colours = buf[2],
-                .planes = mem.readInt(u16, buf[4..6], .little),
-                .bits = mem.readInt(u16, buf[6..8], .little),
-                .len = mem.readInt(u32, buf[8..12], .little),
-                .offset = mem.readInt(u32, buf[12..16], .little),
-            };
-        }
+        for (entries) |*entry| entry.* = try Entry.read(r);
 
         return .{
             .kind = kind,
@@ -218,7 +228,7 @@ pub const Decoder = struct {
         self.* = undefined;
     }
 
-    /// Which entry `decode` would read: the largest, then the deepest.
+    /// Which entry `decode` would read under the active ranking policy.
     ///
     /// A directory is conventionally ordered smallest first, so taking the
     /// first would usually hand back a sixteen by sixteen --- rarely what
@@ -226,7 +236,7 @@ pub const Decoder = struct {
     pub fn best(self: Decoder) usize {
         var at: usize = 0;
         for (self.entries, 0..) |entry, i| {
-            if (entry.rank() > self.entries[at].rank()) at = i;
+            if (entry.preferred(self.entries[at], i + 1 == self.entries.len)) at = i;
         }
         return at;
     }
@@ -544,21 +554,8 @@ pub fn probe(r: *Io.Reader, limits: Limits) DecodeError!Info {
     // same entry `decode` will read while still allocating nothing.
     var best: Entry = undefined;
     for (0..count) |i| {
-        var e: [16]u8 = undefined;
-        r.readSliceAll(&e) catch |err| switch (err) {
-            error.EndOfStream => return error.InvalidData,
-            error.ReadFailed => |err2| return err2,
-        };
-        const entry: Entry = .{
-            .width = if (e[0] == 0) max_side else e[0],
-            .height = if (e[1] == 0) max_side else e[1],
-            .colours = e[2],
-            .planes = mem.readInt(u16, e[4..6], .little),
-            .bits = mem.readInt(u16, e[6..8], .little),
-            .len = mem.readInt(u32, e[8..12], .little),
-            .offset = mem.readInt(u32, e[12..16], .little),
-        };
-        if (i == 0 or entry.rank() > best.rank()) best = entry;
+        const entry = try Entry.read(r);
+        if (i == 0 or entry.preferred(best, i + 1 == count)) best = entry;
     }
 
     try limits.check(best.width, best.height);

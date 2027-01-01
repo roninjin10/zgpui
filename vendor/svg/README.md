@@ -24,6 +24,10 @@ Trailing whitespace in license files has been normalized.
 
 ## Local changes
 
+* The GPUI build of `z2dimg/src/ico.zig` ranks directory entries by
+  declared bit depth, then area, and validates both 16-bit hotspot fields
+  against image 0.25.10's limit of 256. SVG keeps area-first selection.
+
 * In the private GPUI decoder, `z2dimg/src/gif.zig` requires the complete
   pixel stream for each frame, including pixels outside the canvas.
   Frames need a local or global palette. Indices beyond the selected

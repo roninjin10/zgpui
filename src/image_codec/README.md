@@ -69,7 +69,7 @@ JPEG, PNG, WebP and TIFF images when orientation is available.
 | JPEG | Huffman baseline, extended sequential and progressive 8-bit, including grayscale, CMYK and YCCK | Baseline 8-bit. Alpha is discarded. Quality is a fraction from 0 to 1. |
 | WebP | Lossy VP8, lossless VP8L, animation and alpha | Lossless stills and timed full-canvas frames |
 | GIF | GIF87a and GIF89a including interlace, cropped rectangles, delays and disposal | Still and animated. Alpha threshold 128, exact palette up to 256 entries, then a 6×7×6 color cube. |
-| ICO | Highest-ranked embedded PNG or DIB image | One embedded PNG |
+| ICO | Embedded PNG or DIB with highest declared depth, then largest area | One embedded PNG |
 | BMP | Windows and OS/2 bitmaps supported by z2dimg | Windows bitmap |
 | TIFF | First page, classic TIFF or declared BigTIFF with 32-bit-addressable fields, tiles or strips, chunky or planar | Little-endian classic TIFF, straight RGBA8, one or more pages |
 | TGA | Declared RGB555, BGR24, BGRA32, grayscale with optional alpha, 8/16-bit palette indices, raw and RLE | Top-down uncompressed BGRA32 |
