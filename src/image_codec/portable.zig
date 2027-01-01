@@ -1,14 +1,62 @@
-//! Preserve straight alpha and reject incomplete pixel payloads. Netpbm
-//! uses the z2dimg header reader. TGA uses its declared sample layout.
+//! Preserve straight alpha and reject incomplete pixel payloads. P1–P6
+//! use the z2dimg header reader. TGA uses its declared sample layout.
 const std = @import("std");
 const t = @import("types.zig");
 const lib = @import("image_backend");
 
+const Pam = struct {
+    header: lib.netpbm.Header,
+    inferred: bool,
+};
+
+/// PAM fields are line-oriented. Stop immediately after ENDHDR's LF so
+/// whitespace and '#' in the binary samples cannot become header tokens.
+fn pamHeader(reader: *std.Io.Reader) !Pam {
+    var input: t.Reader = .{ .buf = reader.buffered() };
+    if (!std.mem.eql(u8, try input.string('\n'), "P7")) return error.InvalidImageData;
+    var fields: [4]?u32 = @splat(null);
+    var tuple: ?[]const u8 = null;
+    while (true) {
+        const line = try input.string('\n');
+        if (line.len == 0) return error.InvalidImageData;
+        if (line[0] == '#') continue;
+        const spaces = " \t\r\x0b\x0c";
+        const end = std.mem.findAny(u8, line, spaces) orelse line.len;
+        const key = line[0..end];
+        const value = std.mem.trim(u8, line[end..], spaces);
+        if (std.mem.eql(u8, key, "ENDHDR")) break;
+        if (std.mem.eql(u8, key, "TUPLTYPE")) {
+            if (tuple != null) return error.InvalidImageData;
+            tuple = value;
+            continue;
+        }
+        for ([_][]const u8{ "WIDTH", "HEIGHT", "DEPTH", "MAXVAL" }, 0..) |name, i| {
+            if (!std.mem.eql(u8, key, name)) continue;
+            if (fields[i] != null or std.mem.findScalar(u8, value, '_') != null) return error.InvalidImageData;
+            fields[i] = std.fmt.parseInt(u32, value, 10) catch return error.InvalidImageData;
+            break;
+        } else return error.InvalidImageData;
+    }
+    const depth = fields[2] orelse return error.InvalidImageData;
+    const max = fields[3] orelse return error.InvalidImageData;
+    if (depth == 0 or depth > 4 or max == 0 or max > 65535) return error.InvalidImageData;
+    if (tuple) |name| {
+        const names = [_][]const u8{ "GRAYSCALE", "GRAYSCALE_ALPHA", "RGB", "RGB_ALPHA" };
+        const mono = [_][]const u8{ "BLACKANDWHITE", "BLACKANDWHITE_ALPHA" };
+        if (!std.mem.eql(u8, name, names[depth - 1]) and
+            !(max == 1 and depth <= 2 and std.mem.eql(u8, name, mono[depth - 1]))) return error.InvalidImageData;
+    }
+    reader.toss(reader.buffered().len - input.buf.len);
+    return .{ .header = .{ .kind = .arbitrary, .width = fields[0] orelse return error.InvalidImageData, .height = fields[1] orelse return error.InvalidImageData, .depth = @intCast(depth), .max_value = @intCast(max) }, .inferred = tuple == null };
+}
+
 pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits, cap: lib.Limits) !t.Bitmap {
     var r: std.Io.Reader = .fixed(bytes);
-    const head = (try lib.netpbm.Decoder.init(&r, cap)).header;
+    const pam = if (std.mem.startsWith(u8, bytes, "P7")) try pamHeader(&r) else null;
+    const head = if (pam) |p| p.header else (try lib.netpbm.Decoder.init(&r, cap)).header;
     const samples = @as(u64, head.width) * head.height *| head.depth;
-    const native: u8 = if (head.max_value > 255) 2 else 1;
+    // image-rs infers byte samples when PAM omits TUPLTYPE.
+    const native: u8 = if (head.max_value > 255 and !(pam != null and pam.?.inferred)) 2 else 1;
     _ = try limits.checkImage(head.width, head.height, samples *| native);
     const data = r.buffered();
     const packed_row = (@as(usize, head.width) + 7) / 8;
@@ -18,6 +66,9 @@ pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits, cap: lib.L
     var image = try t.alloc(a, head.width, head.height, native * head.depth, limits);
     errdefer image.deinit();
     var stream: t.Reader = .{ .buf = data, .endian = .big };
+    // Match image-rs rounding at the native depth before RGBA8 conversion.
+    const target: u32 = if (native == 2) 65535 else 255;
+    const factor = @as(f32, @floatFromInt(target)) / @as(f32, @floatFromInt(head.max_value));
     for (t.pixels(&image), 0..) |*p, i| {
         if (head.kind == .bitmap_raw) {
             const x = i % head.width;
@@ -29,8 +80,9 @@ pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits, cap: lib.L
         var sample: t.Pixel = @splat(255);
         for (0..head.depth) |k| {
             const value: u32 = if (plain) try decimal(&stream, head.kind == .bitmap_plain) else if (native == 2) try stream.int(u16) else try stream.byte();
-            if (value > head.max_value) return error.InvalidImageData;
-            const scaled: u8 = @intCast((value * 255 + head.max_value / 2) / head.max_value);
+            if (value > target or (head.kind == .bitmap_plain and value > 1)) return error.InvalidImageData;
+            const normalized: u32 = if (head.max_value == target) value else if (value >= head.max_value) target else @intFromFloat(@round(@as(f32, @floatFromInt(value)) * factor));
+            const scaled: u8 = @intCast(if (native == 2) (normalized + 128) / 257 else normalized);
             sample[k] = if (head.kind == .bitmap_plain) 255 - scaled else scaled;
         }
         p.* = if (head.depth <= 2) .{ sample[0], sample[0], sample[0], sample[1] } else .{ sample[2], sample[1], sample[0], sample[3] };

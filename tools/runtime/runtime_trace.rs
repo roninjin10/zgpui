@@ -86,6 +86,28 @@ fn images() {
             println!("tga {kind} {x} {value}");
         }
     }
+    for max in [1u32, 14, 28, 127, 255, 256, 352, 386, 1023, 65535] {
+        let mut data = format!(
+            "P7\nWIDTH 34\nHEIGHT 1\nDEPTH 1\nMAXVAL {max}\nTUPLTYPE GRAYSCALE\nENDHDR\n"
+        )
+        .into_bytes();
+        for x in 0..34 {
+            let sample = (x * max / 32).min(65535) as u16;
+            if max <= 255 {
+                data.push(sample.min(255) as u8);
+            } else {
+                data.extend(sample.to_be_bytes());
+            }
+        }
+        let image = DefaultImageDecoder
+            .decode(&data, None, Default::default())
+            .unwrap()
+            .unwrap();
+        for (x, pixel) in image.as_bytes(0).unwrap().chunks_exact(4).enumerate() {
+            let value = u32::from_be_bytes(pixel.try_into().unwrap());
+            println!("pam {max} {x} {value}");
+        }
+    }
     let frames = (0..256u64).map(|i| {
         let alpha = i as u8;
         let pixels = RgbaImage::from_raw(1, 1, vec![alpha, 47, 255 - alpha, alpha]).unwrap();

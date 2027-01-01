@@ -317,7 +317,7 @@ test "ImageCodec skips recoverable malformed GIF frames and refuses empty animat
     try testing.expectError(error.InvalidImageData, codec.decode(fx.gif[0..38], null, .{}));
 }
 
-test "ImageCodec Netpbm verifies exact sample ranges and TGA keeps explicit zero alpha" {
+test "ImageCodec Netpbm normalizes samples and TGA keeps explicit zero alpha" {
     const bitmap = "P1\n# two bits\n2 1\n01";
     var mono = (try codec.decode(bitmap, null, .{})).?;
     defer mono.deinit();
@@ -326,7 +326,12 @@ test "ImageCodec Netpbm verifies exact sample ranges and TGA keeps explicit zero
     defer high.deinit();
     try testing.expectEqualSlices(u8, &.{ 128, 0, 255, 255 }, high.asBytes(0).?);
     try testing.expectError(error.InvalidImageData, codec.decode("P6\n8 8\n255\n", null, .{}));
-    try testing.expectError(error.InvalidImageData, codec.decode("P2\n1 1\n127\n128", null, .{}));
+    inline for (.{ .{ "14\n7", 127 }, .{ "352\n176", 127 }, .{ "127\n128", 255 } }) |case| {
+        var sample = (try codec.decode("P2\n1 1\n" ++ case[0], null, .{})).?;
+        defer sample.deinit();
+        try testing.expectEqual(case[1], sample.asBytes(0).?[0]);
+    }
+    try testing.expectError(error.InvalidImageData, codec.decode("P2\n1 1\n255\n256", null, .{}));
     const tga = [_]u8{ 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x28, 128, 123, 45, 67, 0 };
     var transparent = (try codec.decode(&tga, &c.TGA, .{})).?;
     defer transparent.deinit();
@@ -558,4 +563,29 @@ test "ImageCodec TGA nonzero palette origins and wide indices respect both orien
     try testing.expectError(error.ImageTooLarge, codec.decode(&bytes, &c.TGA, .{ .max_image_bytes = 15 }));
     bytes[29] = 0;
     try testing.expectError(error.InvalidImageData, codec.decode(&bytes, &c.TGA, .{}));
+}
+
+test "ImageCodec PAM validates line fields and tuple depth before decoding" {
+    const header = "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\n";
+    inline for (.{ "WIDTH 1\n", "HEIGHT 2\n", "MAXVAL 1\n", "DEPTH 1\n", "EXTRA 2\n", "\n", "TUPLTYPE RGB\n", "TUPLTYPE BLACKANDWHITE\n", "TUPLTYPE UNKNOWN\n", "TUPLTYPE GRAYSCALE\nTUPLTYPE GRAYSCALE\n" }) |line| {
+        try testing.expectError(error.InvalidImageData, codec.decode(header ++ line ++ "ENDHDR\n\x01\x02\x03", null, .{}));
+    }
+    try testing.expectError(error.InvalidImageData, codec.decode("P7 WIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR\nA", null, .{}));
+}
+
+test "ImageCodec PAM honors explicit tuples, inferred byte samples and the exact raster boundary" {
+    const common = "P7\n# metadata\nHEIGHT 1\nWIDTH 1\n";
+    const high = common ++ "DEPTH 1\nMAXVAL 65535\n";
+    var inferred = (try codec.decode(high ++ "ENDHDR\n\x01\x00", null, .{})).?;
+    defer inferred.deinit();
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, inferred.asBytes(0).?);
+    var explicit = (try codec.decode(high ++ "TUPLTYPE GRAYSCALE\nENDHDR\n\x01\x00", null, .{})).?;
+    defer explicit.deinit();
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 255 }, explicit.asBytes(0).?);
+    var rgba = (try codec.decode(common ++ "TUPLTYPE RGB_ALPHA\nMAXVAL 255\nDEPTH 4\nENDHDR\n# \n\x80", null, .{})).?;
+    defer rgba.deinit();
+    try testing.expectEqualSlices(u8, &.{ 10, 32, 35, 128 }, rgba.asBytes(0).?);
+    var binary = (try codec.decode(common ++ "DEPTH 2\nMAXVAL 1\nTUPLTYPE BLACKANDWHITE_ALPHA\nENDHDR\n\x01\x00", null, .{})).?;
+    defer binary.deinit();
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, binary.asBytes(0).?);
 }

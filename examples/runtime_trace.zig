@@ -147,6 +147,20 @@ fn images(a: std.mem.Allocator) !void {
             trace("tga {d} {d} {d}", .{ kind, x, std.mem.readInt(u32, &pixel, .big) });
         }
     }
+    for ([_]u32{ 1, 14, 28, 127, 255, 256, 352, 386, 1023, 65535 }) |max| {
+        var data: [160]u8 = undefined;
+        var stream = std.Io.Writer.fixed(&data);
+        try stream.print("P7\nWIDTH 34\nHEIGHT 1\nDEPTH 1\nMAXVAL {d}\nTUPLTYPE GRAYSCALE\nENDHDR\n", .{max});
+        for (0..34) |x| {
+            const sample = x * max / 32;
+            if (max <= 255) try stream.writeByte(@intCast(@min(255, sample))) else try stream.writeInt(u16, @intCast(@min(65535, sample)), .big);
+        }
+        var image = (try ui.ImageCodec.init(a).decode(stream.buffered(), null, .{})).?;
+        defer image.deinit();
+        for (std.mem.bytesAsSlice([4]u8, image.asBytes(0).?), 0..) |pixel, x| {
+            trace("pam {d} {d} {d}", .{ max, x, std.mem.readInt(u32, &pixel, .big) });
+        }
+    }
     var frames: [256]ui.ImageFrame = undefined;
     var initialized: usize = 0;
     errdefer for (frames[0..initialized]) |*item| item.deinit();

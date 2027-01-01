@@ -101,6 +101,9 @@ from decoded pixels and omits source metadata, profiles and filenames.
   WebP playback stops at the first frame error and retains earlier frames.
   Both formats reject animations with no valid frames. Resource and
   allocation errors fail the complete image.
+- PAM validates the declared tuple against the depth and maximum. As in
+  image 0.25.10, omitting the tuple selects byte samples. PNM samples
+  above the declared maximum saturate at white within their storage type.
 - The TIFF reader handles unsigned 1/2/4/8/16/32-bit and floating
   32-bit samples, grayscale, palette, RGB(A) and CMYK. It supports
   uncompressed data, PackBits, LZW, Deflate, bilevel CCITT Group 4

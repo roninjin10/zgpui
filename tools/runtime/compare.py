@@ -50,6 +50,18 @@ def check_shortcuts(lines):
 
 
 def check_images(lines):
+    pam = iter(line for line in lines if line.startswith(b"pam "))
+    for maximum in (1, 14, 28, 127, 255, 256, 352, 386, 1023, 65535):
+        for x in range(34):
+            row = next(pam, b"").split()
+            if len(row) != 4 or row[1:3] != [str(maximum).encode(), str(x).encode()]:
+                raise SystemExit(f"Missing PAM sample {maximum} {x}")
+            b, g, r, a = int(row[3]).to_bytes(4, "big")
+            if not (r == g == b and a == 255 and (x < 32 or r == 255)):
+                raise SystemExit(f"Unexpected PAM channels {row!r}")
+    if next(pam, None) is not None:
+        raise SystemExit("Extra PAM observations")
+
     tga = iter(line for line in lines if line.startswith(b"tga "))
     for kind in (2, 3):
         for x in range(256):
