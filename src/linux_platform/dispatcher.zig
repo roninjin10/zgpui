@@ -46,22 +46,53 @@ pub fn timeoutMs(timeout: ?Duration) i32 {
 
 pub const pipe_read_timeout: Duration = .fromSeconds(4);
 
-/// Consumes fd, including on error. Each chunk gets a fresh timeout.
+pub const max_pipe_read_bytes = 512 * 1024 * 1024;
+
+fn pipeNow() !std.Io.Timestamp {
+    var ts: sys.timespec = undefined;
+    if (sys.clock_gettime(.MONOTONIC, &ts) != 0) return error.ClockUnavailable;
+    return .fromNanoseconds(@as(i96, ts.sec) * std.time.ns_per_s + ts.nsec);
+}
+
+/// Consume fd, including on error. The timeout covers the whole transfer.
 pub fn readFdWithTimeout(a: Allocator, fd: i32, timeout: Duration) ![]u8 {
+    const now = pipeNow() catch |err| {
+        close(fd);
+        return err;
+    };
+    return readFdWithDeadline(a, fd, now.addDuration(timeout), max_pipe_read_bytes);
+}
+
+/// Consume fd with an absolute CLOCK_MONOTONIC deadline shared by all
+/// attempts. A ready descriptor cannot extend the deadline by trickling data.
+pub fn readFdWithDeadline(a: Allocator, fd: i32, deadline: std.Io.Timestamp, limit: usize) ![]u8 {
     defer close(fd);
     try nonblocking(fd);
     var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(a);
     var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     while (true) {
-        if (try posix.poll(&fds, timeoutMs(timeout)) == 0) return error.Timeout;
-        const n = posix.read(fd, &buf) catch |err| switch (err) {
-            error.WouldBlock => continue,
-            else => return err,
-        };
+        const remaining = (try pipeNow()).durationTo(deadline);
+        if (remaining.nanoseconds <= 0) return error.Timeout;
+        // Recompute remaining time after EINTR instead of retrying poll
+        // with the same relative timeout.
+        const ready = sys.poll(&fds, 1, timeoutMs(remaining));
+        switch (posix.errno(ready)) {
+            .INTR => continue,
+            .SUCCESS => if (ready == 0) continue,
+            else => return error.PollFailed,
+        }
+        const n = sys.read(fd, &buf, buf.len);
+        switch (posix.errno(n)) {
+            .INTR, .AGAIN => continue,
+            .SUCCESS => {},
+            else => return error.ReadFailed,
+        }
         if (n == 0) return bytes.toOwnedSlice(a);
-        try bytes.appendSlice(a, buf[0..n]);
+        const len: usize = @intCast(n);
+        if (len > limit - bytes.items.len) return error.TransferTooLarge;
+        try bytes.appendSlice(a, buf[0..len]);
     }
 }
 
@@ -200,7 +231,7 @@ test "linux pipe EOF and partial stalls" {
         const fds = try createPipe();
         if (payload.len != 0) try std.testing.expectEqual(payload.len, @as(usize, @intCast(sys.write(fds[1], payload.ptr, payload.len))));
         close(fds[1]);
-        const result = try readFdWithTimeout(a, fds[0], .zero);
+        const result = try readFdWithTimeout(a, fds[0], pipe_read_timeout);
         defer a.free(result);
         try std.testing.expectEqualStrings(payload, result);
         const stalled = try createPipe();
@@ -232,7 +263,7 @@ test "linux pipe transfer larger than kernel buffer" {
     try std.testing.expect(std.mem.allEqual(u8, bytes, 'z'));
 }
 
-test "linux pipe resets timeout after every chunk" {
+test "linux pipe progress cannot extend the overall timeout" {
     const Writer = struct {
         fn run(fd: i32) void {
             defer close(fd);
@@ -243,11 +274,16 @@ test "linux pipe resets timeout after every chunk" {
         }
     };
     const fds = try createPipe();
+    // Keep a reader until the writer exits so a timed-out read cannot
+    // send SIGPIPE to the test process.
+    const spare = sys.dup(fds[0]);
+    try std.testing.expect(posix.errno(spare) == .SUCCESS);
+    defer close(@intCast(spare));
     const writer = try std.Thread.spawn(.{}, Writer.run, .{fds[1]});
     defer writer.join();
-    const bytes = try readFdWithTimeout(std.testing.allocator, fds[0], .fromMilliseconds(200));
-    defer std.testing.allocator.free(bytes);
-    try std.testing.expectEqualStrings("xxxxxxxxxxxx", bytes);
+    const result = readFdWithTimeout(std.testing.allocator, fds[0], .fromMilliseconds(100));
+    defer if (result) |bytes| std.testing.allocator.free(bytes) else |_| {};
+    try std.testing.expectError(error.Timeout, result);
 }
 
 test "linux poll timeout rounds positive durations up and saturates" {
@@ -256,4 +292,23 @@ test "linux poll timeout rounds positive durations up and saturates" {
     try std.testing.expectEqual(1, timeoutMs(.fromNanoseconds(1)));
     try std.testing.expectEqual(2, timeoutMs(.fromNanoseconds(1000001)));
     try std.testing.expectEqual(std.math.maxInt(i32), timeoutMs(.fromSeconds(1000000000)));
+}
+
+test "linux pipe rejects expired readable descriptors and only bytes beyond the limit" {
+    const t = std.testing;
+    const expired = try createPipe();
+    close(expired[1]);
+    try t.expectError(error.Timeout, readFdWithTimeout(t.allocator, expired[0], .zero));
+    for ([_]usize{ 0, 3, 4 }) |limit| {
+        const fds = try createPipe();
+        try t.expectEqual(4, sys.write(fds[1], "four", 4));
+        close(fds[1]);
+        const result = readFdWithDeadline(t.allocator, fds[0], (try pipeNow()).addDuration(pipe_read_timeout), limit);
+        defer if (result) |bytes| t.allocator.free(bytes) else |_| {};
+        if (limit < 4) {
+            try t.expectError(error.TransferTooLarge, result);
+        } else {
+            try t.expectEqualStrings("four", try result);
+        }
+    }
 }
