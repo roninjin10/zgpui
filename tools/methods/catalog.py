@@ -6,7 +6,7 @@ import re
 import subprocess
 import tarfile
 
-PIN = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
+PIN = "17109f07a5a7f75b484de73404341b40497c957a"
 FACADE = "gpui/src/gpui.rs"
 # Only the crates with public type re-exports in gpui.rs. In particular,
 # private structs in the platform implementations are not part of this API.

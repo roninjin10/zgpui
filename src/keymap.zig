@@ -60,6 +60,7 @@ pub const ActionBindings = struct {
         for (self.map.disabled.items) |disabled_ix| {
             if (disabled_ix <= index) continue;
             const disabler = &self.map.entries.items[disabled_ix];
+            if ((disabler.meta orelse 0) > (item.meta orelse 0)) continue;
             if (!disabler.sameKeystrokes(item) or !coversContext(disabler, item)) continue;
             if (disabler.action.isNoAction() or unbinds(disabler, item)) return null;
         }
@@ -86,7 +87,10 @@ pub const ActionBindings = struct {
     }
 };
 
+pub const KeySequencePrecedence = enum { deeper_or_later, deepest_then_latest };
+
 pub const Keymap = struct {
+    precedence: KeySequencePrecedence = .deeper_or_later,
     allocator: Allocator,
     entries: std.ArrayList(KeyBinding) = .empty,
     action_indices: std.AutoHashMapUnmanaged(*const actions.Definition, std.ArrayList(usize)) = .empty,
@@ -106,6 +110,11 @@ pub const Keymap = struct {
 
     pub fn version(self: *const Keymap) KeymapVersion {
         return @fromBackingInt(@intCast(self.generation));
+    }
+
+    pub fn setKeySequencePrecedence(self: *Keymap, policy: KeySequencePrecedence) void {
+        self.precedence = policy;
+        self.generation +%= 1;
     }
 
     pub fn clear(self: *Keymap) void {
@@ -192,6 +201,7 @@ pub const Keymap = struct {
         var resolver: Resolver = .{ .allocator = allocator };
         defer resolver.deinit();
         while (candidates.next()) |candidate| {
+            if (!try resolver.reachable(self, candidate.keystrokes, stack, 0)) continue;
             try resolver.resolve(self, candidate.keystrokes, stack, null, false);
             const winners = resolver.winners.items;
             if (winners.len != 0 and winners[0].item.action.eql(action)) try result.append(allocator, candidate);
@@ -249,6 +259,7 @@ pub const Keymap = struct {
             if (isDisabled(candidate.item)) continue;
             full.items.len = input.len;
             for (candidate.item.keystrokes[input.len..]) |stroke| try full.append(allocator, stroke.inner);
+            if (!try resolver.reachable(self, full.items, stack, input.len)) continue;
             try resolver.resolve(self, full.items, stack, extensions.items, false);
             for (resolver.winners.items) |winner| {
                 if (winner.index == candidate.index) {
@@ -327,13 +338,13 @@ const Resolver = struct {
                 continue;
             }
             for (self.unbound.items) |disabler| {
-                if (unbinds(disabler, item)) continue :dispatch;
+                if ((disabler.meta orelse 0) <= source and unbinds(disabler, item)) continue :dispatch;
             }
             self.winners.items[written] = candidate;
             written += 1;
         }
         self.winners.items.len = written;
-        if (check_pending) self.pending = try self.hasPending(if (written == 0) 0 else self.winners.items[0].index);
+        if (check_pending) self.pending = self.hasPending(map.precedence, input.len);
     }
 
     fn record(self: *Resolver, candidate: Ranked, more: bool, comptime check_pending: bool) !void {
@@ -342,38 +353,41 @@ const Resolver = struct {
         } else if (check_pending) try self.longer.append(self.allocator, candidate);
     }
 
-    /// A later full binding overrides older prefixes. For each remaining
-    /// longer chord, only its latest registration determines pending state.
-    fn hasPending(self: *Resolver, first_index: usize) !bool {
-        var disabled: std.HashMapUnmanaged(*const KeyBinding, void, ChordContext, std.hash_map.default_max_load_percentage) = .empty;
-        defer disabled.deinit(self.allocator);
-        var i = self.longer.items.len;
-        while (i != 0) {
-            i -= 1;
-            const candidate = self.longer.items[i];
-            if (candidate.index < first_index) break;
-            if (isDisabled(candidate.item)) {
-                try disabled.put(self.allocator, candidate.item, {});
-            } else if (!disabled.contains(candidate.item)) return true;
+    fn hasPending(self: *Resolver, policy: KeySequencePrecedence, typed: usize) bool {
+        candidates: for (self.longer.items) |candidate| {
+            if (isDisabled(candidate.item)) continue;
+            if (self.winners.items.len != 0) {
+                const first = self.winners.items[0];
+                const wait = switch (policy) {
+                    .deeper_or_later => candidate.depth > first.depth or candidate.index > first.index,
+                    .deepest_then_latest => Ranked.before({}, candidate, first),
+                };
+                if (!wait) continue;
+            }
+            // Both already match the typed prefix, which can differ from the binding.
+            for (self.longer.items) |other| {
+                if (!Ranked.before({}, other, candidate)) continue;
+                const mask = other.item;
+                if ((mask.meta orelse 0) > (candidate.item.meta orelse 0)) continue;
+                if (unbinds(mask, candidate.item)) continue :candidates;
+                if (!mask.action.isNoAction() or mask.keystrokes.len != candidate.item.keystrokes.len) continue;
+                for (candidate.item.keystrokes[typed..], mask.keystrokes[typed..]) |key, target| {
+                    if (!key.inner.shouldMatch(target)) break;
+                } else continue :candidates;
+            }
+            return true;
         }
         return false;
     }
 
-    const ChordContext = struct {
-        pub fn hash(_: ChordContext, item: *const KeyBinding) u64 {
-            var h = std.hash.Wyhash.init(0);
-            for (item.keystrokes) |stroke| {
-                h.update(&.{ stroke.inner.modifiers.bits(), stroke.display_modifiers.bits() });
-                h.update(stroke.inner.key);
-                h.update(stroke.inner.key_char orelse "");
-                h.update(stroke.display_key);
-            }
-            return h.final();
+    fn reachable(self: *Resolver, map: *const Keymap, keys: anytype, stack: []const KeyContext, typed: usize) !bool {
+        var n = @max(typed, 1);
+        while (n < keys.len) : (n += 1) {
+            try self.resolve(map, keys[0..n], stack, null, true);
+            if (!self.pending) return false;
         }
-        pub fn eql(_: ChordContext, left: *const KeyBinding, right: *const KeyBinding) bool {
-            return left.sameKeystrokes(right);
-        }
-    };
+        return true;
+    }
 };
 
 const testing = std.testing;
@@ -515,7 +529,7 @@ test "pending chords, disabled prefixes, later full bindings and surviving sibli
         .{ &.{ chord, disabled, sibling }, &.{}, true }, .{ &.{ chord, sibling, disabled }, &.{}, true },
         .{ &.{ chord, outer, disabled }, &.{}, true },   .{ &.{ chord, blocked_prefix }, &.{}, true },
         .{ &.{ chord, prefix }, &.{delta}, false },      .{ &.{ prefix, chord }, &.{delta}, true },
-        .{ &.{ prefix, disabled }, &.{delta}, false },   .{ &.{ chord, disabled, chord }, &.{}, true },
+        .{ &.{ prefix, disabled }, &.{delta}, false },   .{ &.{ chord, disabled, chord }, &.{}, false },
     };
     for (cases) |case| {
         map.clear();
@@ -524,6 +538,11 @@ test "pending chords, disabled prefixes, later full bindings and surviving sibli
         try expectActions(result.bindings, case[1]);
         try testing.expectEqual(case[2], result.pending);
     }
+    map.clear();
+    map.setKeySequencePrecedence(.deepest_then_latest);
+    try map.addBindings(&.{ prefix, chord });
+    try testing.expect(!(try map.bindingsForInput(a, input[0..1], stack)).pending);
+    try testing.expectEqual(0, (try map.possibleNextBindingsForInput(a, input[0..1], stack)).len);
     map.clear();
     try map.addBindings(&.{ chord, outer, disabled });
     for (1..3) |length| {

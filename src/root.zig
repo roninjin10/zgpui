@@ -81,6 +81,7 @@ pub const rgb = color.rgb;
 pub const rgba = color.rgba;
 pub const swapRgbaPaToBgra = color.swapRgbaPaToBgra;
 pub const unpremultiply = color.unpremultiply;
+pub const premultiply = color.premultiply;
 pub const Rgba = color.Rgba;
 pub const hsla = color.hsla;
 pub const opaqueGrey = color.opaqueGrey;
@@ -148,6 +149,7 @@ pub const KeyBindingMetaIndex = keymap.KeyBindingMetaIndex;
 pub const KeyContext = keymap.KeyContext;
 pub const ContextEntry = keymap.ContextEntry;
 pub const KeymapVersion = keymap.KeymapVersion;
+pub const KeySequencePrecedence = keymap.KeySequencePrecedence;
 pub const Keymap = keymap.Keymap;
 
 pub const entity = @import("entity.zig");
@@ -604,6 +606,7 @@ pub const WindowKeyboard = window_keyboard.WindowKeyboard;
 
 pub const platform_types = @import("platform_types.zig");
 pub const app_menu = platform_types.app_menu;
+pub const MenuRole = platform_types.MenuRole;
 pub const Menu = platform_types.Menu;
 pub const MenuItem = platform_types.MenuItem;
 pub const MenuCommandState = platform_types.MenuCommandState;

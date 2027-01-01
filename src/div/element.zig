@@ -64,6 +64,7 @@ test "prepaint order validates duplicates and out-of-range entries on both sides
 pub fn DivFrameState(comptime W: type) type {
     return struct {
         child_layout_ids: []W.LayoutId,
+        children_prepainted: bool = false,
         owned: bool = true,
         pub fn deinit(self: *@This(), allocator: Allocator) void {
             if (self.owned) allocator.free(self.child_layout_ids);
@@ -471,9 +472,11 @@ pub fn Div(comptime W: type) type {
         pub fn prepaint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, request: *RequestLayoutState, window: *W, cx: *App) anyerror!PrepaintState {
             const Children = struct {
                 container: *Self,
+                request: *RequestLayoutState,
                 reports: []const Bounds,
                 pub fn call(body: *@This(), display_mode: styles.Display, offset: Point, hitbox: PrepaintState, win: *W, app: *App) anyerror!PrepaintState {
                     if (display_mode == .none) return hitbox;
+                    body.request.children_prepainted = true;
                     const container = body.container;
                     var cache = try CacheScope.enter(container, win, app);
                     defer cache.leave(win, container.allocator);
@@ -489,7 +492,7 @@ pub fn Div(comptime W: type) type {
             };
             const data = self.interaction_box.storage();
             if (deferred and data.plain(global_id, inspector_id, window) and self.items.prepaint_listener == null) {
-                var plain = Children{ .container = self, .reports = &.{} };
+                var plain = Children{ .container = self, .request = request, .reports = &.{} };
                 return Interactivity.prepaintBase(null, &data.fields.interaction.base_style, bounds, window, cx, &plain);
             }
             const i = &data.borrow().interaction;
@@ -518,21 +521,22 @@ pub fn Div(comptime W: type) type {
             };
             if (tracked) |handle| try handle.setChildren(reports);
             const content = if (!measure or ids.len == 0) g.Size(g.Pixels){} else child_max.sub(child_min).toSize();
-            var body = Children{ .container = self, .reports = reports };
+            var body = Children{ .container = self, .request = request, .reports = reports };
             return i.prepaintDisplay(global_id, inspector_id, bounds, content, window, cx, &body);
         }
 
-        pub fn paint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, _: *RequestLayoutState, hitbox: *PrepaintState, window: *W, cx: *App) anyerror!void {
+        pub fn paint(self: *Self, global_id: ?*const e.GlobalElementId, inspector_id: Inspector, bounds: Bounds, request: *RequestLayoutState, hitbox: *PrepaintState, window: *W, cx: *App) anyerror!void {
             var cache = try CacheScope.enter(self, window, cx);
             defer cache.leave(window, self.allocator);
             const Paint = struct {
                 container: *Self,
+                ready: bool,
                 pub fn call(body: *@This(), display_mode: styles.Display, win: *W, app: *App) anyerror!void {
-                    if (display_mode == .none) return;
+                    if (!body.ready or display_mode == .none) return;
                     for (body.container.items.items) |*item| try item.paint(win, app);
                 }
             };
-            var body = Paint{ .container = self };
+            var body = Paint{ .container = self, .ready = request.children_prepainted };
             const data = self.interaction_box.storage();
             const base = &data.fields.interaction.base_style;
             if (deferred and data.plain(global_id, inspector_id, window) and hitbox.* == null and Interactivity.canPaintBase(base, window))

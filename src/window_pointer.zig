@@ -473,7 +473,7 @@ pub const WindowPointer = struct {
         const previous = self.last_input_modality;
         switch (input.*) {
             .key_down => self.last_input_modality = .keyboard,
-            .mouse_down, .mouse_up, .mouse_move => self.last_input_modality = .mouse,
+            .mouse_down, .mouse_up, .mouse_move, .pinch => self.last_input_modality = .mouse,
             .file_drop => |drop| switch (drop) {
                 .entered, .pending, .submit => self.last_input_modality = .mouse,
                 else => {},

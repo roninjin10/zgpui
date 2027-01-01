@@ -392,6 +392,10 @@ pub fn Interactivity(comptime W: type) type {
             }
         }
 
+        fn definesGroup(self: *const Self, name: []const u8) bool {
+            return std.mem.eql(u8, self.group_name orelse return false, name);
+        }
+
         fn refineDrag(self: *Self, style: *Style, box: p.Hitbox, window: *W, cx: *App) !void {
             const Apply = struct {
                 item: *Self,
@@ -407,6 +411,10 @@ pub fn Interactivity(comptime W: type) type {
                     }
                     for (context.item.group_drag_styles.items) |*entry| {
                         if (!entry.token.eql(value.header.type_id)) continue;
+                        if (context.item.definesGroup(entry.group.name)) {
+                            if (context.hit.isHovered(pointer)) context.patch.refineBorrowed(entry.group.patch.get());
+                            continue;
+                        }
                         const group = try context.win.interactions.groupHitbox(entry.group.name, context.win) orelse continue;
                         if (group.isHovered(pointer)) context.patch.refineBorrowed(entry.group.patch.get());
                     }
@@ -442,6 +450,7 @@ pub fn Interactivity(comptime W: type) type {
                 const defaults = Style{};
                 style.* = .{
                     .display = base.display orelse defaults.display,
+                    .visibility = base.visibility orelse defaults.visibility,
                     .overflow = defaults.overflow.refined(base.overflow),
                     .opacity = base.opacity,
                     .text = base.text,
@@ -450,7 +459,6 @@ pub fn Interactivity(comptime W: type) type {
                     .border_color = base.border_color,
                 };
                 if (projection == .paint) {
-                    style.visibility = base.visibility orelse defaults.visibility;
                     style.allow_concurrent_scroll = base.allow_concurrent_scroll orelse defaults.allow_concurrent_scroll;
                     style.restrict_scroll_to_axis = base.restrict_scroll_to_axis orelse defaults.restrict_scroll_to_axis;
                     style.debug = base.debug orelse defaults.debug;
@@ -484,8 +492,12 @@ pub fn Interactivity(comptime W: type) type {
             if (!pointer.hasActiveDrag() and !pointer.lastInputWasTouch()) {
                 const remembered: events.ElementHoverState = if (persistent != null and !pointer.lastInputWasKeyboard()) persistent.?.hover else .{};
                 if (self.group_hover_style) |*group| {
-                    const hit = if (hitbox != null) try window.interactions.groupHitbox(group.name, window) else null;
-                    if (if (hit) |ref| ref.isHovered(pointer) else remembered.group) style.refineBorrowed(group.patch.get());
+                    const hovered = if (hitbox) |box| blk: {
+                        if (self.definesGroup(group.name)) break :blk box.isHovered(pointer);
+                        const hit = try window.interactions.groupHitbox(group.name, window) orelse break :blk remembered.group;
+                        break :blk hit.isHovered(pointer);
+                    } else remembered.group;
+                    if (hovered) style.refineBorrowed(group.patch.get());
                 }
                 if (self.hover_style) |*hover| {
                     if (if (hitbox) |box| box.isHovered(pointer) else remembered.element) style.refineBorrowed(hover.get());
@@ -622,7 +634,7 @@ pub fn Interactivity(comptime W: type) type {
         /// A null item is a Div with just its stable style initialized.
         /// It can still request a cursor or a hitbox for inspector picking.
         pub inline fn prepaintBase(item: ?*const Self, base: *const Patch, bounds: Bounds, window: *W, cx: *App, callback: anytype) anyerror!?p.Hitbox {
-            const display = base.display orelse .block;
+            const display: styles.Display = if (base.visibility == .hidden) .none else base.display orelse .block;
             const opacity = base.opacity;
             const has_cursor = base.mouse_cursor != null;
             const text = base.text.isSome();
@@ -678,7 +690,8 @@ pub fn Interactivity(comptime W: type) type {
                         state == null and item.tracked_focus_handle == null and visibleOverflow(base);
                     var style: Style = undefined;
                     if (!direct) try item.resolve(if (display_only) .prepaint else .full, state, null, w, context.app, &style);
-                    const display = if (direct) base.display orelse .block else style.display;
+                    const hidden = if (direct) base.visibility == .hidden else style.visibility == .hidden;
+                    const display: styles.Display = if (hidden) .none else if (direct) base.display orelse .block else style.display;
                     const opacity = if (direct) base.opacity else style.opacity;
                     const text = if (direct) &base.text else &style.text;
                     const has_cursor = if (direct) base.mouse_cursor != null else style.mouse_cursor != null;
@@ -949,10 +962,13 @@ pub fn Interactivity(comptime W: type) type {
                             w.interactions.debug_depth -= 1;
                         };
                         if (context.box) |hit| try @import("debug.zig").paint(W, item, context.id, hit, &style, w, context.app);
-                        // Capture the ancestor used by resolve before this element
-                        // introduces a group of the same name for its children.
                         if (item.group_hover_style) |hover| {
-                            if (try w.interactions.groupHitbox(hover.name, w)) |bound| {
+                            if (item.definesGroup(hover.name)) {
+                                if (context.box) |box| {
+                                    const handlers = try item.listeners();
+                                    handlers.hover_group = try @import("context.zig").GroupHitbox.init(item.allocator, box.id);
+                                }
+                            } else if (try w.interactions.groupHitbox(hover.name, w)) |bound| {
                                 const handlers = try item.listeners();
                                 handlers.hover_group = bound.clone();
                             }

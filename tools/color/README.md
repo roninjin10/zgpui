@@ -1,6 +1,6 @@
 # Color and animation comparison
 
-Install Python 3.9 or newer, Zig 0.17.1 and a Rust compiler that supports the 2024 edition. Put `zig` and `rustc` on `PATH`. From the zgpui repository root, point the command at a local [GPUI checkout at the pinned revision](https://github.com/zed-industries/gpui/tree/941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f).
+Install Python 3.9 or newer, Zig 0.17.1 and a Rust compiler that supports the 2024 edition. Put `zig` and `rustc` on `PATH`. From the zgpui repository root, point the command at a local [GPUI checkout at the pinned revision](https://github.com/zed-industries/gpui/tree/17109f07a5a7f75b484de73404341b40497c957a).
 
 ```sh
 python3 tools/color/compare.py --checkout ../gpui

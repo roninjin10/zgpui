@@ -825,7 +825,7 @@ test "animation phases map units, colors, reversed coordinates and coincident en
     try t.expect(hsla.s == 0.75 and hsla.l == 0.625 and hsla.a == 0.75);
 }
 
-test "animation chain owns curve snapshots, rejects empty input and recovers from allocation failure" {
+test "animation chain owns curve snapshots, passes through empty input and recovers from allocation failure" {
     const Curve = struct {
         drops: *usize,
         pub fn sample(_: *const @This(), delta: f32) f32 {
@@ -842,7 +842,8 @@ test "animation chain owns curve snapshots, rejects empty input and recovers fro
     var drops: usize = 0;
     var fail = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
     try t.expectError(error.OutOfMemory, second.withOwnedEasing(fail.allocator(), Curve{ .drops = &drops }));
-    try t.expectError(error.EmptyAnimationChain, a.withAnimations(Window, t.allocator, Empty{}, "empty", &.{}, &trace));
+    _ = try f.w.draw(try a.withAnimations(Window, t.allocator, Empty{}, "empty", &.{}, &trace));
+    try t.expectEqual(0, trace.count);
     var original = try second.withOwnedEasing(t.allocator, Curve{ .drops = &drops });
     try t.expectError(error.OutOfMemory, a.withAnimations(Window, fail.allocator(), Empty{}, "oom", &.{ original, second }, &trace));
     const wrapper = try a.withAnimations(Window, t.allocator, Empty{}, "owned", &.{ original, second }, &trace);

@@ -16,6 +16,7 @@ const services = @import("platform_types/services.zig");
 pub const deprecated = @import("platform_types/deprecated.zig");
 pub const app_menu = @import("menu.zig");
 
+pub const MenuRole = app_menu.MenuRole;
 pub const Menu = app_menu.Menu;
 pub const MenuItem = app_menu.MenuItem;
 pub const MenuCommandState = app_menu.MenuCommandState;

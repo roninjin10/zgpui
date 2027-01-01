@@ -125,10 +125,10 @@ test "style overflow clipping respects axes and transparent borders" {
     try expect(style.overflowMask(frame, px(16)) == null);
     style.overflow.x = .hidden;
     const first = style.overflowMask(frame, px(16)).?;
-    try eq(bounds(point(px(10), px(21)), size(px(100), px(46))), first.bounds);
+    try eq(bounds(point(px(14), px(20)), size(px(94), px(50))), first.bounds);
     style.overflow = .{ .x = .visible, .y = .scroll };
     const second = style.overflowMask(frame, px(16)).?;
-    try eq(bounds(point(px(14), px(20)), size(px(94), px(50))), second.bounds);
+    try eq(bounds(point(px(10), px(21)), size(px(100), px(46))), second.bounds);
     style.overflow.x = .clip;
     const both = style.overflowMask(frame, px(16)).?;
     try eq(bounds(point(px(14), px(21)), size(px(94), px(46))), both.bounds);

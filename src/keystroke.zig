@@ -270,7 +270,7 @@ fn isPrintableKey(key: String) bool {
         if (key.len == 2) return false;
         if (std.ascii.isDigit(key[2]) and (key[1] < '3' or (key[1] == '3' and key[2] <= '5'))) return false;
     }
-    for ([_]String{ "backspace", "delete", "left", "right", "up", "down", "pageup", "pagedown", "insert", "home", "end", "back", "forward", "escape" }) |name| {
+    for ([_]String{ "tab", "enter", "backspace", "delete", "left", "right", "up", "down", "pageup", "pagedown", "insert", "home", "end", "back", "forward", "escape" }) |name| {
         if (same(key, name)) return false;
     }
     return true;
@@ -485,7 +485,7 @@ test "OS specific modifier resolution, serialization, display and mapping" {
 
 test "IME simulation respects special keys, existing composition and Unicode case" {
     const cases = [_]struct { String, ?String }{
-        .{ "space", " " },   .{ "tab", "\t" },   .{ "enter", "\n" },  .{ "X", "X" },       .{ "x", "x" },
+        .{ "space", " " },   .{ "tab", null },   .{ "enter", null },  .{ "X", "X" },       .{ "x", "x" },
         .{ "shift-ß", "SS" },
         .{ "alt-s->ß", "ß" },
         .{ "ctrl-a", null }, .{ "alt-q", null }, .{ "fn-1", null },   .{ "cmd-x", null },  .{ "f1", null },
@@ -557,7 +557,7 @@ test "2480 parsing, display and simulated IME cases agree with GPUI" {
         hash.update((try k.withSimulatedIme(a)).key_char orelse "");
         hash.update(&.{0xff});
     };
-    try testing.expectEqual(@as(u64, 0xf0e572d56163a86e), hash.final());
+    try testing.expectEqual(@as(u64, 0x81cafdff561fcc16), hash.final());
 }
 
 test "AsKeystroke borrows the physical keystroke through nested references" {

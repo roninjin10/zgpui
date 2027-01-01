@@ -227,11 +227,11 @@ fn clipBox(overflow: g.Point(Overflow), border_color: ?c.Hsla, border_widths: an
             else
                 (g.Edges(g.AbsoluteLength){}).refined(border_widths.*);
             const widths = edges.toPixels(rem_size);
-            if (!y_visible) {
+            if (!x_visible) {
                 first.x = first.x.add(widths.left);
                 last.x = last.x.sub(widths.right);
             }
-            if (!x_visible) {
+            if (!y_visible) {
                 first.y = first.y.add(widths.top);
                 last.y = last.y.sub(widths.bottom);
             }

@@ -23,7 +23,6 @@ const Chain = union(enum) {
 
     fn init(a: Allocator, values: []const Animation) !Chain {
         switch (values.len) {
-            0 => return error.EmptyAnimationChain,
             1 => return .{ .single = values[0].clone() },
             else => {
                 const items = try a.alloc(Animation, values.len);
@@ -248,6 +247,13 @@ fn Animated(comptime W: type, comptime E: type, comptime F: type, comptime Motio
 
         pub fn requestLayout(self: *Self, global: ?*const GlobalId, _: Inspector, window: *W, cx: *App) anyerror!Request {
             if (self.element == null) return error.AnimationAlreadyRendered;
+            if (Motion == Chain and self.motion.slice().len == 0) {
+                const child = self.element.?;
+                self.element = null;
+                var body = try UI.intoAnyElement(child);
+                errdefer body.deinit();
+                return .{ .layout_id = try body.requestLayout(window, cx), .state = body };
+            }
             var layout = Layout{ .wrapper = self, .cx = cx };
             return window.withElementStateMut(State, global orelse return error.MissingAnimationId, &layout);
         }

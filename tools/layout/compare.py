@@ -11,14 +11,14 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PIN = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
+PIN = "17109f07a5a7f75b484de73404341b40497c957a"
 DIGESTS = {
     "Cargo.toml": "d637319759e985e38f0cbb21e07290b57cd0bf7eaf4ca3e9fa994c9987dd65e0",
     "crates/gpui/Cargo.toml": "36c6e2bb20815f6e99f6d7c66ea4528ad9641b9c1356443b0bbd9e7959446aef",
-    "Cargo.lock": "885acf3ee2565f0388f1c7d17db11bf7f2b98b21c8c419701e85ccd7ff9579c5",
+    "Cargo.lock": "67b595ce65797ac2792b0db1fd5282eea7797850169811c94eb3f0a0384c05cb",
     "taffy.rs": "356563d38245451b8054112d42a0b0788de699fca0a919c85dcfba216dac1103",
     "geometry.rs": "d76f4f1361b1ceec9f884def198026d155bc60eb7cddf2e983a0cc540b951a3e",
-    "style.rs": "02b0eaecfebaa031e23fac7ff21968270c876e5c39bd547482920650d2f74a2c",
+    "style.rs": "a61378bf48c86daf116e8d6065d606ac4e8ac060ddf1302ca350ef6325e11923",
     "util.rs": "5c83749e541bd6eb5899d0a1a77524fe1781214ad5913999ed702ddb5b0c7830",
 }
 SEED = 0x47505549

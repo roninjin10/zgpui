@@ -28,7 +28,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 65
     env:
-      GPUI_REVISION: 941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f
+      GPUI_REVISION: 17109f07a5a7f75b484de73404341b40497c957a
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
     defaults:

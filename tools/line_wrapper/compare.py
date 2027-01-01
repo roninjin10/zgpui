@@ -12,9 +12,9 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-PIN = "941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f"
+PIN = "17109f07a5a7f75b484de73404341b40497c957a"
 WRAPPER = "590a96c1f16f68d1bba506311face4fb77d200f4d8eff8b1c4b9a61beff392df"
-LOCK = "885acf3ee2565f0388f1c7d17db11bf7f2b98b21c8c419701e85ccd7ff9579c5"
+LOCK = "67b595ce65797ac2792b0db1fd5282eea7797850169811c94eb3f0a0384c05cb"
 VECTORS = {
     "breaks.bin": "b6d013ce1f880e8958b6fe35249cba12db3b2dba28e0c26bed6db1ca8865ae52",
     "wrap.bin": "67377b377dbed5bf7987e466c51b3591d3e19a8b0ab5e229b6ba0ecb464056c5",

@@ -98,4 +98,4 @@ Test the shipped app with a screen reader on each target. Check the name, value,
 | Linux and FreeBSD | Try Orca with the [AT-SPI service](../src/linux_native/README.md#screen-readers) on X11 or Wayland. The [private bus test](../src/linux_accessibility/CI.md) runs on Linux. |
 | Web and iOS | These hosts do not currently publish the GPUI tree to browser or UIKit accessibility APIs. A passing virtual tree test covers the control logic only. |
 
-See [platform setup](platforms.md) and the [pinned GPUI accessibility guide](https://github.com/zed-industries/gpui/blob/941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f/docs/src/app/accessibility.md).
+See [platform setup](platforms.md) and the [pinned GPUI accessibility guide](https://github.com/zed-industries/gpui/blob/17109f07a5a7f75b484de73404341b40497c957a/docs/src/app/accessibility.md).

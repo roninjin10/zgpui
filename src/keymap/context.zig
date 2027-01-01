@@ -254,9 +254,7 @@ pub const KeyBindingContextPredicate = struct {
                 .descendant => |pair| blk: {
                     for (1..contexts.len) |n| {
                         if (pair.left.evalInner(contexts[0..n], all)) {
-                            // The first matching ancestor establishes the scope of
-                            // negation for the entire descendant expression.
-                            return pair.right.evalInner(contexts[n..], contexts[n..]);
+                            if (pair.right.evalInner(contexts[n..], all[n..])) return true;
                         }
                     }
                     break :blk false;
@@ -264,11 +262,20 @@ pub const KeyBindingContextPredicate = struct {
             };
         }
 
+        fn dependsOnOuter(self: *const Node) bool {
+            return switch (self.*) {
+                .negate => true,
+                .descendant => |pair| pair.left.dependsOnOuter(),
+                .both, .either => |pair| pair.left.dependsOnOuter() or pair.right.dependsOnOuter(),
+                else => false,
+            };
+        }
+
         pub fn isSuperset(self: *const Node, other: *const Node) bool {
             if (self.eql(other)) return true;
             if (self.* == .either) return self.either.left.isSuperset(other) or self.either.right.isSuperset(other);
             return switch (other.*) {
-                .descendant => |pair| self.isSuperset(pair.right),
+                .descendant => |pair| !self.dependsOnOuter() and self.isSuperset(pair.right),
                 .both => |pair| self.isSuperset(pair.left) or self.isSuperset(pair.right),
                 else => false,
             };

@@ -67,20 +67,23 @@ pub const Menus = struct {
         errdefer tree.table.deinit(a);
         const menu = try tree.newMenu();
         if (surface == .main) {
+            var fallback: ?Id = null;
             for (configs) |*config| {
                 const title = try n.string(config.name.asStr());
                 const submenu = try tree.newMenu();
                 send(void, submenu, "setTitle:", .{title});
+                tree.registerRole(submenu, config.menu_role);
                 try tree.addItems(submenu, config.items);
                 const item = try new("NSMenuItem");
                 send(void, item, "setTitle:", .{title});
                 send(void, item, "setSubmenu:", .{submenu});
                 send(void, menu, "addItem:", .{item});
-                if (std.mem.eql(u8, config.name.asStr(), "Window")) tree.windows = submenu;
+                send(void, item, "setEnabled:", .{n.boolean(!config.disabled)});
+                if (fallback == null and config.menu_role == null and std.mem.eql(u8, config.name.asStr(), "Window")) fallback = submenu;
             }
             self.main.deinit(a);
             self.main = tree.table;
-            send(void, app, "setWindowsMenu:", .{tree.windows});
+            send(void, app, "setWindowsMenu:", .{tree.windows orelse fallback});
         } else {
             try tree.addItems(menu, configs);
             self.dock.deinit(a);
@@ -90,7 +93,7 @@ pub const Menus = struct {
             if (previous) |old| objc.release(old);
         }
         // setServicesMenu: takes an NSMenu, not its parent NSMenuItem.
-        if (tree.services) |services| send(void, app, "setServicesMenu:", .{services});
+        if (surface == .main) send(void, app, "setServicesMenu:", .{tree.services});
         if (surface == .main) send(void, app, "setMainMenu:", .{menu});
     }
 };
@@ -117,6 +120,15 @@ const Tree = struct {
     table: Table = .{},
     windows: ?Id = null,
     services: ?Id = null,
+
+    fn registerRole(self: *Tree, menu: Id, role: ?t.MenuRole) void {
+        if (self.surface != .main) return;
+        const target = switch (role orelse return) {
+            .window => &self.windows,
+            .services => &self.services,
+        };
+        if (target.* == null) target.* = menu;
+    }
 
     fn newMenu(self: Tree) !Id {
         const menu = try new("NSMenu");
@@ -149,10 +161,11 @@ const Tree = struct {
                 const item = try new("NSMenuItem");
                 const submenu = try self.newMenu();
                 if (config.* == .submenu) {
+                    self.registerRole(submenu, config.submenu.menu_role);
                     try self.addItems(submenu, config.submenu.items);
                     send(void, item, "setEnabled:", .{n.boolean(!config.submenu.disabled)});
                 } else switch (config.system_menu.menu_type) {
-                    .services => self.services = submenu,
+                    .services => self.registerRole(submenu, .services),
                 }
                 const name = if (config.* == .submenu) config.submenu.name.asStr() else config.system_menu.name.asStr();
                 send(void, item, "setSubmenu:", .{submenu});

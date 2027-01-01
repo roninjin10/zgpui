@@ -1230,6 +1230,11 @@ pub const App = struct {
         self.refreshWindows();
     }
 
+    pub fn setKeySequencePrecedence(self: *App, policy: @import("keymap.zig").KeySequencePrecedence) void {
+        self.keymap.setKeySequencePrecedence(policy);
+        self.refreshWindows();
+    }
+
     pub fn clearKeyBindings(self: *App) void {
         if (self.runtime != null) self.pending.ensureUnusedCapacity(self.allocator, 1) catch |err| return self.recordEffectError(err);
         self.keymap.clear();

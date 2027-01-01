@@ -38,10 +38,19 @@ fn copyLabel(allocator: Allocator, name: anytype) SharedString.Error!SharedStrin
 }
 
 /// A top-level menu or a submenu. A zero-length slice needs no allocation.
+pub const MenuRole = enum { window, services };
+
 pub const Menu = struct {
+    menu_role: ?MenuRole = null,
     name: SharedString,
     items: []MenuItem = &.{},
     disabled: bool = false,
+
+    pub fn role(self: Menu, value: MenuRole) Menu {
+        var result = self;
+        result.menu_role = value;
+        return result;
+    }
 
     pub fn init(allocator: Allocator, name: anytype) SharedString.Error!Menu {
         return .{ .name = try copyLabel(allocator, name) };
@@ -71,7 +80,7 @@ pub const Menu = struct {
     pub fn clone(self: *const Menu, allocator: Allocator) Allocator.Error!Menu {
         var name = try self.name.cloneInto(allocator);
         errdefer name.deinit();
-        return .{ .name = name, .items = try cloneItems(allocator, self.items), .disabled = self.disabled };
+        return .{ .name = name, .menu_role = self.menu_role, .items = try cloneItems(allocator, self.items), .disabled = self.disabled };
     }
 
     pub fn deinit(self: *Menu, allocator: Allocator) void {

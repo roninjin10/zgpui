@@ -1,6 +1,6 @@
 # Public method, function and constant checks
 
-Use Python 3.9 or newer, Git, Zig 0.17.1 and a local checkout of [zed-industries/gpui at 941d56e](https://github.com/zed-industries/gpui/tree/941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f). Run the following commands from the package root.
+Use Python 3.9 or newer, Git, Zig 0.17.1 and a local checkout of [zed-industries/gpui at 941d56e](https://github.com/zed-industries/gpui/tree/17109f07a5a7f75b484de73404341b40497c957a). Run the following commands from the package root.
 
 ```sh
 python3 -m unittest discover -s tools/methods
