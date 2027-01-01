@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Deliver the first missing-glyph batch without allocating queue storage. Repeated flushes no longer release the same sink twice.
+
 - Hand-built keybinding predicates using `not_equal` now check the same context stack as parsed `!=` expressions, including inside descendant selectors.
 
 - Use `Menu.role(.window)` and `Menu.role(.services)` for localized macOS menus. Key sequences now respect context depth and reachable actions.

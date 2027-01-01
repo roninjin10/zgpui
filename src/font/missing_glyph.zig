@@ -120,7 +120,8 @@ pub const MissingGlyphSink = struct {
     /// releasing the backend lock, since delivery may wake another shaper.
     pub const Pending = struct {
         target: ?MissingGlyphSink = null,
-        batches: std.ArrayList(Batch) = .empty,
+        first: ?Batch = null,
+        more: std.ArrayList(Batch) = .empty,
         const Batch = struct { owner: Allocator, items: []MissingGlyph };
 
         pub fn capture(self: *Pending, receiver: ?MissingGlyphSink) ?MissingGlyphSink {
@@ -132,16 +133,23 @@ pub const MissingGlyphSink = struct {
 
         fn collect(ptr: *anyopaque, owner: Allocator, items: []MissingGlyph) void {
             const self: *Pending = @ptrCast(@alignCast(ptr));
-            self.batches.append(owner, .{ .owner = owner, .items = items }) catch MissingGlyph.deinitMany(owner, items);
+            const batch = Batch{ .owner = owner, .items = items };
+            // Single-paragraph shaping only needs one batch. Use one stable
+            // allocator for the queue even if later batches have other owners.
+            if (self.first) |first| {
+                self.more.append(first.owner, batch) catch MissingGlyph.deinitMany(owner, items);
+            } else self.first = batch;
         }
 
         pub fn flush(self: *Pending) void {
             const sink = self.target orelse return;
+            var pending = self.*;
+            self.* = .{};
             defer if (sink.release_fn) |release| release(sink.context);
-            if (self.batches.items.len == 0) return;
-            const owner = self.batches.items[0].owner;
-            defer self.batches.deinit(owner);
-            for (self.batches.items) |batch| sink.report(batch.owner, batch.items);
+            const first = pending.first orelse return;
+            defer pending.more.deinit(first.owner);
+            sink.report(first.owner, first.items);
+            for (pending.more.items) |batch| sink.report(batch.owner, batch.items);
         }
     };
 
@@ -355,4 +363,45 @@ test "random byte-index reports agree with a per-cluster reference over split ru
         }
         try testing.expectEqual(count, reports.len);
     }
+}
+
+test "pending reports deliver a single batch without allocating and release the sink once" {
+    const Receiver = struct {
+        pins: usize = 0,
+        deliveries: usize = 0,
+        fn pin(ctx: *anyopaque) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.pins += 1;
+        }
+        fn unpin(ctx: *anyopaque) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.pins -= 1;
+        }
+        fn report(ctx: *anyopaque, a: Allocator, items: []MissingGlyph) void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(r.pins == 1);
+            r.deliveries += 1;
+            MissingGlyph.deinitMany(a, items);
+        }
+    };
+    var receiver: Receiver = .{};
+    var pending: MissingGlyphSink.Pending = .{};
+    const sink = MissingGlyphSink{ .context = &receiver, .report_fn = Receiver.report, .retain_fn = Receiver.pin, .release_fn = Receiver.unpin };
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 2 });
+    const a = failing.allocator();
+    const batch = try a.alloc(MissingGlyph, 1);
+    batch[0] = try MissingGlyph.init("x", .proportional).clone(a);
+    const output = pending.capture(sink).?;
+    output.report(a, batch);
+    try testing.expectEqual(0, receiver.deliveries);
+    pending.flush();
+    try testing.expectEqual(1, receiver.deliveries);
+    try testing.expectEqual(0, receiver.pins);
+    pending.flush();
+    const next = pending.capture(sink).?;
+    next.report(testing.allocator, &.{});
+    for (0..11) |_| next.report(a, &.{});
+    pending.flush();
+    try testing.expectEqual(13, receiver.deliveries);
+    try testing.expectEqual(0, receiver.pins);
 }
