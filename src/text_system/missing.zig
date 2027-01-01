@@ -68,8 +68,18 @@ pub const Channel = struct {
         _ = self.generation.fetchAdd(1, .acq_rel);
     }
 
+    fn pin(ptr: *anyopaque) void {
+        const channel: *Channel = @ptrCast(@alignCast(ptr));
+        _ = channel.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn unpin(ptr: *anyopaque) void {
+        const channel: *Channel = @ptrCast(@alignCast(ptr));
+        channel.release();
+    }
+
     pub fn sink(self: *Channel) f.MissingGlyphSink {
-        return .{ .context = self, .report_fn = report };
+        return .{ .context = self, .report_fn = report, .retain_fn = pin, .release_fn = unpin };
     }
 
     // A platform may use a short-lived allocator. Copy into channel storage

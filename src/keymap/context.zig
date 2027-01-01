@@ -291,8 +291,12 @@ pub const KeyBindingContextPredicate = struct {
                     try w.writeAll(comp.value);
                 },
                 .negate => |sub| {
-                    try w.writeByte('!');
-                    try sub.write(w, sub.* != .identifier);
+                    if (sub.* == .equal) {
+                        try w.print("{s} != {s}", .{ sub.equal.key, sub.equal.value });
+                    } else {
+                        try w.writeByte('!');
+                        try sub.write(w, sub.* != .identifier);
+                    }
                 },
                 .descendant => |pair| {
                     try pair.left.write(w, false);
@@ -437,7 +441,9 @@ pub const KeyBindingContextPredicate = struct {
                     const node: Node = switch (op.tag) {
                         inline .equal, .not_equal => |tag| blk: {
                             if (left.node.* != .identifier or right.node.* != .identifier) return error.ExpectedIdentifiers;
-                            break :blk @unionInit(Node, @tagName(tag), .{ .key = left.node.identifier, .value = right.node.identifier });
+                            const comparison: Node = .{ .equal = .{ .key = left.node.identifier, .value = right.node.identifier } };
+                            if (tag == .not_equal) break :blk .{ .negate = (try self.build(comparison, 2)).node };
+                            break :blk comparison;
                         },
                         inline .descendant, .both, .either => |tag| @unionInit(Node, @tagName(tag), .{ .left = left.node, .right = right.node }),
                         else => unreachable,
@@ -558,7 +564,7 @@ test "descendants use proper ancestors and negation sees the relevant stack" {
         .{ "Workspace > Pane > Editor", stack, true, 3 },     .{ "(Pane > Pane) > Editor", stack, false, null },
         .{ "Pane > !Workspace", stack, true, 3 },             .{ "Pane > !Workspace", &.{ p, w }, false, null },
         .{ "!Workspace", stack, false, null },                .{ "Pane", stack, false, 2 },
-        .{ "Workspace || Pane", stack, false, 2 },            .{ "mode != full", stack, false, 2 },
+        .{ "Workspace || Pane", stack, false, 2 },            .{ "mode != full", stack, false, null },
         .{ "!Editor", &.{}, false, null },
     };
     for (cases) |case| {

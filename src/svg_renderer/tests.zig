@@ -365,6 +365,7 @@ test "SVG parsed handles can be retained after the source and renderer are gone"
 const SvgFontFixture = struct {
     const f = @import("../font.zig");
     fn select(_: *anyopaque, descriptor: f.Font) anyerror!f.FontId {
+        if (std.mem.eql(u8, descriptor.family, "Without Data")) return .init(99);
         if (std.mem.eql(u8, descriptor.family, "IBM Plex Sans")) return .init(1);
         if (std.mem.eql(u8, descriptor.family, "Lilex")) return .init(2);
         return error.FontUnavailable;
@@ -461,6 +462,7 @@ test "SVG chunk fallback selects a complete face across tspan boundaries and mea
         try t.expectApproxEqAbs(case[1] * 16 / 1000, try renderer.measureTextWidth(case[0], fixture.options), 0.001);
     }
     const mono = "<text x='60' y='24' font-family='Lilex'>Å│Å</text>";
+    try fixture.compare(&renderer, "<text x='60' y='24' font-family='Without Data, Lilex'>Å│Å</text>", mono);
     try fixture.compare(&renderer, "<text x='60' y='24'>Å│Å</text>", mono);
     try fixture.compare(&renderer, "<text x='60' y='24'><tspan>Å</tspan>│Å</text>", mono);
     try fixture.compare(&renderer, "<text x='60' y='24'>Å<tspan font-family='Lilex'>│</tspan>Å</text>", mono);

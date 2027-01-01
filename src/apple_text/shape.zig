@@ -643,9 +643,9 @@ const ShortFonts = struct {
 
 /// Called under the backend state lock. The returned line and any batch
 /// transferred to the sink own their storage independently of Core Text.
-pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
+pub fn layoutLine(backend: anytype, receiver: ?f.MissingGlyphSink, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
     try raster.validateSize(size);
-    const probe = if (backend.sink == null) backend.short_lines.probe(text, size, runs) else null;
+    const probe = if (receiver == null) backend.short_lines.probe(text, size, runs) else null;
     if (probe) |key| if (key.lookup()) |cached| return cached.clone(a);
     var result = l.LineLayout{ .len = text.len, .font_size = size };
     errdefer result.deinit(a);
@@ -705,7 +705,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
             break :tab_blk try getOrInsertTab(backend, key, font);
         };
         // tab.font is retained by tab.attrs under backend.lock for the life of this call.
-        if (unit_count > stack_units.len and backend.sink == null and loaded.compose_latin) {
+        if (unit_count > stack_units.len and receiver == null and loaded.compose_latin) {
             if (offsets) |map| unit_count = composeLatin(tab.font, units[0..unit_count], map);
             if (loaded.fixed_latin) |letters| {
                 if (try letters.emit(a, tab.font, tab.attrs, run.font_id, units[0..unit_count], offsets, &result)) return result;
@@ -772,7 +772,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         .requested = requested,
         .offsets = offsets,
         .units = unit_count,
-        .report_missing = backend.sink != null,
+        .report_missing = receiver != null,
     };
     defer output.missing.deinit(a);
     defer output.large.deinit(a);
@@ -784,7 +784,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         }
     }
     result.width.value = @floatCast(cf.lineWidth(line));
-    if (backend.sink) |sink| {
+    if (receiver) |sink| {
         const reports = try f.MissingGlyph.forTextIndices(a, text, runs, output.missing.items, &backend.state);
         if (reports.len != 0) sink.report(a, reports);
     } else if (output.exact_faces and start == text.len) {

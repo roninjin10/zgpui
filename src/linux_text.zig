@@ -236,9 +236,11 @@ pub const LinuxTextSystem = struct {
     }
 
     pub fn layoutLine(self: *LinuxTextSystem, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
+        var pending: f.MissingGlyphSink.Pending = .{};
+        defer pending.flush();
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        return shape.layoutLine(self, a, text, size, runs);
+        return shape.layoutLine(self, pending.capture(self.sink), a, text, size, runs);
     }
 };
 

@@ -197,7 +197,7 @@ fn boxed(p: Palette, el: Div) Div {
 fn floating(p: Palette, el: Div) Div {
     return boxed(p, el).bg(p.raised).shadowMd();
 }
-fn button(v: *V, x: f32, y: f32, name: Str) !Div {
+fn overlayButton(v: *V, x: f32, y: f32, name: Str) !Div {
     return boxed(v.p, try v.at(x, y)).id(name).w(px(88)).h(px(28)).flex().itemsCenter().justifyCenter().hover(patchBuilder.borderColor(v.p.accent).finish()).child(name);
 }
 
@@ -231,17 +231,17 @@ fn overlays(v: *V) !Div {
         .child("A panel that clips its content at its edges, which cut this text off.")
         .child(try deferred(W, floating(p, try v.at(24, 40)).w(px(120)).h(px(72)).p2().child("Deferred popover")));
     var root = (try v.div()).relative().sizeFull().child(try v.root())
-        .child((try button(v, 16, 56, "Tooltip")).tooltip(Popup{ .p = p, .width = 120, .text = "Below and right" }))
-        .child(try button(v, 16, 96, "Behind")).child(panelBox)
+        .child((try overlayButton(v, 16, 56, "Tooltip")).tooltip(Popup{ .p = p, .width = 120, .text = "Below and right" }))
+        .child(try overlayButton(v, 16, 96, "Behind")).child(panelBox)
         .child(boxed(p, try v.at(136, 136)).w(px(200)).h(px(56)).p2().flex().justifyEnd().child("After"));
     inline for (.{ 1, 0 }) |priority| {
         var tile = boxed(p, try v.at(if (priority == 1) 368 else 408, if (priority == 1) 56 else 88)).w(px(96)).h(px(64)).p1().flex().itemsEnd().justifyEnd();
         if (priority == 1) tile = tile.bg(p.accent).textColor(p.accent_text);
         root = root.child((try deferred(W, tile.child(if (priority == 1) "priority 1" else "priority 0"))).withPriority(priority));
     }
-    root = root.child((try button(v, 256, 234, "Wide")).tooltip(Popup{ .p = p, .width = 420, .text = "Ends at the right edge" }))
-        .child((try button(v, 464, 324, "Corner")).tooltip(Popup{ .p = p, .width = 120, .text = "Above and left" }))
-        .child((try button(v, 16, 234, "Drag me")).onDrag(p, Popup.preview))
+    root = root.child((try overlayButton(v, 256, 234, "Wide")).tooltip(Popup{ .p = p, .width = 420, .text = "Ends at the right edge" }))
+        .child((try overlayButton(v, 464, 324, "Corner")).tooltip(Popup{ .p = p, .width = 120, .text = "Above and left" }))
+        .child((try overlayButton(v, 16, 234, "Drag me")).onDrag(p, Popup.preview))
         .child(boxed(p, try v.at(88, 280)).w(px(120)).h(px(56)).p2().dragOver(Palette, Popup.over).child("Drop here"));
     if (v.show_modal) {
         var menu = floating(p, try v.at(40, 60)).id("menu").occlude().w(px(120)).p1();

@@ -4,6 +4,21 @@ const coarse = () => matchMedia("(pointer: coarse)").matches;
 const dark = () => matchMedia("(prefers-color-scheme: dark)").matches;
 const mods = e => +e.ctrlKey | (+e.altKey<<1) | (+e.shiftKey<<2) | (+e.metaKey<<3);
 const active = () => !document.hidden && document.hasFocus();
+// Preserve the text in event.key for input. Shortcuts use the key before
+// Option/Alt composition, with layout-aware letters and US symbol pairs.
+const symbols = {
+    Backquote:"`~",Minus:"-_",Equal:"=+",BracketLeft:"[{",BracketRight:"]}",
+    Backslash:"\\|",Semicolon:";:",Quote:["'",'"'],Comma:",<",Period:".>",Slash:"/?"
+};
+export function shortcutKey(e, mac) {
+    const lower=e.key.toLowerCase();
+    if(!e.altKey || (e.key!=="Dead" && ([...e.key].length!==1 || (!mac && e.key.codePointAt(0)<128))))return lower;
+    if(e.keyCode>=65 && e.keyCode<=90)return String.fromCharCode(e.keyCode+32);
+    if(/^Key[A-Z]$/.test(e.code) && (!e.keyCode || e.keyCode===229))return e.code.slice(3).toLowerCase();
+    if(/^Digit[0-9]$/.test(e.code))return e.shiftKey?")!@#$%^&*("[Number(e.code[5])]:e.code[5];
+    if(e.code==="Space")return "space";
+    return Object.hasOwn(symbols,e.code)?symbols[e.code][+!!e.shiftKey]:lower;
+}
 export function predicted(event,candidates){
     let closest=Infinity,best;
     for(const p of candidates){
@@ -130,8 +145,8 @@ export function bindDOM(canvas,send) {
         },{passive:false});
         for(const name of ["contextmenu","dragover","drop"])listen(canvas,name,e=>e.preventDefault());
         for(const name of ["keydown","keyup"])listen(ime,name,e=>{
-            const lower=e.key.toLowerCase();
-            const flags=mods(e)|(+e.getModifierState("CapsLock")<<4)|(+e.repeat<<5)|(+e.isComposing<<6)|(+(lower!==e.key.toUpperCase())<<7);
+            const lower=shortcutKey(e,/Mac/.test(navigator.platform));
+            const flags=mods(e)|(+e.getModifierState("CapsLock")<<4)|(+e.repeat<<5)|(+e.isComposing<<6)|(+(lower!==lower.toUpperCase())<<7);
             if(send(name==="keydown"?26:27,{text:e.key,data:lower,flags}))e.preventDefault();
         });
         listen(canvas,"focus",focus);

@@ -304,6 +304,7 @@ pub const State = struct {
                 const down = cookie.event_type == 4;
                 if (down) {
                     if (w.xim.composing) {
+                        w.xim.keepOnPress(@truncate(e.head.time));
                         w.xim.reset();
                         w.edit(.unmark);
                     } else if (self.keyboard.pending) |text| {
@@ -431,12 +432,14 @@ pub const State = struct {
         defer w.release();
         switch (e.kind) {
             2, 3 => {
+                w.xim.keyReturned(@truncate(e.key.time));
                 const down = e.kind == 2;
                 if (down) {
                     const commit = try w.xim.lookup(&e.key);
                     defer if (commit) |text| self.a.free(text);
                     self.deliverPreedit();
                     if (commit) |text| {
+                        if (w.xim.duplicateCommit(text)) return;
                         w.edit(.{ .insert = text });
                         return;
                     }

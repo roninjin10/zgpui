@@ -168,7 +168,7 @@ pub const Pipelines = struct {
         const pipeline_layout = g.deviceCreatePipelineLayout(ctx.device, &.{ .bindGroupLayoutCount = if (sprite) 3 else 2, .bindGroupLayouts = &layouts }) orelse return error.PipelineLayoutCreationFailed;
         defer g.pipelineLayoutRelease(pipeline_layout);
         const blend = c.WGPUBlendState{
-            .color = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = if (sub) c.WGPUBlendFactor_Src1 else if (self.premultiplied_alpha) c.WGPUBlendFactor_One else c.WGPUBlendFactor_SrcAlpha, .dstFactor = if (sub) c.WGPUBlendFactor_OneMinusSrc1 else c.WGPUBlendFactor_OneMinusSrcAlpha },
+            .color = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = if (sub) c.WGPUBlendFactor_Src1 else if (kind == .poly_sprite or self.premultiplied_alpha) c.WGPUBlendFactor_One else c.WGPUBlendFactor_SrcAlpha, .dstFactor = if (sub) c.WGPUBlendFactor_OneMinusSrc1 else c.WGPUBlendFactor_OneMinusSrcAlpha },
             .alpha = .{ .operation = c.WGPUBlendOperation_Add, .srcFactor = c.WGPUBlendFactor_One, .dstFactor = c.WGPUBlendFactor_OneMinusSrcAlpha },
         };
         const target = c.WGPUColorTargetState{ .format = self.format, .blend = if (opaque_quad) null else &blend, .writeMask = if (sub) 7 else c.WGPUColorWriteMask_All };

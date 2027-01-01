@@ -157,10 +157,23 @@ pub const Faces = struct {
             try families.append(a, family);
         }
 
-        const id = try system.resolveFontStack(.{ .weight = key.weight, .style = key.style }, families.items) orelse return null;
-        if (!try self.retain(a, system, id)) return null;
-        self.requests.getPtr(stable).?.* = id;
-        return id;
+        // Platform lookup can succeed for a face with no readable outlines.
+        // Try the remaining authored families before the system defaults.
+        const descriptor_base: f.Font = .{ .weight = key.weight, .style = key.style };
+        try families.append(a, descriptor_base.family);
+        try families.appendSlice(a, &ts.fallback_font_stack);
+        var attempted: std.AutoHashMapUnmanaged(f.FontId, void) = .empty;
+        defer attempted.deinit(a);
+        for (families.items) |family| {
+            var candidate = descriptor_base;
+            candidate.family = family;
+            const id = try system.directFont(candidate) orelse continue;
+            if ((try attempted.getOrPut(a, id)).found_existing) continue;
+            if (!try self.retain(a, system, id)) continue;
+            self.requests.getPtr(stable).?.* = id;
+            return id;
+        }
+        return null;
     }
 
     fn retain(self: *Faces, a: Allocator, system: *TextSystem, id: f.FontId) !bool {
@@ -207,8 +220,8 @@ pub const Faces = struct {
                     else => return result,
                 } orelse return result;
                 for (used.items) |previous| if (next.eql(previous)) return result;
-                if (!try self.retain(a, system, next)) return result;
                 try used.append(a, next);
+                if (!try self.retain(a, system, next)) continue;
                 var complete = true;
                 var all = utf8.iterator();
                 while (all.nextCodepoint()) |cp| {

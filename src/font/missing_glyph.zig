@@ -113,6 +113,37 @@ pub const MissingGlyph = struct {
 pub const MissingGlyphSink = struct {
     context: *anyopaque,
     report_fn: *const fn (*anyopaque, Allocator, []MissingGlyph) void,
+    retain_fn: ?*const fn (*anyopaque) void = null,
+    release_fn: ?*const fn (*anyopaque) void = null,
+
+    /// Shaping owns the batches. Transfer them to the consumer only after
+    /// releasing the backend lock, since delivery may wake another shaper.
+    pub const Pending = struct {
+        target: ?MissingGlyphSink = null,
+        batches: std.ArrayList(Batch) = .empty,
+        const Batch = struct { owner: Allocator, items: []MissingGlyph };
+
+        pub fn capture(self: *Pending, receiver: ?MissingGlyphSink) ?MissingGlyphSink {
+            const sink = receiver orelse return null;
+            self.target = sink;
+            if (sink.retain_fn) |retain| retain(sink.context);
+            return .{ .context = self, .report_fn = collect };
+        }
+
+        fn collect(ptr: *anyopaque, owner: Allocator, items: []MissingGlyph) void {
+            const self: *Pending = @ptrCast(@alignCast(ptr));
+            self.batches.append(owner, .{ .owner = owner, .items = items }) catch MissingGlyph.deinitMany(owner, items);
+        }
+
+        pub fn flush(self: *Pending) void {
+            const sink = self.target orelse return;
+            defer if (sink.release_fn) |release| release(sink.context);
+            if (self.batches.items.len == 0) return;
+            const owner = self.batches.items[0].owner;
+            defer self.batches.deinit(owner);
+            for (self.batches.items) |batch| sink.report(batch.owner, batch.items);
+        }
+    };
 
     /// Compare the registration, including the callback when a context
     /// provides more than one receiver.

@@ -292,7 +292,7 @@ fn segment(state: *fonts.State, scratch: *Scratch, a: Allocator, text: []const u
     const format = try d.query(d.Format, raw, &d.iid_format);
     defer d.release(format);
     if (initial.fallback) |fallback| try d.check(format.v.fallback(format, fallback));
-    try d.check(format.v.tab(format, tab));
+    if (tab > 0 and std.math.isFinite(tab)) try d.check(format.v.tab(format, tab));
     if (rtl) {
         try d.check(format.v.direction(format, 1));
         try d.check(format.v.wrap(format, 1));

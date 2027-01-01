@@ -179,8 +179,8 @@ pub fn draw(a: Allocator, native: Ref, params: f.RenderGlyphParams, box: Bounds)
         cf.CGContextSetShouldSubpixelPositionFonts(context, true);
         cf.CGContextSetAllowsFontSubpixelQuantization(context, false);
         cf.CGContextSetShouldSubpixelQuantizeFonts(context, false);
-        if (macos and params.dilation > 0) {
-            cf.CGContextSetShouldSmoothFonts(context, true);
+        if (macos) {
+            cf.CGContextSetShouldSmoothFonts(context, smoothFonts());
             cf.CGContextSetGrayFillColor(context, @as(f64, @floatFromInt(params.dilation)) * 0.25, 1);
         } else cf.CGContextSetGrayFillColor(context, 0, 1);
         const position = cf.Point{
@@ -207,14 +207,17 @@ fn smoothingAllowed() bool {
 
 var smoothing: std.atomic.Value(u8) = .init(0);
 
-pub fn dilation(foreground: f.Hsla) u8 {
-    if (!macos) return 0;
+fn smoothFonts() bool {
     var status = smoothing.load(.acquire);
     if (status == 0) {
         const first: u8 = if (smoothingAllowed()) 1 else 2;
         status = smoothing.cmpxchgStrong(0, first, .acq_rel, .acquire) orelse first;
     }
-    if (status == 2) return 0;
+    return status != 2;
+}
+
+pub fn dilation(foreground: f.Hsla) u8 {
+    if (!macos or !smoothFonts()) return 0;
     const rgb = foreground.toRgb();
     const luminance = 0.2126 * rgb.r + 0.7152 * rgb.g + 0.0722 * rgb.b;
     return @intFromFloat(@min(4, @max(0, @floor(4 * luminance + 0.5))));

@@ -592,7 +592,7 @@ const Layout = struct {
 
 /// Shape a whole line under the backend write lock. A single forward run
 /// cursor clips the input runs to paragraphs without rescanning from byte 0.
-pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
+pub fn layoutLine(backend: anytype, receiver: ?f.MissingGlyphSink, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
     if (text.len > std.math.maxInt(c_int)) return error.TextTooLong;
     if (!std.math.isFinite(size.value) or size.value < 0) return error.InvalidFontSize;
     var it = (try std.unicode.Utf8View.init(text)).iterator();
@@ -608,7 +608,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
     }
     if (text.len == 0) {
         _ = try includeMetrics(&result, state, runs);
-        if (backend.sink) |sink| sink.report(state.allocator, &.{});
+        if (receiver) |sink| sink.report(state.allocator, &.{});
         return result;
     }
     // An uncovered suffix uses the defaults in cosmic-text's AttrsList.
@@ -627,7 +627,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
         .runs = .{ .runs = runs, .font = initial, .default_font = default_font },
         .result = &result,
         .cluster_map = if (isAscii(text)) null else try scratch.alloc(u32, text.len),
-        .report = backend.sink != null,
+        .report = receiver != null,
     };
     errdefer for (layout.batches.items) |batch| f.MissingGlyph.deinitMany(state.allocator, batch);
     var start: usize = 0;
@@ -643,7 +643,7 @@ pub fn layoutLine(backend: anytype, a: Allocator, text: []const u8, size: g.Pixe
     }
     try layout.paragraph(start, text.len);
     if (!std.math.isFinite(result.width.value) or !std.math.isFinite(result.ascent.value) or !std.math.isFinite(result.descent.value)) return error.InvalidFontSize;
-    if (backend.sink) |sink| {
+    if (receiver) |sink| {
         for (layout.batches.items) |batch| sink.report(state.allocator, batch);
     }
     return result;

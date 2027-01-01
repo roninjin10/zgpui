@@ -105,10 +105,10 @@ pub const Ime = struct {
                 self.composing = false;
                 return null;
             }
-            if (value.text) |text| {
+            if (value.text) |text| if (text.len != 0) {
                 win.edit(.{ .mark = .{ .text = text, .selection = value.selection } });
                 return if (c.key_focus == win) win.imeArea() else null;
-            }
+            };
         }
         self.composing = false;
         win.edit(.delete);
@@ -463,6 +463,11 @@ test "Wayland IME preedit belongs to its focused window until done" {
     _ = ime.done(&client);
     try t.expectEqual(1, b.marks);
     try t.expectEqual(Range.init(1, 3), b.selection.?);
+    try ime.preedit(t.allocator, &b, "", 0, 0);
+    _ = ime.done(&client);
+    try t.expectEqual(1, b.marks);
+    try t.expectEqual(1, b.deletes);
+    try t.expect(!ime.composing);
     try ime.preedit(t.allocator, &b, "x", 0, 1);
     client.key_focus = null;
     _ = ime.done(&client);

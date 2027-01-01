@@ -154,6 +154,7 @@ const StructuredBuffer = struct {
 
 fn targetBlend(module: Module) n.TargetBlend {
     return switch (module) {
+        .polychrome_sprite => .{ .src = .one },
         .opaque_quad => .{ .enable = 0, .src = .one, .dest = .zero, .dest_alpha = .zero },
         // SRC1 carries RGB coverage. Preserve the target's existing alpha.
         .subpixel_sprite => .{ .src = .src1_color, .dest = .inv_src1_color, .dest_alpha = .zero, .write_mask = 7 },

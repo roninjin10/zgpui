@@ -82,11 +82,11 @@ fn buildPipeline(device: Id, library: Id, comptime name: [:0]const u8, blending:
     const attachment = colorAttachment(descriptor);
     send(void, attachment, "setPixelFormat:", .{@backingInt(m.Format.bgra8)});
     send(void, attachment, "setBlendingEnabled:", .{blending});
-    // RGB = source.a * source.rgb + (1 - source.a) * destination.rgb.
+    // Polychrome texels are premultiplied before filtering.
     // Alpha uses source factor one. Native views overwrite even the alpha.
     send(void, attachment, "setRgbBlendOperation:", .{0});
     send(void, attachment, "setAlphaBlendOperation:", .{0});
-    send(void, attachment, "setSourceRGBBlendFactor:", .{4});
+    send(void, attachment, "setSourceRGBBlendFactor:", .{if (comptime std.mem.eql(u8, name, "polychrome_sprite")) 1 else 4});
     send(void, attachment, "setSourceAlphaBlendFactor:", .{1});
     send(void, attachment, "setDestinationRGBBlendFactor:", .{5});
     send(void, attachment, "setDestinationAlphaBlendFactor:", .{5});

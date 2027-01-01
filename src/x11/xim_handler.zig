@@ -100,7 +100,29 @@ pub const XimHandler = struct {
     ic: ?*IC = null,
     preedit: Preedit = .{},
     composing: bool = false,
+    kept: ?[]u8 = null,
+    pressed_at: u32 = 0,
     failure: ?anyerror = null,
+
+    fn discardKept(self: *XimHandler) void {
+        if (self.kept) |text| self.allocator.free(text);
+        self.kept = null;
+    }
+
+    pub fn keepOnPress(self: *XimHandler, timestamp: u32) void {
+        self.discardKept();
+        self.pressed_at = timestamp;
+        self.kept = self.preedit.bytes.toOwnedSlice(self.allocator) catch null;
+    }
+
+    pub fn keyReturned(self: *XimHandler, timestamp: u32) void {
+        if (timestamp != 0 and @as(i32, @bitCast(timestamp -% self.pressed_at)) > 0) self.discardKept();
+    }
+
+    pub fn duplicateCommit(self: *XimHandler, text: []const u8) bool {
+        defer self.discardKept();
+        return std.mem.eql(u8, self.kept orelse return false, text);
+    }
 
     /// The slot must stay at a stable address. An IM server disconnect
     /// invalidates the IM as well as its ICs without an explicit close.
@@ -142,6 +164,7 @@ pub const XimHandler = struct {
     }
     pub fn deinit(self: *XimHandler) void {
         if (self.ic) |ic| XDestroyIC(ic);
+        self.discardKept();
         self.preedit.deinit(self.allocator);
     }
     pub fn focus(self: *XimHandler, active: bool) void {
@@ -241,6 +264,7 @@ pub const XimHandler = struct {
         }
         try self.preedit.replace(self.allocator, @intCast(@max(0, change.first)), @intCast(@max(0, change.length)), text);
         self.composing = self.preedit.bytes.items.len != 0;
+        if (self.composing) self.discardKept();
     }
 };
 
@@ -253,6 +277,21 @@ test "XIM splice counts Unicode scalars and preserves previous data on invalid i
     try std.testing.expectEqualStrings("aø字", pre.bytes.items);
     try pre.replace(std.testing.allocator, 0, 99, "");
     try std.testing.expect(Edit.preedit(pre.bytes.items) == .clear_marked);
+}
+
+test "XIM only suppresses one matching reset commit before a later key" {
+    var handler = XimHandler{ .allocator = std.testing.allocator };
+    defer handler.preedit.deinit(handler.allocator);
+    defer handler.discardKept();
+    try handler.preedit.replace(handler.allocator, 0, 0, "kana");
+    handler.keepOnPress(0xffffffff);
+    handler.keyReturned(0);
+    try std.testing.expect(handler.duplicateCommit("kana"));
+    try std.testing.expect(!handler.duplicateCommit("kana"));
+    try handler.preedit.replace(handler.allocator, 0, 0, "kana");
+    handler.keepOnPress(0xffffffff);
+    handler.keyReturned(1);
+    try std.testing.expect(!handler.duplicateCommit("kana"));
 }
 
 test "late XIM clear cannot erase a new selection" {

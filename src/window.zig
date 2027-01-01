@@ -598,12 +598,12 @@ pub const Window = struct {
         // so even a first-frame request invalidates every cached ancestor.
         if (self.host == null and self.state.views.items.len == 0) return self.markDirty();
         const Notify = struct {
-            view: EntityId,
-            pub fn call(job: *@This(), _: *Window, cx: *App) !void {
-                try cx.tryNotify(job.view);
+            view: ?EntityId,
+            pub fn call(job: *@This(), window: *Window, cx: *App) !void {
+                if (job.view) |id| try cx.tryNotify(id) else window.refresh();
             }
         };
-        self.onNextFrame(Notify{ .view = self.currentView() }) catch |err| {
+        self.onNextFrame(Notify{ .view = self.state.views.getLastOrNull() }) catch |err| {
             self.app.recordEffectError(err);
             self.invalidateForRefresh();
         };

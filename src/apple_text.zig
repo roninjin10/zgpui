@@ -219,9 +219,11 @@ pub const AppleTextSystem = struct {
     pub fn layoutLine(self: *AppleTextSystem, a: Allocator, text: []const u8, size: g.Pixels, runs: []const l.FontRun) !l.LineLayout {
         const pool = cf.objc_autoreleasePoolPush();
         defer cf.objc_autoreleasePoolPop(pool);
+        var pending: f.MissingGlyphSink.Pending = .{};
+        defer pending.flush();
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        return shape.layoutLine(self, a, text, size, runs);
+        return shape.layoutLine(self, pending.capture(self.sink), a, text, size, runs);
     }
 
     pub fn recommendedRenderingMode(_: *AppleTextSystem, _: f.FontId, _: g.Pixels) f.TextRenderingMode {

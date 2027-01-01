@@ -290,6 +290,14 @@ pub const TextSystem = struct {
         return cached.missing;
     }
 
+    /// A direct match only. The caller can inspect font data outside the lock.
+    pub fn directFont(self: *TextSystem, descriptor: Font) !?FontId {
+        self.font_lock.lockUncancelable(self.io);
+        defer self.font_lock.unlock(self.io);
+        const result = try self.lookup(descriptor);
+        return if (result == .direct) result.direct else null;
+    }
+
     /// Try explicit families first, carrying any remaining families as font
     /// fallbacks, then the default descriptor family and platform fallback stack.
     pub fn resolveFontStack(self: *TextSystem, descriptor: Font, families: []const []const u8) !?FontId {

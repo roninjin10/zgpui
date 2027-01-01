@@ -188,6 +188,15 @@ pub fn PaintTarget(comptime Target: type) type {
             const plain = square and q.border_style == .solid and (!bg or q.border_color.isOpaque());
             const outer = q.bounds;
             const inner = if (plain) outer.extend(q.border_widths.mul(-1.0)) else largestBorderInterior(q);
+            // Splitting is worthwhile only when the saved fragment work
+            // outweighs the additional primitives. A single quad chooses
+            // its border edge by half, so thick asymmetric edges must split.
+            const saved = if (plain) outer.size else inner.size;
+            const midpoint = outer.center();
+            if (saved.width.value * saved.height.value < 1024 and (bg or q.background.asSolid() != null) and
+                inner.left().value <= midpoint.x.value and midpoint.x.value <= inner.right().value and
+                inner.top().value <= midpoint.y.value and midpoint.y.value <= inner.bottom().value)
+                return self.scene.insertPrimitive(q);
             var strip = q;
             if (plain) {
                 strip.background = .from(q.border_color);
@@ -350,8 +359,13 @@ test "painter partitions background and opaque borders without overdraw at fract
         frame.clear();
         const p = painter(&frame, scale);
         try p.paintQuad(quad(bounds, px(0), c.red(), px(0.51), c.black(), .solid));
-        try t.expectEqual(5, frame.quads.items.len);
         const snapped = snapBounds(bounds, scale);
+        if (snapped.size.width.value * snapped.size.height.value < 1024) {
+            try t.expectEqual(1, frame.quads.items.len);
+            try t.expect(frame.quads.items[0].border_widths.left.value > 0);
+            continue;
+        }
+        try t.expectEqual(5, frame.quads.items.len);
         var area: f32 = 0;
         for (frame.quads.items, 0..) |q, i| {
             const clip = q.content_mask.bounds;

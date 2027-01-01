@@ -170,7 +170,7 @@ pub fn convertDibToBmp(a: Allocator, dib: []const u8) !?[]u8 {
         const used = std.mem.readInt(u32, dib[32..36], .little);
         const count = if (used == 0) @as(u32, 1) << @intCast(bits) else used;
         break :blk std.math.mul(u32, count, 4) catch return null;
-    } else if (compression == 3) 12 else 0;
+    } else if (compression == 3 and header == 40) 12 else 0;
     const offset = std.math.add(u32, header, 14) catch return null;
     const pixel_offset = std.math.add(u32, offset, table) catch return null;
     const result = try a.alloc(u8, dib.len + 14);
@@ -700,6 +700,21 @@ test "clipboard only successful publications relinquish HGLOBALs" {
     try t.expectError(error.Refused, publish(&formats, &sink));
     try t.expectEqual(2, sink.calls);
     for (formats, 0..) |f, i| try t.expectEqual(i == 0, f.global.handle == null);
+}
+
+test "DIB bitfield masks are embedded in V4 and V5 headers" {
+    for ([_]u8{ 40, 108, 124 }, [_]usize{ 52, 108, 124 }) |header, offset| {
+        var dib: [128]u8 = @splat(0);
+        dib[0] = header;
+        dib[14] = 32;
+        dib[16] = 3;
+        dib[offset] = 30;
+        const bmp = (try convertDibToBmp(t.allocator, dib[0 .. offset + 4])).?;
+        defer t.allocator.free(bmp);
+        const start = std.mem.readInt(u32, bmp[10..14], .little);
+        try t.expectEqual(offset + 14, start);
+        try t.expectEqual(30, bmp[start]);
+    }
 }
 
 test "clipboard DIB palette, BI_BITFIELDS, truncation and overflow" {

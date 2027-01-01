@@ -358,8 +358,9 @@ void main(){
         if(kind==5){
             result=value.bgra;
             if(option!=0)result.rgb=vec3(dot(result.rgb,vec3(.2126,.7152,.0722)));
-            result.a*=params.x;
-            if(option!=0||any(notEqual(radii,vec4(0.))))result.a*=coverage(bounds,radii);
+            result*=params.x;
+            if(option!=0||any(notEqual(radii,vec4(0.))))result*=coverage(bounds,radii);
+            return;
         }else{
             // Only transformed glyphs still need a fragment clip. Sample
             // first so all pixels contribute derivatives at the mask edge.

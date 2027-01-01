@@ -571,7 +571,17 @@ pub fn AtlasState(comptime Backend: type) type {
             const data = if (is_mask) result.data() else result;
             defer data.deinit();
             try map.ensureUnusedCapacity(self.allocator, 1);
-            const tile = try self.backend.insert(owned_key.textureKind(), owned_key == .image, data.size, data.bytes);
+            const kind = owned_key.textureKind();
+            // Interpolation must weight each texel by its own alpha. Only
+            // transferred storage can be modified in place.
+            var copy: ?[]u8 = null;
+            defer if (copy) |buf| self.allocator.free(buf);
+            if (kind == .polychrome and data.bytes.len % 4 == 0) {
+                if (data.owner == null) copy = try self.allocator.dupe(u8, data.bytes);
+                const pixels = copy orelse @constCast(data.bytes);
+                for (std.mem.bytesAsSlice([4]u8, pixels)) |*pixel_bgra| @import("../color.zig").premultiply(pixel_bgra);
+            }
+            const tile = try self.backend.insert(kind, owned_key == .image, data.size, copy orelse data.bytes);
             const fresh = map.getOrPutAssumeCapacityAdapted(owned_key, digest);
             std.debug.assert(!fresh.found_existing);
             fresh.key_ptr.* = owned_key;

@@ -645,14 +645,15 @@ test "div resolves each phase again when focus changes during prepaint" {
     const focused = styles.StyleRefinement{
         .size = .{ .height = .from(px(60)) },
         .text = .{ .font_family = "Focused" },
-        .visibility = .hidden,
+        .opacity = 0.5,
     };
     try w.render((try div()).id("view").size(px(40)).trackFocus(&handle).focus(focused)
         .onChildrenPrepainted(Blur.beforePaint).child((try div()).sizeFull()));
-    // A cached focus patch would hide the whole tree here. A custom window
+    // A stale focus patch would keep the focused opacity. A custom window
     // must also see the complete base style, including its original height.
     try t.expectEqual(2, w.paint_count);
     try t.expectEqual(g.Length.from(px(40)), w.paints[0].size.height);
+    try t.expect(w.paints[0].opacity == null);
     try t.expect(w.paints[0].textStyle() == null);
 }
 
@@ -1325,7 +1326,7 @@ test "div keyboard and pointer hover policies reconcile against a stationary poi
     }
 }
 
-test "div display none skips child prepaint and invisible skips child paint" {
+test "div display none and invisible both skip child prepaint and paint" {
     var cx = try App.init(allocator, t.io);
     defer cx.deinit();
     var w: Window = undefined;
@@ -1338,7 +1339,7 @@ test "div display none skips child prepaint and invisible skips child paint" {
         (try div()).invisible().child((try div()).onChildrenPrepainted(Mark{ .c = 'I' })),
         (try div()).child((try div()).onChildrenPrepainted(Mark{ .c = 'V' })),
     }));
-    try t.expectEqualStrings("IV", w.trace[0..w.len]);
+    try t.expectEqualStrings("V", w.trace[0..w.len]);
     try t.expectEqual(4, w.paint_count);
 }
 

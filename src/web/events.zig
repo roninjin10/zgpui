@@ -41,7 +41,7 @@ fn keyboard(w: anytype, op: h.Event, packet: h.Packet, mods: keys.Modifiers) !bo
     }
     const key = tr.keyName(packet.data);
     if (tr.modifierOnly(key)) return false;
-    const ch = tr.keyChar(packet.text, mods);
+    const ch = if (mods.control and w.owner.info.os == .mac) null else tr.keyChar(packet.text, mods);
     const stroke = keys.Keystroke{ .key = key, .key_char = ch, .modifiers = tr.keystrokeModifiers(key, mods, packet.flags & 128 != 0) };
     if (op == .key_up) return !send(w, .{ .key_up = .{ .keystroke = stroke } }).propagate;
     if (w.touch and s.ime.virtual and w.handler.value != null and !mods.platform and !mods.control and !mods.alt and
