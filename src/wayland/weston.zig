@@ -281,6 +281,7 @@ test "Wayland socketpair decodes registry, output, shell, seat, text and pointer
         moves: usize = 0,
         presses: usize = 0,
         keys: usize = 0,
+        entries: usize = 0,
         entered: ?f32 = null,
         submitted: ?f32 = null,
         pending: ?f32 = null,
@@ -292,8 +293,10 @@ test "Wayland socketpair decodes registry, output, shell, seat, text and pointer
                     self.keys += 1;
                 },
                 .file_drop => |drop| switch (drop) {
-                    .entered => |e| if (e.paths.paths().len == 1 and std.mem.eql(u8, e.paths.paths()[0], "/drag file")) {
-                        self.entered = e.position.x.value;
+                    .entered => |e| {
+                        self.entries += 1;
+                        if (e.paths.paths().len == 1 and std.mem.eql(u8, e.paths.paths()[0], "/drag file"))
+                            self.entered = e.position.x.value;
                     },
                     .pending => |e| self.pending = e.position.x.value,
                     .submit => |e| self.submitted = e.position.x.value,
@@ -370,6 +373,56 @@ test "Wayland socketpair decodes registry, output, shell, seat, text and pointer
     try peer.packet(standard, 2, &.{});
     try peer.deliver(client);
     try expect(events.entered == null and !state.clipboard.busy());
+    // Exercise the real offer pipe with a small limit. A complete URI at
+    // the boundary is still provisional until EOF, even across dispatches.
+    const uri = "file:///drag%20file\r\n";
+    const Case = enum { oversized, expired, exact };
+    for ([_]Case{ .oversized, .expired, .exact }, 0..) |case, i| {
+        const id = 0xff000004 + @as(u32, @intCast(i));
+        events.entered = null;
+        events.pending = null;
+        events.submitted = null;
+        const before = events.entries;
+        try peer.offer(standard, id, "text/uri-list");
+        try peer.packet(standard, 1, &.{ 8 + @as(u32, @intCast(i)), surface, 256, 512, id });
+        try peer.deliver(client);
+        const reader = &state.clipboard.drag.?.reader.?;
+        try std.testing.expectEqual(@import("../linux_platform/dispatcher.zig").max_pipe_read_bytes, reader.limit);
+        reader.limit = uri.len;
+        {
+            const fd = try peer.takePipe(client);
+            defer n.close(fd);
+            try expect(sys.write(fd, uri.ptr, uri.len) == uri.len);
+            try peer.deliver(client);
+            try expect(events.entries == before and state.clipboard.busy());
+            try std.testing.expectEqual(uri.len, reader.bytes.items.len);
+            switch (case) {
+                .oversized => try expect(sys.write(fd, "#", 1) == 1),
+                .expired => {
+                    // The peer keeps the pipe open and silent. The deadline alone
+                    // must wake dispatch and cancel the read without waiting for EOF.
+                    reader.deadline = .zero;
+                    const poll = try client.prepare();
+                    try client.dispatch(0);
+                    try expect(poll.timeout != null and poll.timeout.?.nanoseconds == 0);
+                    try expect(state.clipboard.drag == null);
+                },
+                .exact => {},
+            }
+        }
+        if (case != .expired) try peer.deliver(client);
+        try expect(!state.clipboard.busy() and state.clipboard.deadline() == null);
+        try peer.packet(standard, 3, &.{ 4, 1536, 768 });
+        try peer.packet(standard, 4, &.{});
+        try peer.deliver(client);
+        try expect(state.clipboard.drag == null);
+        if (case == .exact) {
+            try expect(events.entries == before + 1 and events.entered == 1);
+            try expect(events.pending == 6 and events.submitted == 6);
+        } else {
+            try expect(events.entries == before and events.pending == null and events.submitted == null);
+        }
+    }
     client.hideCursorUntilMouseMoves();
     try expect(!client.isCursorVisible());
     try peer.packet(state.pointer_proxy.?, 2, &.{ 1, 512, 768 });
