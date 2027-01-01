@@ -204,15 +204,10 @@ fn position(w: *W, info: Id) @import("../macos_window.zig").Point {
 fn enter(w: *W, info: Id) !bool {
     const board = n.get(info, "draggingPasteboard") orelse return false;
     const list = send(?Id, board, "propertyListForType:", .{n.NSFilenamesPboardType}) orelse return false;
-    if (!n.is(list, "NSArray")) return false;
-    const names = try w.allocator.alloc([]const u8, n.count(list));
-    defer w.allocator.free(names);
-    for (names, 0..) |*name, i| {
-        const file = n.item(list, i);
-        if (!n.is(file, "NSString")) return false;
-        name.* = n.bytes(file);
-    }
-    return w.drag.deliver(w, .{ .entered = .{ .position = position(w, info), .paths = .init(names) } });
+    const Pasteboard = @import("../macos_services.zig").Pasteboard;
+    var paths = (try Pasteboard.readPaths(w.allocator, list)) orelse return false;
+    defer paths.deinit();
+    return w.drag.deliver(w, .{ .entered = .{ .position = position(w, info), .paths = paths.asExternalPaths() } });
 }
 fn update(obj: Id, cmd: Sel, info: Id) callconv(.c) usize {
     const w = W.acquire(obj) orelse return 0;

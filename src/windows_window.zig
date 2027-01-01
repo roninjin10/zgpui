@@ -988,6 +988,7 @@ test "Windows hidden HWND routes key, title, size, hit, paint and close through 
     try std.testing.expectEqualStrings("GPUI hidden 日本", handle.getTitle());
     const Listener = struct {
         keys_seen: usize = 0,
+        paints: usize = 0,
         frames: usize = 0,
         closes: usize = 0,
         allow: bool = false,
@@ -1001,6 +1002,7 @@ test "Windows hidden HWND routes key, title, size, hit, paint and close through 
             return .{ .propagate = false };
         }
         fn frame(self: *@This(), options: t.RequestFrameOptions) void {
+            self.paints += 1;
             if (options.force_render) self.frames += 1;
         }
         fn close(self: *@This()) void {
@@ -1026,6 +1028,18 @@ test "Windows hidden HWND routes key, title, size, hit, paint and close through 
     try std.testing.expectEqual(0, listener.frames);
     _ = w.SendMessageW(h, 0x404, 0xcafe, 0);
     try std.testing.expectEqual(1, listener.frames);
+    // Two WM_SIZE/SIZE_MINIMIZED notifications must leave the frame
+    // callback available to the first WM_PAINT after restoration.
+    const before_minimize = listener.paints;
+    for (0..2) |_| {
+        _ = w.SendMessageW(h, 0x05, 1, 0);
+        _ = w.SendMessageW(h, 0x0f, 0, 0);
+        try std.testing.expectEqual(before_minimize, listener.paints);
+    }
+    _ = w.SendMessageW(h, 0x05, 0, 0);
+    const restored = listener.paints;
+    _ = w.SendMessageW(h, 0x0f, 0, 0);
+    try std.testing.expectEqual(restored + 1, listener.paints);
     _ = w.SendMessageW(h, 0x10, 0, 0);
     try std.testing.expectEqual(0, listener.closes);
     listener.allow = true;

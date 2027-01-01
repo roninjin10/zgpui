@@ -3,6 +3,7 @@
 //! 8033604e6b36262fd4548998ff5d0091d824ff37.
 
 const std = @import("std");
+const ime = @import("ime.zig");
 const ns = @import("native.zig");
 const keys = @import("../keystroke.zig");
 const translation = @import("translation.zig");
@@ -102,7 +103,8 @@ pub fn parseKeystroke(allocator: Allocator, event: ns.Object) !Keystroke {
     }
     var layout = try translation.KeyTranslator.init();
     defer layout.deinit();
-    return parsePrintable(allocator, ns.get(u16, event, "keyCode"), mods, &layout);
+    const typed = if (ime.controlOption(mods)) ns.utf8(ns.get(?ns.Object, event, "characters")) else "";
+    return parsePrintable(allocator, ns.get(u16, event, "keyCode"), mods, &layout, typed);
 }
 
 fn asciiOnly(text: []const u8) bool {
@@ -120,7 +122,7 @@ fn alwaysUseCommandLayout(layout: anytype) bool {
         asciiOnly(layout.translate(0, .command()).slice());
 }
 
-fn parsePrintable(allocator: Allocator, code: u16, modifiers: Modifiers, layout: anytype) Allocator.Error!Keystroke {
+fn parsePrintable(allocator: Allocator, code: u16, modifiers: Modifiers, layout: anytype, native_text: []const u8) Allocator.Error!Keystroke {
     var mods = modifiers;
     // Character input comes from the original layout, even when the shortcut
     // uses the ASCII Command layout. Never apply Caps Lock here.
@@ -137,7 +139,7 @@ fn parsePrintable(allocator: Allocator, code: u16, modifiers: Modifiers, layout:
     }
     return (Keystroke{
         .key = key.slice(),
-        .key_char = if (produces_text) typed.slice() else null,
+        .key_char = if (produces_text) typed.slice() else if (ime.printable(native_text)) native_text else null,
         .modifiers = mods,
     }).clone(allocator);
 }
@@ -243,7 +245,7 @@ const LayoutCase = struct {
     }
 
     fn check(self: LayoutCase, mods: Modifiers, key: []const u8, char: ?[]const u8, shift: bool) !void {
-        var actual = try parsePrintable(testing.allocator, 1, mods, self);
+        var actual = try parsePrintable(testing.allocator, 1, mods, self, "");
         defer actual.deinit(testing.allocator);
         var expected_mods = mods;
         expected_mods.shift = shift;
@@ -295,5 +297,17 @@ test "all printable modifier combinations retain shortcut bits and gate text cor
         else
             "l";
         try layout.check(mods, "l", char, mods.shift);
+    }
+}
+
+test "Control+Option retains printable AppKit characters independently of the shortcut layout" {
+    const pool = ns.objc_autoreleasePoolPush();
+    defer ns.objc_autoreleasePoolPop(pool);
+    const flags = ModifierFlags{ .control = true, .option = true };
+    for ([_][:0]const u8{ ",", "å", "á", " ", "1" }) |text| {
+        const event = try fixture.key(10, flags.raw(), text, false, 0);
+        var stroke = try parseKeystroke(testing.allocator, event);
+        defer stroke.deinit(testing.allocator);
+        try testing.expectEqualStrings(text, stroke.key_char.?);
     }
 }

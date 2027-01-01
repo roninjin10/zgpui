@@ -40,6 +40,7 @@ pub const platformInputFromNative = events.platformInputFromNative;
 pub const normalizeClick = events.normalizeClick;
 pub const isImeInputSourceActive = ime.isImeInputSourceActive;
 pub const shouldSendKeyToImeFirst = ime.shouldSendKeyToImeFirst;
+pub const insertUnhandledKey = ime.insertUnhandledKey;
 pub const insertHeldKey = ime.insertHeldKey;
 
 test {

@@ -199,11 +199,11 @@ fn imeFirst(w: *W, stroke: *const keys.Keystroke) bool {
     const h: ?*InputHandler = if (borrow) |*b| &b.value else null;
     return events.shouldSendKeyToImeFirst(stroke, h);
 }
-fn held(w: *W, key: *const interactive.KeyDownEvent) !bool {
+fn insertUnhandled(w: *W, key: *const interactive.KeyDownEvent) !bool {
     var borrow = w.text.handler.borrow() orelse return false;
     defer borrow.finish(!w.closed);
     const h = &borrow.value;
-    return events.insertHeldKey(key, @as(?*InputHandler, h));
+    return events.insertUnhandledKey(key, @as(?*InputHandler, h));
 }
 fn keyEvent(w: *W, native: Id, equivalent: bool) !bool {
     var event = (try events.platformInputFromNative(w.allocator, native, w.contentSize().height)) orelse return false;
@@ -220,7 +220,7 @@ fn keyEvent(w: *W, native: Id, equivalent: bool) !bool {
         w.text.command = prev;
         return command.handled orelse (consumed or w.pass(event));
     }
-    if (w.pass(event) or try held(w, &key)) return true;
+    if (w.pass(event) or try insertUnhandled(w, &key)) return true;
     if (equivalent and !key.keystroke.modifiers.eql(.functionKey())) return false;
     return sendToIme(w, native);
 }

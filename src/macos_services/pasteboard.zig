@@ -209,7 +209,9 @@ pub const Pasteboard = struct {
         return send(?Id, self.inner, "types", .{});
     }
 
-    fn readPaths(allocator: Allocator, files: ?Id) !?clipboard.ExternalPaths {
+    /// Decode an NSFilenamesPboardType property list for clipboard or drag input.
+    /// The caller owns the resulting paths. Ignore malformed entries individually.
+    pub fn readPaths(allocator: Allocator, files: ?Id) !?clipboard.ExternalPaths {
         const list = files orelse return null;
         if (!objc.flag(list, "isKindOfClass:", .{objc.class("NSArray")})) return null;
         var names: std.ArrayList([]const u8) = .empty;

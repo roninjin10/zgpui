@@ -40,13 +40,35 @@ fn imeFirst(stroke: *const Keystroke, handler: anytype, comptime active: fn () b
     if (mods.control or mods.function or mods.platform) return false;
     // A candidate menu can consume arrows or Escape without marked text.
     const text = stroke.key_char orelse return true;
+    if (!printable(text)) return false;
+    const h = handler orelse return false;
+    if (!active()) return false;
+    return if (mods.alt) h.queryPrefersImeForKeystroke(stroke) else h.queryPrefersImeForPrintableKeys();
+}
+
+pub fn controlOption(mods: @import("../keystroke.zig").Modifiers) bool {
+    return mods.control and mods.alt and !mods.platform and !mods.function;
+}
+
+pub fn printable(text: []const u8) bool {
     var it = (std.unicode.Utf8View.init(text) catch return false).iterator();
     while (it.nextCodepoint()) |c| {
         if (c <= 0x1f or (c >= 0x7f and c <= 0x9f)) return false;
     }
+    return text.len != 0;
+}
+
+/// AppKit sends key equivalents before keyDown. Insert unbound text here
+/// because the matching keyDown is suppressed as a duplicate.
+pub fn insertUnhandledKey(event: *const KeyDownEvent, handler: anytype) std.mem.Allocator.Error!bool {
+    if (try insertHeldKey(event, handler)) return true;
+    const stroke = event.keystroke;
+    if (!controlOption(stroke.modifiers)) return false;
+    const text = stroke.key_char orelse return false;
+    if (!printable(text)) return false;
     const h = handler orelse return false;
-    if (!active()) return false;
-    return if (mods.alt) h.queryPrefersImeForKeystroke(stroke) else h.queryPrefersImeForPrintableKeys();
+    try h.replaceTextInRange(null, text);
+    return true;
 }
 
 /// For a held key left unhandled by ordinary dispatch, insert its character
@@ -177,4 +199,26 @@ test "repeat fallback respects press-and-hold, handler absence and edit failures
     try testing.expectEqualStrings("Ω", handler.inserted.?);
     down.keystroke.key_char = null;
     try testing.expect(!try insertHeldKey(&down, h));
+}
+
+test "Control+Option fallback inserts text only for unmodified printable layout output" {
+    var handler = Handler{ .hold = true };
+    const h: ?*Handler = &handler;
+    var down: KeyDownEvent = .{ .keystroke = .{ .key = "a", .key_char = "å", .modifiers = .{ .control = true, .alt = true, .shift = true } } };
+    try testing.expect(!try insertUnhandledKey(&down, @as(?*Handler, null)));
+    try testing.expect(try insertUnhandledKey(&down, h));
+    try testing.expectEqualStrings("å", handler.inserted.?);
+    handler.inserted = null;
+    for ([_][]const u8{ "", "\r", "\n", "a\x7f", "a\u{85}" }) |text| {
+        down.keystroke.key_char = text;
+        try testing.expect(!try insertUnhandledKey(&down, h));
+    }
+    down.keystroke.key_char = ",";
+    inline for (.{ "alt", "control", "platform", "function" }) |field| {
+        const flag = &@field(down.keystroke.modifiers, field);
+        flag.* = !flag.*;
+        try testing.expect(!try insertUnhandledKey(&down, h));
+        flag.* = !flag.*;
+    }
+    try testing.expect(handler.inserted == null);
 }
