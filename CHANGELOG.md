@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cancelling Wayland text composition now clears the marked text without reporting a document deletion. An empty preedit leaves an ordinary selection intact and lets the next frame apply updated input hints.
+- Linux pipe reads now share one timeout across all chunks. Wayland sends regular-file clipboard writes to the blocking pool even on filesystems that accept them for polling.
+
 - [GPUI 83aa0dee](https://github.com/zed-industries/gpui/commit/83aa0deeee72712eb20a3a063d6817a65fffef11) requires a text configuration method on every platform window. Custom backends must implement `setTextInputConfiguration`. An explicit no-op is sufficient for unsupported platforms. Wayland sends assistance hints after the frame and defers hint changes during composition.
 
 - Advance the comparison target to [GPUI 5a09cf57](https://github.com/zed-industries/gpui/commit/5a09cf57d011855eba165537805d8cb2b07238e4). The six changes since `17109f07` cover the following behaviors.

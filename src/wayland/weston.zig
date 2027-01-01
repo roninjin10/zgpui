@@ -377,6 +377,7 @@ test "Wayland socketpair decodes registry, output, shell, seat, text and pointer
     try peer.packet(win.xdg.?, 0, &.{2});
     try peer.deliver(client);
     try expect(client.isCursorVisible() and !handle.isMaximized() and handle.visibility() == .visible);
+    try exerciseIme(peer, client, handle, win);
     const Modal = struct {
         requests: usize = 0,
         closes: usize = 0,
@@ -475,4 +476,86 @@ test "Wayland pending clipboard and primary reads leave display dispatch live an
         try t.expectEqualStrings("first\n二", text);
         try expect(client.readClipboard(kind, &.{}) == null);
     }
+}
+
+// Inspect the actual text-input-v3 requests. Keep each opcode followed by
+// its payload, skipping unrelated surface and callback traffic.
+fn expectIme(peer: Peer, client: c.WaylandClient, expected: []const u32) !void {
+    const state = client.state;
+    const id = w.wl_proxy_get_id(state.ime.proxy.?);
+    if (w.wl_display_flush(state.display) < 0) return error.FlushFailed;
+    var data: [2048]u32 = undefined;
+    const bytes = std.mem.sliceAsBytes(&data);
+    var used: usize = 0;
+    var fds = [_]sys.pollfd{.{ .fd = peer.fd, .events = sys.POLL.IN, .revents = 0 }};
+    while (sys.poll(&fds, 1, 0) == 1) {
+        const count = sys.read(peer.fd, bytes[used..].ptr, bytes.len - used);
+        if (sys.errno(count) != .SUCCESS or count == 0) return error.InvalidPacket;
+        used += @intCast(count);
+    }
+    var index: usize = 0;
+    var rest = expected;
+    while (index * 4 < used) {
+        if ((index + 2) * 4 > used) return error.TruncatedHeader;
+        const header = data[index + 1];
+        const size = header >> 16;
+        if (size < 8 or size % 4 != 0 or index * 4 + size > used) return error.InvalidPacket;
+        const next = index + size / 4;
+        if (data[index] == id) {
+            try expect(rest.len >= next - index - 1);
+            try std.testing.expectEqual(rest[0], header & 0xffff);
+            try std.testing.expectEqualSlices(u32, rest[1 .. next - index - 1], data[index + 2 .. next]);
+            rest = rest[next - index - 1 ..];
+        }
+        index = next;
+    }
+    try std.testing.expectEqual(0, rest.len);
+}
+
+fn exerciseIme(peer: Peer, client: c.WaylandClient, handle: p.PlatformWindow, win: *window.WaylandWindow) !void {
+    const input = @import("input.zig");
+    const Field = struct {
+        fn accepts(_: p.AnyInputHandler) bool {
+            return true;
+        }
+        fn area(_: p.AnyInputHandler) ?p.Bounds {
+            return null;
+        }
+        fn edit(_: p.AnyInputHandler, _: input.Edit) !void {}
+        fn frame(_: *window.WaylandWindow, _: p.types.RequestFrameOptions) void {}
+    };
+    const state = client.state;
+    const ime = state.ime.proxy.?;
+    state.bridge = .{ .accepts = Field.accepts, .area = Field.area, .edit = Field.edit };
+    defer state.bridge = null;
+    handle.setInputHandler(try p.AnyInputHandler.init(std.testing.allocator, Field{}));
+    handle.onRequestFrame(.init(win, Field.frame));
+    win.focus(true);
+    try expectIme(peer, client, &.{});
+    handle.setTextInputConfiguration(.{ .autocapitalize = .words, .suggestions = true });
+    try peer.packet(ime, 0, &.{w.wl_proxy_get_id(win.surface)});
+    try peer.deliver(client);
+    // enable, set_content_type(titlecase | spellcheck | completion, normal), commit.
+    try expectIme(peer, client, &.{ 1, 5, 35, 0, 7 });
+    try peer.packet(ime, 2, &.{ 2, 'x', 0, 1 });
+    try peer.packet(ime, 5, &.{1});
+    try peer.deliver(client);
+    handle.setTextInputConfiguration(.{ .autocapitalize = .sentences });
+    win.frame(null, .native_callback);
+    try expectIme(peer, client, &.{});
+
+    // Empty preedit ends composition even if done arrives in a later dispatch.
+    try peer.packet(ime, 2, &.{ 1, 0, 0, 0 });
+    try peer.deliver(client);
+    win.frame(null, .native_callback);
+    try expectIme(peer, client, &.{ 1, 5, 4, 0, 7 });
+    try peer.packet(ime, 5, &.{2});
+    try peer.deliver(client);
+    handle.setTextInputConfiguration(.{ .autocapitalize = .sentences, .input_action = .send });
+    win.frame(null, .native_callback);
+    try expectIme(peer, client, &.{});
+    var removed = handle.takeInputHandler().?;
+    defer removed.deinit();
+    win.frame(null, .native_callback);
+    try expectIme(peer, client, &.{ 2, 7 });
 }

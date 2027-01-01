@@ -12,6 +12,7 @@ const Range = @import("../input.zig").UTF16Range;
 pub const Edit = union(enum) {
     insert: []const u8,
     pointer_commit: []const u8,
+    /// An empty string cancels marked text without editing the selection.
     mark: struct { text: []const u8, selection: ?Range = null },
     unmark,
     delete,
@@ -35,7 +36,14 @@ pub const InputBridge = struct {
                 switch (value) {
                     .insert => |text| try target.replaceTextInRange(null, text),
                     .pointer_commit => |text| try target.commitTextOnPointerPress(text),
-                    .mark => |v| try target.replaceAndMarkTextInRange(null, v.text, v.selection),
+                    .mark => |v| {
+                        if (v.text.len != 0) {
+                            try target.replaceAndMarkTextInRange(null, v.text, v.selection);
+                        } else if (target.markedTextRange() != null) {
+                            // Cancelling composition is not a document deletion.
+                            try target.replaceAndMarkTextInRange(null, "", null);
+                        }
+                    },
                     .unmark => target.unmarkText(),
                     .delete => if (target.markedTextRange()) |range| try target.replaceTextInRange(range, ""),
                 }
@@ -104,7 +112,7 @@ pub const Ime = struct {
             .text = text,
             .selection = if (text) |bytes| utf8ByteRangeToUtf16Range(bytes, begin, end) else null,
         };
-        self.composing = true;
+        self.composing = if (text) |bytes| bytes.len != 0 else false;
     }
     fn done(self: *Ime, c: anytype) ?p.Bounds {
         const pending = self.pending;
@@ -121,10 +129,10 @@ pub const Ime = struct {
                 self.composing = false;
                 return null;
             }
-            if (value.text) |text| if (text.len != 0) {
-                win.edit(.{ .mark = .{ .text = text, .selection = value.selection } });
+            if (value.text) |text| {
+                win.edit(.{ .mark = .{ .text = text, .selection = if (text.len == 0) null else value.selection } });
                 return if (c.key_focus == win) win.imeArea() else null;
-            };
+            }
         }
         self.composing = false;
         win.edit(.delete);
@@ -419,7 +427,15 @@ test "Wayland typed AnyInputHandler bridge edits marked ranges only and retains 
     const handler = owned.get(Handler).?;
     try std.testing.expect(bridge.accepts(owned) and bridge.area(owned).?.origin.x.value == 7);
     try bridge.edit(owned, .delete);
+    try bridge.edit(owned, .{ .mark = .{ .text = "", .selection = .init(0, 0) } });
     try std.testing.expectEqual(0, handler.edits);
+    try bridge.edit(owned, .{ .mark = .{ .text = "kan", .selection = .init(0, 3) } });
+    try bridge.edit(owned, .{ .mark = .{ .text = "", .selection = .init(0, 0) } });
+    try std.testing.expectEqual(2, handler.edits);
+    try std.testing.expect(handler.marked == null and handler.deleted == null);
+    try std.testing.expectEqualStrings("", handler.last);
+    try bridge.edit(owned, .{ .mark = .{ .text = "" } });
+    try std.testing.expectEqual(2, handler.edits);
     try bridge.edit(owned, .{ .mark = .{ .text = "😀", .selection = .init(0, 2) } });
     try bridge.edit(owned, .delete);
     try std.testing.expectEqual(Range.init(0, 2), handler.deleted.?);
@@ -494,9 +510,16 @@ test "Wayland IME preedit belongs to its focused window until done" {
     _ = ime.done(&client);
     try t.expectEqual(1, b.marks);
     try t.expectEqual(Range.init(1, 3), b.selection.?);
+    try t.expect(ime.composing);
     try ime.preedit(t.allocator, &b, "", 0, 0);
+    try t.expect(!ime.composing);
     _ = ime.done(&client);
-    try t.expectEqual(1, b.marks);
+    try t.expectEqual(2, b.marks);
+    try t.expect(b.selection == null);
+    try t.expectEqual(0, b.deletes);
+    try ime.preedit(t.allocator, &b, null, -1, -1);
+    try t.expect(!ime.composing);
+    _ = ime.done(&client);
     try t.expectEqual(1, b.deletes);
     try t.expect(!ime.composing);
     try ime.preedit(t.allocator, &b, "x", 0, 1);
