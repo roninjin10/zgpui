@@ -18,6 +18,7 @@ const Recorder = struct {
     drops: usize = 0,
     waits: usize = 0,
     invalidated: usize = 0,
+    async_kind: ?clip.ClipboardKind = null,
     after: usize = 0,
     settings: usize = 0,
     prepared: bool = false,
@@ -86,6 +87,10 @@ const Recorder = struct {
         }
         pub fn readClipboard(self: *Client, _: clip.ClipboardKind, _: *const clip.ClipboardImagePreferences) ?clip.ClipboardItem {
             return if (self.item) |item| item.clone() else null;
+        }
+        pub fn readClipboardAsync(self: *Client, kind: clip.ClipboardKind, prefs: *const clip.ClipboardImagePreferences) p.ClipboardTask {
+            self.r.async_kind = kind;
+            return .ready(.{ .success = self.readClipboard(kind, prefs) });
         }
         pub fn invalidateClipboardReads(self: *Client) void {
             self.r.invalidated += 1;
@@ -161,6 +166,14 @@ test "linux deferred display transaction, opened-window race, retry, detach and 
     platform.setClipboardImagePreferences(.{});
     try equal(1, recorder.invalidated);
     platform.writeClipboard(.standard, try clip.ClipboardItem.from(test_alloc, "sample"));
+    {
+        var paste = platform.readClipboardAsync(.primary);
+        defer paste.deinit();
+        var result = paste.poll(.noop).ready;
+        defer result.deinit();
+        try equal(clip.ClipboardKind.primary, recorder.async_kind.?);
+        try expect(result.success != null);
+    }
     var read = platform.readClipboard(.standard).?;
     defer read.deinit();
     {

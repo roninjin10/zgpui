@@ -12,7 +12,7 @@ import re
 import subprocess
 import tempfile
 
-REVISION = "17109f07a5a7f75b484de73404341b40497c957a"
+REVISION = "5a09cf57d011855eba165537805d8cb2b07238e4"
 HERE = Path(__file__).resolve().parent
 SRC = HERE.parents[1] / "src"
 

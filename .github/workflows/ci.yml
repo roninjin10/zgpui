@@ -117,7 +117,7 @@ jobs:
         if: runner.os == 'Linux'
         with:
           repository: zed-industries/gpui
-          ref: 17109f07a5a7f75b484de73404341b40497c957a
+          ref: 5a09cf57d011855eba165537805d8cb2b07238e4
           path: upstream
           persist-credentials: false
       - name: Compare geometry, layout, keyboard and text wrapping behavior with pinned Rust
@@ -142,7 +142,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: zed-industries/gpui
-          ref: 17109f07a5a7f75b484de73404341b40497c957a
+          ref: 5a09cf57d011855eba165537805d8cb2b07238e4
           path: upstream
           persist-credentials: false
       - run: python3 tools/reference.py --checkout upstream --require-mapping --check-sources

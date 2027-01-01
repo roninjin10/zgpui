@@ -12,6 +12,7 @@ const point = @import("input.zig").point;
 const Item = clip.ClipboardItem;
 const text_types = [_][:0]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain" };
 const files = "text/uri-list";
+const max_read_bytes = 512 * 1024 * 1024;
 const timeout: std.Io.Duration = .fromSeconds(4);
 const eql = std.mem.eql;
 fn image(item: *const Item) ?*const clip.Image {
@@ -85,6 +86,7 @@ const Reader = struct {
     watch: Watch = .{},
     bytes: std.ArrayList(u8) = .empty,
     deadline: std.Io.Timestamp,
+    limit: usize = max_read_bytes,
     fn init(obj: w.Obj, primary: bool, mime: [:0]const u8) !Reader {
         var fds: [2]i32 = undefined;
         if (sys.pipe2(&fds, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
@@ -111,10 +113,9 @@ const Reader = struct {
                 else => return error.ReadFailed,
             }
             if (count == 0) return true;
-            try self.bytes.appendSlice(a, buffer[0..@intCast(count)]);
-            // The upstream timeout is an inactivity timeout, even for a
-            // selection delivered in many small writes.
-            self.deadline = n.now().addDuration(timeout);
+            const len: usize = @intCast(count);
+            if (len > self.limit - self.bytes.items.len) return error.TransferTooLarge;
+            try self.bytes.appendSlice(a, buffer[0..len]);
         }
         return false;
     }
@@ -196,14 +197,51 @@ const Transfer = struct {
         return true;
     }
 };
+const WriteJob = struct {
+    pub const Output = void;
+    transfer: Transfer,
+    a: Allocator,
+
+    pub fn run(self: *WriteJob) void {
+        _ = self.transfer.pump();
+    }
+    pub fn deinit(self: *WriteJob) void {
+        self.transfer.deinit(self.a);
+    }
+};
+
+// Only the pipe request and flush touch Wayland. Serialize that short
+// operation with proxy destruction, never with waiting for the peer.
+const Lifetime = struct {
+    io: std.Io,
+    refs: std.atomic.Value(usize) = .init(1),
+    mutex: std.Io.Mutex = .init,
+    live: bool = true,
+
+    fn release(self: *Lifetime, a: Allocator) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) a.destroy(self);
+    }
+    fn close(self: *Lifetime, a: Allocator) void {
+        self.mutex.lockUncancelable(self.io);
+        self.live = false;
+        self.mutex.unlock(self.io);
+        self.release(a);
+    }
+};
+
 const Offer = struct {
+    lifetime: ?*Lifetime = null,
     obj: w.Obj,
     primary: bool,
     types: std.ArrayList([:0]u8) = .empty,
     fn deinit(self: *Offer, a: Allocator) void {
+        if (self.lifetime) |life| life.close(a);
+        self.freeTypes(a);
+        w.release(self.obj, if (self.primary) 1 else 2);
+    }
+    fn freeTypes(self: *Offer, a: Allocator) void {
         for (self.types.items) |mime| a.free(mime);
         self.types.deinit(a);
-        w.release(self.obj, if (self.primary) 1 else 2);
     }
     fn add(self: *Offer, a: Allocator, mime: []const u8) !void {
         try self.types.ensureUnusedCapacity(a, 1);
@@ -212,23 +250,6 @@ const Offer = struct {
     fn has(self: *const Offer, mime: []const u8) bool {
         for (self.types.items) |s| if (eql(u8, s, mime)) return true;
         return false;
-    }
-    fn receive(self: *const Offer, a: Allocator, display: w.Obj, mime: [:0]const u8) ![]u8 {
-        var reader = try Reader.init(self.obj, self.primary, mime);
-        defer reader.deinit(a);
-        if (w.wl_display_flush(display) < 0) return error.FlushFailed;
-        while (!try reader.pump(a)) {
-            const remaining = n.now().durationTo(reader.deadline).toMilliseconds();
-            if (remaining <= 0) return error.TransferTimeout;
-            var fds = [_]sys.pollfd{.{ .fd = reader.fd, .events = sys.POLL.IN }};
-            const rc = sys.poll(&fds, 1, @intCast(remaining));
-            if (rc == 0) return error.TransferTimeout;
-            switch (sys.errno(rc)) {
-                .INTR, .SUCCESS => {},
-                else => return error.PollFailed,
-            }
-        }
-        return reader.bytes.toOwnedSlice(a);
     }
     fn read(self: *const Offer, a: Allocator, prefs: *const clip.ClipboardImagePreferences, source: anytype) !?Item {
         for (self.types.items) |mime| if (isText(mime, true)) {
@@ -268,6 +289,59 @@ const Offer = struct {
         return null;
     }
 };
+const Receiver = struct {
+    offer: *const Offer,
+    display: w.Obj,
+    expires: std.Io.Timestamp,
+
+    fn open(self: Receiver, a: Allocator, mime: [:0]const u8) !Reader {
+        const life = self.offer.lifetime;
+        if (life) |l| l.mutex.lockUncancelable(l.io);
+        defer if (life) |l| l.mutex.unlock(l.io);
+        if (life) |l| if (!l.live) return error.ExpiredOffer;
+        if (n.now().nanoseconds >= self.expires.nanoseconds) return error.TransferTimeout;
+        var reader = try Reader.init(self.offer.obj, self.offer.primary, mime);
+        errdefer reader.deinit(a);
+        reader.deadline = self.expires;
+        if (w.wl_display_flush(self.display) < 0) return error.FlushFailed;
+        return reader;
+    }
+    fn receive(self: Receiver, a: Allocator, mime: [:0]const u8) ![]u8 {
+        var reader = try self.open(a, mime);
+        defer reader.deinit(a);
+        while (!try reader.pump(a)) {
+            const remaining = n.now().durationTo(reader.deadline).toMilliseconds();
+            if (remaining <= 0) return error.TransferTimeout;
+            var fds = [_]sys.pollfd{.{ .fd = reader.fd, .events = sys.POLL.IN }};
+            const rc = sys.poll(&fds, 1, @intCast(remaining));
+            if (rc == 0) return error.TransferTimeout;
+            switch (sys.errno(rc)) {
+                .INTR, .SUCCESS => {},
+                else => return error.PollFailed,
+            }
+        }
+        return reader.bytes.toOwnedSlice(a);
+    }
+};
+
+const ReadJob = struct {
+    pub const Output = clip.ClipboardReadResult;
+    a: Allocator,
+    display: w.Obj,
+    offer: Offer,
+    prefs: clip.ClipboardImagePreferences,
+
+    pub fn run(self: *ReadJob) Output {
+        const receiver = Receiver{ .offer = &self.offer, .display = self.display, .expires = n.now().addDuration(timeout) };
+        return .{ .success = self.offer.read(self.a, &self.prefs, receiver) catch null };
+    }
+    pub fn deinit(self: *ReadJob) void {
+        self.offer.freeTypes(self.a);
+        self.offer.lifetime.?.release(self.a);
+        self.prefs.deinit();
+    }
+};
+
 const Selection = struct {
     device: ?w.Obj = null,
     // A clipboard and file drag can be announced before either is selected.
@@ -330,6 +404,7 @@ const External = struct {
 pub const Clipboard = struct {
     selections: [2]Selection = .{ .{}, .{} },
     pid: [:0]u8,
+    workers: ?struct { io: std.Io, foreground: @import("../executor.zig").ForegroundExecutor } = null,
     outgoing: std.ArrayList(Transfer) = .empty,
     drag: ?Drag = null,
     external: ?External = null,
@@ -359,16 +434,34 @@ pub const Clipboard = struct {
         const offer = if (selection.current) |*value| value else return null;
         if (selection.cache) |item| return item.clone();
         if (offer.has(self.pid)) return if (selection.contents) |item| item.clone() else null;
-        const Receiver = struct {
-            offer: *const Offer,
-            display: w.Obj,
-            fn receive(r: @This(), a: Allocator, mime: [:0]const u8) ![]u8 {
-                return r.offer.receive(a, r.display, mime);
-            }
-        };
-        const item = try offer.read(c.a, prefs, Receiver{ .offer = offer, .display = c.display }) orelse return null;
+        const receiver = Receiver{ .offer = offer, .display = c.display, .expires = n.now().addDuration(timeout) };
+        const item = try offer.read(c.a, prefs, receiver) orelse return null;
         selection.cache = item.clone();
         return item;
+    }
+    pub fn readAsync(self: *Clipboard, c: anytype, kind: clip.ClipboardKind, prefs: *const clip.ClipboardImagePreferences) !p.ClipboardTask {
+        const selection = &self.selections[@backingInt(kind)];
+        const offer = if (selection.current) |*value| value else return .ready(.{ .success = null });
+        if (selection.cache != null or offer.has(self.pid))
+            return .ready(.{ .success = try self.read(c, kind, prefs) });
+        const workers = self.workers orelse return error.NoExecutor;
+        if (offer.lifetime == null) {
+            const life = try c.a.create(Lifetime);
+            life.* = .{ .io = workers.io };
+            offer.lifetime = life;
+        }
+        _ = offer.lifetime.?.refs.fetchAdd(1, .monotonic);
+        var job = ReadJob{
+            .a = c.a,
+            .display = c.display,
+            .offer = .{ .obj = offer.obj, .primary = offer.primary, .lifetime = offer.lifetime },
+            .prefs = prefs.clone(),
+        };
+        errdefer job.deinit();
+        for (offer.types.items) |mime| try job.offer.add(c.a, mime);
+        const bg = workers.foreground.backgroundExecutor();
+        defer bg.deinit();
+        return bg.spawnBlocking(job);
     }
     pub fn write(self: *Clipboard, c: anytype, kind: clip.ClipboardKind, item: Item) !void {
         var owned = item;
@@ -428,7 +521,22 @@ pub const Clipboard = struct {
             }
             break :blk try item.text(a) orelse return;
         } else try a.dupe(u8, self.external.?.bytes);
-        self.outgoing.appendAssumeCapacity(.{ .fd = fd, .bytes = bytes });
+        errdefer a.free(bytes);
+        var transfer = Transfer{ .fd = fd, .bytes = bytes };
+        if (self.workers) |workers| {
+            // epoll refuses regular files and /dev/null. Never perform
+            // potentially blocking filesystem writes on the display thread.
+            if (self.poll_set == null) self.poll_set = readiness.Set.init() catch null;
+            if (self.poll_set == null or !transfer.watch.add(self.poll_set.?.fd, fd, sys.POLL.OUT)) {
+                const bg = workers.foreground.backgroundExecutor();
+                defer bg.deinit();
+                var task = try bg.spawnBlocking(WriteJob{ .a = a, .transfer = transfer });
+                queued = true;
+                task.detach();
+                return;
+            }
+        }
+        self.outgoing.appendAssumeCapacity(transfer);
         queued = true;
     }
     pub fn event(self: *Clipboard, c: anytype, obj: w.Obj, op: u32, args: [*]w.Arg) !void {
@@ -627,6 +735,7 @@ test "Wayland Linux transfer handles partial writes, EOF, cancelled readers and 
     if (sys.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
     var reader: Reader = .{ .fd = fds[0], .deadline = n.now().addDuration(timeout) };
     defer reader.deinit(a);
+    const expires = reader.deadline;
     const bytes = try a.alloc(u8, 1024 * 1024);
     defer a.free(bytes);
     @memset(bytes, 0x67);
@@ -640,6 +749,7 @@ test "Wayland Linux transfer handles partial writes, EOF, cancelled readers and 
     open = false;
     while (!try reader.pump(a)) {}
     try std.testing.expectEqualSlices(u8, bytes, reader.bytes.items);
+    try std.testing.expectEqual(expires, reader.deadline);
     reader.deadline = .zero;
     try std.testing.expectError(error.TransferTimeout, reader.pump(a));
     if (sys.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
@@ -672,4 +782,89 @@ test "Wayland Linux clipboard pipe wakes the display poll without reading the di
     try std.testing.expectEqual(sys.POLL.IN, clipboard.displayReady(poll[0].revents));
     clipboard.outgoing.pop().?.deinit(a);
     try std.testing.expect(clipboard.pollFd(display[0], sys.POLL.IN) == null);
+}
+
+test "Wayland read limit includes earlier chunks and permits exact EOF" {
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
+    const t = std.testing;
+    for ([_]bool{ false, true }) |overflow| {
+        var fds: [2]i32 = undefined;
+        if (sys.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
+        var reader = Reader{ .fd = fds[0], .deadline = n.now().addDuration(timeout), .limit = 3 };
+        defer reader.deinit(t.allocator);
+        {
+            defer n.close(fds[1]);
+            try t.expectEqual(3, sys.write(fds[1], "abc", 3));
+            try t.expect(!try reader.pump(t.allocator));
+            if (overflow) try t.expectEqual(1, sys.write(fds[1], "d", 1));
+        }
+        if (overflow) try t.expectError(error.TransferTooLarge, reader.pump(t.allocator)) else try t.expect(try reader.pump(t.allocator));
+        try t.expectEqualStrings("abc", reader.bytes.items);
+    }
+}
+
+test "Wayland async reads survive selection replacement before the worker runs" {
+    const t = std.testing;
+    const a = t.allocator;
+    var runtime = try @import("../scheduler.zig").TestRuntime.init(a, t.io, .{});
+    defer runtime.deinit();
+    const ts = runtime.scheduler();
+    const fg = @import("../executor.zig").ForegroundExecutor.fromLocal(ts.foreground());
+    defer fg.deinit();
+    var clipboard = try Clipboard.init(a);
+    defer clipboard.deinit(a);
+    clipboard.workers = .{ .io = t.io, .foreground = fg };
+    const client = struct { a: Allocator, display: w.Obj }{ .a = a, .display = undefined };
+    for (&clipboard.selections, 0..) |*selection, i| {
+        selection.current = .{ .obj = undefined, .primary = i == 1 };
+        const offer = &selection.current.?;
+        defer {
+            if (offer.lifetime) |life| life.close(a);
+            offer.freeTypes(a);
+            selection.current = null;
+        }
+        try offer.add(a, text_types[0]);
+        var task = try clipboard.readAsync(&client, @fromBackingInt(@intCast(i)), &.{});
+        defer task.deinit();
+        try t.expect(task.poll(.noop) == .pending);
+        offer.lifetime.?.close(a);
+        offer.lifetime = null;
+        try ts.run();
+        var result = task.poll(.noop).ready;
+        defer result.deinit();
+        try t.expect(result.success == null);
+    }
+}
+
+test "Wayland Linux sends regular files on the blocking pool" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var runtime = try @import("../scheduler.zig").TestRuntime.init(a, t.io, .{});
+    defer runtime.deinit();
+    const ts = runtime.scheduler();
+    const fg = @import("../executor.zig").ForegroundExecutor.fromLocal(ts.foreground());
+    defer fg.deinit();
+    var clipboard = try Clipboard.init(a);
+    defer clipboard.deinit(a);
+    clipboard.workers = .{ .io = t.io, .foreground = fg };
+    clipboard.selections[0].contents = try Item.newString(a, "hello");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "paste", .{});
+    try clipboard.send(a, file.handle, text_types[0], 0);
+    try t.expect(!clipboard.busy());
+    try t.expectEqual(0, (try tmp.dir.statFile(t.io, "paste", .{})).size);
+    try ts.run();
+    const contents = try tmp.dir.readFileAlloc(t.io, "paste", a, .limited(16));
+    defer a.free(contents);
+    try t.expectEqualStrings("hello", contents);
+}
+
+test "Wayland expired clipboard reads never request another format" {
+    const a = std.testing.allocator;
+    const offer = Offer{ .obj = undefined, .primary = false };
+    const receiver = Receiver{ .offer = &offer, .display = undefined, .expires = .zero };
+    try std.testing.expectError(error.TransferTimeout, receiver.receive(a, text_types[0]));
+    try std.testing.expectError(error.TransferTimeout, receiver.receive(a, "image/png"));
 }

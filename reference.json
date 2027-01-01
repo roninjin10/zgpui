@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/zed-industries/gpui",
-  "revision": "17109f07a5a7f75b484de73404341b40497c957a",
+  "revision": "5a09cf57d011855eba165537805d8cb2b07238e4",
   "facade": [
     "GlobalContext as BorrowAppContext",
     "accesskit",
@@ -1001,6 +1001,7 @@
       "test_fonts/GpuiTestFallback-Regular.ttf",
       "test_fonts/GpuiTestFeatures.ttf",
       "test_fonts/GpuiTestFormat13.ttf",
+      "test_fonts/GpuiTestOS2Version1.ttf",
       "test_fonts/GpuiTestVariable.ttf",
       "test_fonts/GpuiTestWeightAxis.ttf",
       "test_fonts/GpuiTestWithoutM.ttf",
@@ -1009,6 +1010,7 @@
       "test_fonts/make_test_fallback_fonts.py",
       "test_fonts/make_test_features_font.py",
       "test_fonts/make_test_format_13_font.py",
+      "test_fonts/make_test_os2_version_1_font.py",
       "test_fonts/make_test_variable_font.py",
       "test_fonts/make_test_without_m_font.py",
       "test_fonts/make_test_without_space_font.py",
@@ -1171,6 +1173,7 @@
       "src/window/native_views.rs",
       "src/window_appearance.rs",
       "tests/native/driver.rs",
+      "tests/native/file_drop.rs",
       "tests/native/input.rs",
       "tests/native/input/capture.rs",
       "tests/native/input/ime.rs",

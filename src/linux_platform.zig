@@ -491,6 +491,13 @@ pub const LinuxPlatform = struct {
         return c.client.call("readClipboard", .{ kind, &self.preferences });
     }
 
+    pub fn readClipboardAsync(self: *LinuxPlatform, kind: clip.ClipboardKind) p.ClipboardTask {
+        if (self.connection) |c| {
+            if (c.client.has("readClipboardAsync")) return c.client.call("readClipboardAsync", .{ kind, &self.preferences });
+        }
+        return .ready(.{ .success = self.readClipboard(kind) });
+    }
+
     pub fn onKeyboardLayoutChange(self: *LinuxPlatform, cb: p.VoidCallback) void {
         self.common.callbacks.keyboard_layout_change.replace(cb);
     }

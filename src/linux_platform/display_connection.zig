@@ -65,6 +65,7 @@ pub const Client = binding.Binding(struct {
     hideCursorUntilMouseMoves: fn () void,
     isCursorVisible: fn () bool,
     writeClipboard: fn (clip.ClipboardKind, clip.ClipboardItem) void,
+    readClipboardAsync: ?fn (clip.ClipboardKind, *const clip.ClipboardImagePreferences) p.ClipboardTask,
     readClipboard: fn (clip.ClipboardKind, *const clip.ClipboardImagePreferences) ?clip.ClipboardItem,
     invalidateClipboardReads: ?fn () void,
     windowIdentifier: ?fn () ?[]const u8,

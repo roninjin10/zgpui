@@ -596,6 +596,7 @@ pub fn ClientFor(comptime PollType: type, comptime SettingType: type) type {
         }
         pub fn deinit(self: *Self) void {
             const c = self.state;
+            c.clipboard.workers = null;
             c.hooks = .{};
             if (c.prepared) {
                 w.wl_display_cancel_read(c.display);
@@ -654,6 +655,9 @@ pub fn ClientFor(comptime PollType: type, comptime SettingType: type) type {
         }
         pub fn readClipboard(self: Self, kind: clip.ClipboardKind, prefs: *const clip.ClipboardImagePreferences) ?clip.ClipboardItem {
             return self.state.clipboard.read(self.state, kind, prefs) catch null;
+        }
+        pub fn readClipboardAsync(self: Self, kind: clip.ClipboardKind, prefs: *const clip.ClipboardImagePreferences) p.ClipboardTask {
+            return self.state.clipboard.readAsync(self.state, kind, prefs) catch .ready(.{ .failure = .unavailable });
         }
         pub fn invalidateClipboardReads(self: Self) void {
             self.state.clipboard.invalidate();
@@ -782,6 +786,7 @@ pub fn factory(comptime linux: type, config: *const Config) linux.Factory {
                 },
             });
             errdefer client.deinit();
+            client.state.clipboard.workers = .{ .io = request.io, .foreground = request.common.foreground_executor };
             if (client.state.gpu_device) |dev| {
                 if (linux.compositorGpuHintFromDevT(request.io, dev)) |gpu| {
                     client.state.gpu_hint = .{ .vendor_id = gpu.vendor_id, .device_id = gpu.device_id };

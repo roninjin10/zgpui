@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Advance the comparison target to [GPUI 5a09cf57](https://github.com/zed-industries/gpui/commit/5a09cf57d011855eba165537805d8cb2b07238e4). The six changes since `17109f07` cover the following behaviors.
+  - Wayland clipboard reads share a four-second deadline across formats. Clipboard and file-drop transfers accept up to 512 MiB each. Asynchronous reads and writes to regular files use the blocking pool.
+  - AppKit inserts printable Control+Option text after shortcut dispatch. Dragging a mixed list keeps valid file paths.
+  - A Windows regression test checks that two minimize messages leave the frame callback available after restore.
+  - Linux text metrics measure H and x when the font omits their heights. Draw-order insertion uses the unique containing subtree when one exists.
+
 - Web text fields now give AltGr input priority over conflicting shortcuts. Mac and iOS hardware keyboards keep Option shortcuts first.
 
 - Shortcut completion reuses the typed prefix and context matches across all candidate chords. A single-stroke shortcut that blocks every continuation now stops the search early.
