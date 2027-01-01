@@ -82,12 +82,16 @@ pub const KeyContext = struct {
         return result;
     }
 
-    pub fn clear(self: *KeyContext, allocator: Allocator) void {
-        for (self.entries.items) |entry| {
+    fn truncate(self: *KeyContext, allocator: Allocator, len: usize) void {
+        for (self.entries.items[len..]) |entry| {
             allocator.free(entry.key);
             if (entry.value) |v| allocator.free(v);
         }
-        self.entries.clearRetainingCapacity();
+        self.entries.shrinkRetainingCapacity(len);
+    }
+
+    pub fn clear(self: *KeyContext, allocator: Allocator) void {
+        self.truncate(allocator, 0);
     }
 
     pub fn deinit(self: *KeyContext, allocator: Allocator) void {
@@ -138,7 +142,11 @@ pub const KeyContext = struct {
         return .{ .rest = self.entries.items, .skip = self.primary() };
     }
 
+    /// Keep existing keys and restore the original entries if any copy fails.
+    /// As with add and set, growth can invalidate borrowed entry pointers.
     pub fn extend(self: *KeyContext, allocator: Allocator, other: KeyContext) !void {
+        const original_len = self.entries.items.len;
+        errdefer self.truncate(allocator, original_len);
         for (other.entries.items) |entry| try self.insert(allocator, entry);
     }
 
@@ -630,4 +638,25 @@ test "a compact descendant splits after a name but preserves Vim operator values
 
 test {
     _ = @import("context_properties.zig");
+}
+
+test "KeyContext extension preserves the original entries on allocation failure" {
+    const Check = struct {
+        fn run(gpa: Allocator, initial: *const KeyContext, extra: *const KeyContext) !void {
+            var context = try initial.clone(gpa);
+            defer context.deinit(gpa);
+            try context.extend(gpa, context);
+            try testing.expect(context.eql(initial.*));
+            context.extend(gpa, extra.*) catch |err| {
+                try testing.expect(context.eql(initial.*));
+                return err;
+            };
+            try testing.expectFmt("Editor mode=insert Focused lang=zig a b c d e f g h i j k l", "{f}", .{context});
+        }
+    };
+    var initial = try KeyContext.parse(alloc, "Editor mode=insert");
+    defer initial.deinit(alloc);
+    var extra = try KeyContext.parse(alloc, "Focused mode=normal lang=zig Editor a b c d e f g h i j k l");
+    defer extra.deinit(alloc);
+    try testing.checkAllAllocationFailures(alloc, Check.run, .{ &initial, &extra });
 }
