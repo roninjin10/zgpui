@@ -19,6 +19,12 @@ export function shortcutKey(e, mac) {
     if(e.code==="Space")return "space";
     return Object.hasOwn(symbols,e.code)?symbols[e.code][+!!e.shiftKey]:lower;
 }
+export function keyboardPacket(e,apple) {
+    const data=shortcutKey(e,apple);
+    const flags=mods(e)|(+e.getModifierState("CapsLock")<<4)|(+e.repeat<<5)|(+e.isComposing<<6)
+        |(+(data!==data.toUpperCase())<<7)|(+e.getModifierState("AltGraph")<<8);
+    return {text:e.key,data,flags};
+}
 export function predicted(event,candidates){
     let closest=Infinity,best;
     for(const p of candidates){
@@ -89,7 +95,7 @@ export function bindDOM(canvas,send) {
         listen(dprQuery,"change",watchDpr,{once:true});
         dirty();
     }
-    function attach() {
+    function attach(apple) {
         if (attached) return 0;
         attached=true;
         document.body.append(ime,...probes);
@@ -145,9 +151,7 @@ export function bindDOM(canvas,send) {
         },{passive:false});
         for(const name of ["contextmenu","dragover","drop"])listen(canvas,name,e=>e.preventDefault());
         for(const name of ["keydown","keyup"])listen(ime,name,e=>{
-            const lower=shortcutKey(e,/Mac/.test(navigator.platform));
-            const flags=mods(e)|(+e.getModifierState("CapsLock")<<4)|(+e.repeat<<5)|(+e.isComposing<<6)|(+(lower!==lower.toUpperCase())<<7);
-            if(send(name==="keydown"?26:27,{text:e.key,data:lower,flags}))e.preventDefault();
+            if(send(name==="keydown"?26:27,keyboardPacket(e,apple)))e.preventDefault();
         });
         listen(canvas,"focus",focus);
         listen(ime,"compositionstart",()=>send(43));
@@ -189,7 +193,7 @@ export function bindDOM(canvas,send) {
     function command(op,{flags,x,y,w,h,text,data,out}) {
         switch(op) {
         case 5: snapshot(out);break;
-        case 6:return attach();
+        case 6:return attach(!!(flags&1));
         case 7:dispose();break;
         case 8:frame=requestAnimationFrame(time=>{if(attached)send(2,{time});});break;
         case 9:

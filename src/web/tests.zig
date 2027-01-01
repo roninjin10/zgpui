@@ -4,6 +4,7 @@ const api = @import("../web.zig");
 const p = @import("../platform.zig");
 const h = api.host;
 const Mock = struct {
+    apple_keyboard: ?bool = null,
     sample: api.WebViewport = .{},
     job: u32 = 0,
     mode: u32 = 0,
@@ -29,6 +30,7 @@ const Mock = struct {
     fn invoke(raw: ?*anyopaque, op: h.Op, packet: h.Packet) f64 {
         const self: *Mock = @ptrCast(@alignCast(raw.?));
         switch (op) {
+            .attach => self.apple_keyboard = packet.flags & 1 != 0,
             .snapshot => @memcpy(packet.out, std.mem.asBytes(&self.sample.sample)),
             .raf => self.scheduled += 1,
             .title => switch (packet.flags) {
@@ -426,5 +428,48 @@ test "web: device loss stops retries but a restored WebGL context can repaint" {
         } else {
             try t.expectEqual(1, mock.scheduled);
         }
+    }
+}
+
+test "web: AltGraph prefers text only with Alt on non-Apple keyboards" {
+    const Capture = struct {
+        preferred: ?bool = null,
+        held: bool = false,
+        character: bool = false,
+
+        fn input(self: *@This(), event: *const @import("../interactive.zig").PlatformInput) p.DispatchEventResult {
+            if (event.* == .key_down) {
+                const down = event.key_down;
+                self.preferred = down.prefer_character_input;
+                self.held = down.is_held;
+                self.character = down.keystroke.key_char != null;
+            }
+            return .{ .propagate = false };
+        }
+    };
+    inline for (.{ .windows, .linux, .mac, .ios }) |os| {
+        var mock = Mock{};
+        const backend = try mock.backend();
+        defer backend.destroy();
+        backend.info.os = os;
+        backend.platform().run(.init(&mock, Mock.launch));
+        var params = (p.types.WindowOptions{}).toParams(null, p.types.DisplaySet{});
+        defer params.deinit();
+        var window = try backend.platform().openWindow(@fromBackingInt(1), params);
+        defer window.deinit();
+        var capture = Capture{};
+        window.onInput(.init(&capture, Capture.input));
+        const apple = os == .mac or os == .ios;
+        try t.expectEqual(apple, mock.apple_keyboard.?);
+        for ([_]u32{ 3, 256, 258, 259, 291 }) |flags| {
+            capture = .{};
+            _ = try backend.deliver(.key_down, .{ .text = "@", .data = "q", .flags = flags });
+            try t.expectEqual(!apple and flags & 258 == 258, capture.preferred.?);
+            try t.expectEqual(flags & 32 != 0, capture.held);
+            try t.expectEqual(!apple or flags & 1 == 0, capture.character);
+        }
+        _ = try backend.deliver(.key_down, .{ .text = "ą", .data = "a", .flags = 259 });
+        try t.expectEqual(!apple, capture.preferred.?);
+        try t.expect(!capture.character);
     }
 }

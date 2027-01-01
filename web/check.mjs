@@ -1,7 +1,7 @@
 // End-to-end test of the example. Read the canvas in the frame callback
 // before presentation invalidates the current WebGPU / WebGL surface.
 import {createWebGL} from "./webgl.mjs";
-import {predicted,restartInput,shortcutKey} from "./events.mjs";
+import {predicted,restartInput,keyboardPacket} from "./events.mjs";
 import {start,clipboardEntries} from "./host.mjs";
 function assert(ok,reason){if(!ok)throw Error(reason);}
 // Option can compose text while the shortcut still follows the active layout.
@@ -14,8 +14,12 @@ for(const [mac,key,code,keyCode,shiftKey,expected] of [
     [true,"–","Minus",189,true,"_"],
     [true,"Enter","Enter",13,false,"enter"],
 ]){
-    const event={key,code,keyCode,shiftKey,altKey:true};
-    assert(shortcutKey(event,mac)===expected && event.key===key,"Alt shortcut "+code);
+    const event={key,code,keyCode,shiftKey,altKey:true,getModifierState:name=>name==="AltGraph"};
+    const packet=keyboardPacket(event,mac);
+    assert((packet.flags&258)===258,"AltGraph "+code);
+    event.getModifierState=name=>name==="CapsLock";
+    assert((keyboardPacket(event,mac).flags&274)===18,"ordinary Alt "+code);
+    assert(packet.data===expected && packet.text===key,"Alt shortcut "+code);
 }
 const tick=()=>new Promise(resolve=>setTimeout(resolve,16));
 async function until(condition,message){

@@ -41,12 +41,20 @@ fn keyboard(w: anytype, op: h.Event, packet: h.Packet, mods: keys.Modifiers) !bo
     }
     const key = tr.keyName(packet.data);
     if (tr.modifierOnly(key)) return false;
-    const ch = if (mods.control and w.owner.info.os == .mac) null else tr.keyChar(packet.text, mods);
+    const apple = tr.appleKeyboard(w.owner.info.os);
+    const ch = if (mods.control and apple) null else tr.keyChar(packet.text, mods);
     const stroke = keys.Keystroke{ .key = key, .key_char = ch, .modifiers = tr.keystrokeModifiers(key, mods, packet.flags & 128 != 0) };
     if (op == .key_up) return !send(w, .{ .key_up = .{ .keystroke = stroke } }).propagate;
     if (w.touch and s.ime.virtual and w.handler.value != null and !mods.platform and !mods.control and !mods.alt and
         (ch != null or eq(key, "backspace") or eq(key, "delete") or eq(key, "enter"))) return false;
-    const result = send(w, .{ .key_down = .{ .keystroke = stroke, .is_held = packet.flags & 32 != 0 } });
+    const result = send(w, .{
+        .key_down = .{
+            .keystroke = stroke,
+            .is_held = packet.flags & 32 != 0,
+            // Firefox also reports Option as AltGraph on Apple keyboards.
+            .prefer_character_input = !apple and mods.alt and packet.flags & 256 != 0,
+        },
+    });
     defer w.syncIme();
     if (!result.propagate or s.ime.composing or packet.flags & 64 != 0) return true;
     if (tr.hardwareTextInput(mods, w.owner.info.os)) if (ch) |text| {

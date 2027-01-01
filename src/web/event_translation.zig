@@ -69,8 +69,11 @@ pub fn keystrokeModifiers(key: Str, mods: keys.Modifiers, has_case: bool) keys.M
     if (result.shift and !has_case and (std.unicode.utf8CountCodepoints(key) catch 0) == 1) result.shift = false;
     return result;
 }
+pub fn appleKeyboard(os: keys.OperatingSystem) bool {
+    return os == .mac or os == .ios;
+}
 pub fn hardwareTextInput(mods: keys.Modifiers, os: keys.OperatingSystem) bool {
-    return insertsText(mods, os == .mac or os == .ios);
+    return insertsText(mods, appleKeyboard(os));
 }
 pub fn insertsText(mods: keys.Modifiers, mac: bool) bool {
     if (mac) return !mods.platform and !mods.control;

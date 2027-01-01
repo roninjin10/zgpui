@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Web text fields now give AltGr input priority over conflicting shortcuts. Mac and iOS hardware keyboards keep Option shortcuts first.
+
 - Shortcut completion reuses the typed prefix and context matches across all candidate chords. A single-stroke shortcut that blocks every continuation now stops the search early.
 
 - Compact keybinding selectors such as `Pane>Editor` now match their spaced equivalents. A standalone `>` remains valid as a Vim operator value.

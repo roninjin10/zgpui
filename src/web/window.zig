@@ -8,6 +8,7 @@ const h = @import("host.zig");
 const keys = @import("../keystroke.zig");
 const input = @import("../input.zig");
 const Handler = @import("../application/text_input.zig").Handler;
+const tr = @import("event_translation.zig");
 const events = @import("events.zig");
 const viewport = @import("viewport.zig");
 const render = @import("renderer.zig");
@@ -77,7 +78,10 @@ pub const WebWindow = struct {
     pub fn open(owner: *owner_api.WebPlatform, id: t.WindowId) !p.PlatformWindow {
         const a = owner.a;
         const host = owner.host;
-        if (host.call(.attach, .{ .id = owner.canvas_id }) == 0) return error.CanvasUnavailable;
+        if (host.call(.attach, .{
+            .id = owner.canvas_id,
+            .flags = @intFromBool(tr.appleKeyboard(owner.info.os)),
+        }) == 0) return error.CanvasUnavailable;
         errdefer host.send(.detach, .{});
         var vp = viewport.WebViewport{};
         // The WebGPU device is prepared before startup. WebGL reports its
