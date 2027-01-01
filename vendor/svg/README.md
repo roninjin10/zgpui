@@ -24,6 +24,10 @@ Trailing whitespace in license files has been normalized.
 
 ## Local changes
 
+* In the private GPUI decoder, `z2dimg/src/gif.zig` requires the complete
+  pixel stream for each frame, including pixels outside the canvas.
+  SVG retains the original partial frame handling.
+
 * `z2dimg/src/jpeg.zig` adds `decodeComponents` for TIFF. It writes
   upsampled, interleaved JPEG samples to a caller-sized buffer before
   color conversion. The private straight-alpha decoder in

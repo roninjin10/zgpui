@@ -51,6 +51,18 @@ fn images() {
             Frame::new(RgbaImage::new(1, 0)),
         ]),
     );
+    // Only the first of two declared red pixels is present. The blue
+    // frame that follows must survive with its own delay.
+    use gpui::{DefaultImageDecoder, ImageDecoder};
+    let gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\xff\
+        \x2c\0\0\0\0\x02\0\x01\0\0\x02\x02\x44\x01\0\
+        \x21\xf9\x04\0\x0d\0\0\0\
+        \x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b";
+    let recovered = DefaultImageDecoder
+        .decode(gif, None, Default::default())
+        .unwrap()
+        .unwrap();
+    record("gif", recovered);
     let frames = (0..256u64).map(|i| {
         let alpha = i as u8;
         let pixels = RgbaImage::from_raw(1, 1, vec![alpha, 47, 255 - alpha, alpha]).unwrap();

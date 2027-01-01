@@ -119,6 +119,11 @@ fn images(a: std.mem.Allocator) !void {
             .{ .width = 1, .height = 0, .bgra = &.{} },
         }));
     }
+    const gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\xff" ++
+        "\x2c\x00\x00\x00\x00\x02\x00\x01\x00\x00\x02\x02\x44\x01\x00" ++
+        "\x21\xf9\x04\x00\x0d\x00\x00\x00" ++
+        "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00\x3b";
+    recordImage("gif", (try ui.ImageCodec.init(a).decode(gif, null, .{})).?);
     var frames: [256]ui.ImageFrame = undefined;
     var initialized: usize = 0;
     errdefer for (frames[0..initialized]) |*item| item.deinit();

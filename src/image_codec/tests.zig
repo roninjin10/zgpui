@@ -438,3 +438,39 @@ test "ImageCodec clipboard PNG fallback preserves the logical GIF canvas" {
     defer image.deinit();
     try testing.expectEqualSlices(u8, &(@as([15]u8, @splat(0)) ++ [_]u8{255}), image.asBytes(0).?);
 }
+
+test "ImageCodec GIF skips incomplete pixel streams even when the visible rectangle is filled" {
+    // First frame declares two pixels but supplies only one. Only that
+    // first pixel fits on the canvas. The second frame is complete.
+    var data = fx.gif.*;
+    data[51] = 2;
+    var image = (try codec.decode(&data, null, .{})).?;
+    defer image.deinit();
+    try testing.expectEqual(1, image.frameCount());
+    try testing.expectEqualSlices(u8, &blue, image.asBytes(0).?);
+    try testing.expectEqual(std.Io.Duration.fromMilliseconds(130), image.frameDuration(0));
+
+    // Clear then end with no pixel indices, but a valid sub-block boundary.
+    data[51] = 1;
+    data[58] = 0x2c;
+    data[59] = 0;
+    var later = (try codec.decode(&data, null, .{})).?;
+    defer later.deinit();
+    try testing.expectEqual(1, later.frameCount());
+    try testing.expectEqualSlices(u8, &blue, later.asBytes(0).?);
+    // Moving the empty stream completely outside the canvas still
+    // requires a full decode, but a valid offscreen frame keeps its delay.
+    data[47] = 1;
+    var clipped = (try codec.decode(&data, null, .{})).?;
+    defer clipped.deinit();
+    try testing.expectEqual(1, clipped.frameCount());
+    const alone = data[0..61].* ++ [_]u8{0x3b};
+    try testing.expectError(error.InvalidImageData, codec.decode(&alone, null, .{}));
+    data[58] = 0x44;
+    data[59] = 1;
+    var valid = (try codec.decode(&data, null, .{})).?;
+    defer valid.deinit();
+    try testing.expectEqual(2, valid.frameCount());
+    try testing.expectEqual(std.Io.Duration.fromMilliseconds(10), valid.frameDuration(0));
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, valid.asBytes(0).?);
+}

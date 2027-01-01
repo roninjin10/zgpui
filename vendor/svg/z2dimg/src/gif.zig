@@ -59,6 +59,7 @@ const Info = common.Info;
 const Limits = common.Limits;
 const anim = @import("anim.zig");
 const pixels = @import("pixels.zig");
+const gpui_gif = @hasDecl(pixels, "gpui_gif") and pixels.gpui_gif;
 const Rgba8 = pixels.Rgba8;
 
 /// GIF's own LZW, which is not quite anybody else's.
@@ -337,7 +338,8 @@ pub const Decoder = struct {
             // anyway. Saying the painter is finished before it starts stops
             // the decompressor at the first code rather than letting it walk
             // data that has nowhere to go.
-            .done = width == 0 or height == 0 or clip_w == 0 or clip_h == 0,
+            // GPUI also validates frames entirely outside the canvas.
+            .done = width == 0 or height == 0 or (!gpui_gif and (clip_w == 0 or clip_h == 0)),
         };
         defer gpa.free(painter.row);
         @memset(painter.row, .{ .r = 0, .g = 0, .b = 0, .a = 0 });
@@ -381,6 +383,9 @@ pub const Decoder = struct {
             }
         }
         if (half_read) try skipSubBlocks(r);
+        // image-rs requires every declared index before accepting a frame.
+        // The caller can resume at the next GIF record on a short read.
+        if (gpui_gif and !painter.done) return error.InvalidData;
         painter.flush();
 
         return .{
