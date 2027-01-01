@@ -15,6 +15,39 @@ def run(args, directory, destination):
     return destination.read_bytes().split(b"\n")
 
 
+def check_shortcuts(lines):
+    # Both clients could accidentally repeat a policy or omit the same inputs.
+    # Check the actual case/depth/input matrix independently of byte equality.
+    policies = (b"deeper_or_later", b"deepest_then_latest")
+    base = ("ctrl-k", "ctrl-k ctrl-c", "ctrl-k ctrl-x", "ctrl-k ctrl-c x",
+            "x", "x x", "shift-tab", "", "ctrl-k x", "tab")
+    composed = ("alt-s", "ß", "alt-s a", "ß a", "ß a b", "ctrl-alt-q x", "@ x",
+                "", "@", "alt-s->ß", "alt-s->ß a", "alt-s->ß a b", "ctrl-alt-q->@", "ctrl-alt-q->@ x")
+    records = iter(line for line in lines if line.startswith((b"shortcut ", b"visible ")))
+    differences = set()
+    for case in range(64):
+        first = {}
+        for policy in policies:
+            for depth in range(6):
+                prefix = policy + f" {case} {depth} ".encode()
+                inputs = base if case < 32 else composed
+                for keys in (None, *inputs):
+                    kind = b"visible" if keys is None else b"shortcut"
+                    label = kind + b" " + prefix
+                    if keys is not None:
+                        label += f"[{keys}] ".encode()
+                    row = next(records, b"")
+                    if not row.startswith(label) or not row.endswith(b"]"):
+                        raise SystemExit(f"Missing or malformed shortcut observation {label!r}")
+                    result = row[len(label):]
+                    if policy == policies[0]:
+                        first[depth, keys] = result
+                    elif result != first[depth, keys]:
+                        differences.add(kind)
+    if next(records, None) is not None or differences != {b"visible", b"shortcut"}:
+        raise SystemExit("Unexpected shortcut records or missing policy differences")
+
+
 def compare(checkout, output):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=checkout, text=True).strip()
@@ -45,9 +78,9 @@ def compare(checkout, output):
     if (rust.count(b"deferred") != 129 or sum(line.startswith(b"window ") for line in rust) != 36
             or sum(line.startswith(b"release ") for line in rust) != 1
             or sum(line.startswith(b"key ") for line in rust) != 108
-            or sum(line.startswith(b"shortcut ") for line in rust) != 1920
-            or sum(line.startswith(b"visible ") for line in rust) != 192 or rust[-1]):
+            or rust[-1]):
         raise SystemExit("Incomplete runtime trace")
+    check_shortcuts(rust)
     controls = [line.split() for line in rust if line.startswith(b"control ")]
     counts = [int(row[-2]) for row in controls if row[2] == b"SpinButton"]
     switches = [int(row[-1]) for row in controls if row[2] == b"Switch"]

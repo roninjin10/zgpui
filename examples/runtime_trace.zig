@@ -7,7 +7,7 @@ const Window = ui.Window;
 
 var output: std.Io = undefined;
 fn trace(comptime fmt: []const u8, args: anytype) void {
-    var buf: [320]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch @panic("trace overflow");
     std.Io.File.stdout().writeStreamingAll(output, line) catch @panic("trace write failed");
 }
@@ -150,22 +150,57 @@ const predicates = [_]?[]const u8{
 };
 const binding_count = 36;
 
-fn summarize(buffer: *[3 * binding_count]u8, bindings: []const *const ui.KeyBinding) []const u8 {
-    for (bindings, 0..) |b, i| {
+const composed = [_][]const u8{
+    "alt-s",
+    "ß",
+    "alt-s a",
+    "ß a",
+    "ß a b",
+    "ctrl-alt-q x",
+    "@ x",
+};
+const composed_inputs = composed ++ [_][]const u8{
+    "",              "@",
+    "alt-s->ß",
+    "alt-s->ß a",
+    "alt-s->ß a b",
+    "ctrl-alt-q->@", "ctrl-alt-q->@ x",
+};
+const composed_predicates = [_]?[]const u8{
+    null,     "Workspace",    "Editor",              "Pane > !Modal",          "Editor && mode == full",
+    "!Modal", "mode != mini", "Pane > mode != mini", "Pane > (Pane > Editor)",
+};
+
+const Summary = [40 * binding_count]u8;
+fn summarize(buffer: *Summary, bindings: []const *const ui.KeyBinding) ![]const u8 {
+    var out = std.Io.Writer.fixed(buffer);
+    for (bindings) |b| {
         const name = b.action.name();
-        buffer[i * 3] = name[std.mem.findScalarLast(u8, name, ':').? + 1];
-        buffer[i * 3 + 1] = '0' + @as(u8, @intCast(b.meta orelse 9));
-        buffer[i * 3 + 2] = '0' + @as(u8, @intCast(b.keystrokes.len));
+        try out.print("{c}{d}:", .{ name[std.mem.findScalarLast(u8, name, ':').? + 1], b.meta orelse 9 });
+        for (b.keystrokes, 0..) |stroke, i| {
+            if (i != 0) try out.writeByte(' ');
+            const key = stroke.inner;
+            if (key.modifiers.control) try out.writeAll("ctrl-");
+            if (key.modifiers.alt) try out.writeAll("alt-");
+            if (key.modifiers.shift) try out.writeAll("shift-");
+            try out.writeAll(key.key);
+        }
+        try out.writeByte(';');
     }
-    return buffer[0 .. bindings.len * 3];
+    return out.buffered();
 }
 
 fn shortcuts(allocator: std.mem.Allocator) !void {
     const alpha: ui.Action = .unit("trace::Alpha");
     const actions = [_]ui.Action{ alpha, .unit("trace::Beta"), .unit("trace::Gamma"), .noAction(), .unbind("trace::Alpha") };
-    const contexts = [_][]const u8{ "Workspace", "Pane", "Editor mode=full", "Terminal", "Editor mode=mini" };
+
     var pick: Chooser = .{};
-    for (0..32) |case| {
+    for (0..64) |case| {
+        const base = case < 32;
+        const pool = if (base) &chords else &composed;
+        const conditions = if (base) &predicates else &composed_predicates;
+        const inputs: []const []const u8 = if (base) &(chords ++ [_][]const u8{ "", "ctrl-k x", "tab" }) else &composed_inputs;
+        const contexts = if (base) [_][]const u8{ "Workspace", "Pane", "Editor mode=full", "Terminal", "Editor mode=mini" } else [_][]const u8{ "Workspace mode=mini", "Pane", "Modal", "Pane", "Editor mode=full" };
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -174,27 +209,30 @@ fn shortcuts(allocator: std.mem.Allocator) !void {
         var map = ui.Keymap.init(a);
         defer map.deinit();
         for (0..binding_count) |_| {
-            const keys = chords[pick.choose(chords.len)];
-            const when = predicates[pick.choose(predicates.len)];
+            const keys = pool[pick.choose(pool.len)];
+            const when = conditions[pick.choose(conditions.len)];
             var binding = try ui.KeyBinding.init(a, keys, actions[pick.choose(actions.len)], when);
             defer binding.deinit(a);
             const source = pick.choose(4);
             if (source != 3) binding.setMeta(@intCast(source));
             try map.addBindings(&.{binding});
         }
-        for (0..layers.len + 1) |depth| {
-            const stack = layers[0..depth];
-            var left: [3 * binding_count]u8 = undefined;
-            var right: [3 * binding_count]u8 = undefined;
-            const visible = try map.bindingsForActionInContext(a, alpha, stack);
-            trace("visible {d} {d} [{s}]", .{ case, depth, summarize(&left, visible) });
-            for (chords ++ [_][]const u8{ "", "ctrl-k x", "tab" }) |keys| {
-                var it = std.mem.tokenizeScalar(u8, keys, ' ');
-                var strokes: std.ArrayList(ui.Keystroke) = .empty;
-                while (it.next()) |key| try strokes.append(a, try .parse(a, key));
-                const matches = try map.bindingsForInput(a, strokes.items, stack);
-                const candidates = try map.possibleNextBindingsForInput(a, strokes.items, stack);
-                trace("shortcut {d} {d} [{s}] {d} [{s}] [{s}]", .{ case, depth, keys, @intFromBool(matches.pending), summarize(&left, matches.bindings), summarize(&right, candidates) });
+        for ([_]ui.KeySequencePrecedence{ .deeper_or_later, .deepest_then_latest }) |policy| {
+            map.setKeySequencePrecedence(policy);
+            for (0..layers.len + 1) |depth| {
+                const stack = layers[0..depth];
+                var left: Summary = undefined;
+                var right: Summary = undefined;
+                const visible = try map.bindingsForActionInContext(a, alpha, stack);
+                trace("visible {s} {d} {d} [{s}]", .{ @tagName(policy), case, depth, try summarize(&left, visible) });
+                for (inputs) |keys| {
+                    var it = std.mem.tokenizeScalar(u8, keys, ' ');
+                    var strokes: std.ArrayList(ui.Keystroke) = .empty;
+                    while (it.next()) |key| try strokes.append(a, try .parse(a, key));
+                    const matches = try map.bindingsForInput(a, strokes.items, stack);
+                    const candidates = try map.possibleNextBindingsForInput(a, strokes.items, stack);
+                    trace("shortcut {s} {d} {d} [{s}] {d} [{s}] [{s}]", .{ @tagName(policy), case, depth, keys, @intFromBool(matches.pending), try summarize(&left, matches.bindings), try summarize(&right, candidates) });
+                }
             }
         }
     }

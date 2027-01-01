@@ -88,7 +88,10 @@ fn main() {
 gpui::actions!(trace, [Alpha, Beta, Gamma]);
 
 fn shortcuts() {
-    use gpui::{KeyBinding, KeyBindingMetaIndex, KeyContext, Keymap, Keystroke, NoAction, Unbind};
+    use gpui::{
+        AsKeystroke, KeyBinding, KeyBindingMetaIndex, KeyContext, KeySequencePrecedence, Keymap,
+        Keystroke, NoAction, Unbind,
+    };
     const CHORDS: [&str; 7] = [
         "ctrl-k",
         "ctrl-k ctrl-c",
@@ -109,33 +112,65 @@ fn shortcuts() {
         Some("Workspace > Pane > Editor"),
         Some("Pane || Terminal"),
     ];
-    let contexts = [
-        "Workspace",
-        "Pane",
-        "Editor mode=full",
-        "Terminal",
-        "Editor mode=mini",
-    ]
-    .map(|s| KeyContext::parse(s).unwrap());
+    const COMPOSED: [&str; 7] = [
+        "alt-s", "ß", "alt-s a", "ß a", "ß a b", "ctrl-alt-q x", "@ x",
+    ];
+    const COMPOSED_PREDICATES: [Option<&str>; 9] = [
+        None,
+        Some("Workspace"),
+        Some("Editor"),
+        Some("Pane > !Modal"),
+        Some("Editor && mode == full"),
+        Some("!Modal"),
+        Some("mode != mini"),
+        Some("Pane > mode != mini"),
+        Some("Pane > (Pane > Editor)"),
+    ];
     let summarize = |b: &KeyBinding| {
         let name = b.action().name().split("::").last().unwrap();
-        format!(
-            "{}{}{}",
-            &name[..1],
-            b.meta().map_or(9, |m| m.0),
-            b.keystrokes().len()
-        )
+        let mut label = format!("{}{}:", &name[..1], b.meta().map_or(9, |m| m.0));
+        for (i, stroke) in b.keystrokes().iter().enumerate() {
+            if i != 0 {
+                label.push(' ');
+            }
+            let key = stroke.as_keystroke();
+            if key.modifiers.control {
+                label.push_str("ctrl-");
+            }
+            if key.modifiers.alt {
+                label.push_str("alt-");
+            }
+            if key.modifiers.shift {
+                label.push_str("shift-");
+            }
+            label.push_str(&key.key);
+        }
+        label.push(';');
+        label
     };
     let mut state = 0x76543210_u32;
     let mut choose = |count: usize| {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);
         (state >> 8) as usize % count
     };
-    for case in 0..32 {
+    for case in 0..64 {
+        let base = case < 32;
+        let pool = if base { CHORDS } else { COMPOSED };
+        let conditions = if base { PREDICATES } else { COMPOSED_PREDICATES };
+        let extras: &[&str] = if base {
+            &["", "ctrl-k x", "tab"]
+        } else {
+            &["", "@", "alt-s->ß", "alt-s->ß a", "alt-s->ß a b", "ctrl-alt-q->@", "ctrl-alt-q->@ x"]
+        };
+        let contexts = if base {
+            ["Workspace", "Pane", "Editor mode=full", "Terminal", "Editor mode=mini"]
+        } else {
+            ["Workspace mode=mini", "Pane", "Modal", "Pane", "Editor mode=full"]
+        }.map(|s| KeyContext::parse(s).unwrap());
         let mut map = Keymap::default();
         for _ in 0..36 {
-            let keys = CHORDS[choose(CHORDS.len())];
-            let when = PREDICATES[choose(PREDICATES.len())];
+            let keys = pool[choose(pool.len())];
+            let when = conditions[choose(conditions.len())];
             let mut binding = match choose(5) {
                 0 => KeyBinding::new(keys, Alpha, when),
                 1 => KeyBinding::new(keys, Beta, when),
@@ -149,26 +184,32 @@ fn shortcuts() {
             }
             map.add_bindings([binding]);
         }
-        for depth in 0..=contexts.len() {
-            let stack = &contexts[..depth];
-            let visible: String = map
-                .bindings_for_action_in_context(&Alpha, stack)
-                .map(summarize)
-                .collect();
-            println!("visible {case} {depth} [{visible}]");
-            for keys in CHORDS.into_iter().chain(["", "ctrl-k x", "tab"]) {
-                let input: Vec<_> = keys
-                    .split_whitespace()
-                    .map(|s| Keystroke::parse(s).unwrap())
+        for (label, policy) in [
+            ("deeper_or_later", KeySequencePrecedence::DeeperOrLater),
+            ("deepest_then_latest", KeySequencePrecedence::DeepestThenLatest),
+        ] {
+            map.set_key_sequence_precedence(policy);
+            for depth in 0..=contexts.len() {
+                let stack = &contexts[..depth];
+                let visible: String = map
+                    .bindings_for_action_in_context(&Alpha, stack)
+                    .map(summarize)
                     .collect();
-                let (matches, pending) = map.bindings_for_input(&input, stack);
-                let next = map.possible_next_bindings_for_input(&input, stack);
-                let matched: String = matches.iter().map(summarize).collect();
-                let candidates: String = next.iter().map(summarize).collect();
-                println!(
-                    "shortcut {case} {depth} [{keys}] {} [{matched}] [{candidates}]",
-                    u8::from(pending)
-                );
+                println!("visible {label} {case} {depth} [{visible}]");
+                for keys in pool.into_iter().chain(extras.iter().copied()) {
+                    let input: Vec<_> = keys
+                        .split_whitespace()
+                        .map(|s| Keystroke::parse(s).unwrap())
+                        .collect();
+                    let (matches, pending) = map.bindings_for_input(&input, stack);
+                    let next = map.possible_next_bindings_for_input(&input, stack);
+                    let matched: String = matches.iter().map(summarize).collect();
+                    let candidates: String = next.iter().map(summarize).collect();
+                    println!(
+                        "shortcut {label} {case} {depth} [{keys}] {} [{matched}] [{candidates}]",
+                        u8::from(pending)
+                    );
+                }
             }
         }
     }
