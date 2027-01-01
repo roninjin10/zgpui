@@ -49,7 +49,14 @@ owned `assets.Image` handles. Call `deinit()` on each one.
 
 `fromRgba` and `frameFromRgba` take ownership on success. They exchange
 red and blue and trim trailing capacity. `fromLegacyFrames` copies
-borrowed BGRA pixels and skips zero-area frames. Decoded frames are
+borrowed BGRA pixels and skips zero-area frames.
+
+`RenderImage.fromOwnedLegacyFrames` takes distinct BGRA allocations from
+the supplied allocator on success. It reuses tightly packed pixel buffers,
+copies only visible bytes from padded ones, and releases skipped frames.
+The caller retains the descriptor slice and, on error, every pixel buffer.
+
+Decoded frames are
 top-down, tightly packed, straight BGRA8 with a raw frame duration.
 Static images use zero duration. EXIF correction applies to static
 JPEG, PNG, WebP and TIFF images when orientation is available.

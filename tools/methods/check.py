@@ -139,6 +139,7 @@ NAMES = {
     "LineFragment.element": "fromElement",
     "Menu.items": "withItems",
     "Menu.disabled": "withDisabled",
+    "RenderImage.new": "fromOwnedLegacyFrames",
     "PromptButton.ok": "initOk",
     "PromptButton.cancel": "initCancel",
     **{f"FontMetrics.{k}": camel_case(k) + "Px"
@@ -166,7 +167,6 @@ MOVED = {
     "Scene.report_scene_stats": ("g", "g.Scene", "reportSceneStats"),
     "LineLayout.paint": ("g", "g.LineLayout", "paintLayout"),
     "LineLayout.paint_background": ("g", "g.LineLayout", "paintLayoutBackground"),
-    "RenderImage.new": ("g.image_codec", None, "fromLegacyFrames"),
     "Entity.cached": ("g.Views(g.Window)", "g.Entity(P.View)", "cached"),
     "AnyWindowHandle.build_entity": ("g.ScopedWindowContext", "g.ScopedWindowContext", "newWindowEntity"),
     "AnyWindowHandle.read": ("g.AppContext(g.App)", "g.AppContext(g.App)", "readWindow"),

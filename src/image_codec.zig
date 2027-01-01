@@ -114,28 +114,8 @@ pub const ImageCodec = struct {
 pub const fromRgba = assets.BgraImage.fromRgba;
 pub const frameFromRgba = assets.ImageFrame.fromRgba;
 
-pub const LegacyFrame = struct {
-    width: u32,
-    height: u32,
-    bgra: []const u8,
-    delay: std.Io.Duration = .zero,
-};
-
-/// Copy borrowed, already-BGRA frames. Legacy buffers can have extra
-/// capacity. Skip empty frames and retain exactly the visible pixels.
-pub fn fromLegacyFrames(a: Allocator, frames: []const LegacyFrame) !RenderImage {
-    var result: types.Frames = .{ .allocator = a };
-    defer result.deinit();
-    for (frames) |frame| {
-        if (frame.width == 0 or frame.height == 0) continue;
-        const count = try (Limits{ .max_image_bytes = std.math.maxInt(usize) }).checkImage(frame.width, frame.height, 0);
-        if (frame.bgra.len < count) return error.InvalidBgraBuffer;
-        const bytes = try a.dupe(u8, frame.bgra[0..count]);
-        errdefer a.free(bytes);
-        try result.append(try .fromBgra(a, frame.width, frame.height, bytes, frame.delay));
-    }
-    return result.finish();
-}
+pub const LegacyFrame = RenderImage.LegacyFrame;
+pub const fromLegacyFrames = RenderImage.fromLegacyFrames;
 
 test {
     _ = @import("image_codec/tests.zig");

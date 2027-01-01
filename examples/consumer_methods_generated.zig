@@ -1682,7 +1682,7 @@ pub fn verify(comptime P: type) void {
     P.method(g.RenderImage, "frameDuration", "RenderImage.frame_duration");
     P.function(g.RenderImage, "fromFrames", "RenderImage.from_frames");
     P.function(g.RenderImage, "fromRgba", "RenderImage.from_rgba");
-    P.function(g.image_codec, "fromLegacyFrames", "RenderImage.new");
+    P.function(g.RenderImage, "fromOwnedLegacyFrames", "RenderImage.new");
     P.method(g.RenderImage, "size", "RenderImage.size");
 
     // RenderOnce (trait)

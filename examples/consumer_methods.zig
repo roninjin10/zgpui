@@ -216,6 +216,17 @@ test "image adapters preserve frame duration, channel order and owned bytes" {
     defer image.deinit();
     try t.expectEqual(1, image.frameCount());
     try t.expectEqual(delay, image.frameDuration(0));
+    const numerator, const denominator = image.delay(0).numerDenomMs();
+    try t.expectEqual(17, numerator);
+    try t.expectEqual(1, denominator);
+    var moved = blk: {
+        const pixels = try t.allocator.dupe(u8, image.asBytes(0).?);
+        errdefer t.allocator.free(pixels);
+        break :blk try g.RenderImage.fromOwnedLegacyFrames(t.allocator, &.{.{ .width = 1, .height = 1, .bgra = pixels, .delay = delay }});
+    };
+    defer moved.deinit();
+    try t.expectEqualSlices(u8, image.asBytes(0).?, moved.asBytes(0).?);
+    try t.expectEqual(delay, moved.frameDuration(0));
     try t.expectEqualSlices(u8, &.{ 42, 23, 11, 255 }, image.asBytes(0).?);
 }
 

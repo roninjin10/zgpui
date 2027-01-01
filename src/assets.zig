@@ -528,6 +528,68 @@ pub const RenderImage = struct {
 
     pub const init = fromFrames;
 
+    pub const LegacyFrame = LegacyFrameType([]const u8);
+    pub const OwnedLegacyFrame = LegacyFrameType([]u8);
+
+    fn LegacyFrameType(comptime Bytes: type) type {
+        return struct {
+            width: u32,
+            height: u32,
+            bgra: Bytes,
+            delay: Duration = .zero,
+        };
+    }
+
+    /// Copy borrowed legacy BGRA pixels, skipping empty frames.
+    pub fn fromLegacyFrames(a: Allocator, frames: []const LegacyFrame) !RenderImage {
+        return importLegacy(a, LegacyFrame, frames);
+    }
+
+    /// Move distinct allocations made with a, including skipped frames.
+    /// The caller keeps the descriptor slice and, on error, all pixels.
+    pub fn fromOwnedLegacyFrames(a: Allocator, frames: []const OwnedLegacyFrame) !RenderImage {
+        return importLegacy(a, OwnedLegacyFrame, frames);
+    }
+
+    fn importLegacy(a: Allocator, comptime Input: type, frames: []const Input) !RenderImage {
+        const owned = Input == OwnedLegacyFrame;
+        var count: usize = 0;
+        for (frames) |item| {
+            if (item.width != 0 and item.height != 0) count += 1;
+        }
+        var single: [1]ImageFrame = undefined;
+        const out = if (count <= 1) single[0..count] else try a.alloc(ImageFrame, count);
+        errdefer if (count > 1) a.free(out);
+        var initialized: usize = 0;
+        errdefer {
+            // Until commit only the tight copies belong to us.
+            var index: usize = 0;
+            for (frames) |item| {
+                if (index == initialized) break;
+                if (item.width == 0 or item.height == 0) continue;
+                if (!owned or out[index].image.data.ptr != item.bgra.ptr) out[index].deinit();
+                index += 1;
+            }
+        }
+        for (frames) |item| {
+            if (item.width == 0 or item.height == 0) continue;
+            const len = try ImageDecodeLimits.checkSize(item.width, item.height, 0, std.math.maxInt(usize));
+            if (item.bgra.len < len) return error.InvalidBgraBuffer;
+            const copy = !owned or len != item.bgra.len;
+            const bytes = if (owned and !copy) item.bgra else try a.dupe(u8, item.bgra[0..len]);
+            errdefer if (copy) a.free(bytes);
+            out[initialized] = try .fromBgra(a, item.width, item.height, bytes, item.delay);
+            initialized += 1;
+        }
+        const result = if (count <= 1) try fromFrames(a, out) else try fromOwnedFrames(a, out);
+        if (owned) {
+            for (frames) |item| {
+                if (item.width == 0 or item.height == 0 or item.bgra.len != bgraByteCount(item.width, item.height).?) a.free(item.bgra);
+            }
+        }
+        return result;
+    }
+
     /// Also take the outer allocation on success. This lets a decoder hand
     /// off an animation built with ArrayList.toOwnedSlice directly.
     pub fn fromOwnedFrames(allocator: Allocator, frames: []ImageFrame) Allocator.Error!RenderImage {
@@ -1307,4 +1369,53 @@ test "RenderImage delay matches image 0.25.10 bounded fractions and saturates on
         try testing.expectEqual(case[1], n);
         try testing.expectEqual(case[2], d);
     }
+}
+
+test "RenderImage legacy BGRA ownership commits atomically across mixed frame sizes" {
+    const Case = struct {
+        fn run(a: Allocator, count: usize) !void {
+            const inputs = [_][]const u8{ &.{9}, &.{ 1, 2, 3, 4 }, &.{ 5, 6, 7, 8, 9 }, &.{10}, &.{ 11, 12, 13, 14, 15, 16, 17, 18 } };
+            var frames: [inputs.len]RenderImage.OwnedLegacyFrame = undefined;
+            var allocated: usize = 0;
+            defer for (frames[0..allocated]) |item| a.free(item.bgra);
+            for (frames[0..count], 0..) |*item, i| {
+                item.* = .{ .width = if (i == 0) 0 else if (i == 4) 2 else 1, .height = if (i == 3) 0 else 1, .bgra = try a.dupe(u8, inputs[i]), .delay = .fromMilliseconds(@intCast(i)) };
+                allocated += 1;
+            }
+            var result = RenderImage.fromOwnedLegacyFrames(a, frames[0..count]) catch |err| {
+                for (frames[0..count], 0..) |item, i| try testing.expectEqualSlices(u8, inputs[i], item.bgra);
+                return err;
+            };
+            allocated = 0;
+            defer result.deinit();
+            try testing.expectEqual(if (count == 5) @as(usize, 3) else count - 1, result.frameCount());
+            if (count == 1) return;
+            try testing.expect(result.asBytes(0).?.ptr == frames[1].bgra.ptr);
+            try testing.expectEqualSlices(u8, inputs[1], result.asBytes(0).?);
+            if (count == 2) return;
+            try testing.expectEqualSlices(u8, inputs[2][0..4], result.asBytes(1).?);
+            try testing.expectEqual(Duration.fromMilliseconds(2), result.frameDuration(1));
+            try testing.expect(result.asBytes(2).?.ptr == frames[4].bgra.ptr);
+            try testing.expectEqualSlices(u8, inputs[4], result.asBytes(2).?);
+        }
+    };
+    for ([_]usize{ 1, 2, 5 }) |count| try testing.checkAllAllocationFailures(testing.allocator, Case.run, .{count});
+}
+
+test "RenderImage legacy input errors leave padded and exact buffers intact" {
+    const a = testing.allocator;
+    const padded = try a.dupe(u8, &.{ 1, 2, 3, 4, 5 });
+    defer a.free(padded);
+    const exact = try a.dupe(u8, &.{ 6, 7, 8, 9 });
+    defer a.free(exact);
+    var frames = [_]RenderImage.OwnedLegacyFrame{
+        .{ .width = 1, .height = 1, .bgra = padded },
+        .{ .width = 2, .height = 1, .bgra = exact },
+    };
+    try testing.expectError(error.InvalidBgraBuffer, RenderImage.fromOwnedLegacyFrames(a, &frames));
+    frames[1].width = 1;
+    frames[1].delay = .fromNanoseconds(-1);
+    try testing.expectError(error.InvalidFrameDuration, RenderImage.fromOwnedLegacyFrames(a, &frames));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5 }, padded);
+    try testing.expectEqualSlices(u8, &.{ 6, 7, 8, 9 }, exact);
 }
