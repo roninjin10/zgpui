@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- Use `Menu.role(.window)` and `Menu.role(.services)` for localized macOS menus. Key sequences now respect context depth and reachable actions.
+- Upload premultiplied color sprites and deliver missing-glyph reports after releasing font backend locks.
+
 - Tab and Shift-Tab now visit a shared focus handle once, using the last registered index, group and enabled state. Cached subtrees still replay every registration. This backports [GPUI #906](https://github.com/zed-industries/gpui/pull/906).
 
-- Advance the Rust comparison target to [941d56ef](https://github.com/zed-industries/gpui/commit/941d56ef9da5ae21a2b4b3fb03d7d41d0e530c7f). Hosts can drive local tasks with `ForegroundSession` or `scheduler.LocalSession`. See [session ownership](docs/runtime.md#driving-local-tasks) for notification and shutdown rules.
+- Advance the Rust comparison target to [17109f07](https://github.com/zed-industries/gpui/commit/17109f07a5a7f75b484de73404341b40497c957a). Hosts can drive local tasks with `ForegroundSession` or `scheduler.LocalSession`. See [session ownership](docs/runtime.md#driving-local-tasks) for notification and shutdown rules.
 - Reconcile hover styles after input and drawing, including cached listeners and identified elements that move beneath a resting pointer.
 
 - Apply simulated resize and bounds requests on the next foreground turn. In tests, drive the scheduler before reading back geometry. Use `simulateSystemAppearanceChange` to test system changes under an application override.

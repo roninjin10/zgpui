@@ -938,7 +938,8 @@ test "packed atlas borrows BGRA bytes and reaps a frame only after final release
     const tile = (try cache.imageTileForPaint(source, 0, null, platform, &records)).?;
     var readback: [pattern.len]u8 = undefined;
     try state.backend.readTile(tile, &readback);
-    try testing.expectEqual(pattern, readback);
+    try testing.expectEqual(pattern, bytes[0..pattern.len].*);
+    try testing.expectEqual([_]u8{ 1, 2, 3, 255, 6, 6, 6, 50, 0, 0, 0, 0, 0, 0, 0, 3 }, readback);
     try cache.finishFrame(platform, records.keys.items);
     records.clear();
     var retained = image.clone();
@@ -994,7 +995,8 @@ test "atlas rerasterizes retained SVGs at capped paint sizes, caches hits and fa
         try testing.expectEqual(atlas.deviceSize(16, 8), tile.bounds.size.toGeometry());
         var readback: [16 * 8 * 4]u8 = undefined;
         try state.backend.readTile(tile, &readback);
-        try testing.expect(std.mem.allEqual(u8, &readback, 127));
+        for (std.mem.bytesAsSlice([4]u8, &readback)) |pixel|
+            try testing.expectEqual([_]u8{ 63, 63, 63, 127 }, pixel);
         try testing.expectEqual(1, calls);
     }
     const fallback = (try cache.imageTileForPaint(source, 0, atlas.deviceSize(3, 3), platform, &records)).?;

@@ -195,6 +195,12 @@ pub const Keymap = struct {
     /// Return shortcuts whose first dispatch winner equals this action.
     /// Caller frees the returned pointer slice with allocator.free.
     pub fn bindingsForActionInContext(self: *const Keymap, allocator: Allocator, action: Action, stack: []const KeyContext) ![]*const KeyBinding {
+        return self.bindingsForAvailableAction(allocator, action, stack, {});
+    }
+
+    /// A window can skip bindings that have no listener on the focus path.
+    /// Passing void treats every action as handled for context-only queries.
+    pub fn bindingsForAvailableAction(self: *const Keymap, allocator: Allocator, action: Action, stack: []const KeyContext, availability: anytype) ![]*const KeyBinding {
         var candidates = self.bindingsForAction(action);
         var result: std.ArrayList(*const KeyBinding) = .empty;
         errdefer result.deinit(allocator);
@@ -203,8 +209,13 @@ pub const Keymap = struct {
         while (candidates.next()) |candidate| {
             if (!try resolver.reachable(self, candidate.keystrokes, stack, 0)) continue;
             try resolver.resolve(self, candidate.keystrokes, stack, null, false);
-            const winners = resolver.winners.items;
-            if (winners.len != 0 and winners[0].item.action.eql(action)) try result.append(allocator, candidate);
+            for (resolver.winners.items) |winner| {
+                if (winner.item.action.eql(action)) {
+                    try result.append(allocator, candidate);
+                    break;
+                }
+                if (@TypeOf(availability) == void or availability.handles(winner.item.action)) break;
+            }
         }
         return result.toOwnedSlice(allocator);
     }

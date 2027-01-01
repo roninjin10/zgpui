@@ -12,7 +12,7 @@ const variant = s.Variant{ .scale = 1.5, .backdrop = .light };
 const base = "target/tmp/visual_invariants";
 const translation_tolerance = 2;
 
-pub const Property = enum { repeatability, translation, caching, atlas };
+pub const Property = enum { repeatability, translation, caching, when_needed, resized, rescaled, rem_size_changed, atlas };
 const Check = struct {
     renderer: *render.SceneRenderer,
     io: std.Io,
@@ -54,6 +54,10 @@ const Check = struct {
             .repeatability => .{},
             .translation => .{ .offset = @import("cells.zig").point(4, 4) },
             .caching => .{ .caching = .cached },
+            .when_needed => .{ .redraw = .when_needed },
+            .resized => .{ .redraw = .when_needed, .caching = .cached, .initial_window = .{ .larger = @import("cells.zig").extent(160, 120) } },
+            .rescaled => .{ .redraw = .when_needed, .caching = .cached, .initial_window = .{ .at_scale = 2 } },
+            .rem_size_changed => .{ .redraw = .when_needed, .caching = .cached, .initial_window = .{ .with_rem_size = @import("../geometry.zig").px(20) } },
             .atlas => unreachable,
         });
         defer render.freeImages(renderer.a, second);
@@ -64,7 +68,7 @@ const Check = struct {
                 var crop = try r.image.crop(renderer.a, offset, offset, l.image.width, l.image.height);
                 defer crop.deinit();
                 try self.check(l.file_stem, "translated", l.image, crop, translation_tolerance);
-            } else try self.check(l.file_stem, if (property == .caching) "cached" else "again", l.image, r.image, 0);
+            } else try self.check(l.file_stem, @tagName(property), l.image, r.image, 0);
         }
     }
     fn atlas(self: *Check, scene: s.SceneSpec) !void {
@@ -119,6 +123,14 @@ test "visual shader readback translation" {
 }
 test "visual shader readback caching" {
     try testProperty(.caching);
+}
+test "visual shader readback when needed" {
+    try testProperty(.when_needed);
+}
+test "visual shader readback after changing an open window" {
+    try testProperty(.resized);
+    try testProperty(.rescaled);
+    try testProperty(.rem_size_changed);
 }
 test "visual shader readback atlas pressure" {
     try testProperty(.atlas);

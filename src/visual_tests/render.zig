@@ -51,7 +51,16 @@ fn openDriver(a: Allocator, device: *?*Device) !Driver {
 }
 
 pub const ViewCaching = enum { uncached, cached };
+pub const Redraw = enum { forced, when_needed };
+pub const InitialWindow = union(enum) {
+    as_captured,
+    larger: Size,
+    at_scale: f32,
+    with_rem_size: g.Pixels,
+};
 pub const RenderOptions = struct {
+    redraw: Redraw = .forced,
+    initial_window: InitialWindow = .as_captured,
     /// Logical top-left inset. The viewport grows by this amount.
     offset: Point = .{},
     /// Cached captures notify only the host after recording the full frame.
@@ -140,7 +149,10 @@ pub const FrameContext = struct {
     }
     pub fn row_inserted(self: *FrameContext) !void {
         try self.updateView(V, struct {
-            fn insert(v: *V, _: *W, cx: *@import("../app.zig").Context(V)) void {
+            fn insert(v: *V, w: *W, _: *@import("../app.zig").Context(V)) !void {
+                try v.panels.?.update(w.app, insertRow);
+            }
+            fn insertRow(v: *V, cx: *@import("../app.zig").Context(V)) void {
                 v.inserted = true;
                 cx.notify();
             }
@@ -344,7 +356,9 @@ const Session = struct {
     options: RenderOptions,
     fn init(owner: *SceneRenderer, spec: s.SceneSpec, size: Size, variant: s.Variant, options: RenderOptions, atlas: ?@import("../atlas.zig").PlatformAtlas) !Session {
         const extent = g.size(size.width.add(options.offset.x), size.height.add(options.offset.y));
-        const w = try W.create(&owner.cx, &owner.system, .{ .viewport = extent, .sprite_atlas = atlas, .root_view = .fromU64(std.math.maxInt(u64)), .subpixel_supported = false });
+        const initial = options.initial_window;
+        const viewport = if (initial == .larger) extent.add(initial.larger) else extent;
+        const w = try W.create(&owner.cx, &owner.system, .{ .viewport = viewport, .sprite_atlas = atlas, .root_view = .fromU64(std.math.maxInt(u64)), .subpixel_supported = false });
         errdefer w.destroy();
         // TestAppContext::open_headless_window is hidden and unfocused.
         // A standalone Zig Window otherwise starts with the pointer at (0, 0).
@@ -355,8 +369,16 @@ const Session = struct {
         const palette = variant.backdrop.palette();
         var view = try spec.build(palette, w, &owner.cx);
         errdefer view.deinit();
-        try w.resize(extent, variant.scale);
-        return .{ .owner = owner, .window = w, .view = view, .palette = palette, .options = options };
+        try w.resize(viewport, if (initial == .at_scale) initial.at_scale else variant.scale);
+        var session = Session{ .owner = owner, .window = w, .view = view, .palette = palette, .options = options };
+        if (initial != .as_captured) {
+            const original = w.remSize();
+            if (initial == .with_rem_size) w.setRemSize(initial.with_rem_size);
+            try session.settle();
+            if (initial == .with_rem_size) w.setRemSize(original) else try w.resize(extent, variant.scale);
+            try session.drawWhenNeeded();
+        }
+        return session;
     }
     fn replace(self: *Session, spec: s.SceneSpec) !void {
         const next = try spec.build(self.palette, self.window, &self.owner.cx);
@@ -400,6 +422,15 @@ const Session = struct {
             try self.drain();
         }
     }
+    fn drawWhenNeeded(self: *Session) !void {
+        try self.drain();
+        // Hover can require another layout. Bound the loop for animations.
+        for (0..8) |_| {
+            if (!self.window.dirty) break;
+            try self.deliverFrame();
+            try self.drain();
+        }
+    }
     fn settle(self: *Session) !void {
         try self.draw(true);
         try self.draw(true);
@@ -407,7 +438,10 @@ const Session = struct {
     fn prepare(self: *Session, frame: s.Frame) !void {
         var cx = FrameContext{ .window = self.window, .view = &self.view, .offset = self.options.offset, .session = self };
         try frame.prepare(&cx);
-        try self.draw(true);
+        switch (self.options.redraw) {
+            .forced => try self.draw(true),
+            .when_needed => try self.drawWhenNeeded(),
+        }
         if (self.options.caching == .cached) {
             try self.window.markViewDirty(self.window.root_view);
             try self.draw(false);

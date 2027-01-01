@@ -627,6 +627,18 @@ test "App entity release resumes a paused input timeout" {
     try testing.expectEqual(1, f.action_count[0]);
 }
 
+test "shortcut display skips unavailable actions and respects global listeners" {
+    var f: Fixture = undefined;
+    try f.init(alloc);
+    defer f.deinit();
+    try f.bind("cmd-a", alpha);
+    try f.bind("cmd-a", Action.unit("test::Unhandled"));
+    try testing.expect(try f.input.highestPrecedenceBindingForAction(alpha) != null);
+    try testing.expect(try f.input.highestPrecedenceBindingForActionIn(alpha, f.focused) != null);
+    try f.bind("cmd-a", gamma);
+    try testing.expect(try f.input.highestPrecedenceBindingForAction(alpha) == null);
+}
+
 test "shortcut queries use the requested context and render the highest precedence sequence" {
     var f: Fixture = undefined;
     try f.init(alloc);

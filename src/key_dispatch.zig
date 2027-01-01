@@ -895,13 +895,9 @@ pub const DispatchTree = struct {
     }
 
     pub fn highestPrecedenceBindingForAction(self: *const DispatchTree, action: Action, contexts: []const KeyContext) !?*const KeyBinding {
-        var iter = self.keymap.bindingsForAction(action);
-        while (iter.nextBack()) |item| {
-            const matches = try self.keymap.bindingsForSequence(self.allocator, item.keystrokes, contexts);
-            defer matches.deinit(self.allocator);
-            if (matches.bindings.len != 0 and matches.bindings[0].action.eql(action)) return item;
-        }
-        return null;
+        const bindings = try self.bindingsForAction(self.allocator, action, contexts);
+        defer self.allocator.free(bindings);
+        return if (bindings.len == 0) null else bindings[bindings.len - 1];
     }
 
     pub fn possibleNextBindingsForInput(self: *const DispatchTree, a: Allocator, input: []const Keystroke, contexts: []const KeyContext) ![]*const KeyBinding {

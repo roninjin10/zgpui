@@ -177,7 +177,7 @@ pub const Library = struct {
 };
 
 test "d3d11 shader source, release digest, object names and entry points" {
-    try std.testing.expectEqualStrings("04db7d47023678072c95f1fb6da006c78f18aabe2db5738b9ee6ed853ae6b3f3", &digest(source));
+    try std.testing.expectEqualStrings("ec6faff93a4b3416d431c82bbeff65817f14167878b329e9cab68a35d58b9286", &digest(source));
     try std.testing.expectEqual(digest("a\nb"), digest("a\r\nb"));
     var seen: [count]bool = @splat(false);
     inline for (modules) |module| {

@@ -1185,7 +1185,7 @@ test "Linux embedded sbix PNG best-fit scaling and straight BGRA pixels" {
     try t.expectEqualSlices(u8, &.{ 128, 128, 128, 255 }, small.data);
 }
 
-test "Linux sink replacement waits for the previous report to finish" {
+test "Linux sink replacement can proceed during a report" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     var backend = try init();
     defer backend.deinit();
@@ -1220,13 +1220,9 @@ test "Linux sink replacement waits for the previous report to finish" {
         defer thread.join();
         defer worker.release.set(t.io);
         try worker.entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
-        // Replacement takes precisely this write lock. Checking here avoids
-        // timing-sensitive sleeps and a destroy-while-reporting race.
-        if (backend.lock.tryLock(t.io)) {
-            backend.lock.unlock(t.io);
-            return error.UnsynchronizedSink;
-        }
-        worker.release.set(t.io);
+        // A blocked callback must not keep the shaping lock held.
+        try t.expect(backend.lock.tryLock(t.io));
+        backend.lock.unlock(t.io);
         api.setMissingGlyphSink(null);
     }
     if (worker.failure) |err| return err;

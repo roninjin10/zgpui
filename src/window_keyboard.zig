@@ -760,18 +760,26 @@ pub const WindowKeyboard = struct {
         return result.toOwnedSlice(a);
     }
 
+    const Availability = struct {
+        keyboard: *const WindowKeyboard,
+        target: ?DispatchNodeId,
+        pub fn handles(self: @This(), action: Action) bool {
+            return self.keyboard.tree.isActionAvailable(action, self.target) or self.keyboard.hasGlobal(action.definition);
+        }
+    };
+
     /// The returned binding pointers borrow the keymap until mutation.
     /// Free the pointer slice with a.
     pub fn bindingsForAction(self: *const WindowKeyboard, a: Allocator, action: Action) ![]*const KeyBinding {
         const contexts = try self.contextStack(a);
         defer freeContextStack(a, contexts);
-        return self.tree.bindingsForAction(a, action, contexts);
+        return self.tree.keymap.bindingsForAvailableAction(a, action, contexts, Availability{ .keyboard = self, .target = self.currentTarget() });
     }
 
     pub fn highestPrecedenceBindingForAction(self: *const WindowKeyboard, action: Action) !?*const KeyBinding {
-        const contexts = try self.contextStack(self.allocator);
-        defer freeContextStack(self.allocator, contexts);
-        return self.tree.highestPrecedenceBindingForAction(action, contexts);
+        const bindings = try self.bindingsForAction(self.allocator, action);
+        defer self.allocator.free(bindings);
+        return if (bindings.len == 0) null else bindings[bindings.len - 1];
     }
 
     pub fn bindingsForActionInContext(self: *const WindowKeyboard, a: Allocator, action: Action, context: KeyContext) ![]*const KeyBinding {
@@ -786,14 +794,13 @@ pub const WindowKeyboard = struct {
         const node = self.tree.focusableNodeId(handle.id) orelse return &.{};
         const contexts = try self.contextFor(a, node);
         defer freeContextStack(a, contexts);
-        return self.tree.bindingsForAction(a, action, contexts);
+        return self.tree.keymap.bindingsForAvailableAction(a, action, contexts, Availability{ .keyboard = self, .target = node });
     }
 
     pub fn highestPrecedenceBindingForActionIn(self: *const WindowKeyboard, action: Action, handle: FocusHandle) !?*const KeyBinding {
-        const node = self.tree.focusableNodeId(handle.id) orelse return null;
-        const contexts = try self.contextFor(self.allocator, node);
-        defer freeContextStack(self.allocator, contexts);
-        return self.tree.highestPrecedenceBindingForAction(action, contexts);
+        const bindings = try self.bindingsForActionIn(self.allocator, action, handle);
+        defer self.allocator.free(bindings);
+        return if (bindings.len == 0) null else bindings[bindings.len - 1];
     }
 
     pub fn possibleBindingsForInput(self: *const WindowKeyboard, a: Allocator, input: []const Keystroke) ![]*const KeyBinding {

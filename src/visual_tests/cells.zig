@@ -46,6 +46,7 @@ pub const SceneView = struct {
     a: std.mem.Allocator,
     scratch: std.heap.ArenaAllocator,
     focus: ?@import("../focus.zig").FocusHandle = null,
+    panels: ?@import("../entity.zig").Entity(SceneView) = null,
     inserted: bool = false,
     show_modal: bool = false,
     list: ?@import("../list.zig").ListState(W) = null,
@@ -82,7 +83,12 @@ pub const SceneView = struct {
                 try w.focus(&v.focus.?, cx);
             },
             .states => v.focus = (try cx.focusHandle()).tabIndex(1).tabStop(true),
-            .still_pointer => v.list = try .init(a, 100, .top, px(100)),
+            .still_pointer => {
+                var child = SceneView{ .spec = spec, .p = p, .scratch = .init(a), .a = a };
+                errdefer child.deinit();
+                child.list = try .init(a, 100, .top, px(100));
+                v.panels = try cx.create(child);
+            },
             .layout => v.list = try .init(a, 1, .top, px(0)),
             .lists_scrolled => {
                 v.uniform = try .init(a);
@@ -100,6 +106,7 @@ pub const SceneView = struct {
     }
     pub fn deinit(self: *SceneView) void {
         for (self.sprites[0..self.count]) |*item| item.deinit();
+        if (self.panels) |*panels| panels.deinit();
         if (self.square) |*square| square.deinit();
         if (self.focus) |*focus| focus.deinit();
         if (self.uniform) |*uniform| uniform.deinit();

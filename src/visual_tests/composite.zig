@@ -173,6 +173,7 @@ fn interactiveRow(v: *V, name: Str, height: f32) !Div {
 }
 
 fn stillPointer(v: *V) !Div {
+    if (v.panels != null) return panelContainer(v);
     var rows = (try v.div()).id("rows").sizeFull().overflowYScroll().flex().flexCol();
     if (v.inserted) rows = rows.child(try interactiveRow(v, "New", 24));
     for (0..30) |i| rows = rows.child(try listRow(v, i, 24));
@@ -185,6 +186,11 @@ fn stillPointer(v: *V) !Div {
             .child((try v.at(x - 10, 147)).w(px(8)).h(px(2)).bg(v.p.tick))
             .child((try v.at(x, 64)).w(px(160)).h(px(216)).overflowHidden().bg(v.p.surface).child(body));
     }
+    return panels;
+}
+
+fn panelContainer(v: *V) !Div {
+    const panels = W.Views.cached(try v.panels.?.clone(), cells.fullSize());
     var root = (try v.div()).relative().sizeFull().child(try v.root()).child((try v.div()).absolute().inset0().child(panels));
     if (v.show_modal) root = root.child((try v.div()).absolute().inset0().occlude().bg(@import("../color.zig").black().opacity(0.3)).flex().itemsCenter().justifyCenter()
         .child((try v.div()).p4().roundedMd().bg(v.p.raised).border1().borderColor(v.p.border).child("Dialog")));
