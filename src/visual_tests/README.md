@@ -1,7 +1,7 @@
 # GPUI visual tests
 
 This directory is a Zig rewrite of `crates/gpui_visual_tests` in
-zed-industries/gpui at `8033604e6b36262fd4548998ff5d0091d824ff37`.
+zed-industries/gpui at `17109f07a5a7f75b484de73404341b40497c957a`.
 See [LICENSE-APACHE](LICENSE-APACHE). The rendered catalog has 29 scenes,
 47 named or default frames and 174 images across the selected scales and
 backdrops. The atlas filler is a separate diagnostic scene.
@@ -19,12 +19,15 @@ zig build visual-test -j2 --summary all
 zig build install-visual -j2
 ```
 
-The shader tests use Metal, Direct3D 11 or WebGPU. The four catalog invariants
+The shader tests use Metal, Direct3D 11 or WebGPU. The catalog invariants
 and full script coverage require the CJK file. Check the test
 summary for skips. The smoke test uses only the 15 embedded fonts. Invariant
 failures save expected, actual and, for equal sizes, difference images in
 `target/tmp/visual_invariants`. Translation allows a maximum channel delta
-of two. Repeatability, cached replay and atlas pressure require exact pixels.
+of two. All other comparisons require exact pixels, including redraws after
+changes to window size, scale or rem size. The 38 style cases use embedded
+fonts and compare input-triggered styles against explicitly styled controls
+in cached and uncached views.
 
 Offline tests drive the actual App, Window, layout, text, element and input
 systems. They check the catalog and inspect paint records and packed atlas
@@ -73,7 +76,7 @@ Use `SceneRenderer.init(allocator, io)` and `defer renderer.deinit()`. Iterate
 Release each result with `freeImages(allocator, result)`. Frame names borrow
 the scene specification. The file stem and pixel storage are owned. The same
 release helper handles the images from `renderInSequence`. Use `renderWith`
-to set the offset or caching mode. For inspection with the embedded fonts,
+to set the offset, caching mode, redraw policy or initial window state. For inspection with the embedded fonts,
 call `SceneRenderer.initWithFonts(allocator, io, EMBEDDED_FONTS)` followed by
 `inspect`. Its callback borrows the window and scene for one frame.
 
