@@ -268,7 +268,7 @@ Use `--smoke` for a short correctness run. Only calibrated runs supply performan
 
 ## Parity target
 
-The reference is [zed-industries/gpui at 5a09cf5](https://github.com/zed-industries/gpui/tree/aa8d29b82113de65e4460696637b1679405d89bb). The source inventory includes all directories in the upstream crates tree, its main public exports across conditional builds, the runnable examples, and visual scenes.
+The reference is [zed-industries/gpui at 5a09cf5](https://github.com/zed-industries/gpui/tree/e7aeb804605e8b220d0213e47617e23a5c258b3b). The source inventory includes all directories in the upstream crates tree, its main public exports across conditional builds, the runnable examples, and visual scenes.
 
 ```sh
 zig build consumer-test

@@ -43,6 +43,8 @@ owned slice for clipboard providers that sniff the input bytes. Free
 this slice with the allocator passed in. The other encoding APIs return
 owned `assets.Image` handles. Call `deinit()` on each one.
 
+`g.RenderImage.fromRgba(allocator, width, height, bytes)` consumes straight RGBA8 on success and creates one zero-delay frame. Exact-size buffers convert in place. On error the caller retains the original bytes.
+
 `fromRgba` and `frameFromRgba` take ownership on success. They exchange
 red and blue and trim trailing capacity. `fromLegacyFrames` copies
 borrowed BGRA pixels and skips zero-area frames. Decoded frames are

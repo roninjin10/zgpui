@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/zed-industries/gpui",
-  "revision": "aa8d29b82113de65e4460696637b1679405d89bb",
+  "revision": "e7aeb804605e8b220d0213e47617e23a5c258b3b",
   "facade": [
     "GlobalContext as BorrowAppContext",
     "accesskit",

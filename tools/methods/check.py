@@ -162,14 +162,12 @@ NAMES = {
 # Zig's split modules and extension adapters. Check the actual receiver.
 MOVED = {
     "colors.DefaultColors.default_colors": ("g", "g.App", "defaultColors"),
-    "BgraImage.from_rgba": ("g.image_codec", None, "fromRgba"),
     "Bounds.centered": ("g", None, "centered"),
     "Bounds.maximized": ("g", None, "maximized"),
     "Scene.report_scene_stats": ("g", "g.Scene", "reportSceneStats"),
     "LineLayout.paint": ("g", "g.LineLayout", "paintLayout"),
     "LineLayout.paint_background": ("g", "g.LineLayout", "paintLayoutBackground"),
     "RenderImage.new": ("g.image_codec", None, "fromLegacyFrames"),
-    "ImageFrame.from_rgba": ("g.image_codec", None, "frameFromRgba"),
     "Entity.cached": ("g.Views(g.Window)", "g.Entity(P.View)", "cached"),
     "AnyWindowHandle.build_entity": ("g.ScopedWindowContext", "g.ScopedWindowContext", "newWindowEntity"),
     "AnyWindowHandle.read": ("g.AppContext(g.App)", "g.AppContext(g.App)", "readWindow"),

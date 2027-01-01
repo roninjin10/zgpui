@@ -296,6 +296,25 @@ pub const BgraImage = struct {
         return .{ .allocator = allocator, .dimensions = atlas.deviceSize(w, h), .data = bytes };
     }
 
+    fn visibleRgba(width: u32, height: u32, data: []u8) ![]u8 {
+        const count = try ImageDecodeLimits.checkSize(width, height, 0, std.math.maxInt(usize));
+        if (data.len < count) return error.InvalidBgraBuffer;
+        return data[0..count];
+    }
+
+    fn swapRedBlue(data: []u8) void {
+        for (std.mem.bytesAsSlice([4]u8, data)) |*p| std.mem.swap(u8, &p[0], &p[2]);
+    }
+
+    /// Take ownership on success and trim any trailing capacity.
+    pub fn fromRgba(a: Allocator, width: u32, height: u32, data: []u8) !BgraImage {
+        const visible = try visibleRgba(width, height, data);
+        var image = try fromBgra(a, width, height, visible);
+        if (visible.len != data.len) image.data = try a.realloc(data, visible.len);
+        swapRedBlue(image.data);
+        return image;
+    }
+
     pub const init = fromBgra;
 
     /// Convert a transparent render target in place, preserving BGRA order.
@@ -364,6 +383,11 @@ pub const ImageFrame = struct {
     pub fn fromBgra(allocator: Allocator, width: u32, height: u32, bytes: []u8, delay: Duration) Error!ImageFrame {
         if (delay.nanoseconds < 0) return error.InvalidFrameDuration;
         return .{ .image = try .fromBgra(allocator, width, height, bytes), .delay = delay };
+    }
+
+    pub fn fromRgba(a: Allocator, width: u32, height: u32, data: []u8, delay: Duration) !ImageFrame {
+        if (delay.nanoseconds < 0) return error.InvalidFrameDuration;
+        return .{ .image = try .fromRgba(a, width, height, data), .delay = delay };
     }
 
     pub const init = fromBgra;
@@ -486,6 +510,20 @@ pub const RenderImage = struct {
         const owned = try allocator.dupe(ImageFrame, frames);
         errdefer allocator.free(owned);
         return fromFrameData(allocator, .{ .animation = .{ .allocator = allocator, .frames = owned } });
+    }
+
+    /// Take an owned straight RGBA8 buffer on success. Delay the channel
+    /// swap until the shared frame has been allocated so errors preserve data.
+    pub fn fromRgba(a: Allocator, width: u32, height: u32, data: []u8) !RenderImage {
+        const visible = try BgraImage.visibleRgba(width, height, data);
+        const trim = visible.len != data.len;
+        const pixels = if (trim) try a.dupe(u8, visible) else data;
+        errdefer if (trim) a.free(pixels);
+        const still = try ImageFrame.fromBgra(a, width, height, pixels, .zero);
+        const result = try fromFrames(a, &.{still});
+        BgraImage.swapRedBlue(pixels);
+        if (trim) a.free(data);
+        return result;
     }
 
     pub const init = fromFrames;
@@ -1167,4 +1205,31 @@ test "concurrent owners keep shared providers, frames and atlas identity alive t
         }
     }
     try testing.expectEqual(1, drops);
+}
+
+test "RenderImage fromRgba preserves straight alpha and caller ownership on failure" {
+    const Case = struct {
+        fn run(a: Allocator, extra: usize) !void {
+            const original = [_]u8{ 255, 32, 0, 128, 10, 20, 30, 0, 99 };
+            const input = original[0 .. 8 + extra];
+            const data = try a.dupe(u8, input);
+            var image = RenderImage.fromRgba(a, 2, 1, data) catch |err| {
+                defer a.free(data);
+                try std.testing.expectEqualSlices(u8, input, data);
+                return err;
+            };
+            var copy = image.clone();
+            image.deinit();
+            defer copy.deinit();
+            const pixels = copy.asBytes(0).?;
+            if (extra == 0) try std.testing.expect(data.ptr == pixels.ptr);
+            try std.testing.expectEqualSlices(u8, &.{ 0, 32, 255, 128, 30, 20, 10, 0 }, pixels);
+            try std.testing.expectEqual(@as(i96, 0), copy.frameDuration(0).nanoseconds);
+            try std.testing.expect(copy.asBytes(1) == null);
+        }
+    };
+    const a = std.testing.allocator;
+    for (0..2) |extra| try std.testing.checkAllAllocationFailures(a, Case.run, .{extra});
+    try std.testing.expectError(error.InvalidImageDimensions, RenderImage.fromRgba(a, 0, 1, &.{}));
+    try std.testing.expectError(error.InvalidBgraBuffer, RenderImage.fromRgba(a, 1, 1, &.{}));
 }

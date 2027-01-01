@@ -111,19 +111,8 @@ pub const ImageCodec = struct {
 
 /// Take an owned RGBA8 allocation. Exchange red and blue in place and
 /// trim any trailing capacity. Preserve the caller's allocation on failure.
-pub fn fromRgba(a: Allocator, width: u32, height: u32, data: []u8) !assets.BgraImage {
-    const count = try (Limits{ .max_image_bytes = std.math.maxInt(usize) }).checkImage(width, height, 0);
-    if (data.len < count) return error.InvalidBgraBuffer;
-    var image = try assets.BgraImage.fromBgra(a, width, height, data[0..count]);
-    if (count != data.len) image.data = try a.realloc(data, count);
-    for (std.mem.bytesAsSlice([4]u8, image.data)) |*p| std.mem.swap(u8, &p[0], &p[2]);
-    return image;
-}
-
-pub fn frameFromRgba(a: Allocator, width: u32, height: u32, data: []u8, delay: std.Io.Duration) !assets.ImageFrame {
-    if (delay.nanoseconds < 0) return error.InvalidFrameDuration;
-    return .{ .image = try fromRgba(a, width, height, data), .delay = delay };
-}
+pub const fromRgba = assets.BgraImage.fromRgba;
+pub const frameFromRgba = assets.ImageFrame.fromRgba;
 
 pub const LegacyFrame = struct {
     width: u32,

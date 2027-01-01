@@ -161,7 +161,7 @@ test "profiler keeps five longest actions even when the first one is slow" {
 }
 
 test "profiler action ranking matches sorting across tied durations and arrival orders" {
-    var rng = std.Random.DefaultPrng.init(0xaa8d29b8);
+    var rng = std.Random.DefaultPrng.init(0xe7aeb804);
     for (0..128) |_| {
         var stats: ActionStatistics = .{};
         var input: [32]i64 = undefined;
