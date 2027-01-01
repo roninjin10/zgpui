@@ -103,7 +103,10 @@ from decoded pixels and omits source metadata, profiles and filenames.
   allocation errors fail the complete image.
 - PAM validates the declared tuple against the depth and maximum. As in
   image 0.25.10, omitting the tuple selects byte samples. PNM samples
-  above the declared maximum saturate at white within their storage type.
+  above the declared maximum saturate within their storage type except
+  for bitmap and BLACKANDWHITE channels, which require zero or one.
+  Plain PNM accepts comments in the header and requires complete decimal
+  samples in the raster. P1 permits adjacent single-bit digits.
 - The TIFF reader handles unsigned 1/2/4/8/16/32-bit and floating
   32-bit samples, grayscale, palette, RGB(A) and CMYK. It supports
   uncompressed data, PackBits, LZW, Deflate, bilevel CCITT Group 4

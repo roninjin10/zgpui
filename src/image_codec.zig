@@ -6,8 +6,8 @@
 //! behavior. No decoder opens files or resolves a URL. The allocator must
 //! outlive image handles and support concurrent use by loader threads.
 //!
-//! PNG (including the APNG default frame), JPEG, WebP, GIF, BMP, ICO,
-//! and Netpbm use the offline Zig codecs in vendor/svg. TGA, DDS, QOI,
+//! PNG (including the APNG default frame), JPEG, WebP, GIF, BMP and ICO
+//! use the offline Zig codecs in vendor/svg. Netpbm, TGA, DDS, QOI,
 //! farbfeld, TIFF, Radiance and OpenEXR use image_codec/. As in GPUI,
 //! TGA needs a declared type, GIF and animated WebP keep their frames,
 //! and the default feature set includes neither PCX nor an AVIF reader.

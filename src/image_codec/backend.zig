@@ -24,7 +24,7 @@ pub fn decode(a: Allocator, bytes: []const u8, fmt: t.Format, limits: t.Limits) 
     };
     if (fmt == .pnm or fmt == .tga) {
         const portable = @import("portable.zig");
-        var bitmap = if (fmt == .pnm) try portable.pnm(a, bytes, limits, cap) else try portable.tga(a, bytes, limits);
+        var bitmap = if (fmt == .pnm) try portable.pnm(a, bytes, limits) else try portable.tga(a, bytes, limits);
         errdefer bitmap.deinit();
         return RenderImage.fromFrames(a, &.{.{ .image = bitmap, .delay = .zero }});
     }

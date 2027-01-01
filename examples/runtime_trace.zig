@@ -147,6 +147,31 @@ fn images(a: std.mem.Allocator) !void {
             trace("tga {d} {d} {d}", .{ kind, x, std.mem.readInt(u32, &pixel, .big) });
         }
     }
+    const rasters = [_][]const u8{
+        "P1\n# comment\r2 1\n01",
+        "P2\n2 1\n255\n35\x0b10",
+        "P3\n2 1\n255\n35 32 10 1 2 3",
+        "P4\n2 1\n\x40",
+        "P5\n2 1\n255\n#\n",
+        "P6\n2 1\n255\n# \n\x01\x02\x03",
+        "P1\n2 1\n0#bad\n1",
+        "P2\n1 1\n255\n4x",
+        "P3\n1 1\n255\n3 4 5.5",
+    };
+    for (rasters, 0..) |bytes, index| {
+        const decoded = ui.ImageCodec.init(a).decode(bytes, null, .{}) catch |err| switch (err) {
+            error.InvalidImageData => {
+                trace("pnm {d} invalid", .{index});
+                continue;
+            },
+            else => return err,
+        };
+        var image = decoded.?;
+        defer image.deinit();
+        const pixels = image.asBytes(0).?;
+        if (pixels.len != 8) @panic("expected two PNM pixels");
+        trace("pnm {d} {d}", .{ index, std.mem.readInt(u64, pixels[0..8], .big) });
+    }
     for ([_]u32{ 1, 14, 28, 127, 255, 256, 352, 386, 1023, 65535 }) |max| {
         var data: [160]u8 = undefined;
         var stream = std.Io.Writer.fixed(&data);

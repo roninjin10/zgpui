@@ -1,18 +1,17 @@
-//! Preserve straight alpha and reject incomplete pixel payloads. P1–P6
-//! use the z2dimg header reader. TGA uses its declared sample layout.
+//! Decode Netpbm and TGA samples into straight BGRA pixels.
 const std = @import("std");
 const t = @import("types.zig");
 const lib = @import("image_backend");
 
-const Pam = struct {
+const PnmHeader = struct {
     header: lib.netpbm.Header,
-    inferred: bool,
+    inferred: bool = false,
+    binary_only: bool = false,
 };
 
 /// PAM fields are line-oriented. Stop immediately after ENDHDR's LF so
 /// whitespace and '#' in the binary samples cannot become header tokens.
-fn pamHeader(reader: *std.Io.Reader) !Pam {
-    var input: t.Reader = .{ .buf = reader.buffered() };
+fn pamHeader(input: *t.Reader) !PnmHeader {
     if (!std.mem.eql(u8, try input.string('\n'), "P7")) return error.InvalidImageData;
     var fields: [4]?u32 = @splat(null);
     var tuple: ?[]const u8 = null;
@@ -40,32 +39,59 @@ fn pamHeader(reader: *std.Io.Reader) !Pam {
     const depth = fields[2] orelse return error.InvalidImageData;
     const max = fields[3] orelse return error.InvalidImageData;
     if (depth == 0 or depth > 4 or max == 0 or max > 65535) return error.InvalidImageData;
+    var binary_only = false;
     if (tuple) |name| {
         const names = [_][]const u8{ "GRAYSCALE", "GRAYSCALE_ALPHA", "RGB", "RGB_ALPHA" };
         const mono = [_][]const u8{ "BLACKANDWHITE", "BLACKANDWHITE_ALPHA" };
-        if (!std.mem.eql(u8, name, names[depth - 1]) and
-            !(max == 1 and depth <= 2 and std.mem.eql(u8, name, mono[depth - 1]))) return error.InvalidImageData;
+        binary_only = max == 1 and depth <= 2 and std.mem.eql(u8, name, mono[depth - 1]);
+        if (!binary_only and !std.mem.eql(u8, name, names[depth - 1])) return error.InvalidImageData;
     }
-    reader.toss(reader.buffered().len - input.buf.len);
-    return .{ .header = .{ .kind = .arbitrary, .width = fields[0] orelse return error.InvalidImageData, .height = fields[1] orelse return error.InvalidImageData, .depth = @intCast(depth), .max_value = @intCast(max) }, .inferred = tuple == null };
+    return .{
+        .header = .{
+            .kind = .arbitrary,
+            .width = fields[0] orelse return error.InvalidImageData,
+            .height = fields[1] orelse return error.InvalidImageData,
+            .depth = @intCast(depth),
+            .max_value = @intCast(max),
+        },
+        .inferred = tuple == null,
+        .binary_only = binary_only,
+    };
 }
 
-pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits, cap: lib.Limits) !t.Bitmap {
-    var r: std.Io.Reader = .fixed(bytes);
-    const pam = if (std.mem.startsWith(u8, bytes, "P7")) try pamHeader(&r) else null;
-    const head = if (pam) |p| p.header else (try lib.netpbm.Decoder.init(&r, cap)).header;
+fn pnmHeader(r: *t.Reader) !PnmHeader {
+    if (r.buf.len < 2 or r.buf[0] != 'P') return error.InvalidImageData;
+    const kind = lib.netpbm.Kind.fromMagic(r.buf[1]) orelse return error.InvalidImageData;
+    if (kind == .arbitrary) return pamHeader(r);
+    _ = try r.take(2);
+    const width = try decimal(r, .header);
+    const height = try decimal(r, .header);
+    const max = if (kind.isBitmap()) 1 else try decimal(r, .header);
+    if (width == 0 or height == 0 or max == 0 or max > 65535) return error.InvalidImageData;
+    return .{ .header = .{
+        .kind = kind,
+        .width = width,
+        .height = height,
+        .max_value = @intCast(max),
+        .depth = if (kind == .colour_plain or kind == .colour_raw) 3 else 1,
+    }, .binary_only = kind.isBitmap() };
+}
+
+pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits) !t.Bitmap {
+    var stream: t.Reader = .{ .buf = bytes, .endian = .big };
+    const parsed = try pnmHeader(&stream);
+    const head = parsed.header;
     const samples = @as(u64, head.width) * head.height *| head.depth;
     // image-rs infers byte samples when PAM omits TUPLTYPE.
-    const native: u8 = if (head.max_value > 255 and !(pam != null and pam.?.inferred)) 2 else 1;
+    const native: u8 = if (head.max_value > 255 and !parsed.inferred) 2 else 1;
     _ = try limits.checkImage(head.width, head.height, samples *| native);
-    const data = r.buffered();
+    const data = stream.buf;
     const packed_row = (@as(usize, head.width) + 7) / 8;
     const plain = head.kind.isPlain();
     const min_len = if (head.kind == .bitmap_raw) @as(u64, packed_row) * head.height else if (plain) samples else samples *| native;
-    if (data.len < min_len or head.max_value == 0 or head.depth == 0 or head.depth > 4) return error.InvalidImageData;
+    if (data.len < min_len) return error.InvalidImageData;
     var image = try t.alloc(a, head.width, head.height, native * head.depth, limits);
     errdefer image.deinit();
-    var stream: t.Reader = .{ .buf = data, .endian = .big };
     // Match image-rs rounding at the native depth before RGBA8 conversion.
     const target: u32 = if (native == 2) 65535 else 255;
     const factor = @as(f32, @floatFromInt(target)) / @as(f32, @floatFromInt(head.max_value));
@@ -79,8 +105,8 @@ pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits, cap: lib.L
         }
         var sample: t.Pixel = @splat(255);
         for (0..head.depth) |k| {
-            const value: u32 = if (plain) try decimal(&stream, head.kind == .bitmap_plain) else if (native == 2) try stream.int(u16) else try stream.byte();
-            if (value > target or (head.kind == .bitmap_plain and value > 1)) return error.InvalidImageData;
+            const value: u32 = if (plain) try decimal(&stream, if (head.kind == .bitmap_plain) .bit else .sample) else if (native == 2) try stream.int(u16) else try stream.byte();
+            if (value > target or (parsed.binary_only and value > 1)) return error.InvalidImageData;
             const normalized: u32 = if (head.max_value == target) value else if (value >= head.max_value) target else @intFromFloat(@round(@as(f32, @floatFromInt(value)) * factor));
             const scaled: u8 = @intCast(if (native == 2) (normalized + 128) / 257 else normalized);
             sample[k] = if (head.kind == .bitmap_plain) 255 - scaled else scaled;
@@ -90,23 +116,29 @@ pub fn pnm(a: std.mem.Allocator, bytes: []const u8, limits: t.Limits, cap: lib.L
     return image;
 }
 
-fn decimal(r: *t.Reader, single: bool) !u32 {
-    while (r.buf.len != 0) {
-        if (r.buf[0] == '#') {
-            _ = try r.string('\n');
-        } else if (std.ascii.isWhitespace(r.buf[0])) {
-            _ = try r.byte();
-        } else break;
-    }
+/// Comments are removed only in the header. Consume exactly one
+/// separator after the last field, leaving binary samples untouched.
+fn decimal(r: *t.Reader, mode: enum { header, bit, sample }) !u32 {
     var value: u32 = 0;
-    var digits: usize = 0;
-    while (r.buf.len != 0 and std.ascii.isDigit(r.buf[0])) {
-        value = value * 10 + (try r.byte() - '0');
-        if (value > 65535) return error.InvalidImageData;
-        digits += 1;
-        if (single) break;
+    var found = false;
+    while (r.buf.len != 0) {
+        const byte = try r.byte();
+        if (mode == .header and byte == '#') {
+            const end = std.mem.findAny(u8, r.buf, "\r\n") orelse return error.InvalidImageData;
+            _ = try r.take(end + 1);
+            continue;
+        }
+        if (std.ascii.isWhitespace(byte)) {
+            if (found) break;
+            continue;
+        }
+        if (!std.ascii.isDigit(byte)) return error.InvalidImageData;
+        value = std.math.mul(u32, value, 10) catch return error.InvalidImageData;
+        value = std.math.add(u32, value, byte - '0') catch return error.InvalidImageData;
+        found = true;
+        if (mode == .bit) break;
     }
-    if (digits == 0) return error.InvalidImageData;
+    if (!found) return error.InvalidImageData;
     return value;
 }
 

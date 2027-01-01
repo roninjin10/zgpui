@@ -50,6 +50,10 @@ def check_shortcuts(lines):
 
 
 def check_images(lines):
+    pairs = [0xFFFFFFFF000000FF, 0x232323FF0A0A0AFF, 0x0A2023FF030201FF]
+    expected_pnm = [f"pnm {i} {v}".encode() for i, v in enumerate(pairs * 2 + ["invalid"] * 3)]
+    if [line for line in lines if line.startswith(b"pnm ")] != expected_pnm:
+        raise SystemExit("Unexpected plain or binary PNM pixels or sample validation")
     pam = iter(line for line in lines if line.startswith(b"pam "))
     for maximum in (1, 14, 28, 127, 255, 256, 352, 386, 1023, 65535):
         for x in range(34):

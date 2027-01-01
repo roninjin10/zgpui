@@ -86,6 +86,27 @@ fn images() {
             println!("tga {kind} {x} {value}");
         }
     }
+    let rasters: &[&[u8]] = &[
+        b"P1\n# comment\r2 1\n01",
+        b"P2\n2 1\n255\n35\x0b10",
+        b"P3\n2 1\n255\n35 32 10 1 2 3",
+        b"P4\n2 1\n\x40",
+        b"P5\n2 1\n255\n#\n",
+        b"P6\n2 1\n255\n# \n\x01\x02\x03",
+        b"P1\n2 1\n0#bad\n1",
+        b"P2\n1 1\n255\n4x",
+        b"P3\n1 1\n255\n3 4 5.5",
+    ];
+    for (index, bytes) in rasters.iter().enumerate() {
+        match DefaultImageDecoder.decode(bytes, None, Default::default()) {
+            Ok(Some(image)) => {
+                let pixels = u64::from_be_bytes(image.as_bytes(0).unwrap().try_into().unwrap());
+                println!("pnm {index} {pixels}");
+            }
+            Ok(None) => panic!("unrecognized PNM"),
+            Err(_) => println!("pnm {index} invalid"),
+        }
+    }
     for max in [1u32, 14, 28, 127, 255, 256, 352, 386, 1023, 65535] {
         let mut data = format!(
             "P7\nWIDTH 34\nHEIGHT 1\nDEPTH 1\nMAXVAL {max}\nTUPLTYPE GRAYSCALE\nENDHDR\n"

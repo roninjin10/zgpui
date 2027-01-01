@@ -589,3 +589,37 @@ test "ImageCodec PAM honors explicit tuples, inferred byte samples and the exact
     defer binary.deinit();
     try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, binary.asBytes(0).?);
 }
+
+test "ImageCodec PNM separates header comments from complete raster tokens" {
+    inline for (.{
+        "P1\n2 1\n0# comment\n1",
+        "P2\n1 1\n255\n# comment\n3",
+        "P2\n1 1\n255\n3# comment\n",
+        "P2\n1 1\n255\n3x",
+        "P3\n1 1\n255\n3 4 5.5",
+        "P2\n1 1\n255\n65536",
+        "P2\n1_0 1\n255\n1 2 3 4 5 6 7 8 9 0",
+        "P2\n4294967296 1\n255\n0",
+    }) |bytes| try testing.expectError(error.InvalidImageData, codec.decode(bytes, null, .{}));
+    inline for (.{
+        "P2\n1 1\n255\n3",
+        "P2\n# comment\r1 1\n255\n3 # trailing data",
+        "P2\n000000000000000000000000000000000000000000000000001 1\n255\n3",
+        "P2\n1 1\n255\n\x0b\x0c3\n",
+    }) |bytes| {
+        var image = (try codec.decode(bytes, null, .{})).?;
+        defer image.deinit();
+        try testing.expectEqualSlices(u8, &.{ 3, 3, 3, 255 }, image.asBytes(0).?);
+    }
+}
+
+test "ImageCodec PAM black and white channels reject nonbinary values independently" {
+    const prefix = "P7\nWIDTH 1\nHEIGHT 1\nMAXVAL 1\n";
+    const mono = prefix ++ "DEPTH 1\nTUPLTYPE BLACKANDWHITE\nENDHDR\n";
+    const alpha = prefix ++ "DEPTH 2\nTUPLTYPE BLACKANDWHITE_ALPHA\nENDHDR\n";
+    inline for (.{ mono ++ "\x02", alpha ++ "\x02\x01", alpha ++ "\x00\x02" }) |bytes|
+        try testing.expectError(error.InvalidImageData, codec.decode(bytes, null, .{}));
+    var gray = (try codec.decode(prefix ++ "DEPTH 2\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n\x02\x02", null, .{})).?;
+    defer gray.deinit();
+    try testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, gray.asBytes(0).?);
+}
