@@ -13,9 +13,12 @@ pub fn string(text: [:0]const u8) Object {
 }
 
 pub fn key(kind: usize, flags: usize, chars: [:0]const u8, repeat: bool, code: u16) !Object {
+    return keyWithText(kind, flags, string(chars), repeat, code);
+}
+
+pub fn keyWithText(kind: usize, flags: usize, text: Object, repeat: bool, code: u16) !Object {
     const create: *const fn (Object, Selector, usize, Point, usize, f64, isize, ?Object, Object, Object, bool, u16) callconv(.c) ?Object = @ptrCast(&ns.objc_msgSend);
     const sel = ns.sel_registerName("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:");
-    const text = string(chars);
     return create(ns.objc_getClass("NSEvent").?, sel, kind, .{ .x = 0, .y = 0 }, flags, 0, 0, null, text, text, repeat, code) orelse error.NoKeyEvent;
 }
 

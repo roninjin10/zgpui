@@ -311,3 +311,16 @@ test "Control+Option retains printable AppKit characters independently of the sh
         try testing.expectEqualStrings(text, stroke.key_char.?);
     }
 }
+
+test "Control+Option rejects the entire AppKit string when it contains a NUL" {
+    const pool = ns.objc_autoreleasePoolPush();
+    defer ns.objc_autoreleasePoolPop(pool);
+    const create: *const fn (ns.Object, ns.Selector, [*]const u16, usize) callconv(.c) ns.Object = @ptrCast(&ns.objc_msgSend);
+    const units = [_]u16{ 'a', 0, 'b' };
+    const text = create(ns.objc_getClass("NSString").?, ns.sel_registerName("stringWithCharacters:length:"), &units, units.len);
+    const flags = ModifierFlags{ .control = true, .option = true };
+    const event = try fixture.keyWithText(10, flags.raw(), text, false, 0);
+    var stroke = try parseKeystroke(testing.allocator, event);
+    defer stroke.deinit(testing.allocator);
+    try testing.expect(stroke.key_char == null);
+}

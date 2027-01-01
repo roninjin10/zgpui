@@ -3,8 +3,6 @@
 //! The signatures follow the macOS SDK, including UInt8 for LMGetKbdType.
 //! Objective-C calls use the method's fixed ABI even on Apple Silicon.
 
-const std = @import("std");
-
 pub const Object = *anyopaque;
 pub const Selector = *opaque {};
 pub const Point = extern struct { x: f64, y: f64 };
@@ -26,10 +24,14 @@ pub fn get(comptime Result: type, object: Object, comptime name: [:0]const u8) R
     return send(object, sel_registerName(name));
 }
 
-/// Borrow the NSString's C string within the current autorelease pool.
+/// Preserve embedded NULs so the key parser sees every control character.
+/// The UTF-8 bytes are borrowed within the current autorelease pool.
 pub fn utf8(string: ?Object) []const u8 {
-    const ptr = get(?[*:0]const u8, string orelse return "", "UTF8String") orelse return "";
-    return std.mem.span(ptr);
+    const value = string orelse return "";
+    const ptr = get(?[*]const u8, value, "UTF8String") orelse return "";
+    const length: *const fn (Object, Selector, usize) callconv(.c) usize = @ptrCast(&objc_msgSend);
+    const utf8_encoding = 4; // NSUTF8StringEncoding
+    return ptr[0..length(value, sel_registerName("lengthOfBytesUsingEncoding:"), utf8_encoding)];
 }
 
 pub extern fn CFRelease(object: Object) void;
