@@ -43,6 +43,8 @@ owned slice for clipboard providers that sniff the input bytes. Free
 this slice with the allocator passed in. The other encoding APIs return
 owned `assets.Image` handles. Call `deinit()` on each one.
 
+`RenderImage.frameDuration(index)` returns the original duration. Legacy `RenderImage.delay(index).numerDenomMs()` returns a pair of 32-bit integers representing milliseconds. Delays beyond the representable range saturate at 4,294,967,295 ms, including cases where image 0.25.10 can overflow during rounding.
+
 `g.RenderImage.fromRgba(allocator, width, height, bytes)` consumes straight RGBA8 on success and creates one zero-delay frame. Exact-size buffers convert in place. On error the caller retains the original bytes.
 
 `fromRgba` and `frameFromRgba` take ownership on success. They exchange

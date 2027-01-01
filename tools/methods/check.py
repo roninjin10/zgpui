@@ -150,7 +150,6 @@ NAMES = {
     "Window.simulate_next_frame": "runNextFrameCallbacks",
     "WindowHandle.root": "entity",
     "Keymap.new": "initWithBindings",
-    "RenderImage.delay": "frameDuration",
     "HighlightStyle.color": "from",
     "PaintQuad.background": "withBackground",
     "MenuItem.action": "initAction",

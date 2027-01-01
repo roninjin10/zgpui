@@ -632,6 +632,57 @@ pub const RenderImage = struct {
         return item.delay;
     }
 
+    /// Legacy image::Delay, expressed as a fraction of a millisecond.
+    pub const Delay = struct {
+        numerator: u32,
+        denominator: u32,
+
+        pub fn numerDenomMs(self: Delay) struct { u32, u32 } {
+            return .{ self.numerator, self.denominator };
+        }
+
+        pub fn fromSaturatingDuration(duration: Duration) Delay {
+            const max = std.math.maxInt(u32);
+            const ns: u96 = @intCast(@max(0, duration.nanoseconds));
+            const ms: u64 = @intCast(@min(max, ns / 1_000_000));
+            if (ms == max) return .{ .numerator = max, .denominator = 1 };
+            // Reserve room in the numerator for the whole milliseconds.
+            const limit = (max + 1) / (ms + 1);
+            // Track the distances to adjacent fractions, multiplied by
+            // their denominators. Jump over runs of mediants on one side
+            // of the target (important for delays as small as 1 ns).
+            var lo: u64 = 0;
+            var ld: u64 = 1;
+            var hi: u64 = 1;
+            var hd: u64 = 1;
+            var below: u64 = @intCast(ns % 1_000_000);
+            var above = 1_000_000 - below;
+            while (below != 0 and above != 0 and ld + hd <= limit) {
+                if (below >= above) {
+                    const steps = @min(below / above, (limit - ld) / hd);
+                    lo += steps * hi;
+                    ld += steps * hd;
+                    below -= steps * above;
+                } else {
+                    const steps = @min(above / below, (limit - hd) / ld);
+                    hi += steps * lo;
+                    hd += steps * ld;
+                    above -= steps * below;
+                }
+            }
+            // The first approximation wins a tie (smaller denominator).
+            const lower = below * hd < above * ld or (below * hd == above * ld and ld <= hd);
+            const den = if (lower) ld else hd;
+            const num = if (lower) lo else hi;
+            return .{ .numerator = @intCast(ms * den + num), .denominator = @intCast(den) };
+        }
+    };
+
+    /// Prefer frameDuration for the original, unrounded duration.
+    pub fn delay(self: *const RenderImage, frame_index: usize) Delay {
+        return .fromSaturatingDuration(self.frameDuration(frame_index));
+    }
+
     /// Number of frames, including zero for an empty image.
     pub fn frameCount(self: *const RenderImage) usize {
         return self.frameSlice().len;
@@ -744,6 +795,9 @@ test "BGRA frames clone deeply and render images share identity and immutable st
     try testing.expectEqual(Duration.fromNanoseconds(7), retained.frameDuration(0));
     try testing.expectEqual(Duration.zero, retained.frameDuration(1));
     try testing.expectEqual(Duration.fromMilliseconds(100), retained.frameDuration(2));
+    try testing.expectEqual(RenderImage.Delay{ .numerator = 7, .denominator = 1_000_000 }, retained.delay(0));
+    try testing.expectEqual(RenderImage.Delay{ .numerator = 0, .denominator = 1 }, retained.delay(1));
+    try testing.expectEqual(RenderImage.Delay{ .numerator = 100, .denominator = 1 }, retained.delay(2));
     try testing.expect(retained.asBytes(0).?.ptr == original.ptr);
     try testing.expect(retained.asBytes(1).?.ptr == buffer.ptr);
     const expected = try std.fmt.bufPrint(&debug, "ImageData {{ id: ImageId({d}), size: Some(Size {{ 2 px (device) × 1 px (device) }}) }}", .{@backingInt(retained.id())});
@@ -1232,4 +1286,25 @@ test "RenderImage fromRgba preserves straight alpha and caller ownership on fail
     for (0..2) |extra| try std.testing.checkAllAllocationFailures(a, Case.run, .{extra});
     try std.testing.expectError(error.InvalidImageDimensions, RenderImage.fromRgba(a, 0, 1, &.{}));
     try std.testing.expectError(error.InvalidBgraBuffer, RenderImage.fromRgba(a, 1, 1, &.{}));
+}
+
+test "RenderImage delay matches image 0.25.10 bounded fractions and saturates on overflow" {
+    const cases = [_][3]u64{
+        .{ 1, 1, 1_000_000 },
+        .{ 13_849_968, 865623, 62500 },
+        .{ 2_200_547_549_338, 3657310027, 1662 },
+        .{ 14_524_959_181_773, 159774551, 11 },
+        .{ 1_167_938_241_547_033, 2335876483, 2 },
+        // Halfway between representable values, choose the simpler fraction.
+        .{ 2_200_000_000_500_000, 2200000000, 1 },
+        .{ 2_200_000_000_500_001, 2200000001, 1 },
+        .{ 4_294_967_295_999_999, 4294967295, 1 },
+        .{ std.math.maxInt(u64), 4294967295, 1 },
+    };
+    for (cases) |case| {
+        const value = RenderImage.Delay.fromSaturatingDuration(.fromNanoseconds(case[0]));
+        const n, const d = value.numerDenomMs();
+        try testing.expectEqual(case[1], n);
+        try testing.expectEqual(case[2], d);
+    }
 }

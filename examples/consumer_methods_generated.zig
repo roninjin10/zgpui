@@ -1677,7 +1677,7 @@ pub fn verify(comptime P: type) void {
 
     // RenderImage
     P.method(g.RenderImage, "asBytes", "RenderImage.as_bytes");
-    P.method(g.RenderImage, "frameDuration", "RenderImage.delay");
+    P.method(g.RenderImage, "delay", "RenderImage.delay");
     P.method(g.RenderImage, "frameCount", "RenderImage.frame_count");
     P.method(g.RenderImage, "frameDuration", "RenderImage.frame_duration");
     P.function(g.RenderImage, "fromFrames", "RenderImage.from_frames");
