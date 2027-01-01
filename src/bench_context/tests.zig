@@ -278,7 +278,9 @@ test "bench context secondary normalization across batched intervals, output bef
 test "bench context real foreground polls, background task and timer without windows exclude setup" {
     const Long = struct {
         pub const Output = void;
-        pub fn poll(_: *@This(), _: scheduler.Waker) scheduler.Poll(void) {
+        expect_trace: bool = true,
+        pub fn poll(self: *@This(), _: scheduler.Waker) scheduler.Poll(void) {
+            if (profiler.traceEnabled() != self.expect_trace) return .{ .failed = error.UnexpectedTraceState };
             std.Io.sleep(t.io, .fromMilliseconds(5), .awake) catch |err| return .{ .failed = err };
             return .{ .ready = {} };
         }
@@ -294,9 +296,10 @@ test "bench context real foreground polls, background task and timer without win
             return cx.foregroundExecutor().spawn(wait);
         }
         fn setup(cx: *Cx) !void {
-            var task = try run(cx);
-            task.detach();
+            var task = try cx.foregroundExecutor().spawn(@This(){ .expect_trace = false });
+            defer task.deinit();
             try cx.runUntilIdle();
+            try t.expect(task.poll(.noop) == .ready);
         }
         fn measured(_: *void, cx: *Cx) !Task(void) {
             return run(cx);
@@ -313,7 +316,9 @@ test "bench context real foreground polls, background task and timer without win
     const summary = cx.report().foregroundWork().?;
     try t.expect(summary.total.toMilliseconds() >= 9);
     try t.expect(summary.max.toMilliseconds() >= 4);
-    try t.expectEqual(2, cx.report().frame_snapshot.foreground_work.countBetween(4_000_000, std.math.maxInt(u64)));
+    // The foreground waiter can also exceed 4 ms when descheduled. Check
+    // setup exclusion inside the poll and allow additional slow samples.
+    try t.expect(cx.report().frame_snapshot.foreground_work.countBetween(4_000_000, std.math.maxInt(u64)) >= 2);
     try t.expect(cx.report().frame_snapshot.draw.isEmpty());
     try cx.benchTask(Long.background);
     try t.expect(b.total >= 9e6);
