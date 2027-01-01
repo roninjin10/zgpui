@@ -119,12 +119,12 @@ fn shortcuts() {
         None,
         Some("Workspace"),
         Some("Editor"),
-        Some("Pane > !Modal"),
+        Some("Pane>!Modal"),
         Some("Editor && mode == full"),
         Some("!Modal"),
         Some("mode != mini"),
-        Some("Pane > mode != mini"),
-        Some("Pane > (Pane > Editor)"),
+        Some("Pane>mode!=mini"),
+        Some("Pane>(Pane>Editor)"),
     ];
     let summarize = |b: &KeyBinding| {
         let name = b.action().name().split("::").last().unwrap();

@@ -167,8 +167,8 @@ const composed_inputs = composed ++ [_][]const u8{
     "ctrl-alt-q->@", "ctrl-alt-q->@ x",
 };
 const composed_predicates = [_]?[]const u8{
-    null,     "Workspace",    "Editor",              "Pane > !Modal",          "Editor && mode == full",
-    "!Modal", "mode != mini", "Pane > mode != mini", "Pane > (Pane > Editor)",
+    null,     "Workspace",    "Editor",          "Pane>!Modal",        "Editor && mode == full",
+    "!Modal", "mode != mini", "Pane>mode!=mini", "Pane>(Pane>Editor)",
 };
 
 const Summary = [40 * binding_count]u8;

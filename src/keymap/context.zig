@@ -23,7 +23,9 @@ fn isVimOperator(cp: u21) bool {
 }
 
 fn isPredicateChar(cp: u21) bool {
-    return isIdentifier(cp) or isVimOperator(cp);
+    // A leading '>' can be a Vim operator value. After a name it
+    // introduces the descendant selector, even without whitespace.
+    return cp != '>' and (isIdentifier(cp) or isVimOperator(cp));
 }
 
 fn skipWhitespace(rest: *String) void {
@@ -606,4 +608,26 @@ test "constructed inequalities use the same stack, depth and coverage as parsed 
     try testing.expect(nested.eval(&stack));
     try testing.expect(!built.isSuperset(nested));
     try testing.expect(!built.eval(&.{}));
+}
+
+test "a compact descendant splits after a name but preserves Vim operator values" {
+    const cases = [_][2]String{
+        .{ "Pane>Editor", "Pane > Editor" },
+        .{ "Pane>!Modal", "Pane > !Modal" },
+        .{ "Pane>(Pane>Editor)", "Pane > (Pane > Editor)" },
+        .{ "模式==編集>Editor", "模式 == 編集 > Editor" },
+        .{ "vim_operator==>>Editor", "vim_operator == > > Editor" },
+        .{ "vim_operator==g?>Editor", "vim_operator == g? > Editor" },
+        .{ "vim_operator==g~", "vim_operator == g~" },
+    };
+    for (cases) |case| {
+        var parsed = try Predicate.parse(alloc, case[0]);
+        defer parsed.deinit(alloc);
+        try testing.expectFmt(case[1], "{f}", .{parsed});
+    }
+    try testing.expectError(error.UnexpectedEnd, Predicate.parse(alloc, "Pane>"));
+}
+
+test {
+    _ = @import("context_properties.zig");
 }
