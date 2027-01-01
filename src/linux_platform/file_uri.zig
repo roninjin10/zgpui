@@ -1,6 +1,6 @@
-//! Local file drops follow GPUI's Url::parse(...).to_file_path() on Unix.
+//! Local file URLs follow GPUI's Url::parse(...).to_file_path() on Unix.
 //! Use the input buffer as scratch space. X11 borrows the result during
-//! dispatch and Wayland owns a copy after its offer pipe is released.
+//! dispatch, portal replies use an arena and Wayland retains an owned copy.
 const std = @import("std");
 
 fn decode(bytes: []u8) ?[]u8 {

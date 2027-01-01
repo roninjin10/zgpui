@@ -47,14 +47,9 @@ fn response(common: *Common, bus: *db.Bus, reply: db.Message, deadline: ?s.Insta
 /// Returned bytes live in the caller's arena. Remote file authorities and
 /// non-file URLs do not represent paths on the local Linux filesystem.
 pub fn filePath(arena: Allocator, uri: []const u8) !?[]const u8 {
-    const parsed = std.Uri.parse(uri) catch return null;
-    if (!std.ascii.eqlIgnoreCase(parsed.scheme, "file") or parsed.user != null or parsed.password != null or parsed.port != null) return null;
-    if (parsed.host) |host| {
-        if (!host.isEmpty() and !std.ascii.eqlIgnoreCase(try host.toRawMaybeAlloc(arena), "localhost")) return null;
-    }
-    const raw = try parsed.path.toRawMaybeAlloc(arena);
-    if (raw.len == 0 or raw[0] != '/') return null;
-    return raw;
+    // Unlike drag sources, the portal must return an absolute file URL.
+    if (!std.ascii.startsWithIgnoreCase(uri, "file:/")) return null;
+    return @import("file_uri.zig").filePath(try arena.dupe(u8, uri));
 }
 
 pub fn startingDirectory(a: Allocator, io: std.Io, dir: ?[]const u8) !?[:0]u8 {
@@ -487,6 +482,10 @@ test "linux portal file URLs preserve opaque path bytes and reject remote author
     const a = arena.allocator();
     try std.testing.expectEqualStrings("/a b/\xff", (try filePath(a, "file:///a%20b/%FF")).?);
     try std.testing.expectEqualStrings("/a#b", (try filePath(a, "file://localhost/a%23b?query")).?);
+    try std.testing.expectEqualStrings("/x/%+1", (try filePath(a, "file:///x/%+1")).?);
+    try std.testing.expectEqualStrings("/c", (try filePath(a, "file:///a%2fb/%2E./c#ignored")).?);
+    try std.testing.expectEqualStrings("/dir/name", (try filePath(a, "FILE://%6cocalhost/dir/./name")).?);
+    try std.testing.expect(try filePath(a, "file:///a%00b") == null);
     for ([_][]const u8{ "https://example.test/a", "file://server/a", "bad", "file:relative" }) |url| try std.testing.expect(try filePath(a, url) == null);
     try std.testing.expect(try startingDirectory(a, std.testing.io, "bad\x00path") == null);
     try std.testing.expect(try startingDirectory(a, std.testing.io, null) == null);
