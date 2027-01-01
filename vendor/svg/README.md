@@ -28,7 +28,8 @@ Trailing whitespace in license files has been normalized.
   declared bit depth, then area, and validates both 16-bit hotspot fields
   against image 0.25.10's limit of 256. It applies complete bottom-up AND
   masks to uncompressed icons without discarding RGB. Embedded PNGs must
-  expand to eight-bit RGBA before surface conversion. A zero directory side
+  expand to eight-bit RGBA before surface conversion. Their EXIF orientation
+  is ignored inside an icon. A zero directory side
   matches 256 or more pixels. Allocation limits use the full embedded
   dimensions. SVG keeps exact dimension checks, area-first
   selection and its original alpha handling.

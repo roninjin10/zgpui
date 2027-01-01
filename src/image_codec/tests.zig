@@ -820,3 +820,41 @@ test "ImageCodec ICO zero directory sides saturate without truncating pixels or 
         }
     }
 }
+
+test "ImageCodec PNG applies EXIF only outside an ICO container" {
+    const stored = red ++ blue;
+    const reversed = blue ++ red;
+    var source = try c.fromLegacyFrames(a, &.{.{ .width = 2, .height = 1, .bgra = &stored }});
+    defer source.deinit();
+    var encoded = try c.encode(a, &source, .PNG, .{});
+    defer encoded.deinit();
+    const raw = encoded.bytes();
+    // Insert a little-endian TIFF orientation tag immediately after IHDR.
+    inline for (1..9) |code| {
+        const exif = comptime iconPngChunk("eXIf", "II\x2a\x00\x08\x00\x00\x00\x01\x00" ++
+            "\x12\x01\x03\x00\x01\x00\x00\x00" ++
+            &[_]u8{ code, 0, 0, 0, 0, 0, 0, 0 });
+        const icon = try a.alloc(u8, 22 + raw.len + exif.len);
+        defer a.free(icon);
+        const png = icon[22..];
+        icon[0..22].* = .{ 0, 0, 1, 0, 1, 0, 2, 1, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 22, 0, 0, 0 };
+        std.mem.writeInt(u32, icon[14..18], @intCast(png.len), .little);
+        @memcpy(png[0..33], raw[0..33]);
+        @memcpy(png[33..][0..exif.len], &exif);
+        @memcpy(png[33 + exif.len ..], raw[33..]);
+        var standalone = (try codec.decode(png, null, .{})).?;
+        defer standalone.deinit();
+        try testing.expectEqual(if (code >= 5) 1 else 2, standalone.size(0).width.value);
+        try testing.expectEqual(if (code >= 5) 2 else 1, standalone.size(0).height.value);
+        const expected = switch (code) {
+            2, 3, 7, 8 => reversed,
+            else => stored,
+        };
+        try testing.expectEqualSlices(u8, &expected, standalone.asBytes(0).?);
+        var embedded = (try codec.decode(icon, null, .{})).?;
+        defer embedded.deinit();
+        try testing.expectEqual(2, embedded.size(0).width.value);
+        try testing.expectEqual(1, embedded.size(0).height.value);
+        try testing.expectEqualSlices(u8, &stored, embedded.asBytes(0).?);
+    }
+}

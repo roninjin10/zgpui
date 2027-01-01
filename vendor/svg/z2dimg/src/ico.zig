@@ -289,7 +289,11 @@ pub const Decoder = struct {
                 );
             }
             var inner: Io.Reader = .fixed(bytes);
-            return png.decodeWithIcoValidation(gpa, &inner, opts, gpui_ico);
+            // GPUI asks the outer ICO decoder for orientation. A PNG's
+            // private EXIF tag must not rotate or mirror the icon.
+            var png_opts = opts;
+            if (gpui_ico) png_opts.orientation = null;
+            return png.decodeWithIcoValidation(gpa, &inner, png_opts, gpui_ico);
         }
         return self.decodeDib(gpa, bytes, entry, opts);
     }
