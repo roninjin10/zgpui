@@ -64,6 +64,14 @@ fn interval(hz: u32) ?std.Io.Duration {
     return if (hz <= 1) null else t.refreshIntervalFromHz(@floatFromInt(hz));
 }
 
+/// The current mode can change without the monitor identity changing.
+pub fn refreshIntervalForMonitor(handle: usize) ?std.Io.Duration {
+    const info = getMonitorInfo(handle) catch return null;
+    var mode: Mode = .{};
+    if (EnumDisplaySettingsW(&info.device, 0xffffffff, &mode) == 0) return null;
+    return interval(mode.frequency);
+}
+
 /// A monitor snapshot. Geometry and UUID stay stable across display changes.
 /// Refresh interval looks up the current mode and may find a detached monitor.
 pub const WindowsDisplay = struct {
@@ -126,10 +134,7 @@ pub const WindowsDisplay = struct {
         return self.handle != 0 and MonitorFromRect(&rect, 0) == self.handle;
     }
     pub fn refreshInterval(self: WindowsDisplay) ?std.Io.Duration {
-        const info = getMonitorInfo(self.handle) catch return null;
-        var mode: Mode = .{};
-        if (EnumDisplaySettingsW(&info.device, 0xffffffff, &mode) == 0) return null;
-        return interval(mode.frequency);
+        return refreshIntervalForMonitor(self.handle);
     }
 
     /// Own the returned slice and each adapter. Skip detached monitors.
@@ -182,6 +187,8 @@ test "windows.display UUID v5 includes padding and big endian code units" {
 
 test "windows.display mixed DPI, negative origin, work area and mode frequency" {
     try std.testing.expectEqual(220, @sizeOf(Mode));
+    try std.testing.expectEqual(68, @offsetOf(Mode, "size"));
+    try std.testing.expectEqual(184, @offsetOf(Mode, "frequency"));
     try std.testing.expectEqual(104, @sizeOf(MonitorInfo));
     const display = WindowsDisplay.fromInfo(17, .{
         .monitor = .{ .left = -1920, .top = -150, .right = 0, .bottom = 930 },

@@ -2,6 +2,7 @@
 //! crates/gpui_platform_windows/src/window.rs and window/events.rs (8033604e).
 const std = @import("std");
 const w = @import("win32.zig");
+const display = @import("../windows_platform/display.zig");
 const p = @import("../platform.zig");
 const t = p.types;
 const H = w.Handle;
@@ -107,33 +108,11 @@ pub const Monitor = struct {
         return self.info.work.logical(self.scale);
     }
     pub fn uuid(self: Monitor) ![16]u8 {
-        const Extended = extern struct { info: w.MonitorInfo = .{ .size = @sizeOf(@This()) }, device: [32]u16 = @splat(0) };
-        var info: Extended = .{};
-        if (w.GetMonitorInfoW(self.handle, &info.info) == 0) return error.MissingMonitor;
-        var sha = std.crypto.hash.Sha1.init(.{});
-        sha.update(&.{ 0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0, 0xc0, 0x4f, 0xd4, 0x30, 0xc8 });
-        for (info.device) |unit| sha.update(&.{ @truncate(unit >> 8), @truncate(unit) });
-        var digest: [20]u8 = undefined;
-        sha.final(&digest);
-        digest[6] = 0x50 | (digest[6] & 15);
-        digest[8] = 0x80 | (digest[8] & 63);
-        return digest[0..16].*;
+        return display.generateUuid(&self.info.device);
     }
     pub fn refreshInterval(self: Monitor) ?std.Io.Duration {
-        return intervalForHandle(self.handle);
+        return display.refreshIntervalForMonitor(@intFromPtr(self.handle));
     }
-    pub fn intervalForHandle(handle: w.Handle) ?std.Io.Duration {
-        const Extended = extern struct { info: w.MonitorInfo = .{ .size = @sizeOf(@This()) }, device: [32]u16 = @splat(0) };
-        var info: Extended = .{};
-        if (w.GetMonitorInfoW(handle, &info.info) == 0) return null;
-        // DEVMODEW includes the two 32-WCHAR names, dmSize at 68 and dmDisplayFrequency at 184.
-        var mode: [220]u8 align(4) = @splat(0);
-        std.mem.writeInt(u16, mode[68..70], mode.len, .little);
-        if (EnumDisplaySettingsW(&info.device, 0xffffffff, &mode) == 0) return null;
-        const hz = std.mem.readInt(u32, mode[184..188], .little);
-        return if (hz > 1) t.refreshIntervalFromHz(@floatFromInt(hz)) else null;
-    }
-    extern "user32" fn EnumDisplaySettingsW([*]const u16, u32, *[220]u8) callconv(w.cc) i32;
     pub fn workspace(self: Monitor, r: Rect, tool: bool, to_screen: bool) Rect {
         if (tool) return r;
         const sign: i32 = if (to_screen) 1 else -1;
@@ -283,4 +262,18 @@ test "workspace offset excludes tool windows and Mica resets once" {
     try std.testing.expectEqual(@as(?u32, 1), backdrop(.mica_alt_backdrop, .transparent));
     try std.testing.expect(backdrop(.blurred, .@"opaque") == null);
     try std.testing.expectEqual(@as(?u32, 4), backdrop(.mica_backdrop, .mica_alt_backdrop));
+}
+
+test "Windows window display UUID survives monitor removal and handle reuse" {
+    try std.testing.expectEqual(104, @sizeOf(w.MonitorInfo));
+    try std.testing.expectEqual(40, @offsetOf(w.MonitorInfo, "device"));
+    var info: w.MonitorInfo = .{};
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("\\\\.\\DISPLAY1");
+    @memcpy(info.device[0..name.len], name);
+    const first: Monitor = .{ .handle = @ptrFromInt(1), .info = info, .scale = 1 };
+    info.device[name.len - 1] = '2';
+    const second: Monitor = .{ .handle = first.handle, .info = info, .scale = 1 };
+    try std.testing.expectEqual(first.id(), second.id());
+    try std.testing.expectEqualSlices(u8, &.{ 0x78, 0x69, 0x20, 0x35, 0x3a, 0x04, 0x52, 0xf3, 0xa2, 0xbf, 0x11, 0x33, 0x15, 0x5a, 0xe8, 0x28 }, &try first.uuid());
+    try std.testing.expect(!std.mem.eql(u8, &try first.uuid(), &try second.uuid()));
 }

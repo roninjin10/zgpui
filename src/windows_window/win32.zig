@@ -104,7 +104,14 @@ pub const WindowClass = extern struct {
     name: [*:0]const u16,
 };
 pub const Placement = extern struct { length: u32 = @sizeOf(Placement), flags: u32 = 0, show: u32 = 0, min: Point = .{}, max: Point = .{}, normal: Rect = .{} };
-pub const MonitorInfo = extern struct { size: u32 = @sizeOf(MonitorInfo), bounds: Rect = .{}, work: Rect = .{}, flags: u32 = 0 };
+/// MONITORINFOEXW includes the device name in the same snapshot as the bounds.
+pub const MonitorInfo = extern struct {
+    size: u32 = @sizeOf(MonitorInfo),
+    bounds: Rect = .{},
+    work: Rect = .{},
+    flags: u32 = 0,
+    device: [32]u16 = @splat(0),
+};
 pub const MinMax = extern struct { reserved: Point, max_size: Point, max_position: Point, min_track: Point, max_track: Point };
 pub const Flash = extern struct { size: u32 = @sizeOf(Flash), hwnd: Handle, flags: u32 = 3, count: u32 = 1, timeout: u32 = 0 };
 pub const Track = extern struct { size: u32 = @sizeOf(Track), flags: u32, hwnd: Handle, time: u32 = 0xffffffff };

@@ -8,13 +8,13 @@ const t = @import("../platform_types.zig");
 const Allocator = std.mem.Allocator;
 const Window = root.Window;
 const Display = @import("vsync.zig").Display;
-const Monitor = @import("geometry.zig").Monitor;
+const refreshIntervalForMonitor = @import("../windows_platform/display.zig").refreshIntervalForMonitor;
 const pages = std.heap.page_allocator;
 
 const Modes = struct {
     items: std.ArrayList(Display) = .empty,
     fn collect(handle: w.Handle, _: ?w.Handle, _: *w.Rect, lp: isize) callconv(w.cc) i32 {
-        w.ptr(Modes, lp).items.append(pages, .{ .handle = handle, .period = Monitor.intervalForHandle(handle) }) catch return 0;
+        w.ptr(Modes, lp).items.append(pages, .{ .handle = handle, .period = refreshIntervalForMonitor(@intFromPtr(handle)) }) catch return 0;
         return 1;
     }
 };
