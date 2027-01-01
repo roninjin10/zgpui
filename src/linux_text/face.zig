@@ -418,7 +418,19 @@ pub fn instanceMetrics(hb: *const n.HarfBuzz, face: *Face, font: n.HbFont) desig
     const ptr = hb.font_get_var_coords_normalized(font, &count);
     const coords: []const i32 = if (ptr == null or count == 0) &.{} else ptr[0..count];
     const dir = ot.Directory.init(face.file.data, face.file.index).?;
-    return design.read(dir, hb.face_get_upem(face.hb), coords);
+    var result = design.read(dir, hb.face_get_upem(face.hb), coords);
+    // OS/2 before version 2 omits both heights. Use this instance's
+    // unscaled glyph tops, including its variation coordinates.
+    if (result.font.cap_height == 0) result.font.cap_height = glyphTop(hb, face, font, 'H');
+    if (result.font.x_height == 0) result.font.x_height = glyphTop(hb, face, font, 'x');
+    return result;
+}
+
+fn glyphTop(hb: *const n.HarfBuzz, face: *const Face, font: n.HbFont, ch: u21) f32 {
+    const glyph = face.glyph(hb, ch) orelse return 0;
+    var extents: n.GlyphExtents = undefined;
+    if (hb.font_get_glyph_extents(font, glyph.value, &extents) == 0) return 0;
+    return @floatFromInt(extents.y_bearing);
 }
 
 pub fn metrics(hb: *const n.HarfBuzz, face: *Face, font: n.HbFont) f.FontMetrics {

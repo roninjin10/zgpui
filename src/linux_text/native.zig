@@ -99,7 +99,15 @@ pub const Variation = extern struct { tag: u32, value: f32 };
 const Info = extern struct { codepoint: u32, mask: u32, cluster: u32, private: [2]u32 };
 const Position = extern struct { x_advance: i32, y_advance: i32, x_offset: i32, y_offset: i32, private: u32 };
 
+pub const GlyphExtents = extern struct {
+    x_bearing: i32,
+    y_bearing: i32,
+    width: i32,
+    height: i32,
+};
+
 pub const HarfBuzz = struct {
+    font_get_glyph_extents: *const fn (HbFont, u32, *GlyphExtents) callconv(.c) c_int,
     blob_create: *const fn ([*]const u8, u32, c_int, ?*anyopaque, ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) Blob,
     blob_destroy: *const fn (Blob) callconv(.c) void,
     face_create: *const fn (Blob, u32) callconv(.c) HbFace,

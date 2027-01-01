@@ -1826,3 +1826,13 @@ test "Linux fractional primary weights resolve before rounding across a font gen
     try t.expectEqual(heavy, after.layout.fontIdForIndex(0).?);
     try t.expectEqual(normal, before.layout.fontIdForIndex(0).?);
 }
+
+test "Linux measures missing OS/2 version 1 cap and x heights in design units" {
+    var backend = try init();
+    defer backend.deinit();
+    const api = backend.platform();
+    try api.addFonts(&.{@embedFile("../apple_text/fixtures/GpuiTestOS2Version1.ttf")});
+    const metrics = try api.fontMetrics(try api.fontId(font("GpuiTestOS2Version1")));
+    try t.expectEqual(700, metrics.cap_height);
+    try t.expectEqual(500, metrics.x_height);
+}

@@ -437,6 +437,16 @@ fn chooseSubtree(page: *const InternalPage, b: NodeBounds) u3 {
     const min_y: IntLanes = lanes.min_y;
     const max_x: IntLanes = lanes.max_x;
     const max_y: IntLanes = lanes.max_y;
+    // A unique containing child needs no growth. Multiple containers still
+    // compete on perimeter. Inactive lanes may hold stale bounds after splits.
+    const containing = slotMask(
+        min_x <= broadcast(b.min_x),
+        max_x >= broadcast(b.max_x),
+        min_y <= broadcast(b.min_y),
+        max_y >= broadcast(b.max_y),
+    ) & page.used_mask;
+    if (@popCount(containing) == 1) return @intCast(@ctz(containing));
+
     // The total-order transform is the identity for every nonnegative
     // bit pattern. Check all signs together, including inverted extents,
     // before reinterpreting the common positive-only page as floats.
@@ -1849,6 +1859,8 @@ test "SIMD masks exclude unused slots and choose the same subtree as scalar geom
         var page: InternalPage = .{};
         var hits: u8 = 0;
         var contained: u8 = 0;
+        var containers: usize = 0;
+        var unique: usize = 0;
         var best: usize = 0;
         var best_size: f32 = 0;
         var best_growth: f32 = 0;
@@ -1867,7 +1879,11 @@ test "SIMD masks exclude unused slots and choose the same subtree as scalar geom
                 best_size = size;
                 best_growth = growth;
             }
-            try testing.expectEqual(best, chooseSubtree(&page, query));
+            if (corners.contains(query)) {
+                containers += 1;
+                unique = i;
+            }
+            try testing.expectEqual(if (containers == 1) unique else best, chooseSubtree(&page, query));
         }
     }
 }
@@ -2123,4 +2139,24 @@ test "local draw order overflow leaves the searched and cached winners intact" {
         try testing.expectEqual(last, try tree.insert(bounds, .quad, .quad));
         try testing.expectEqual(3, (try checkInvariants(&tree, 3)).count);
     }
+}
+
+test "subtree containment ignores stale lanes and breaks ties by perimeter" {
+    var page = InternalPage{};
+    const b = NodeBounds.fromBounds(rect(-3, -2, 1, 1));
+    const large = NodeBounds.fromBounds(rect(-8, -8, 16, 16));
+    const outside = NodeBounds.fromBounds(rect(10, 10, 1, 1));
+    for (0..page_capacity) |slot| {
+        page.len = @intCast(slot + 1);
+        page.used_mask = @intCast((@as(u16, 1) << @intCast(page.len)) - 1);
+        for (0..page_capacity) |i| page.lanes.set(i, if (i < slot) outside else large);
+        try testing.expectEqual(slot, chooseSubtree(&page, b));
+    }
+    page.lanes.set(1, b);
+    page.lanes.set(3, b);
+    try testing.expectEqual(1, chooseSubtree(&page, b));
+    page.len = 2;
+    page.used_mask = 3;
+    page.lanes.set(1, NodeBounds.fromBounds(rect(-5, -2, 1, 1)));
+    try testing.expectEqual(1, chooseSubtree(&page, b));
 }
