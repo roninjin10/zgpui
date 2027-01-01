@@ -176,9 +176,10 @@ const Peer = struct {
     }
     // The private peer has no renderer submissions in this test. The only
     // descriptor crossing the socket is the write end of data_offer.receive.
-    fn transfer(self: Peer, client: c.WaylandClient, bytes: []const u8) !void {
+    fn takePipe(self: Peer, client: c.WaylandClient) !i32 {
         if (w.wl_display_flush(client.state.display) < 0) return error.FlushFailed;
         const Rights = extern struct { header: sys.cmsghdr, fd: i32 align(@sizeOf(usize)) };
+        const deadline = n.now().addDuration(.fromSeconds(2));
         var buf: [4096]u8 = undefined;
         var iov = [_]std.posix.iovec{.{ .base = &buf, .len = buf.len }};
         while (true) {
@@ -186,14 +187,27 @@ const Peer = struct {
             var message: sys.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &rights, .controllen = @sizeOf(Rights), .flags = 0 };
             const size = sys.recvmsg(self.fd, &message, sys.MSG.DONTWAIT | sys.MSG.CMSG_CLOEXEC);
             if (sys.errno(size) == .INTR) continue;
+            if (sys.errno(size) == .AGAIN) {
+                // Async clipboard requests arrive from the blocking pool.
+                const ms = n.now().durationTo(deadline).toMilliseconds();
+                if (ms <= 0) return error.MissingOfferPipe;
+                var fds = [_]sys.pollfd{.{ .fd = self.fd, .events = sys.POLL.IN, .revents = 0 }};
+                const ready = sys.poll(&fds, 1, @intCast(ms));
+                if (sys.errno(ready) == .INTR) continue;
+                if (ready != 1) return error.MissingOfferPipe;
+                continue;
+            }
             if (size == 0 or sys.errno(size) != .SUCCESS) return error.MissingOfferPipe;
             if (message.controllen == 0) continue;
             try expect(message.controllen >= @offsetOf(Rights, "fd") + @sizeOf(i32));
             try expect(rights.header.level == sys.SOL.SOCKET and rights.header.type == sys.SCM.RIGHTS);
-            defer n.close(rights.fd);
-            try std.testing.expect(sys.write(rights.fd, bytes.ptr, bytes.len) == bytes.len);
-            return;
+            return rights.fd;
         }
+    }
+    fn transfer(self: Peer, client: c.WaylandClient, bytes: []const u8) !void {
+        const fd = try self.takePipe(client);
+        defer n.close(fd);
+        try std.testing.expect(sys.write(fd, bytes.ptr, bytes.len) == bytes.len);
     }
     fn announce(self: Peer, registry: w.Obj, id: u32, name: []const u8, version: u32) !void {
         var buf: [64]u32 = @splat(0);
@@ -406,4 +420,59 @@ test "Wayland socketpair decodes registry, output, shell, seat, text and pointer
     try std.testing.expectError(error.ReadAlreadyPrepared, client.prepare());
     try client.dispatch(0);
     try std.testing.expectError(error.ReadNotPrepared, client.dispatch(0));
+}
+
+test "Wayland pending clipboard and primary reads leave display dispatch live and preserve the requested contents" {
+    const t = std.testing;
+    const loop = try @import("../linux_platform/dispatcher.zig").LinuxDispatcher.init(t.allocator, t.io, .{ .workers = 2 });
+    defer loop.deinit();
+    const fg = try @import("../executor.zig").ForegroundExecutor.init(loop.dispatcher());
+    defer fg.deinit();
+    var pair: [2]i32 = undefined;
+    if (sys.socketpair(sys.AF.UNIX, sys.SOCK.STREAM | sys.SOCK.CLOEXEC, 0, &pair) != 0) return error.SocketPairFailed;
+    const peer = Peer{ .fd = pair[1] };
+    defer n.close(peer.fd);
+    var client = try testClient(pair[0]);
+    defer client.deinit();
+    const state = client.state;
+    state.clipboard.workers = .{ .io = t.io, .foreground = fg };
+    const registry = state.registry.?;
+    try peer.announce(registry, 1, "wl_data_device_manager", 3);
+    try peer.announce(registry, 2, "zwp_primary_selection_device_manager_v1", 1);
+    try peer.deliver(client);
+    state.initialized = true;
+    try peer.announce(registry, 3, "wl_seat", 9);
+    try peer.deliver(client);
+
+    for (&state.clipboard.selections, 0..) |*selection, index| {
+        const device = selection.device.?;
+        const id: u32 = 0xff000000 + @as(u32, @intCast(index));
+        const select: u16 = if (index == 0) 5 else 1;
+        const kind: @import("../clipboard.zig").ClipboardKind = @fromBackingInt(@intCast(index));
+        try peer.offer(device, id, "text/plain;charset=utf-8");
+        try peer.packet(device, select, &.{id});
+        try peer.deliver(client);
+        var task = client.readClipboardAsync(kind, &.{});
+        defer task.deinit();
+        try expect(task.poll(.noop) == .pending);
+        {
+            const fd = try peer.takePipe(client);
+            defer n.close(fd);
+            // The compositor clears the selection while the original
+            // owner still has the write end. Process it before sending EOF.
+            try peer.packet(device, select, &.{0});
+            try peer.deliver(client);
+            try expect(selection.current == null);
+            try expect(task.poll(.noop) == .pending);
+            const payload = "first\r\n二";
+            try expect(sys.write(fd, payload.ptr, payload.len) == payload.len);
+        }
+        var result = try fg.blockWithTimeout(.fromSeconds(2), &task) orelse return error.ReadTimedOut;
+        defer result.deinit();
+        const item = result.success orelse return error.EmptyPaste;
+        const text = (try item.text(t.allocator)) orelse return error.MissingText;
+        defer t.allocator.free(text);
+        try t.expectEqualStrings("first\n二", text);
+        try expect(client.readClipboard(kind, &.{}) == null);
+    }
 }
