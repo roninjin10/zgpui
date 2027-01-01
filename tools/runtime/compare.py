@@ -50,6 +50,10 @@ def check_shortcuts(lines):
 
 
 def check_images(lines):
+    icons = [line for line in lines if line.startswith(b"ico ")]
+    expected = [f"ico {i} {0x01020300 + (i if i < 256 else 0)}".encode() for i in range(512)]
+    if icons != expected:
+        raise SystemExit("Unexpected ICO mask, row order or embedded alpha")
     pairs = [0xFFFFFFFF000000FF, 0x232323FF0A0A0AFF, 0x0A2023FF030201FF]
     expected_pnm = [f"pnm {i} {v}".encode() for i, v in enumerate(pairs * 2 + ["invalid"] * 3)]
     if [line for line in lines if line.startswith(b"pnm ")] != expected_pnm:

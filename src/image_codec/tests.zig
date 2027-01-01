@@ -678,3 +678,51 @@ test "ImageCodec ICO validates planes and depth even on unselected entries" {
     data[27] = 1;
     try testing.expectError(error.InvalidImageData, codec.decode(&data, null, .{}));
 }
+
+test "ImageCodec ICO mask clears only alpha across padded rows and word boundaries" {
+    const width = 33;
+    const height = 2;
+    for ([_]u8{ 24, 32 }) |depth| {
+        const stride = (width * @as(usize, depth) + 31) / 32 * 4;
+        const end = 62 + stride * height;
+        var data: [62 + width * 4 * height + 16]u8 = @splat(0);
+        data[2] = 1;
+        data[4] = 1;
+        data[6] = width;
+        data[7] = height;
+        data[10] = 1;
+        data[12] = depth;
+        data[18] = 22;
+        data[22] = 40;
+        data[26] = width;
+        data[30] = height * 2;
+        data[34] = 1;
+        data[36] = depth;
+        for (0..height) |y| for (0..width) |x| {
+            const pos = 62 + y * stride + x * (depth / 8);
+            data[pos..][0..3].* = .{ @intCast(x + 1), @intCast(y + 1), 42 };
+            if (depth == 32) data[pos + 3] = if (x == 7) 0 else 77;
+        };
+        // First and last pixels of the bottom row, then the eighth
+        // and ninth of the top row. The remainder of each row is padding.
+        data[end..][0..16].* = .{ 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 1, 0x80, 0, 0, 0, 0xff, 0xff, 0xff };
+        for ([_]i32{ 4, -4 }) |dib_height| {
+            std.mem.writeInt(i32, data[30..34], dib_height, .little);
+            for ([_]usize{ 0, 16 }) |mask_len| {
+                std.mem.writeInt(u32, data[14..18], @intCast(end + mask_len - 22), .little);
+                var image = (try codec.decode(data[0 .. end + mask_len], null, .{})).?;
+                defer image.deinit();
+                for (0..height) |y| for (0..width) |x| {
+                    const masked = if (y == 0) x == 7 or x == 8 else x == 0 or x == 32;
+                    const original: u8 = if (depth == 24) 255 else if (x == 7) 0 else 77;
+                    const alpha = if (mask_len != 0 and masked) 0 else original;
+                    try testing.expectEqualSlices(u8, &.{ @intCast(x + 1), @intCast(if (dib_height < 0) y + 1 else 2 - y), 42, alpha }, image.asBytes(0).?[(y * width + x) * 4 ..][0..4]);
+                };
+            }
+        }
+        for ([_]usize{ 1, 8, 15 }) |mask_len| {
+            std.mem.writeInt(u32, data[14..18], @intCast(end + mask_len - 22), .little);
+            try testing.expectError(error.InvalidImageData, codec.decode(data[0 .. end + mask_len], null, .{}));
+        }
+    }
+}

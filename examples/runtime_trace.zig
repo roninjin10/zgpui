@@ -147,6 +147,27 @@ fn images(a: std.mem.Allocator) !void {
             trace("tga {d} {d} {d}", .{ kind, x, std.mem.readInt(u32, &pixel, .big) });
         }
     }
+    // 256 x 2, one 32-bit DIB with the bottom row masked.
+    var ico: [62 + 2048 + 64]u8 = @splat(0);
+    ico[2] = 1;
+    ico[4] = 1;
+    ico[7] = 2;
+    ico[10] = 1;
+    ico[12] = 32;
+    std.mem.writeInt(u32, ico[14..18], ico.len - 22, .little);
+    ico[18] = 22;
+    ico[22] = 40;
+    std.mem.writeInt(u32, ico[26..30], 256, .little);
+    ico[30] = 4;
+    ico[34] = 1;
+    ico[36] = 32;
+    for (std.mem.bytesAsSlice([4]u8, ico[62..2110]), 0..) |*pixel, i| pixel.* = .{ 1, 2, 3, @truncate(i) };
+    @memset(ico[2110..2142], 255);
+    var icon = (try ui.ImageCodec.init(a).decode(&ico, null, .{})).?;
+    defer icon.deinit();
+    for (std.mem.bytesAsSlice([4]u8, icon.asBytes(0).?), 0..) |pixel, i| {
+        trace("ico {d} {d}", .{ i, std.mem.readInt(u32, &pixel, .big) });
+    }
     const rasters = [_][]const u8{
         "P1\n# comment\r2 1\n01",
         "P2\n2 1\n255\n35\x0b10",

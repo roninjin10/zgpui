@@ -467,12 +467,8 @@ const Dib = struct {
 
     /// The AND mask: one bit a pixel, set where the icon is transparent.
     ///
-    /// It is how an icon was transparent before there was an alpha channel,
-    /// and it is still there in every DIB entry whatever the depth. At
-    /// thirty-two bits the alpha channel is the better answer and this only
-    /// steps in when that channel says nothing at all --- which is the same
-    /// judgement TGA's unused alpha byte needs, and is wrong in the same rare
-    /// direction.
+    /// The GPUI decoder applies the mask to every depth while preserving
+    /// straight RGB. The SVG decoder prefers meaningful embedded alpha.
     fn applyMask(self: Dib, sfc: *z2d.Surface, bytes: []const u8) DecodeError!void {
         // Only the uncompressed forms have a mask where arithmetic can find
         // it. A run-length encoded icon is vanishingly rare and its mask is
@@ -487,28 +483,32 @@ const Dib = struct {
         const pixels_at = self.pixel_offset - file_header_len -
             (if (self.upgrade) v3_len - self.header_len else 0);
         const mask_at = @as(u64, pixels_at) + xor_len;
-        if (mask_at + mask_len > bytes.len) return; // no mask; nothing to do
+        if (mask_at == bytes.len) return;
+        if (mask_at + mask_len > bytes.len) {
+            if (gpui_ico) return error.InvalidData;
+            return;
+        }
         const mask = bytes[@intCast(mask_at)..][0..@intCast(mask_len)];
 
-        if (self.bits == 32 and !allTransparent(sfc)) {
+        if (!gpui_ico and self.bits == 32 and !allTransparent(sfc)) {
             // The alpha channel said something, and it is the better answer.
             return;
         }
 
         for (0..self.height) |y| {
-            // The mask is stored the way the pixels are: bottom row first for
-            // a bottom-up bitmap, which is nearly all of them.
-            const source_row = if (self.bottom_up) self.height - 1 - y else y;
+            // image-rs always reads mask rows bottom-up, including
+            // icons whose color bitmap has a negative (top-down) height.
+            const source_row = if (gpui_ico or self.bottom_up) self.height - 1 - y else y;
             const line = mask[@intCast(source_row * mask_stride)..];
             for (0..self.width) |x| {
                 const byte = line[x / 8];
                 if ((byte >> @intCast(7 - (x % 8))) & 1 == 0) continue;
-                pixels.writePixel(sfc, @intCast(x), @intCast(y), .{
-                    .r = 0,
-                    .g = 0,
-                    .b = 0,
-                    .a = 0,
-                });
+                var pixel = [_]Rgba8{.{ .r = 0, .g = 0, .b = 0, .a = 0 }};
+                if (gpui_ico) {
+                    pixels.readSegment(&pixel, sfc, @intCast(x), @intCast(y));
+                    pixel[0].a = 0;
+                }
+                pixels.writePixel(sfc, @intCast(x), @intCast(y), pixel[0]);
             }
         }
     }

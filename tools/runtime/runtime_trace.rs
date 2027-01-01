@@ -86,6 +86,33 @@ fn images() {
             println!("tga {kind} {x} {value}");
         }
     }
+    // A 256 x 2 icon. The same alpha ramp appears on both rows.
+    // Only the lower row is transparent in the bottom-up AND mask.
+    let mut ico = vec![0u8; 62 + 2048 + 64];
+    ico[2] = 1;
+    ico[4] = 1;
+    ico[7] = 2;
+    ico[10] = 1;
+    ico[12] = 32;
+    ico[14..18].copy_from_slice(&2152u32.to_le_bytes());
+    ico[18] = 22;
+    ico[22] = 40;
+    ico[27] = 1;
+    ico[30] = 4;
+    ico[34] = 1;
+    ico[36] = 32;
+    for (i, pixel) in ico[62..2110].chunks_exact_mut(4).enumerate() {
+        pixel.copy_from_slice(&[1, 2, 3, i as u8]);
+    }
+    ico[2110..2142].fill(255);
+    let icon = DefaultImageDecoder
+        .decode(&ico, None, Default::default())
+        .unwrap()
+        .unwrap();
+    for (i, pixel) in icon.as_bytes(0).unwrap().chunks_exact(4).enumerate() {
+        let value = u32::from_be_bytes(pixel.try_into().unwrap());
+        println!("ico {i} {value}");
+    }
     let rasters: &[&[u8]] = &[
         b"P1\n# comment\r2 1\n01",
         b"P2\n2 1\n255\n35\x0b10",
