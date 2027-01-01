@@ -46,6 +46,7 @@ pub const SceneView = struct {
     a: std.mem.Allocator,
     scratch: std.heap.ArenaAllocator,
     focus: ?@import("../focus.zig").FocusHandle = null,
+    inserted: bool = false,
     show_modal: bool = false,
     list: ?@import("../list.zig").ListState(W) = null,
     uniform: ?@import("../uniform_list.zig").UniformListScrollHandle = null,
@@ -81,6 +82,7 @@ pub const SceneView = struct {
                 try w.focus(&v.focus.?, cx);
             },
             .states => v.focus = (try cx.focusHandle()).tabIndex(1).tabStop(true),
+            .still_pointer => v.list = try .init(a, 100, .top, px(100)),
             .layout => v.list = try .init(a, 1, .top, px(0)),
             .lists_scrolled => {
                 v.uniform = try .init(a);
@@ -114,7 +116,7 @@ pub const SceneView = struct {
         self.renders += 1;
         return switch (self.spec.kind.?) {
             .text_scripts, .text_sizes, .text_contrast, .text_subpixel, .text_baselines, .text_shaping, .text_wrap, .text_decorations => @import("text.zig").build(self),
-            .kitchen_sink, .layout, .lists_scrolled, .states, .animation_frames, .atlas_filler => @import("composite.zig").build(self, w),
+            .kitchen_sink, .layout, .lists_scrolled, .states, .still_pointer, .overlays, .animation_frames, .atlas_filler => @import("composite.zig").build(self, w),
             else => @import("primitives.zig").build(self),
         };
     }

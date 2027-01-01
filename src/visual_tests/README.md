@@ -2,8 +2,8 @@
 
 This directory is a Zig rewrite of `crates/gpui_visual_tests` in
 zed-industries/gpui at `8033604e6b36262fd4548998ff5d0091d824ff37`.
-See [LICENSE-APACHE](LICENSE-APACHE). The rendered catalog has 27 scenes,
-34 named or default frames and 148 images across the selected scales and
+See [LICENSE-APACHE](LICENSE-APACHE). The rendered catalog has 29 scenes,
+47 named or default frames and 174 images across the selected scales and
 backdrops. The atlas filler is a separate diagnostic scene.
 
 ## Local verification
@@ -40,7 +40,7 @@ platform. Use captures made on the same machine for a language comparison.
 ```sh
 zig build render_scenes -- --out target/current/macos
 zig build render_scenes -- --scene states --scale 1.5x --backdrop light --out target/sample/macos
-zig build compare_scenes -- --baseline target/baseline --current target/current --out target/report --exact-images 148
+zig build compare_scenes -- --baseline target/baseline --current target/current --out target/report --exact-images 174
 ```
 
 For a direct comparison with the pinned checkout, run the following in its
@@ -54,7 +54,7 @@ cargo run --locked -p gpui_visual_tests --features test-support --bin render_sce
 
 The [visual workflow](../../.github/workflows/visual.yml) runs both renderers
 in each desktop job and saves captures, metadata, diffs and invariant failures.
-Pushes to `main`, `ci/visual-*` and `ci/full-*` require 148 distinct
+Pushes to `main`, `ci/visual-*` and `ci/full-*` require 174 distinct
 images per platform, matching filenames and identical decoded RGBA values
 for every pixel. Omit `--exact-images` for the default upstream comparison,
 which tolerates a same-platform channel delta of two and reports added or

@@ -25,6 +25,8 @@ pub fn build(v: *V, w: *W) !Div {
             break :blk (try v.root()).child(el);
         },
         .states => states(v),
+        .still_pointer => stillPointer(v),
+        .overlays => overlays(v),
         .animation_frames => tracks(v),
         .layout => layout(v, w),
         .lists_scrolled => lists(v),
@@ -130,6 +132,7 @@ fn layout(v: *V, w: *W) !Div {
 }
 
 fn listRow(v: *V, index: usize, h: f32) !Div {
+    if (v.spec.kind.? == .still_pointer) return interactiveRow(v, try v.fmt("Row {d}", .{index}), h);
     if (v.spec.kind.? == .layout) return (try item(v, "120 × 24")).wFull();
     return (try v.div()).wFull().h(px(h)).px2().flex().itemsCenter().justifyBetween().bg(if (index % 2 == 0) v.p.surface else v.p.background)
         .borderB1().borderColor(v.p.border).child(try v.fmt("Row {d}", .{index}))
@@ -138,7 +141,7 @@ fn listRow(v: *V, index: usize, h: f32) !Div {
 const Single = struct {
     v: *V,
     pub fn call(self: *Single, index: usize, _: *W, _: *App) !Div {
-        return listRow(self.v, index, 24 + cells.float(index % 4) * 12);
+        return listRow(self.v, index, if (self.v.spec.kind.? == .still_pointer) 24 + cells.float(index % 3) * 8 else 24 + cells.float(index % 4) * 12);
     }
 };
 const Many = struct {
@@ -154,4 +157,96 @@ fn lists(v: *V) !Div {
     const fixed = (try uniform.uniformList(W, v.a, "uniform", 1000, Many{ .v = v })).trackScroll(v.uniform.?).sizeFull();
     const variable = (try list.list(W, v.list.?, Single{ .v = v })).sizeFull();
     return (try v.root()).child((try v.div()).flex().gap6().child(try panel(v, "uniform_list", fixed)).child(try panel(v, "list", variable)));
+}
+
+// Port of gpui_visual_tests/src/scenes/interaction.rs.
+const patchBuilder = styled(style.StyleRefinement{});
+const Palette = @import("scene.zig").Palette;
+const deferred = @import("../deferred.zig").deferred;
+
+fn highlighted(p: Palette) style.StyleRefinement {
+    return patchBuilder.bg(p.accent).textColor(p.accent_text).finish();
+}
+
+fn interactiveRow(v: *V, name: Str, height: f32) !Div {
+    return (try v.div()).id(name).flexNone().wFull().h(px(height)).px2().flex().itemsCenter().borderB1().borderColor(v.p.border).hover(highlighted(v.p)).child(name);
+}
+
+fn stillPointer(v: *V) !Div {
+    var rows = (try v.div()).id("rows").sizeFull().overflowYScroll().flex().flexCol();
+    if (v.inserted) rows = rows.child(try interactiveRow(v, "New", 24));
+    for (0..30) |i| rows = rows.child(try listRow(v, i, 24));
+    const fixed = (try uniform.uniformList(W, v.a, "uniform", 100, Many{ .v = v })).sizeFull();
+    const variable = (try list.list(W, v.list.?, Single{ .v = v })).sizeFull();
+    var panels = (try v.div()).relative().sizeFull();
+    inline for (.{ rows, fixed, variable }, .{ "div", "uniform_list", "list" }, 0..) |body, name, i| {
+        const x = 24 + i * 184;
+        panels = panels.child((try v.at(x, 44)).child(try v.label(name)))
+            .child((try v.at(x - 10, 147)).w(px(8)).h(px(2)).bg(v.p.tick))
+            .child((try v.at(x, 64)).w(px(160)).h(px(216)).overflowHidden().bg(v.p.surface).child(body));
+    }
+    var root = (try v.div()).relative().sizeFull().child(try v.root()).child((try v.div()).absolute().inset0().child(panels));
+    if (v.show_modal) root = root.child((try v.div()).absolute().inset0().occlude().bg(@import("../color.zig").black().opacity(0.3)).flex().itemsCenter().justifyCenter()
+        .child((try v.div()).p4().roundedMd().bg(v.p.raised).border1().borderColor(v.p.border).child("Dialog")));
+    return root;
+}
+
+fn boxed(p: Palette, el: Div) Div {
+    return el.bg(p.surface).border1().borderColor(p.border).roundedMd();
+}
+fn floating(p: Palette, el: Div) Div {
+    return boxed(p, el).bg(p.raised).shadowMd();
+}
+fn button(v: *V, x: f32, y: f32, name: Str) !Div {
+    return boxed(v.p, try v.at(x, y)).id(name).w(px(88)).h(px(28)).flex().itemsCenter().justifyCenter().hover(patchBuilder.borderColor(v.p.accent).finish()).child(name);
+}
+
+const Popup = struct {
+    p: Palette,
+    width: f32,
+    text: Str,
+    offset: ?g.Point(g.Pixels) = null,
+    pub fn call(self: *Popup, _: *W, cx: *App) !?@import("../view.zig").AnyView(W) {
+        return @import("../view.zig").AnyView(W).from(try cx.create(self.*));
+    }
+    fn preview(value: *const Palette, offset: g.Point(g.Pixels), _: *W, cx: *App) !@import("../entity.zig").Entity(Popup) {
+        return cx.create(Popup{ .p = value.*, .width = 88, .text = "Dragged", .offset = offset });
+    }
+    pub fn render(self: *Popup, _: *W, cx: *@import("../app.zig").Context(Popup)) !Div {
+        const fonts = @import("fonts.zig");
+        var el = (try Div.init(cx.app.allocator)).textColor(self.p.text).fontFamily(fonts.UI_FONT).textSize(px(13));
+        el.textStyle().font_fallbacks = fonts.fallbackFonts(&.{});
+        el = floating(self.p, el).w(px(self.width));
+        if (self.offset) |offset| return (try Div.init(cx.app.allocator)).pl(offset.x).pt(offset.y).child(el.p1().child(self.text));
+        return el.p2().child(self.text);
+    }
+    fn over(base: style.StyleRefinement, value: *const Palette, _: *W, _: *App) style.StyleRefinement {
+        return styled(base).borderColor(value.accent).finish();
+    }
+};
+
+fn overlays(v: *V) !Div {
+    const p = v.p;
+    const panelBox = boxed(p, try v.at(136, 56)).w(px(200)).h(px(72)).p2().overflowHidden()
+        .child("A panel that clips its content at its edges, which cut this text off.")
+        .child(try deferred(W, floating(p, try v.at(24, 40)).w(px(120)).h(px(72)).p2().child("Deferred popover")));
+    var root = (try v.div()).relative().sizeFull().child(try v.root())
+        .child((try button(v, 16, 56, "Tooltip")).tooltip(Popup{ .p = p, .width = 120, .text = "Below and right" }))
+        .child(try button(v, 16, 96, "Behind")).child(panelBox)
+        .child(boxed(p, try v.at(136, 136)).w(px(200)).h(px(56)).p2().flex().justifyEnd().child("After"));
+    inline for (.{ 1, 0 }) |priority| {
+        var tile = boxed(p, try v.at(if (priority == 1) 368 else 408, if (priority == 1) 56 else 88)).w(px(96)).h(px(64)).p1().flex().itemsEnd().justifyEnd();
+        if (priority == 1) tile = tile.bg(p.accent).textColor(p.accent_text);
+        root = root.child((try deferred(W, tile.child(if (priority == 1) "priority 1" else "priority 0"))).withPriority(priority));
+    }
+    root = root.child((try button(v, 256, 234, "Wide")).tooltip(Popup{ .p = p, .width = 420, .text = "Ends at the right edge" }))
+        .child((try button(v, 464, 324, "Corner")).tooltip(Popup{ .p = p, .width = 120, .text = "Above and left" }))
+        .child((try button(v, 16, 234, "Drag me")).onDrag(p, Popup.preview))
+        .child(boxed(p, try v.at(88, 280)).w(px(120)).h(px(56)).p2().dragOver(Palette, Popup.over).child("Drop here"));
+    if (v.show_modal) {
+        var menu = floating(p, try v.at(40, 60)).id("menu").occlude().w(px(120)).p1();
+        inline for (.{ "First", "Second", "Third" }) |name| menu = menu.child((try v.div()).id(name).h(px(28)).px2().flex().itemsCenter().roundedSm().hover(highlighted(p)).child(name));
+        root = root.child(try deferred(W, menu));
+    }
+    return root;
 }

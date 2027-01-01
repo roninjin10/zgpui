@@ -145,6 +145,6 @@ test "visual render plan matches all filenames and device extents at GPUI 803360
     }
     var result: [32]u8 = undefined;
     digest.final(&result);
-    try t.expectEqual(148, count);
+    try t.expectEqual(174, count);
     try t.expectEqualStrings("a751465a42b59b2deb99d5304573b9b6fd446d582d3998f053e2d573f6a666ea", &std.fmt.bytesToHex(result, .lower));
 }

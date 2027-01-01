@@ -127,6 +127,68 @@ pub const FrameContext = struct {
         try @import("../element/common.zig").unwrap(@import("../entity.zig").invoke(callback, .{ self.window, self.window.app }));
         try self.session.pump();
     }
+    const V = @import("cells.zig").SceneView;
+    const point = @import("cells.zig").point;
+    pub fn resting(self: *FrameContext) !void {
+        try self.moveMouse(point(124, 148));
+    }
+    fn scrollPanel(self: *FrameContext, x: f32, delta: f32) !void {
+        try self.dispatch(.{ .scroll = .{ .position = point(x, 148).add(self.offset), .delta = .{ .pixels = point(0, delta) } } });
+    }
+    pub fn scrolled(self: *FrameContext) !void {
+        try self.scrollPanel(124, -50);
+    }
+    pub fn row_inserted(self: *FrameContext) !void {
+        try self.updateView(V, struct {
+            fn insert(v: *V, _: *W, cx: *@import("../app.zig").Context(V)) void {
+                v.inserted = true;
+                cx.notify();
+            }
+        }.insert);
+    }
+    pub fn covered(self: *FrameContext) !void {
+        try self.showModal();
+    }
+    pub fn uncovered(self: *FrameContext) !void {
+        try self.updateView(V, struct {
+            fn close(v: *V, _: *W, cx: *@import("../app.zig").Context(V)) void {
+                v.show_modal = false;
+                cx.notify();
+            }
+        }.close);
+    }
+    pub fn uniform_list_scrolled(self: *FrameContext) !void {
+        try self.moveMouse(point(308, 148));
+        try self.scrollPanel(308, -100);
+    }
+    pub fn list_scrolled(self: *FrameContext) !void {
+        try self.moveMouse(point(492, 148));
+        try self.scrollPanel(492, -100);
+    }
+    pub fn normal(_: *FrameContext) !void {}
+    fn waitForTip(self: *FrameContext, position: Point) !void {
+        try self.moveMouse(position);
+        try self.advanceClock(.fromMilliseconds(1000));
+    }
+    pub fn tooltip(self: *FrameContext) !void {
+        try self.waitForTip(point(60, 72));
+    }
+    pub fn tooltip_in_corner(self: *FrameContext) !void {
+        try self.waitForTip(point(520, 336));
+    }
+    pub fn tooltip_too_wide(self: *FrameContext) !void {
+        try self.waitForTip(point(300, 248));
+    }
+    pub fn drag(self: *FrameContext) !void {
+        try self.moveMouse(point(60, 248));
+        try self.mouseDown(point(60, 248));
+        try self.dispatch(.{ .mouse_move = .{ .position = point(140, 300).add(self.offset), .pressed_button = .left } });
+    }
+    pub fn menu(self: *FrameContext) !void {
+        try self.mouseUp(point(140, 300));
+        try self.showModal();
+        try self.moveMouse(point(60, 108));
+    }
     const button: Point = .init(g.px(236), g.px(92));
     pub fn hoverButton(self: *FrameContext) !void {
         try self.moveMouse(button);
@@ -142,7 +204,6 @@ pub const FrameContext = struct {
         try self.session.pump();
     }
     pub fn showModal(self: *FrameContext) !void {
-        const V = @import("cells.zig").SceneView;
         try self.updateView(V, V.openModal);
     }
     pub fn advance250(self: *FrameContext) !void {
@@ -463,7 +524,7 @@ test "visual CPU atlas and paint records repeat and replay with cached views" {
     defer owner.deinit();
     for (s.catalog()) |spec| {
         errdefer std.debug.print("scene {s}\n", .{spec.name});
-        var hashes: [4]u64 = undefined;
+        var hashes: [7]u64 = undefined;
         for ([_]ViewCaching{ .uncached, .cached }) |caching| {
             var atlas = try atlas_api.PackedAtlas.init(t.allocator);
             defer atlas.deinit();

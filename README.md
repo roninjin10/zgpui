@@ -245,8 +245,8 @@ To check or regenerate the fluent API, run `zig run tools/style/generate.zig -- 
 
 ## Visual comparisons
 
-The [visual catalog](src/visual_tests/README.md) draws 27 scenes at several scale
-factors and across different input states. It produces 148 PNGs with a manifest.
+The [visual catalog](src/visual_tests/README.md) draws 29 scenes at several scale
+factors and across different input states. It produces 174 PNGs with a manifest.
 Run `zig build visual-test` for invariants and use `compare_scenes` to compare
 independent Rust and Zig captures. A passing invariant run checks repeatability,
 translation, cached frames and atlas pressure. Assess pixel parity with a reference

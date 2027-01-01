@@ -248,9 +248,9 @@ fn Animated(comptime W: type, comptime E: type, comptime F: type, comptime Motio
         pub fn requestLayout(self: *Self, global: ?*const GlobalId, _: Inspector, window: *W, cx: *App) anyerror!Request {
             if (self.element == null) return error.AnimationAlreadyRendered;
             if (Motion == Chain and self.motion.slice().len == 0) {
-                const child = self.element.?;
+                const inner = self.element.?;
                 self.element = null;
-                var body = try UI.intoAnyElement(child);
+                var body = try UI.intoAnyElement(inner);
                 errdefer body.deinit();
                 return .{ .layout_id = try body.requestLayout(window, cx), .state = body };
             }

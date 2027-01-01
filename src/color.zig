@@ -73,7 +73,7 @@ fn trimWhitespace(input: []const u8) ![]const u8 {
 }
 
 pub fn premultiply(pixel: *[4]u8) void {
-    for (pixel[0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * pixel[3] + 127) / 255);
+    for (pixel[0..3]) |*component| component.* = @intCast((@as(u16, component.*) * pixel[3] + 127) / 255);
 }
 
 pub const Rgba = extern struct {

@@ -107,6 +107,8 @@ pub const Frame = struct {
 };
 pub const kitchen_sink_frames = [_]Frame{ .{ .name = "editor" }, .init("modal", render.FrameContext.showModal) };
 pub const states_frames = [_]Frame{ .{ .name = "normal" }, .init("hover", render.FrameContext.hoverButton), .init("active", render.FrameContext.pressButton), .init("focus_visible", render.FrameContext.focusField) };
+pub const still_pointer_frames = [_]Frame{ .init("resting", render.FrameContext.resting), .init("scrolled", render.FrameContext.scrolled), .init("row_inserted", render.FrameContext.row_inserted), .init("covered", render.FrameContext.covered), .init("uncovered", render.FrameContext.uncovered), .init("uniform_list_scrolled", render.FrameContext.uniform_list_scrolled), .init("list_scrolled", render.FrameContext.list_scrolled) };
+pub const overlays_frames = [_]Frame{ .init("normal", render.FrameContext.normal), .init("tooltip", render.FrameContext.tooltip), .init("tooltip_in_corner", render.FrameContext.tooltip_in_corner), .init("tooltip_too_wide", render.FrameContext.tooltip_too_wide), .init("drag", render.FrameContext.drag), .init("menu", render.FrameContext.menu) };
 pub const animation_steps = [_]Frame{ .{ .name = "0ms" }, .init("250ms", render.FrameContext.advance250), .init("500ms", render.FrameContext.advance250), .init("1000ms", render.FrameContext.advance500) };
 
 pub const SceneSpec = struct {
@@ -157,7 +159,7 @@ test "visual catalog names, variants, frames and unique file stems" {
     defer arena.deinit();
     const a = arena.allocator();
     var set: std.StringHashMapUnmanaged(void) = .empty;
-    try t.expectEqual(27, catalog().len);
+    try t.expectEqual(29, catalog().len);
     var frames: usize = 0;
     for (catalog()) |scene| {
         frames += scene.frames.len;
@@ -168,7 +170,7 @@ test "visual catalog names, variants, frames and unique file stems" {
         };
     }
     try t.expectEqual(34, frames);
-    try t.expectEqual(148, set.count());
+    try t.expectEqual(174, set.count());
     try t.expect(set.contains("states.focus_visible@1.5x-light"));
     try t.expect(!set.contains("animation_frames.500ms@1x-light"));
     try t.expect(set.contains("text_scripts@1.25x-dark"));

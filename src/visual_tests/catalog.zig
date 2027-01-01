@@ -29,6 +29,8 @@ pub const Kind = enum {
     layout,
     lists_scrolled,
     states,
+    still_pointer,
+    overlays,
     animation_frames,
 };
 pub const entries = [_]s.SceneSpec{
@@ -333,6 +335,8 @@ pub const entries = [_]s.SceneSpec{
         560,
         300,
     ).withVariants(s.Variants.light_interface).withFrames(&s.states_frames),
+    s.SceneSpec.init(.still_pointer, "Rows moving under a pointer that stays where it is. Each row fills with the accent color and turns its text light while hovered. A red mark left of each panel shows the height at which the pointer rests in it. In every frame except \"covered\", the row next to the mark of the panel with the pointer is the only one highlighted, both fill and text. Frames: \"resting\", on \"Row 3\" of the left panel; \"scrolled\", 50 px further down, \"Row 5\"; \"row_inserted\", with a row \"New\" added at the top, \"Row 4\"; \"covered\", with a dialog and its backdrop over everything, no row; \"uncovered\", \"Row 4\" again; \"uniform_list_scrolled\", \"Row 7\" of the middle panel; and \"list_scrolled\", \"Row 5\" of the right panel, whose rows vary in height.", 576, 304).withVariants(s.Variants.light_interface).withFrames(&s.still_pointer_frames),
+    s.SceneSpec.init(.overlays, "What draws above the rest of the window. In the middle, a panel clips its text at its bottom edge, while the deferred popover inside it reaches past that edge and covers the box that comes after the panel. On the right, a deferred box with priority 1 covers one with priority 0, although it comes first. Both look the same in every frame. Frames: \"normal\"; \"tooltip\", below and right of the pointer on the \"Tooltip\" button, over the popover; \"tooltip_in_corner\", above and left of the pointer on the \"Corner\" button; \"tooltip_too_wide\", which fits on neither side of the pointer on the \"Wide\" button and ends at the window's right edge; \"drag\", with a preview of the dragged item at the pointer over the drop target, whose border turns accent; and \"menu\", a deferred menu over the \"Tooltip\" button and the \"Behind\" button, with its second item hovered, while \"Behind\" keeps its gray border.", 560, 360).withVariants(s.Variants.light_interface).withFrames(&s.overlays_frames),
     s.SceneSpec.init(
         .animation_frames,
         "Animations captured at 0, 250, 500 and 1000 ms of a one second animation, with the clock " ++
