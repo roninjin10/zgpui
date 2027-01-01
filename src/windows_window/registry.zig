@@ -256,15 +256,18 @@ pub const WindowRegistry = struct {
         var modes: Modes = .{};
         defer modes.items.deinit(pages);
         if (w.EnumDisplayMonitors(null, null, Modes.collect, w.address(&modes)) == 0) return;
-        const best = Display.fastest(modes.items.items) orelse return;
+        self.startClocks(modes.items.items, graphics, DisplayWorker.run);
+    }
+    fn startClocks(self: *WindowRegistry, displays: []const Display, context: anytype, comptime run: anytype) void {
+        const best = Display.fastest(displays) orelse return;
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        for (modes.items.items) |display| {
+        for (displays) |display| {
             if (self.worker.isStopped()) break;
             if (!display.needsClock(best)) continue;
             const clock = pages.create(DisplayWorker) catch continue;
             clock.* = .{ .display = display, .next = self.clocks, .thread = undefined };
-            clock.thread = std.Thread.spawn(.{}, DisplayWorker.run, .{ clock, self, graphics }) catch {
+            clock.thread = std.Thread.spawn(.{}, run, .{ clock, self, context }) catch {
                 pages.destroy(clock);
                 continue;
             };
@@ -321,4 +324,49 @@ test "Windows pending frames follow the window across clocks without being drain
     slow.retired.store(true, .release);
     registry.clocks = null;
     try expect(registry.scanWith(&slow, null, .native_callback, &probe) == null);
+}
+
+test "Windows display clocks wake together and retire before topology replacement" {
+    const Probe = struct {
+        ready: std.Io.Event = .unset,
+        awake: std.Io.Event = .unset,
+        retired: bool = false,
+
+        fn run(clock: *DisplayWorker, registry: *WindowRegistry, probes: *[2]@This()) void {
+            const self = &probes[@intFromPtr(clock.display.handle) - 2];
+            const generation = registry.worker.snapshot();
+            self.ready.set(registry.io);
+            if (!registry.worker.waitWhileIdle(generation, .fromSeconds(5))) return;
+            const after = registry.worker.snapshot();
+            self.awake.set(registry.io);
+            if (!clock.retired.load(.acquire)) {
+                if (!registry.worker.waitWhileIdle(after, .fromSeconds(5))) return;
+            }
+            self.retired = clock.retired.load(.acquire);
+        }
+    };
+    const modes = [_]Display{
+        .{ .handle = @ptrFromInt(1), .period = .fromMilliseconds(7) },
+        .{ .handle = @ptrFromInt(2), .period = .fromMilliseconds(12) },
+        .{ .handle = @ptrFromInt(3), .period = .fromMilliseconds(16) },
+    };
+    var probes: [2]Probe = .{ .{}, .{} };
+    var registry = WindowRegistry.init(std.testing.allocator, std.testing.io, 1);
+    defer registry.deinit();
+    defer registry.stopClocks();
+    registry.refresh_needed.store(false, .release);
+    registry.startClocks(&modes, &probes, Probe.run);
+    const timeout: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+    for (&probes) |*probe| try probe.ready.waitTimeout(registry.io, timeout);
+    registry.refreshDisplays();
+    for (&probes) |*probe| try probe.awake.waitTimeout(registry.io, timeout);
+    try std.testing.expect(registry.refresh_needed.load(.acquire));
+    registry.stopClocks();
+    for (probes) |probe| try std.testing.expect(probe.retired);
+    try std.testing.expect(!registry.worker.isStopped());
+    registry.startClocks(modes[0..1], &probes, Probe.run);
+    try std.testing.expect(registry.clocks == null);
+    registry.worker.stop();
+    registry.startClocks(&modes, &probes, Probe.run);
+    try std.testing.expect(registry.clocks == null);
 }
