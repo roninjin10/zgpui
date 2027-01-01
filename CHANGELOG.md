@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Wayland and X11 now resolve dropped file URLs consistently, including escaped dot segments and malformed percent escapes. Wayland preserves literal backslashes in dragged filenames.
+
 - [GPUI aa8d29b8](https://github.com/zed-industries/gpui/commit/aa8d29b82113de65e4460696637b1679405d89bb) keeps the five longest cooperative polls and actions in profiler reports. Poll rankings exclude queue time, and task locations now show source line numbers.
 
 - [GPUI 42cd2bb4](https://github.com/zed-industries/gpui/commit/42cd2bb47c603cdcc5c2c90ee6d6a86cfab55612) lets Windows quit while foreground tasks keep yielding. The event loop repeats quit requests consumed by modal dialogs and resumes pending shutdown work.

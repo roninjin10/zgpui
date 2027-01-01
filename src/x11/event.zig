@@ -110,29 +110,7 @@ pub fn preferredAtom(offered: []const u32, uri: u32, text: []const u32) u32 {
     return fallback;
 }
 
-/// Decode local file URIs in place. Remote hosts, comments, relative paths
-/// and embedded NULs cannot be represented by a local file drop.
-pub fn filePath(line: []u8) ?[]const u8 {
-    if (line.len < 6 or !std.ascii.eqlIgnoreCase(line[0..5], "file:")) return null;
-    var path = line[5..];
-    if (std.mem.startsWith(u8, path, "//")) {
-        const slash = std.mem.indexOfScalarPos(u8, path, 2, '/') orelse return null;
-        if (slash != 2 and !std.ascii.eqlIgnoreCase(path[2..slash], "localhost")) return null;
-        path = path[slash..];
-    }
-    if (path.len == 0 or path[0] != '/') return null;
-    var i: usize = 0;
-    var n: usize = 0;
-    while (i < path.len and path[i] != '?' and path[i] != '#') : (i += 1) {
-        if (path[i] == '%' and i + 2 < path.len and std.ascii.isHex(path[i + 1]) and std.ascii.isHex(path[i + 2])) {
-            path[n] = std.fmt.parseInt(u8, path[i + 1 ..][0..2], 16) catch return null;
-            i += 2;
-        } else path[n] = path[i];
-        if (path[n] == 0) return null;
-        n += 1;
-    }
-    return path[0..n];
-}
+pub const filePath = @import("../linux_platform/file_uri.zig").filePath;
 
 test "XI2 sparse valuator arrays match a linear scan" {
     var random = std.Random.DefaultPrng.init(0x2102);

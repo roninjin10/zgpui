@@ -30,11 +30,18 @@ pub fn fileUriList(a: Allocator, paths: ev.FileDragPaths) ![]u8 {
     const hex = "0123456789ABCDEF";
     for (paths.entries()) |path| {
         if (!std.mem.startsWith(u8, path.path, "/")) continue;
-        try out.appendSlice(a, "file://");
-        for (path.path) |byte| {
-            if (byte <= 32 or byte >= 127 or std.mem.findScalar(u8, "\"#%<>?\x60{}", byte) != null) {
-                try out.appendSlice(a, &.{ '%', hex[byte >> 4], hex[byte & 15] });
-            } else try out.append(a, byte);
+        try out.appendSlice(a, "file:///");
+        var components = std.mem.tokenizeScalar(u8, path.path, '/');
+        var first = true;
+        while (components.next()) |part| {
+            if (eql(u8, part, ".")) continue;
+            if (!first) try out.append(a, '/');
+            first = false;
+            for (part) |byte| {
+                if (byte <= 32 or byte >= 127 or std.mem.findScalar(u8, "\"#%<>?\\^\x60{}", byte) != null) {
+                    try out.appendSlice(a, &.{ '%', hex[byte >> 4], hex[byte & 15] });
+                } else try out.append(a, byte);
+            }
         }
         try out.appendSlice(a, "\r\n");
     }
@@ -49,33 +56,16 @@ pub fn parseUris(a: Allocator, bytes: []const u8) !ev.ExternalPaths {
     }
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
-        const uri = std.mem.trim(u8, line, " \t\r");
-        if (!std.ascii.startsWithIgnoreCase(uri, "file:")) continue;
-        var path = uri[5..];
-        if (std.mem.startsWith(u8, path, "//")) {
-            path = path[2..];
-            const slash = std.mem.findScalar(u8, path, '/') orelse continue;
-            if (slash != 0 and !std.ascii.eqlIgnoreCase(path[0..slash], "localhost")) continue;
-            path = path[slash..];
-        }
-        if (!std.mem.startsWith(u8, path, "/")) continue;
-        path = path[0 .. std.mem.findAny(u8, path, "?#") orelse path.len];
-        var decoded: std.ArrayList(u8) = .empty;
-        defer decoded.deinit(a);
-        var i: usize = 0;
-        while (i < path.len) : (i += 1) {
-            if (path[i] == '%' and i + 2 < path.len) {
-                const value = std.fmt.parseInt(u8, path[i + 1 ..][0..2], 16) catch {
-                    try decoded.append(a, '%');
-                    continue;
-                };
-                try decoded.append(a, value);
-                i += 2;
-            } else try decoded.append(a, path[i]);
-        }
-        if (std.mem.findScalar(u8, decoded.items, 0) != null) continue;
+        if (line.len < "file:".len or line[0] == '#') continue;
+        const owned = try a.dupe(u8, line);
+        errdefer a.free(owned);
+        const decoded = @import("../linux_platform/file_uri.zig").filePath(owned) orelse {
+            a.free(owned);
+            continue;
+        };
         try paths.ensureUnusedCapacity(a, 1);
-        paths.appendAssumeCapacity(try decoded.toOwnedSlice(a));
+        @memmove(owned[0..decoded.len], decoded);
+        paths.appendAssumeCapacity(try a.realloc(owned, decoded.len));
     }
     return .init(try paths.toOwnedSlice(a));
 }
@@ -685,6 +675,39 @@ test "Wayland drag URI list round trips spaces, percent and non-ASCII and ignore
     defer filtered.deinit(a);
     try std.testing.expectEqual(1, filtered.paths().len);
     try std.testing.expectEqualStrings("/x", filtered.paths()[0]);
+}
+
+test "Wayland file drops preserve escaped backslashes and normalize path components" {
+    const a = std.testing.allocator;
+    const encoded = try fileUriList(a, .{ .items = &.{
+        .{ .path = "/a/./b//c^\\d/", .is_directory = true },
+        .{ .path = "/", .is_directory = true },
+    } });
+    defer a.free(encoded);
+    try std.testing.expectEqualStrings("file:///a/b/c%5E%5Cd\r\nfile:///\r\n", encoded);
+    var paths = try parseUris(a, encoded);
+    defer paths.deinit(a);
+    try std.testing.expectEqual(2, paths.paths().len);
+    try std.testing.expectEqualStrings("/a/b/c^\\d", paths.paths()[0]);
+    try std.testing.expectEqualStrings("/", paths.paths()[1]);
+}
+
+test "Wayland drag round trips every non-separator Unix filename byte" {
+    const a = std.testing.allocator;
+    var path: [255]u8 = undefined;
+    path[0] = '/';
+    var index: usize = 1;
+    for (1..256) |byte| {
+        if (byte == '/') continue;
+        path[index] = @intCast(byte);
+        index += 1;
+    }
+    const encoded = try fileUriList(a, .{ .items = &.{.{ .path = &path, .is_directory = false }} });
+    defer a.free(encoded);
+    var paths = try parseUris(a, encoded);
+    defer paths.deinit(a);
+    try std.testing.expectEqual(1, paths.paths().len);
+    try std.testing.expectEqualStrings(&path, paths.paths()[0]);
 }
 
 test "Wayland clipboard bounds image transfers to nine in stable preference order" {
