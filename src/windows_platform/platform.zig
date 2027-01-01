@@ -1200,12 +1200,20 @@ test "windows.native repeat quit after a modal loop removes WM_QUIT" {
     defer host.deinit();
     host.foreground.postQuit();
     defer host.foreground.resumeAfterQuit();
-    var message: w.Message = undefined;
-    try testing.expect(w.PeekMessageW(&message, 0, 0x12, 0x12, 1) != 0);
-    try testing.expect(WindowsPlatform.quitCode(&message) != null);
+    const ModalLoop = struct {
+        // Windows synthesizes WM_QUIT only after earlier posted messages
+        // have been removed. A filtered peek can miss it on a busy thread.
+        fn takeQuit() bool {
+            var message: w.Message = undefined;
+            while (w.PeekMessageW(&message, 0, 0, 0, 1) != 0) {
+                if (WindowsPlatform.quitCode(&message) != null) return true;
+            }
+            return false;
+        }
+    };
+    try testing.expect(ModalLoop.takeQuit());
     // WM_NULL guarantees dispatchNextMessage returns even if quit was lost.
     try testing.expect(w.PostMessageW(host.hwnd, 0, 0, 0) != 0);
     try testing.expect(try host.dispatchNextMessage());
-    try testing.expect(w.PeekMessageW(&message, 0, 0x12, 0x12, 1) != 0);
-    try testing.expect(WindowsPlatform.quitCode(&message) != null);
+    try testing.expect(ModalLoop.takeQuit());
 }
