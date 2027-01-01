@@ -381,6 +381,7 @@ pub fn Adapter(comptime p: type, comptime w: type) type {
             self.screen = self.native.display() orelse return null;
             return .init(&self.screen);
         }
+        pub fn setTextInputConfiguration(_: *Self, _: @import("../input.zig").TextInputConfiguration) void {}
         pub fn setInputHandler(self: *Self, handler: p.AnyInputHandler) void {
             if (self.portable_input) |*old| old.deinit();
             self.portable_input = null;

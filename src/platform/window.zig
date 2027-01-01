@@ -127,7 +127,7 @@ pub fn PlatformWindowFor(comptime Handler: type) type {
             onInsetsChanged: ?fn (p.InsetsCallback) void,
             showSoftKeyboard: ?fn () void,
             hideSoftKeyboard: ?fn () void,
-            setTextInputConfiguration: ?fn (input.TextInputConfiguration) void,
+            setTextInputConfiguration: fn (input.TextInputConfiguration) void,
             textInputStateChanged: ?fn (input.TextInputStateChange) void,
             setBackHandler: ?fn (p.VoidCallback) void,
             setBackEnabled: ?fn (bool) void,
@@ -538,7 +538,7 @@ pub fn PlatformWindowFor(comptime Handler: type) type {
         }
 
         pub fn setTextInputConfiguration(self: Self, configuration: input.TextInputConfiguration) void {
-            if (self.impl.has("setTextInputConfiguration")) return self.impl.call("setTextInputConfiguration", .{configuration});
+            self.impl.call("setTextInputConfiguration", .{configuration});
         }
 
         pub fn textInputStateChanged(self: Self, change: input.TextInputStateChange) void {

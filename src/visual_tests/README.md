@@ -1,7 +1,7 @@
 # GPUI visual tests
 
 This directory is a Zig rewrite of `crates/gpui_visual_tests` in
-zed-industries/gpui at `5a09cf57d011855eba165537805d8cb2b07238e4`.
+zed-industries/gpui at `83aa0deeee72712eb20a3a063d6817a65fffef11`.
 See [LICENSE-APACHE](LICENSE-APACHE). The rendered catalog has 29 scenes,
 47 named or default frames and 174 images across the selected scales and
 backdrops. The atlas filler is a separate diagnostic scene.

@@ -118,6 +118,7 @@ pub const WaylandWindow = struct {
     app_id: ?[:0]u8 = null,
     renderer: ?Renderer = null,
     callbacks: Callbacks = .{},
+    content_hint: u32 = 0,
     handler: @import("../input/slot.zig").HandlerSlot(p.AnyInputHandler) = .{},
     access: ?Accessibility = null,
     current: p.Bounds,
@@ -370,7 +371,7 @@ pub const WaylandWindow = struct {
             accepts = bridge.accepts(h.value);
             if (!h.current() or self.closed or !self.active) return;
         };
-        if (self.client.ime.enabled != accepts) self.client.ime.enable(self.client, accepts);
+        self.client.ime.update(self.client, accepts, self.content_hint);
     }
     pub fn focus(self: *Self, active: bool) void {
         if (active == self.active) return;
@@ -688,6 +689,10 @@ pub const WaylandWindow = struct {
     }
     pub fn capslock(self: *Self) k.Capslock {
         return self.client.keyboard.caps;
+    }
+    pub fn setTextInputConfiguration(self: *Self, configuration: @import("../input.zig").TextInputConfiguration) void {
+        // Apply after the frame, once the active handler is known.
+        self.content_hint = input_api.contentHint(configuration);
     }
     pub fn setInputHandler(self: *Self, h: p.AnyInputHandler) void {
         self.handler.replace(h);

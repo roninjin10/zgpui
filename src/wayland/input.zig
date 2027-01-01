@@ -51,9 +51,25 @@ pub fn utf8ByteRangeToUtf16Range(text: []const u8, begin: i32, end: i32) ?Range 
     const len = std.unicode.calcUtf16LeLen(text[@intCast(begin)..@intCast(end)]) catch return null;
     return .init(start, start + len);
 }
+/// zwp_text_input_v3.content_hint. Version 1 has no action-key hint.
+pub fn contentHint(config: @import("../input.zig").TextInputConfiguration) u32 {
+    const completion = 1;
+    const spellcheck = 2;
+    var hint: u32 = switch (config.autocapitalize) {
+        .none => 0,
+        .words => 32, // titlecase
+        .sentences => 4, // auto_capitalization
+        .characters => 16, // uppercase
+    };
+    if (config.autocorrect or config.suggestions) hint |= spellcheck;
+    if (config.suggestions) hint |= completion;
+    return hint;
+}
+
 pub const Ime = struct {
     proxy: ?w.Obj = null,
     enabled: ?bool = null,
+    sent_hint: u32 = 0,
     composing: bool = false,
     last_rect: ?m.Rect = null,
     // Preedit and done are separate protocol events. The seat's keyboard
@@ -114,14 +130,29 @@ pub const Ime = struct {
         win.edit(.delete);
         return null;
     }
-    pub fn enable(self: *Ime, c: anytype, enabled: bool) void {
-        if (!enabled) self.cancelPreedit(c.a);
-        const obj = self.proxy orelse return;
+    fn transition(self: *Ime, a: std.mem.Allocator, enabled: bool, hint: u32, force: bool) bool {
+        if (!force and self.enabled == enabled) {
+            // A redundant enable restarts the IME and loses the preedit.
+            if (!enabled or self.sent_hint == hint or self.composing) return false;
+        }
+        if (!enabled) self.cancelPreedit(a);
         self.enabled = enabled;
+        self.sent_hint = if (enabled) hint else 0;
         self.last_rect = null;
-        if (enabled) {
+        return true;
+    }
+    pub fn update(self: *Ime, c: anytype, enabled: bool, hint: u32) void {
+        if (self.transition(c.a, enabled, hint, false)) self.sendState(c);
+    }
+    pub fn enable(self: *Ime, c: anytype, enabled: bool) void {
+        const hint = if (c.key_focus) |win| win.content_hint else 0;
+        if (self.transition(c.a, enabled, hint, true)) self.sendState(c);
+    }
+    fn sendState(self: *Ime, c: anytype) void {
+        const obj = self.proxy orelse return;
+        if (self.enabled.?) {
             w.send(obj, 1, &.{});
-            w.send(obj, 5, &.{ .{ .u = 0 }, .{ .u = 0 } });
+            w.send(obj, 5, &.{ .{ .u = self.sent_hint }, .{ .u = 0 } });
             if (c.key_focus) |win| if (win.imeArea()) |area| {
                 self.last_rect = m.Rect.from(area);
                 w.send(obj, 6, &self.last_rect.?.args());
@@ -472,4 +503,43 @@ test "Wayland IME preedit belongs to its focused window until done" {
     client.key_focus = null;
     _ = ime.done(&client);
     try t.expect(!ime.composing and ime.pending == null);
+}
+
+test "Wayland content hints combine correction, suggestions and capitalization independently" {
+    const t = std.testing;
+    try t.expectEqual(0, contentHint(.{}));
+    const caps = @import("../input.zig").Autocapitalize;
+    for ([_]caps{ .none, .words, .sentences, .characters }, [_]u32{ 0, 32, 4, 16 }) |cap, mask| {
+        for (0..4) |bits| {
+            const expected = mask | ([_]u32{ 0, 2, 3, 3 })[bits];
+            try t.expectEqual(expected, contentHint(.{
+                .autocapitalize = cap,
+                .autocorrect = bits & 1 != 0,
+                .suggestions = bits & 2 != 0,
+                .input_action = .send,
+            }));
+        }
+    }
+}
+
+test "Wayland IME defers hint changes during composition but disables immediately" {
+    const t = std.testing;
+    var ime = Ime{};
+    try t.expect(ime.transition(t.allocator, false, 0, false));
+    try t.expectEqual(false, ime.enabled.?);
+    try t.expect(ime.transition(t.allocator, true, 32, false));
+    ime.last_rect = .{ .x = 4, .y = 5, .width = 1, .height = 2 };
+    try t.expect(!ime.transition(t.allocator, true, 32, false));
+    try t.expect(ime.last_rect != null);
+    ime.composing = true;
+    try t.expect(!ime.transition(t.allocator, true, 3, false));
+    try t.expectEqual(32, ime.sent_hint);
+    try t.expect(ime.last_rect != null);
+    ime.composing = false;
+    try t.expect(ime.transition(t.allocator, true, 3, false));
+    try t.expectEqual(3, ime.sent_hint);
+    try t.expect(ime.last_rect == null);
+    ime.composing = true;
+    try t.expect(ime.transition(t.allocator, false, 3, false));
+    try t.expect(!ime.composing and !ime.enabled.?);
 }

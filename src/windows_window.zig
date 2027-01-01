@@ -711,6 +711,7 @@ const Backend = struct {
     pub fn capslock(_: Backend) keys.Capslock {
         return keyboard.currentCapslock();
     }
+    pub fn setTextInputConfiguration(_: Backend, _: @import("input.zig").TextInputConfiguration) void {}
     pub fn setInputHandler(self: Backend, h: p.AnyInputHandler) void {
         self.inner.text.set(h);
     }

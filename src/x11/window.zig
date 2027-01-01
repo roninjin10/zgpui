@@ -504,6 +504,7 @@ pub const X11Window = struct {
     pub fn capslock(self: X11Window) k.Capslock {
         return self.w.client.capslock;
     }
+    pub fn setTextInputConfiguration(_: X11Window, _: @import("../input.zig").TextInputConfiguration) void {}
     pub fn setInputHandler(self: X11Window, handler: p.AnyInputHandler) void {
         self.w.handler.replace(handler);
     }

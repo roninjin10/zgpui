@@ -239,6 +239,7 @@ pub fn HeadlessWindowsFor(comptime Handler: type) type {
                 self.state.allocator.free(self.state.title);
                 self.state.title = owned;
             }
+            pub fn setTextInputConfiguration(_: Backend, _: @import("../input.zig").TextInputConfiguration) void {}
             pub fn setInputHandler(self: Backend, value: Handler) void {
                 var previous = self.state.handler;
                 self.state.handler = value;

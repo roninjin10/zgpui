@@ -804,6 +804,7 @@ test "Wayland read limit includes earlier chunks and permits exact EOF" {
 }
 
 test "Wayland async reads survive selection replacement before the worker runs" {
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const t = std.testing;
     const a = t.allocator;
     var runtime = try @import("../scheduler.zig").TestRuntime.init(a, t.io, .{});
@@ -862,6 +863,7 @@ test "Wayland Linux sends regular files on the blocking pool" {
 }
 
 test "Wayland expired clipboard reads never request another format" {
+    if (!@import("../linux_platform/unix.zig").desktop) return error.SkipZigTest;
     const a = std.testing.allocator;
     const offer = Offer{ .obj = undefined, .primary = false };
     const receiver = Receiver{ .offer = &offer, .display = undefined, .expires = .zero };

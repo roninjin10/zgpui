@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [GPUI 83aa0dee](https://github.com/zed-industries/gpui/commit/83aa0deeee72712eb20a3a063d6817a65fffef11) requires a text configuration method on every platform window. Custom backends must implement `setTextInputConfiguration`. An explicit no-op is sufficient for unsupported platforms. Wayland sends assistance hints after the frame and defers hint changes during composition.
+
 - Advance the comparison target to [GPUI 5a09cf57](https://github.com/zed-industries/gpui/commit/5a09cf57d011855eba165537805d8cb2b07238e4). The six changes since `17109f07` cover the following behaviors.
   - Wayland clipboard reads share a four-second deadline across formats. Clipboard and file-drop transfers accept up to 512 MiB each. Asynchronous reads and writes to regular files use the blocking pool.
   - AppKit inserts printable Control+Option text after shortcut dispatch. Dragging a mixed list keeps valid file paths.

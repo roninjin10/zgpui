@@ -167,11 +167,12 @@ test "linux deferred display transaction, opened-window race, retry, detach and 
     try equal(1, recorder.invalidated);
     platform.writeClipboard(.standard, try clip.ClipboardItem.from(test_alloc, "sample"));
     {
-        var paste = platform.readClipboardAsync(.primary);
+        const kind: clip.ClipboardKind = if (@hasField(clip.ClipboardKind, "primary")) .primary else .standard;
+        var paste = platform.readClipboardAsync(kind);
         defer paste.deinit();
         var result = paste.poll(.noop).ready;
         defer result.deinit();
-        try equal(clip.ClipboardKind.primary, recorder.async_kind.?);
+        try equal(kind, recorder.async_kind.?);
         try expect(result.success != null);
     }
     var read = platform.readClipboard(.standard).?;

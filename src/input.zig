@@ -90,6 +90,8 @@ pub const TextInputAction = enum {
 };
 
 /// Platform assistance for the focused region. All assistance defaults to off.
+/// iOS and web apply every field. Wayland forwards all except input_action as
+/// hints to the input method. Desktop macOS, Windows and X11 ignore them.
 pub const TextInputConfiguration = struct {
     autocorrect: bool = false,
     autocapitalize: Autocapitalize = .default,

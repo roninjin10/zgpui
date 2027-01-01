@@ -29,7 +29,7 @@ Create, run and release the application on the main thread. The launch callback 
 | Configure a platform before launching | `gpui.currentPlatform(allocator, io, without_display)` returns an owned handle. Pair it with `deinit()`. [`gpui.Application.init`](../src/application.zig) retains its own reference. |
 | Drive focus, clicks and timers deterministically | Use [`TestAppContext` and `VisualTestContext`](application.md#go-beyond-buttons) with a test window. |
 
-The headless flag controls display use on desktop. The browser host still uses a canvas and the [iOS host](../src/ios.zig#L33-L39) still uses UIKit. As in the [pinned Rust factory](https://github.com/zed-industries/gpui/blob/5a09cf57d011855eba165537805d8cb2b07238e4/crates/gpui_platform/src/gpui_platform.rs), illumos is headless-only.
+The headless flag controls display use on desktop. The browser host still uses a canvas and the [iOS host](../src/ios.zig#L33-L39) still uses UIKit. As in the [pinned Rust factory](https://github.com/zed-industries/gpui/blob/83aa0deeee72712eb20a3a063d6817a65fffef11/crates/gpui_platform/src/gpui_platform.rs), illumos is headless-only.
 
 ### Use one service independently
 
