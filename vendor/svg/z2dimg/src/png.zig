@@ -1200,9 +1200,22 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
 
 /// Reads a whole PNG from `r`, producing a surface the caller owns.
 pub fn decode(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions) DecodeError!z2d.Surface {
+    return decodeWithIcoValidation(gpa, r, opts, false);
+}
+
+pub fn decodeWithIcoValidation(gpa: Allocator, r: *Io.Reader, opts: DecodeOptions, comptime require_rgba8: bool) DecodeError!z2d.Surface {
     if (opts.icc) |out| out.clearRetainingCapacity();
     const sink: ?Decoder.Sink = if (opts.icc) |out| .{ .gpa = gpa, .icc = out } else null;
     var decoder: Decoder = try .init(r, opts.limits, sink);
+    // GPUI checks the expanded PNG colour type before surface conversion.
+    // Indexed and RGB data can acquire an alpha channel through tRNS.
+    if (require_rgba8) {
+        switch (decoder.header.colour) {
+            .indexed, .truecolour, .truecolour_alpha => {},
+            else => return error.InvalidData,
+        }
+        if (decoder.header.depth > 8 or !decoder.info().has_alpha) return error.InvalidData;
+    }
     if (opts.orientation) |out| out.* = decoder.orientation;
     return decoder.decode(gpa, r, opts);
 }

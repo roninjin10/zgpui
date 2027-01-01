@@ -726,3 +726,49 @@ test "ImageCodec ICO mask clears only alpha across padded rows and word boundari
         }
     }
 }
+
+fn iconPngChunk(comptime tag: *const [4]u8, comptime data: []const u8) [12 + data.len]u8 {
+    var len: [4]u8 = undefined;
+    var crc: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, data.len, .big);
+    std.mem.writeInt(u32, &crc, std.hash.Crc32.hash(tag ++ data), .big);
+    return len ++ tag.* ++ data[0..data.len].* ++ crc;
+}
+
+test "ImageCodec ICO requires embedded PNG to expand to eight-bit RGBA" {
+    @setEvalBranchQuota(100000);
+    const Case = struct { colour: u8, depth: u8 = 8, samples: u8, transparency: bool = false, expected: ?[4]u8 = null };
+    inline for ([_]Case{
+        .{ .colour = 0, .samples = 1 },
+        .{ .colour = 4, .samples = 2 },
+        .{ .colour = 2, .samples = 3 },
+        .{ .colour = 2, .samples = 3, .transparency = true, .expected = @splat(0) },
+        .{ .colour = 3, .depth = 1, .samples = 1 },
+        .{ .colour = 3, .depth = 1, .samples = 1, .transparency = true, .expected = .{ 3, 2, 1, 255 } },
+        .{ .colour = 6, .samples = 4, .expected = @splat(0) },
+        .{ .colour = 6, .depth = 16, .samples = 8 },
+    }) |case| {
+        const png = comptime blk: {
+            const palette = if (case.colour == 3) iconPngChunk("PLTE", "\x01\x02\x03") else [_]u8{};
+            const transparency = if (!case.transparency) [_]u8{} else if (case.colour == 3) iconPngChunk("tRNS", "\xff") else iconPngChunk("tRNS", &(@as([6]u8, @splat(0))));
+            // One uncompressed zlib block containing filter zero and zero samples.
+            const n = case.samples + 1;
+            const block = [_]u8{ 0x78, 1, 1, n, 0, ~n, 255 } ++ (@as([n]u8, @splat(0))) ++ [_]u8{ 0, n, 0, 1 };
+            break :blk "\x89PNG\r\n\x1a\n".* ++ iconPngChunk("IHDR", "\x00\x00\x00\x01\x00\x00\x00\x01" ++ &[_]u8{ case.depth, case.colour, 0, 0, 0 }) ++ palette ++ transparency ++ iconPngChunk("IDAT", &block) ++ iconPngChunk("IEND", "");
+        };
+        var standalone = (try codec.decode(&png, null, .{})).?;
+        standalone.deinit();
+        const icon = [_]u8{ 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, png.len, 0, 0, 0, 22, 0, 0, 0 } ++ png;
+        if (case.expected) |expected| {
+            var image = (try codec.decode(&icon, null, .{})).?;
+            defer image.deinit();
+            try testing.expectEqualSlices(u8, &expected, image.asBytes(0).?);
+        } else if (codec.decode(&icon, null, .{})) |result| {
+            if (result) |value| {
+                var unexpected = value;
+                unexpected.deinit();
+            }
+            return error.TestExpectedError;
+        } else |err| try testing.expectEqual(error.InvalidImageData, err);
+    }
+}

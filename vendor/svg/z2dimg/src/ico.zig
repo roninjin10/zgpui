@@ -294,7 +294,7 @@ pub const Decoder = struct {
                 );
             }
             var inner: Io.Reader = .fixed(bytes);
-            return png.decode(gpa, &inner, opts);
+            return png.decodeWithIcoValidation(gpa, &inner, opts, gpui_ico);
         }
         return self.decodeDib(gpa, bytes, entry, opts);
     }
