@@ -20,7 +20,48 @@ fn snapshot(w: &Window) {
     );
 }
 
+#[allow(deprecated)]
+fn images() {
+    use gpui::{ImageFrame, RenderImage};
+    use image::{Delay, Frame, RgbaImage};
+    use std::time::Duration;
+
+    fn record(label: &str, image: RenderImage) {
+        for index in 0..=image.frame_count() {
+            let size = image.size(index);
+            let pixel = image
+                .as_bytes(index)
+                .map_or(0, |data| u32::from_be_bytes(data.try_into().unwrap()));
+            let ns = image.frame_duration(index).as_nanos();
+            let (n, d) = image.delay(index).numer_denom_ms();
+            println!(
+                "image {label} {index} {} {} {pixel} {ns} {n} {d}",
+                size.width.0, size.height.0
+            );
+        }
+    }
+
+    let buffer = || RgbaImage::from_raw(1, 1, vec![255, 32, 0, 128, 99]).unwrap();
+    record("still", RenderImage::from_rgba(buffer()).unwrap());
+    record(
+        "legacy",
+        RenderImage::new(vec![
+            Frame::new(RgbaImage::new(0, 1)),
+            Frame::from_parts(buffer(), 0, 0, Delay::from_numer_denom_ms(17, 1)),
+            Frame::new(RgbaImage::new(1, 0)),
+        ]),
+    );
+    let frames = (0..256u64).map(|i| {
+        let alpha = i as u8;
+        let pixels = RgbaImage::from_raw(1, 1, vec![alpha, 47, 255 - alpha, alpha]).unwrap();
+        let duration = Duration::from_nanos(i * i * i * 245_123_457 + 1);
+        ImageFrame::from_rgba(pixels, duration).unwrap()
+    });
+    record("animation", RenderImage::from_frames(frames));
+}
+
 fn main() {
+    images();
     shortcuts();
     let mut cx = TestAppContext::single();
     {

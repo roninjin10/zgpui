@@ -1,6 +1,7 @@
 """Run independent consumers and compare every byte, including spaces in keys."""
 import argparse
 import difflib
+from fractions import Fraction
 from pathlib import Path
 import subprocess
 import sys
@@ -48,6 +49,32 @@ def check_shortcuts(lines):
         raise SystemExit("Unexpected shortcut records or missing policy differences")
 
 
+def check_images(lines):
+    records = iter(line for line in lines if line.startswith(b"image "))
+    for label, count in (("still", 1), ("legacy", 1), ("animation", 256)):
+        for index in range(count + 1):
+            extent = int(index < count)
+            if not extent:
+                pixel, ns = 0, 100_000_000
+            elif label == "still":
+                pixel, ns = 0x0020FF80, 0
+            elif label == "legacy":
+                pixel, ns = 0xFF200080, 17_000_000
+            else:
+                pixel = int.from_bytes(bytes([255 - index, 47, index, index]), "big")
+                ns = index ** 3 * 245_123_457 + 1
+            # Bound the denominator so the entire millisecond ratio fits u32.
+            limit = min(2**32 - 1, 2**32 // (ns // 1_000_000 + 1))
+            delay = Fraction(ns, 1_000_000).limit_denominator(limit)
+            expected = (f"image {label} {index} {extent} {extent} {pixel} {ns} "
+                        f"{delay.numerator} {delay.denominator}").encode()
+            actual = next(records, None)
+            if actual != expected:
+                raise SystemExit(f"Expected {expected!r}, got {actual!r}")
+    if next(records, None) is not None:
+        raise SystemExit("Extra image observations")
+
+
 def compare(checkout, output):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=checkout, text=True).strip()
@@ -64,7 +91,7 @@ def compare(checkout, output):
         with stream:
             stream.write(fixture)
         rust = run(["cargo", "+1.100.0", "run", "--locked", "-p", "gpui_visual_tests",
-                    "--features", "test-support", "--bin", "zgpui_runtime_trace"],
+                    "--features", "test-support,gpui/image", "--bin", "zgpui_runtime_trace"],
                    checkout, output / "rust.txt")
     finally:
         source.unlink()
@@ -80,6 +107,7 @@ def compare(checkout, output):
             or sum(line.startswith(b"key ") for line in rust) != 108
             or rust[-1]):
         raise SystemExit("Incomplete runtime trace")
+    check_images(rust)
     check_shortcuts(rust)
     controls = [line.split() for line in rust if line.startswith(b"control ")]
     counts = [int(row[-2]) for row in controls if row[2] == b"SpinButton"]

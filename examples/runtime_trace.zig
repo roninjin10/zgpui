@@ -87,8 +87,55 @@ fn snapshot(w: *Window, _: *App) void {
 
 fn tick(_: *App) void {}
 
+fn recordImage(label: []const u8, image: ui.RenderImage) void {
+    var owned = image;
+    defer owned.deinit();
+    for (0..owned.frameCount() + 1) |index| {
+        const size = owned.size(index);
+        const pixel = if (owned.asBytes(index)) |bytes| blk: {
+            if (bytes.len != 4) @panic("expected one tightly packed pixel");
+            break :blk std.mem.readInt(u32, bytes[0..4], .big);
+        } else 0;
+        const n, const d = owned.delay(index).numerDenomMs();
+        trace("image {s} {d} {d} {d} {d} {d} {d} {d}", .{
+            label, index, size.width.value, size.height.value, pixel, owned.frameDuration(index).nanoseconds, n, d,
+        });
+    }
+}
+
+fn images(a: std.mem.Allocator) !void {
+    const buffer = [_]u8{ 255, 32, 0, 128, 99 };
+    {
+        const data = try a.dupe(u8, &buffer);
+        errdefer a.free(data);
+        recordImage("still", try ui.RenderImage.fromRgba(a, 1, 1, data));
+    }
+    {
+        const data = try a.dupe(u8, &buffer);
+        errdefer a.free(data);
+        recordImage("legacy", try ui.RenderImage.fromOwnedLegacyFrames(a, &.{
+            .{ .width = 0, .height = 1, .bgra = &.{} },
+            .{ .width = 1, .height = 1, .bgra = data, .delay = .fromMilliseconds(17) },
+            .{ .width = 1, .height = 0, .bgra = &.{} },
+        }));
+    }
+    var frames: [256]ui.ImageFrame = undefined;
+    var initialized: usize = 0;
+    errdefer for (frames[0..initialized]) |*item| item.deinit();
+    for (&frames, 0..) |*item, index| {
+        const i: u64 = index;
+        const alpha: u8 = @intCast(i);
+        const data = try a.dupe(u8, &.{ alpha, 47, 255 - alpha, alpha });
+        errdefer a.free(data);
+        item.* = try .fromRgba(a, 1, 1, data, .fromNanoseconds(i * i * i * 245_123_457 + 1));
+        initialized += 1;
+    }
+    recordImage("animation", try ui.RenderImage.fromFrames(a, &frames));
+}
+
 pub fn main(init: std.process.Init) !void {
     output = init.io;
+    try images(init.gpa);
     try shortcuts(init.gpa);
     var cx = try ui.TestAppContext.single(init.gpa, init.io);
     defer cx.deinit();
