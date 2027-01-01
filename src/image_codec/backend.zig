@@ -143,10 +143,11 @@ fn play(a: Allocator, r: *Reader, kind: lib.Format, info: lib.Info, limits: t.Li
         const frame = (animation.next(a) catch |err| switch (err) {
             error.OutOfMemory, error.ImageTooLarge => return err,
             else => {
-                // GIF sub-blocks give an exact restart point. RIFF's reader
-                // advances over the remainder of its current chunk itself.
-                if (kind == .gif) r.seek = end;
-                if (r.seek <= start) break;
+                // image-webp advances its frame position only on success.
+                // Repeated retries would fail on the same frame. GIF can
+                // resume at the end of the damaged record's sub-blocks.
+                if (kind != .gif) break;
+                r.seek = end;
                 attempts += 1;
                 if (attempts >= cap.max_frames) return error.ImageTooLarge;
                 continue;

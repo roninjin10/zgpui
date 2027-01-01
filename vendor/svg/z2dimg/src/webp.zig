@@ -455,6 +455,7 @@ pub const Animation = struct {
             .width = self.decoder.width,
             .height = self.decoder.height,
         };
+        var in_frame = false;
         var delay_ms: u32 = 0;
         var dispose: anim.Dispose = .keep;
         var blend: anim.Blend = .source;
@@ -472,6 +473,12 @@ pub const Animation = struct {
                 (self.decoder.chunks.next() catch |err| return fromRiff(err)) orelse return null;
             self.decoder.image = null;
 
+            // image-webp expects an image immediately after the frame
+            // header, optionally preceded by ALPH for lossy frames. Do
+            // not silently substitute the next frame for missing data.
+            if (gpui_webp and in_frame and !chunk.is("VP8 ") and
+                !chunk.is("VP8L") and !chunk.is("ALPH")) return error.InvalidData;
+
             if (chunk.is("ANMF")) {
                 // A frame in a file whose `VP8X` did not set the animation
                 // flag is a file contradicting its own header --- and, worse,
@@ -480,7 +487,8 @@ pub const Animation = struct {
                 // same reason: an entry point that disagrees with another is
                 // worse than one that refuses.
                 if (!self.decoder.animated) return error.InvalidData;
-                if (chunk.len < 16) return error.InvalidData;
+                if (chunk.len < (if (gpui_webp) 32 else 16)) return error.InvalidData;
+                in_frame = true;
                 var body: [16]u8 = undefined;
                 self.decoder.chunks.readSome(&body) catch |err| return fromRiff(err);
                 // The offsets are stored halved, so a frame always begins on

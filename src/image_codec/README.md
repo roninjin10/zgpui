@@ -97,9 +97,10 @@ from decoded pixels and omits source metadata, profiles and filenames.
 - As an additional bound, animations permit at most 1,024 frame
   attempts and 268,435,456 cumulative pixels for both stored snapshots
   and decoded frame rectangles. The first canvas is transparent.
-  Recoverable frame errors skip to the next record. Resource and
-  allocation errors fail the complete image. A damaged record with no
-  recoverable boundary ends playback and retains earlier valid frames.
+  GIF can skip damaged frames when a sub-block boundary is available.
+  WebP playback stops at the first frame error and retains earlier frames.
+  Both formats reject animations with no valid frames. Resource and
+  allocation errors fail the complete image.
 - The TIFF reader handles unsigned 1/2/4/8/16/32-bit and floating
   32-bit samples, grayscale, palette, RGB(A) and CMYK. It supports
   uncompressed data, PackBits, LZW, Deflate, bilevel CCITT Group 4

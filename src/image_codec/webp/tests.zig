@@ -98,3 +98,25 @@ test "ImageCodec WebP checks full canvas limits and releases mixed frames on all
         @as([]const i64, &.{ 0, 1, 173, 65538 }),
     });
 }
+
+test "ImageCodec WebP retains only the valid prefix after a frame error" {
+    const original = @embedFile("fixtures/anim-7x5-lossless-raw-1.webp");
+    const expected = @embedFile("fixtures/anim-7x5-lossless-raw-1.webp.bgra");
+    const delays = [_]i64{ 0, 1, 173, 65538 };
+    var offset: usize = 0;
+    for (0..delays.len) |index| {
+        const start = offset + std.mem.find(u8, original[offset..], "ANMF").?;
+        offset = start + 8 + std.mem.readInt(u32, original[start + 4 ..][0..4], .little);
+        // The rectangle, frame chunk tag, and VP8L or ALPH header fail at
+        // different stages. None should let later frames reach the canvas.
+        for ([_]usize{ 8, 24, 32 }) |field| {
+            var data = original.*;
+            data[start + field] = 255;
+            if (index == 0) {
+                try t.expectError(error.InvalidImageData, codec.decode(&data, null, .{}));
+            } else {
+                try compare(t.allocator, &data, expected[0 .. index * 7 * 5 * 4], delays[0..index]);
+            }
+        }
+    }
+}

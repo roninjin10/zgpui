@@ -39,7 +39,8 @@ Trailing whitespace in license files has been normalized.
   under the [MIT license](z2dimg/src/jpeg/LICENSE-zune-jpeg). SVG continues
   to use the original transform, interpolation and color conversion.
 * The private image module selects image-webp 0.2.5's rules for ALPH
-  declarations, reserved bits and preprocessing in `z2dimg/src/webp.zig`.
+  declarations, reserved bits, preprocessing and animation frame chunk
+  order in `z2dimg/src/webp.zig`.
   The SVG module keeps its existing checks and VP8 decoding path. See
   the [WebP tests and attribution](../../src/image_codec/README.md#webp-fixtures).
 * The `uri` module root exports just the data URL parser. The `vp8`
