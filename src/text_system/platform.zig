@@ -14,6 +14,20 @@ pub const FontData = struct {
     data: []const u8,
     index: u32 = 0,
     owner: ?Bytes = null,
+    mapping: ?@import("../arc_cow.zig").Arc(Mapping) = null,
+
+    const Mapping = struct {
+        map: std.Io.File.MemoryMap,
+        io: std.Io,
+        pub fn deinit(self: *Mapping) void {
+            self.map.destroy(self.io);
+        }
+    };
+
+    /// Take ownership of a read-only mapping on success.
+    pub fn fromMapping(allocator: Allocator, io: std.Io, map: std.Io.File.MemoryMap, index: u32) !FontData {
+        return .{ .data = map.memory, .index = index, .mapping = try .init(allocator, .{ .map = map, .io = io }) };
+    }
 
     pub fn init(allocator: Allocator, data: []const u8, index: u32) !FontData {
         const bytes = try Bytes.init(allocator, data);
@@ -21,10 +35,11 @@ pub const FontData = struct {
     }
 
     pub fn clone(self: FontData) FontData {
-        return .{ .data = self.data, .index = self.index, .owner = if (self.owner) |bytes| bytes.clone() else null };
+        return .{ .data = self.data, .index = self.index, .mapping = if (self.mapping) |m| m.clone() else null, .owner = if (self.owner) |bytes| bytes.clone() else null };
     }
 
     pub fn deinit(self: *FontData) void {
+        if (self.mapping) |*m| m.deinit();
         if (self.owner) |*bytes| bytes.deinit();
         self.* = undefined;
     }

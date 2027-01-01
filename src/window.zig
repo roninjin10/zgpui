@@ -475,7 +475,8 @@ pub const Window = struct {
         return @ptrCast(@alignCast(ctx.?));
     }
     fn now(ctx: ?*anyopaque) u64 {
-        const time = std.Io.Timestamp.now(fromContext(ctx).app.io, .awake);
+        const cx = fromContext(ctx).app;
+        const time = if (@import("animation/runtime.zig").Runtime.get(cx)) |runtime| runtime.now() else std.Io.Timestamp.now(cx.io, .awake);
         return @intCast(@max(0, time.nanoseconds));
     }
     fn handleRefresh(ctx: ?*anyopaque) void {

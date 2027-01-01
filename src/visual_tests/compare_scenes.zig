@@ -73,6 +73,6 @@ test "visual comparison CLI requires three directories and rejects unknown optio
     try t.expectEqualStrings("d", opts.out);
     try t.expect(opts.exact_images == null);
     try t.expectError(error.EmptyCatalog, Options.parse(&.{ "--exact-images", "0" }));
-    const exact = try Options.parse(&.{ "--current", "b", "--exact-images", "148", "--baseline", "a", "--out", "c" });
-    try t.expectEqual(148, exact.exact_images.?);
+    const exact = try Options.parse(&.{ "--current", "b", "--exact-images", "174", "--baseline", "a", "--out", "c" });
+    try t.expectEqual(174, exact.exact_images.?);
 }

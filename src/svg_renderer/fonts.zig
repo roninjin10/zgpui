@@ -160,14 +160,19 @@ pub const Faces = struct {
         // Platform lookup can succeed for a face with no readable outlines.
         // Try the remaining authored families before the system defaults.
         const descriptor_base: f.Font = .{ .weight = key.weight, .style = key.style };
+        const explicit_count = families.items.len;
         try families.append(a, descriptor_base.family);
         try families.appendSlice(a, &ts.fallback_font_stack);
         var attempted: std.AutoHashMapUnmanaged(f.FontId, void) = .empty;
         defer attempted.deinit(a);
-        for (families.items) |family| {
+        for (families.items, 0..) |family, i| {
             var candidate = descriptor_base;
             candidate.family = family;
-            const id = try system.directFont(candidate) orelse continue;
+            var id = try system.directFont(candidate) orelse continue;
+            if (i + 1 < explicit_count) {
+                candidate.fallbacks = f.FontFallbacks.fromFonts(families.items[i + 1 .. explicit_count]);
+                id = try system.directFont(candidate) orelse id;
+            }
             if ((try attempted.getOrPut(a, id)).found_existing) continue;
             if (!try self.retain(a, system, id)) continue;
             self.requests.getPtr(stable).?.* = id;

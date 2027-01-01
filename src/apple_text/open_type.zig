@@ -485,3 +485,78 @@ pub fn serializeFace(a: Allocator, native: Ref) !?p.FontData {
     put32(bytes.items[adjustment..], 0xb1b0afba -% checksum(bytes.items));
     return try p.FontData.init(a, bytes.items, 0);
 }
+
+pub fn hasReadableGlyphs(native: Ref) bool {
+    const tables = cf.CTFontCopyAvailableTables(native, 0) orelse return false;
+    defer cf.CFRelease(tables);
+    for (0..cf.count(tables)) |i| {
+        const value: u32 = @truncate(@intFromPtr(cf.CFArrayGetValueAtIndex(tables, @intCast(i))));
+        inline for (.{ "glyf", "CFF ", "CFF2", "sbix", "CBDT", "COLR", "SVG " }) |name| {
+            if (value == tag(name)) return true;
+        }
+    }
+    return false;
+}
+
+extern fn CTFontCopyAttribute(Ref, Ref) ?Ref;
+extern fn CFURLGetFileSystemRepresentation(Ref, u8, [*]u8, isize) u8;
+
+// Darwin's struct statfs with 64-bit inode numbers (sys/mount.h).
+const StatFs = extern struct {
+    block_size: u32,
+    io_size: i32,
+    counts: [5]u64,
+    fsid: [2]i32,
+    owner: u32,
+    kind: u32,
+    flags: u32,
+    subtype: u32,
+    names: [16 + 1024 * 2]u8,
+    extended: u32,
+    reserved: [7]u32,
+};
+extern "c" fn fstatfs(c_int, *StatFs) c_int;
+extern "c" fn @"fstatfs$INODE64"(c_int, *StatFs) c_int;
+
+/// Never map mutable files. Truncation could fault a reader after the
+/// descriptor closes. The read-only root volume can be shared safely.
+pub fn mapSystemFont(a: Allocator, io: std.Io, native: Ref) !?p.FontData {
+    const url = CTFontCopyAttribute(native, cf.kCTFontURLAttribute) orelse return null;
+    defer cf.CFRelease(url);
+    if (cf.CFGetTypeID(url) != cf.CFURLGetTypeID()) return null;
+    var path: [1024]u8 = undefined;
+    if (CFURLGetFileSystemRepresentation(url, 1, &path, path.len) == 0) return null;
+    const file = std.Io.Dir.openFileAbsolute(io, std.mem.sliceTo(&path, 0), .{}) catch return null;
+    defer file.close(io);
+    var stats: StatFs = undefined;
+    const query = if (@import("builtin").cpu.arch == .x86_64) @"fstatfs$INODE64" else fstatfs;
+    if (query(file.handle, &stats) != 0 or stats.flags & 0x4001 != 0x4001) return null;
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file or stat.size < 12) return null;
+    var map = file.createMemoryMap(io, .{ .len = @intCast(stat.size), .protection = .{ .read = true }, .populate = false }) catch return null;
+    var kept = false;
+    defer if (!kept) map.destroy(io);
+    const index = matchingFace(map.memory, native) orelse return null;
+    const result = try p.FontData.fromMapping(a, io, map, index);
+    kept = true;
+    return result;
+}
+
+fn matchingFace(bytes: []const u8, native: Ref) ?u32 {
+    const ot = @import("../font/opentype.zig");
+    const name = cf.CTFontCopyTable(native, tag("name"), 0) orelse return null;
+    defer cf.CFRelease(name);
+    const head = cf.CTFontCopyTable(native, tag("head"), 0) orelse return null;
+    defer cf.CFRelease(head);
+    const count = if (std.mem.startsWith(u8, bytes, "ttcf")) ot.be32(bytes, 8) else 1;
+    if (count > bytes.len / 4) return null;
+    var result: ?u32 = null;
+    for (0..count) |i| {
+        const dir = ot.Directory.init(bytes, @intCast(i)) orelse continue;
+        if (!std.mem.eql(u8, dir.table("name".*) orelse continue, cf.dataBytes(name))) continue;
+        if (!std.mem.eql(u8, dir.table("head".*) orelse continue, cf.dataBytes(head))) continue;
+        if (result != null) return null;
+        result = @intCast(i);
+    }
+    return result;
+}

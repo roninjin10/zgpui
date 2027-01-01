@@ -12,7 +12,7 @@ const variant = s.Variant{ .scale = 1.5, .backdrop = .light };
 const base = "target/tmp/visual_invariants";
 const translation_tolerance = 2;
 
-pub const Property = enum { repeatability, translation, caching, when_needed, resized, rescaled, rem_size_changed, atlas };
+pub const Property = enum { repeatability, translation, caching, when_needed, resized, rescaled, rem_size_changed, styles, atlas };
 const Check = struct {
     renderer: *render.SceneRenderer,
     io: std.Io,
@@ -51,6 +51,7 @@ const Check = struct {
         const first = try renderer.render(scene, v);
         defer render.freeImages(renderer.a, first);
         const second = try renderer.renderWith(scene, v, switch (property) {
+            .styles => unreachable,
             .repeatability => .{},
             .translation => .{ .offset = @import("cells.zig").point(4, 4) },
             .caching => .{ .caching = .cached },
@@ -85,6 +86,22 @@ const Check = struct {
 pub fn run(renderer: *render.SceneRenderer, io: std.Io, dir: std.Io.Dir, property: Property) !void {
     var check = Check{ .renderer = renderer, .io = io, .root = dir };
     switch (property) {
+        .styles => for (@import("style_cases.zig").cases()) |c| {
+            const plain = try renderer.render(c.scene(.never), variant);
+            defer render.freeImages(renderer.a, plain);
+            const applied = try renderer.render(c.scene(.always), variant);
+            defer render.freeImages(renderer.a, applied);
+            inline for (.{ .uncached, .cached }) |mode| {
+                const result = try renderer.renderWith(c.scene(.triggered), variant, .{ .caching = mode, .redraw = .when_needed });
+                defer render.freeImages(renderer.a, result);
+                for (plain, applied, result, 0..) |off, on, actual, i| {
+                    if (std.mem.eql(u8, std.mem.sliceAsBytes(off.image.pixels), std.mem.sliceAsBytes(on.image.pixels))) return error.IneffectiveStyle;
+                    var buf: [180]u8 = undefined;
+                    const name = try std.fmt.bufPrint(&buf, "{s}.{s}.id-{}.{s}", .{ @tagName(c.trigger), @tagName(c.placement), c.identified, actual.file_stem });
+                    try check.check(name, @tagName(mode), if (i == 2) on.image else off.image, actual.image, 0);
+                }
+            }
+        },
         .atlas => for ([_]Str{ "sprites", "text_shaping", "kitchen_sink" }) |name| {
             for (s.catalog()) |scene| {
                 if (std.mem.eql(u8, scene.name, name)) {
@@ -105,7 +122,7 @@ pub fn run(renderer: *render.SceneRenderer, io: std.Io, dir: std.Io.Dir, propert
 }
 
 fn testProperty(property: Property) !void {
-    const renderer = render.SceneRenderer.init(t.allocator, t.io) catch |err| switch (err) {
+    const renderer = (if (property == .styles) render.SceneRenderer.initWithFonts(t.allocator, t.io, &fonts.embedded) else render.SceneRenderer.init(t.allocator, t.io)) catch |err| switch (err) {
         error.MissingCjkFont, error.NoMetalDevice, error.UnsupportedPlatform => {
             std.debug.print(" {s} ", .{@errorName(err)});
             return error.SkipZigTest;
@@ -114,6 +131,9 @@ fn testProperty(property: Property) !void {
     };
     defer renderer.deinit();
     try run(renderer, t.io, .cwd(), property);
+}
+test "visual shader readback triggered styles" {
+    try testProperty(.styles);
 }
 test "visual shader readback repeatability" {
     try testProperty(.repeatability);

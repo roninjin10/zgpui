@@ -94,7 +94,7 @@ test "Apple generic families, system weights, style selection and errors" {
     try t.expect(try api.fallbackFont(.init(99999), 'y', &.{}) == null);
 }
 
-test "Apple export selected system face as standalone SFNT with shared bounded ownership" {
+test "Apple selects a system collection face and shares its mapping outside the copy budget" {
     var backend = Apple.init(a, t.io);
     defer backend.deinit();
     const api = backend.platform();
@@ -103,14 +103,19 @@ test "Apple export selected system face as standalone SFNT with shared bounded o
     defer data.deinit();
     var again = (try api.fontData(id)).?;
     defer again.deinit();
-    try t.expectEqual(0, data.index);
-    try t.expectEqual(@as(u32, 0xb1b0afba), ot.checksum(data.data));
+    if (data.mapping == null) {
+        try t.expectEqual(0, data.index);
+        try t.expectEqual(@as(u32, 0xb1b0afba), ot.checksum(data.data));
+    } else {
+        const dir = @import("../font/opentype.zig").Directory.init(data.data, data.index) orelse return error.InvalidFont;
+        try t.expect(dir.table("name".*) != null);
+    }
     try t.expectEqual(data.data.ptr, again.data.ptr);
-    try t.expectEqual(64 * 1024 * 1024 - data.data.len, backend.remaining);
+    try t.expectEqual(64 * 1024 * 1024 - (if (data.mapping == null) data.data.len else 0), backend.remaining);
     var other = Apple.init(a, t.io);
     defer other.deinit();
     try other.addFonts(&.{data.data});
-    const reopened = try other.fontId(font("Helvetica"));
+    const reopened = try other.fontId(font("Helvetica").bold());
     try t.expectEqualStrings(backend.state.fonts.items[id.value].name, other.state.fonts.items[reopened.value].name);
     other.remaining = 1;
     var oversize = (try other.fontData(reopened)).?;

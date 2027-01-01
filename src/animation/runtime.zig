@@ -34,7 +34,7 @@ pub const Runtime = struct {
         return if (self.executor) |local| local.now() else .now(self.io, .awake);
     }
 
-    fn get(cx: *const App) ?*Runtime {
+    pub fn get(cx: *const App) ?*Runtime {
         const binding = cx.tryGlobal(Binding) orelse return null;
         return binding.runtime;
     }

@@ -120,7 +120,7 @@ test "visual render CLI repeatable filters intersect the catalog" {
     try t.expectError(error.MissingValue, Options.parse(t.allocator, &.{"--out"}));
 }
 
-test "visual render plan matches all filenames and device extents at GPUI 8033604e6b36" {
+test "visual render plan matches all filenames and device extents at GPUI 17109f07a5a7" {
     const t = std.testing;
     var opts = try Options.parse(t.allocator, &.{});
     defer opts.deinit(t.allocator);
@@ -146,5 +146,5 @@ test "visual render plan matches all filenames and device extents at GPUI 803360
     var result: [32]u8 = undefined;
     digest.final(&result);
     try t.expectEqual(174, count);
-    try t.expectEqualStrings("a751465a42b59b2deb99d5304573b9b6fd446d582d3998f053e2d573f6a666ea", &std.fmt.bytesToHex(result, .lower));
+    try t.expectEqualStrings("bbba8962d273bca0cced2a0a60a42e81f4e4a3c7eed3daa201670f9296a2498a", &std.fmt.bytesToHex(result, .lower));
 }

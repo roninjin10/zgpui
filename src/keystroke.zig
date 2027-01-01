@@ -251,7 +251,8 @@ pub const Keystroke = struct {
     pub fn withSimulatedIme(self: Keystroke, allocator: Allocator) !Keystroke {
         var copy = try self.clone(allocator);
         errdefer copy.deinit(allocator);
-        if (!self.isImeInProgress() or self.key.len == 0) return copy;
+        if (self.key_char != null or !self.modifiers.isSubsetOf(Modifiers.shiftKey()) or self.key.len == 0) return copy;
+        if (!isPrintableKey(self.key) and !same(self.key, "tab") and !same(self.key, "enter")) return copy;
         const character = if (same(self.key, "space")) " " else if (same(self.key, "tab")) "\t" else if (same(self.key, "enter")) "\n" else self.key;
         copy.key_char = if (self.modifiers.shift) try unicode.allocUpperString(allocator, character) else try allocator.dupe(u8, character);
         return copy;
@@ -485,15 +486,16 @@ test "OS specific modifier resolution, serialization, display and mapping" {
 
 test "IME simulation respects special keys, existing composition and Unicode case" {
     const cases = [_]struct { String, ?String }{
-        .{ "space", " " },   .{ "tab", null },   .{ "enter", null },  .{ "X", "X" },       .{ "x", "x" },
+        .{ "space", " " },   .{ "tab", "\t" },    .{ "enter", "\n" }, .{ "shift-tab", "\t" }, .{ "ctrl-tab", null }, .{ "X", "X" },    .{ "x", "x" },
         .{ "shift-ß", "SS" },
         .{ "alt-s->ß", "ß" },
-        .{ "ctrl-a", null }, .{ "alt-q", null }, .{ "fn-1", null },   .{ "cmd-x", null },  .{ "f1", null },
-        .{ "f35", null },    .{ "f36", "f36" },  .{ "escape", null }, .{ "pageup", null }, .{ "", null },
+        .{ "ctrl-a", null }, .{ "alt-q", null },  .{ "fn-1", null },  .{ "cmd-x", null },     .{ "f1", null },       .{ "f35", null }, .{ "f36", "f36" },
+        .{ "escape", null }, .{ "pageup", null }, .{ "", null },
     };
     for (cases) |case| {
         var stroke = try Keystroke.parse(alloc, case[0]);
         defer stroke.deinit(alloc);
+        if (same(stroke.key, "tab") or same(stroke.key, "enter")) try testing.expect(!stroke.isImeInProgress());
         var copy = try stroke.withSimulatedIme(alloc);
         defer copy.deinit(alloc);
         if (case[1]) |expected| {
@@ -557,7 +559,7 @@ test "2480 parsing, display and simulated IME cases agree with GPUI" {
         hash.update((try k.withSimulatedIme(a)).key_char orelse "");
         hash.update(&.{0xff});
     };
-    try testing.expectEqual(@as(u64, 0x81cafdff561fcc16), hash.final());
+    try testing.expectEqual(@as(u64, 0x9302efef94530e1e), hash.final());
 }
 
 test "AsKeystroke borrows the physical keystroke through nested references" {

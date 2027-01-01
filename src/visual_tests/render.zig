@@ -97,6 +97,9 @@ pub const FrameContext = struct {
     pub fn moveMouse(self: *FrameContext, position: Point) !void {
         try self.dispatch(.{ .mouse_move = .{ .position = position.add(self.offset) } });
     }
+    pub fn dragMouse(self: *FrameContext, position: Point) !void {
+        try self.dispatch(.{ .mouse_move = .{ .position = position.add(self.offset), .pressed_button = .left } });
+    }
     pub fn mouseDown(self: *FrameContext, position: Point) !void {
         try self.dispatch(.{ .mouse_down = .{ .position = position.add(self.offset), .click_count = 1 } });
     }

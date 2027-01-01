@@ -66,7 +66,7 @@ test {
     _ = @import("visual_tests/images.zig");
 }
 
-test "visual catalog paints all 148 captures through the real window" {
+test "visual catalog paints all 174 captures through the real window" {
     const t = std.testing;
     const renderer = try SceneRenderer.initWithFonts(t.allocator, t.io, &fonts.embedded);
     defer renderer.deinit();
@@ -157,5 +157,5 @@ test "visual catalog paints all 148 captures through the real window" {
             try renderer.inspect(spec, v, .{}, &observer);
         }
     }
-    try t.expectEqual(148, observer.frames);
+    try t.expectEqual(174, observer.frames);
 }

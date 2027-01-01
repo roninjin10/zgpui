@@ -133,7 +133,9 @@ pub const AppleTextSystem = struct {
         };
         const pool = cf.objc_autoreleasePoolPush();
         defer cf.objc_autoreleasePoolPop(pool);
-        var file = try ot.serializeFace(self.allocator, native) orelse return null;
+        if (!ot.hasReadableGlyphs(native)) return null;
+        var file = try ot.mapSystemFont(self.allocator, self.io, native) orelse
+            try ot.serializeFace(self.allocator, native) orelse return null;
         errdefer file.deinit();
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -141,10 +143,10 @@ pub const AppleTextSystem = struct {
             file.deinit();
             return cached.clone();
         }
-        if (file.data.len <= self.remaining) {
+        if (file.mapping != null or file.data.len <= self.remaining) {
             try self.serialized.ensureUnusedCapacity(self.allocator, 1);
             self.serialized.putAssumeCapacityNoClobber(id, file.clone());
-            self.remaining -= file.data.len;
+            if (file.mapping == null) self.remaining -= file.data.len;
         }
         return file;
     }

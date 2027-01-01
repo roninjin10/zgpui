@@ -119,6 +119,7 @@ pub const SceneSpec = struct {
     variants: Variants = .{},
     kind: ?Kind = null,
     seed: u32 = 0,
+    style_case: ?@import("style_cases.zig").Case = null,
     build_fn: ?*const fn (Palette, *W, *App) anyerror!W.Views.AnyView = null,
 
     pub fn init(kind: Kind, description: []const u8, w: f32, h: f32) SceneSpec {
@@ -138,6 +139,7 @@ pub const SceneSpec = struct {
         return next;
     }
     pub fn build(self: SceneSpec, palette: Palette, w: *W, cx: *App) !W.Views.AnyView {
+        if (self.style_case) |case| return case.build(palette, cx);
         if (self.build_fn) |builder| return builder(palette, w, cx);
         return @import("cells.zig").SceneView.build(self, palette, w, cx);
     }
@@ -169,7 +171,7 @@ test "visual catalog names, variants, frames and unique file stems" {
             try t.expect(!(try set.getOrPut(a, stem)).found_existing);
         };
     }
-    try t.expectEqual(34, frames);
+    try t.expectEqual(47, frames);
     try t.expectEqual(174, set.count());
     try t.expect(set.contains("states.focus_visible@1.5x-light"));
     try t.expect(!set.contains("animation_frames.500ms@1x-light"));
