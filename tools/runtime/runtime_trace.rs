@@ -57,6 +57,9 @@ fn images() {
     let gif = b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\xff\
         \x2c\0\0\0\0\x02\0\x01\0\0\x02\x02\x44\x01\0\
         \x21\xf9\x04\0\x0d\0\0\0\
+        \x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\
+        \x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x54\x01\0\
+        \x2c\0\0\0\0\x01\0\x01\0\x80\x00\xff\x00\xff\xff\xff\x02\x02\x44\x01\0\
         \x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b";
     let recovered = DefaultImageDecoder
         .decode(gif, None, Default::default())

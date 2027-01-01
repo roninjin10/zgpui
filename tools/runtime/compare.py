@@ -51,7 +51,7 @@ def check_shortcuts(lines):
 
 def check_images(lines):
     records = iter(line for line in lines if line.startswith(b"image "))
-    for label, count in (("still", 1), ("legacy", 1), ("gif", 1), ("animation", 256)):
+    for label, count in (("still", 1), ("legacy", 1), ("gif", 4), ("animation", 256)):
         for index in range(count + 1):
             extent = int(index < count)
             if not extent:
@@ -61,7 +61,9 @@ def check_images(lines):
             elif label == "legacy":
                 pixel, ns = 0xFF200080, 17_000_000
             elif label == "gif":
-                pixel, ns = 0xFF0000FF, 130_000_000
+                # Blue, out-of-range index over blue, local green, global blue.
+                pixel = 0x00FF00FF if index == 2 else 0xFF0000FF
+                ns = 130_000_000 if index == 0 else 0
             else:
                 pixel = int.from_bytes(bytes([255 - index, 47, index, index]), "big")
                 ns = index ** 3 * 245_123_457 + 1

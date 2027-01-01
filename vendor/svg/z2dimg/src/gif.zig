@@ -61,6 +61,9 @@ const anim = @import("anim.zig");
 const pixels = @import("pixels.zig");
 const gpui_gif = @hasDecl(pixels, "gpui_gif") and pixels.gpui_gif;
 const Rgba8 = pixels.Rgba8;
+// image-rs leaves an out-of-range palette index transparent. SVG uses
+// the upstream z2dimg fallback of opaque black.
+const missing_color: Rgba8 = .{ .r = 0, .g = 0, .b = 0, .a = if (gpui_gif) 0 else 255 };
 
 /// GIF's own LZW, which is not quite anybody else's.
 pub const lzw = @import("gif/lzw.zig");
@@ -105,8 +108,7 @@ pub const Screen = struct {
 pub const Decoder = struct {
     screen: Screen,
     limits: Limits,
-    /// The global palette, filled out to 256 entries with opaque black so that
-    /// an index past the end of a short table is a colour rather than a read.
+    /// The global palette, padded with missing_color for short tables.
     palette: [256]Rgba8,
     /// What frames and canvas are made of. Set by whichever entry point built
     /// this, so that a caller's `DecodeOptions.surface_type` reaches the
@@ -144,7 +146,7 @@ pub const Decoder = struct {
                 .background = background,
             },
             .limits = limits,
-            .palette = @splat(.rgb(0, 0, 0)),
+            .palette = @splat(missing_color),
         };
 
         if (packed_fields & 0x80 != 0) {
@@ -295,8 +297,10 @@ pub const Decoder = struct {
         var palette = self.palette;
         if (packed_fields & 0x80 != 0) {
             const count = @as(u32, 2) << @intCast(packed_fields & 0x07);
-            palette = @splat(.rgb(0, 0, 0));
+            palette = @splat(missing_color);
             try readPalette(r, &palette, count);
+        } else if (gpui_gif and self.screen.global_colours == 0) {
+            return error.InvalidData;
         }
         if (control.transparent) |t| palette[t].a = 0;
 

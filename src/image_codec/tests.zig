@@ -474,3 +474,46 @@ test "ImageCodec GIF skips incomplete pixel streams even when the visible rectan
     try testing.expectEqual(std.Io.Duration.fromMilliseconds(10), valid.frameDuration(0));
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, valid.asBytes(0).?);
 }
+
+test "ImageCodec GIF requires a palette and preserves transparency past the last color" {
+    const table = [_]u8{ 0, 255, 0, 255, 255, 255 };
+    const clear = @as([4]u8, @splat(0));
+    const green = [_]u8{ 0, 255, 0, 255 };
+    const white = @as([4]u8, @splat(255));
+    for ([_]bool{ false, true }) |global| {
+        for ([_]bool{ false, true }) |local| {
+            var storage: [64]u8 = undefined;
+            var stream = std.Io.Writer.fixed(&storage);
+            try stream.writeAll(fx.gif[0..13]);
+            if (global) try stream.writeAll(fx.gif[13..19]) else storage[10] = 0;
+            try stream.writeAll(fx.gif[46..55]);
+            try stream.writeByte(if (local) 0x80 else 0);
+            if (local) try stream.writeAll(&table);
+            try stream.writeAll(fx.gif[56..61]);
+            try stream.writeByte(0x3b);
+            const data = stream.buffered();
+            for (0..4) |index| {
+                // LZW clear, one three-bit palette index, then end.
+                data[data.len - 4] = 0x44 + @as(u8, @intCast(index)) * 8;
+                if (!global and !local) {
+                    try testing.expectError(error.InvalidImageData, codec.decode(data, null, .{}));
+                    continue;
+                }
+                var image = (try codec.decode(data, null, .{})).?;
+                defer image.deinit();
+                const expected = switch (index) {
+                    0 => if (local) green else red,
+                    1 => if (local) white else blue,
+                    else => clear,
+                };
+                try testing.expectEqualSlices(u8, &expected, image.asBytes(0).?);
+            }
+        }
+    }
+    var animation = fx.gif.*;
+    animation[81] = 0x54;
+    var result = (try codec.decode(&animation, null, .{})).?;
+    defer result.deinit();
+    try testing.expectEqual(2, result.frameCount());
+    try testing.expectEqualSlices(u8, &red, result.asBytes(1).?);
+}
