@@ -943,12 +943,46 @@ pub const DispatchTree = struct {
     }
 
     fn copyContexts(self: *const DispatchTree, arena: Allocator, path: []const DispatchNodeId) ![]const KeyContext {
-        var contexts: std.ArrayList(KeyContext) = .empty;
+        // Dispatch results outlive the frame. Pack the ordered contexts,
+        // their entries and the string bytes together in the result arena.
+        const Entry = keymap_module.ContextEntry;
+        comptime std.debug.assert(@alignOf(KeyContext) >= @alignOf(Entry));
+        var count: usize = 0;
+        var entries: usize = 0;
+        var bytes: usize = 0;
         for (path) |id| {
             if (!self.live(id)) return error.InvalidNode;
-            if (self.node(id).context) |ctx| try contexts.append(arena, try ctx.clone(arena));
+            const ctx = self.node(id).context orelse continue;
+            count += 1;
+            entries +|= ctx.entries.items.len;
+            for (ctx.entries.items) |entry| {
+                bytes +|= entry.key.len;
+                if (entry.value) |v| bytes +|= v.len;
+            }
         }
-        return contexts.items;
+        if (count == 0) return &.{};
+        const total = count *| @sizeOf(KeyContext) +| entries *| @sizeOf(Entry) +| bytes;
+        if (total == std.math.maxInt(usize)) return error.OutOfMemory;
+        const block = try arena.alignedAlloc(u8, .fromByteUnits(@alignOf(KeyContext)), total);
+        var buffer = std.heap.FixedBufferAllocator.init(block);
+        const a = buffer.allocator();
+        const contexts = try a.alloc(KeyContext, count);
+        var remaining = try a.alloc(Entry, entries);
+        var index: usize = 0;
+        for (path) |id| {
+            const ctx = self.node(id).context orelse continue;
+            const dest = remaining[0..ctx.entries.items.len];
+            remaining = remaining[dest.len..];
+            for (dest, ctx.entries.items) |*copy, entry| {
+                copy.* = .{
+                    .key = try a.dupe(u8, entry.key),
+                    .value = if (entry.value) |v| try a.dupe(u8, v) else null,
+                };
+            }
+            contexts[index] = .{ .entries = .fromOwnedSlice(dest) };
+            index += 1;
+        }
+        return contexts;
     }
 
     fn copyBindings(arena: Allocator, items: []const *const KeyBinding) ![]const KeyBinding {
@@ -975,15 +1009,20 @@ pub const DispatchTree = struct {
         errdefer result.deinit();
         const arena = result.arena.allocator();
         result.context_stack = try self.copyContexts(arena, path);
-        const combined = try arena.alloc(Keystroke, pending.len + 1);
-        @memcpy(combined[0..pending.len], pending);
-        combined[pending.len] = keystroke;
-        var input = combined;
+        // A single event only needs owned storage if it starts a chord.
+        var single = [1]Keystroke{keystroke};
+        var input: []Keystroke = if (pending.len == 0) &single else blk: {
+            const combined = try arena.alloc(Keystroke, pending.len + 1);
+            @memcpy(combined[0..pending.len], pending);
+            combined[pending.len] = keystroke;
+            break :blk combined;
+        };
         var replays: std.ArrayList(Replay) = .empty;
         while (true) {
             const matches = try self.keymap.bindingsForInput(self.allocator, input, result.context_stack);
             defer matches.deinit(self.allocator);
             if (matches.pending) {
+                if (pending.len == 0) input = try arena.dupe(Keystroke, input);
                 for (input) |*stroke| stroke.* = try stroke.clone(arena);
                 result.pending = input;
                 result.pending_has_binding = matches.bindings.len != 0;
@@ -1874,4 +1913,85 @@ test "key_dispatch listener snapshots preserve distinct prefixes without allocat
     list.clear(a);
     for (probes) |probe| try testing.expectEqual(1, probe.drops);
     try testing.expectEqual(counter.allocations, counter.deallocations);
+}
+
+test "key_dispatch unmatched strokes allocate only one owned context snapshot" {
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var binding = try KeyBinding.init(alloc, "ctrl-k t", alpha, "Editor");
+    defer binding.deinit(alloc);
+    var map = try Keymap.initWithBindings(alloc, &.{binding});
+    defer map.deinit();
+    var counter = testing.FailingAllocator.init(alloc, .{});
+    var tree = DispatchTree.init(counter.allocator(), &map, &registry);
+    defer tree.deinit();
+    const root = try tree.pushNode();
+    const stroke: Keystroke = .{ .key = "q", .key_char = "q" };
+    const before = counter.allocations;
+    var plain = try tree.dispatchKey(&.{}, stroke, &.{root});
+    defer plain.deinit();
+    const empty_cost = counter.allocations - before;
+    try testing.expectEqual(0, plain.context_stack.len);
+    try testing.expectEqual(0, plain.bindings.len);
+    try testing.expectEqual(0, plain.pending.len);
+    try testing.expectEqual(0, plain.to_replay.len);
+    var workspace = try KeyContext.parse(alloc, "Workspace theme=dark os=linux");
+    defer workspace.deinit(alloc);
+    var editor = try KeyContext.parse(alloc, "Editor lang=zig mode=insert");
+    defer editor.deinit(alloc);
+    try tree.setKeyContext(workspace);
+    const middle = try tree.pushNode();
+    const leaf = try tree.pushNode();
+    try tree.setKeyContext(editor);
+    const path = [_]DispatchNodeId{ root, middle, leaf };
+    const start = counter.allocations;
+    var result = try tree.dispatchKey(&.{}, stroke, &path);
+    defer result.deinit();
+    const populated_cost = counter.allocations - start;
+    tree.clearPaintState(&path);
+    try testing.expectEqual(2, result.context_stack.len);
+    try testing.expect(workspace.eql(result.context_stack[0]));
+    try testing.expect(editor.eql(result.context_stack[1]));
+    try testing.expectEqual(0, result.bindings.len);
+    try testing.expectEqual(0, result.pending.len);
+    try testing.expectEqual(0, result.to_replay.len);
+    try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ empty_cost, populated_cost });
+}
+
+test "key_dispatch first chord owns its input and distinguishes empty contexts and values" {
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var binding = try KeyBinding.init(alloc, "k t", alpha, "Editor");
+    defer binding.deinit(alloc);
+    var map = try Keymap.initWithBindings(alloc, &.{binding});
+    defer map.deinit();
+    var tree = DispatchTree.init(alloc, &map, &registry);
+    defer tree.deinit();
+    const root = try tree.pushNode();
+    try tree.setKeyContext(.{});
+    const leaf = try tree.pushNode();
+    var editor: KeyContext = .{};
+    defer editor.deinit(alloc);
+    try editor.add(alloc, "Editor");
+    try editor.set(alloc, "empty", "");
+    try editor.set(alloc, "言語", "日本語");
+    try tree.setKeyContext(editor);
+    var key = "k".*;
+    var character = "κ".*;
+    var result = try tree.dispatchKey(&.{}, .{ .key = &key, .key_char = &character }, &.{ root, leaf });
+    defer result.deinit();
+    key[0] = 'x';
+    character = "xy".*;
+    tree.clearPaintState(&.{ root, leaf });
+    editor.clear(alloc);
+    try testing.expectEqual(1, result.pending.len);
+    try testing.expectEqualStrings("k", result.pending[0].key);
+    try testing.expectEqualStrings("κ", result.pending[0].key_char.?);
+    try testing.expect(!result.pending_has_binding);
+    try testing.expectEqual(2, result.context_stack.len);
+    try testing.expect(result.context_stack[0].isEmpty());
+    const copied = result.context_stack[1];
+    try testing.expectEqualStrings("Editor", copied.primary().?.key);
+    try testing.expectEqualStrings("", copied.get("empty").?);
+    try testing.expectEqualStrings("日本語", copied.get("言語").?);
 }
