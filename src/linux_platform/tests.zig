@@ -340,7 +340,10 @@ test "linux pending transition survives shutdown without a receiver" {
     try equal(0, recorder.attaches);
 }
 
-fn checkConstruction(a: std.mem.Allocator) !void {
+fn checkConstruction(inner: std.mem.Allocator) !void {
+    // Worker receivers and the owner can release their queues concurrently.
+    var locked: @import("../testing/locked_allocator.zig").LockedAllocator = .{ .inner = inner };
+    const a = locked.allocator();
     var recorder = Recorder{};
     var opts = recorder.options();
     opts.environment = windowed.windowed;
