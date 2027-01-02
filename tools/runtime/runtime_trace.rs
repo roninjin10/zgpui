@@ -294,6 +294,26 @@ fn shortcuts() {
         label.push(';');
         label
     };
+    for (index, mask) in ["k ß", "k alt-s"].into_iter().enumerate() {
+        let mut map = Keymap::new(vec![
+            KeyBinding::new("k alt-s->ß x", Alpha, None),
+            KeyBinding::new("k alt-s", Beta, None),
+            KeyBinding::new(mask, NoAction, None),
+        ]);
+        let typed = ["k", "alt-s->ß"].map(|s| Keystroke::parse(s).unwrap());
+        for (label, policy) in [
+            ("deeper_or_later", KeySequencePrecedence::DeeperOrLater),
+            ("deepest_then_latest", KeySequencePrecedence::DeepestThenLatest),
+        ] {
+            map.set_key_sequence_precedence(policy);
+            let visible = map.bindings_for_action_in_context(&Alpha, &[]).count();
+            for n in 0..=typed.len() {
+                let next = map.possible_next_bindings_for_input(&typed[..n], &[]);
+                let candidates: String = next.iter().map(summarize).collect();
+                println!("suffix {label} {index} {n} {visible} [{candidates}]");
+            }
+        }
+    }
     let mut state = 0x76543210_u32;
     let mut choose = |count: usize| {
         state = state.wrapping_mul(1664525).wrapping_add(1013904223);

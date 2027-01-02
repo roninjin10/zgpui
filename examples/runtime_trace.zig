@@ -329,6 +329,28 @@ fn shortcuts(allocator: std.mem.Allocator) !void {
     const alpha: ui.Action = .unit("trace::Alpha");
     const actions = [_]ui.Action{ alpha, .unit("trace::Beta"), .unit("trace::Gamma"), .noAction(), .unbind("trace::Alpha") };
 
+    for ([_][]const u8{ "k ß", "k alt-s" }, 0..) |mask, index| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var map = try ui.Keymap.initWithBindings(a, &.{
+            try ui.KeyBinding.init(a, "k alt-s->ß x", alpha, null),
+            try ui.KeyBinding.init(a, "k alt-s", actions[1], null),
+            try ui.KeyBinding.init(a, mask, .noAction(), null),
+        });
+        defer map.deinit();
+        const typed = [_]ui.Keystroke{ try .parse(a, "k"), try .parse(a, "alt-s->ß") };
+        for ([_]ui.KeySequencePrecedence{ .deeper_or_later, .deepest_then_latest }) |policy| {
+            map.setKeySequencePrecedence(policy);
+            const visible = try map.bindingsForActionInContext(a, alpha, &.{});
+            for (0..typed.len + 1) |n| {
+                const next = try map.possibleNextBindingsForInput(a, typed[0..n], &.{});
+                var buf: Summary = undefined;
+                trace("suffix {s} {d} {d} {d} [{s}]", .{ @tagName(policy), index, n, visible.len, try summarize(&buf, next) });
+            }
+        }
+    }
+
     var pick: Chooser = .{};
     for (0..64) |case| {
         const base = case < 32;

@@ -24,6 +24,14 @@ def check_shortcuts(lines):
             "x", "x x", "shift-tab", "", "ctrl-k x", "tab")
     composed = ("alt-s", "ß", "alt-s a", "ß a", "ß a b", "ctrl-alt-q x", "@ x",
                 "", "@", "alt-s->ß", "alt-s->ß a", "alt-s->ß a b", "ctrl-alt-q->@", "ctrl-alt-q->@ x")
+    suffixes = []
+    for index in range(2):
+        for policy in policies:
+            for n in range(3):
+                candidate = "B9:k alt-s;" if index == 0 and n < 2 else "A9:k alt-s x;"
+                suffixes.append(b"suffix " + policy + f" {index} {n} {index} [{candidate}]".encode())
+    if [line for line in lines if line.startswith(b"suffix ")] != suffixes:
+        raise SystemExit("Unexpected Option-S completion or visible action")
     records = iter(line for line in lines if line.startswith((b"shortcut ", b"visible ")))
     differences = set()
     for case in range(64):
