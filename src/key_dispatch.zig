@@ -121,25 +121,30 @@ fn Listeners(comptime T: type) type {
             first: Entry,
             more: std.ArrayList(*Entry) = .empty,
 
-            fn drop(self: *Head, a: Allocator) void {
-                if (self.first.release()) a.destroy(self);
+            fn dropPrefix(self: *Head, a: Allocator, tail_len: usize) void {
+                const last = self.first.release();
+                for (self.more.items[0..tail_len]) |entry| entry.drop(a);
+                if (last) {
+                    self.more.deinit(a);
+                    a.destroy(self);
+                }
             }
         };
         const Snapshot = struct {
             head: ?*Head,
-            more: []*Entry,
+            tail_len: usize,
             allocator: Allocator,
 
             fn len(self: Snapshot) usize {
-                return if (self.head == null) 0 else self.more.len + 1;
+                return if (self.head == null) 0 else self.tail_len + 1;
             }
             fn get(self: Snapshot, i: usize) T {
-                return if (i == 0) self.head.?.first.value else self.more[i - 1].value;
+                std.debug.assert(i < self.len());
+                const head = self.head.?;
+                return if (i == 0) head.first.value else head.more.items[i - 1].value;
             }
             fn deinit(self: Snapshot) void {
-                if (self.head) |head| head.drop(self.allocator);
-                for (self.more) |entry| entry.drop(self.allocator);
-                self.allocator.free(self.more);
+                if (self.head) |head| head.dropPrefix(self.allocator, self.tail_len);
             }
         };
         head: ?*Head = null,
@@ -165,27 +170,31 @@ fn Listeners(comptime T: type) type {
             return if (i == 0) head.first.value else head.more.items[i - 1].value;
         }
 
-        fn snapshot(self: *const Self, a: Allocator) !Snapshot {
-            const head = self.head orelse return .{ .head = null, .more = &.{}, .allocator = a };
-            // A callback may clear or replace the node. Retain the first
-            // entry and copy only the pointers to additional registrations.
-            const more = try a.dupe(*Entry, head.more.items);
+        fn snapshot(self: *const Self, a: Allocator) Snapshot {
+            // Appends may move the pointer array, but never the head. Read
+            // through it on each access and retain only the original prefix.
+            const head = self.head orelse return .{ .head = null, .tail_len = 0, .allocator = a };
             head.first.refs += 1;
-            for (more) |entry| entry.refs += 1;
-            return .{ .head = head, .more = more, .allocator = a };
+            for (head.more.items) |entry| entry.refs += 1;
+            return .{ .head = head, .tail_len = head.more.items.len, .allocator = a };
         }
 
         fn clear(self: *Self, a: Allocator) void {
             // As with a vector pop, remove each registration before it
             // runs user cleanup. Drop in reverse registration order.
             while (self.head) |head| {
-                if (head.more.pop()) |entry| {
-                    entry.drop(a);
-                } else {
-                    self.head = null;
-                    head.more.deinit(a);
-                    head.drop(a);
+                if (head.more.last()) |entry| {
+                    if (entry.refs == 1) {
+                        _ = head.more.pop();
+                        entry.drop(a);
+                        continue;
+                    }
                 }
+                // All snapshots are prefixes. Once the last entry is held,
+                // every earlier one is held too. Detach the frozen array so
+                // new registrations cannot overwrite any snapshot's slots.
+                self.head = null;
+                head.dropPrefix(a, head.more.items.len);
             }
         }
     };
@@ -854,7 +863,7 @@ pub const DispatchTree = struct {
             for (0..path.len) |i| {
                 const id = path[if (phase == .capture) i else path.len - 1 - i];
                 if (!self.live(id)) continue;
-                const listeners = try self.node(id).action_listeners.snapshot(self.allocator);
+                const listeners = self.node(id).action_listeners.snapshot(self.allocator);
                 defer listeners.deinit();
                 for (0..listeners.len()) |index| {
                     const entry = listeners.get(index);
@@ -892,7 +901,7 @@ pub const DispatchTree = struct {
             for (0..path.len) |i| {
                 const id = path[if (phase == .capture) i else path.len - 1 - i];
                 if (!self.live(id)) continue;
-                const listeners = try self.node(id).key_listeners.snapshot(self.allocator);
+                const listeners = self.node(id).key_listeners.snapshot(self.allocator);
                 defer listeners.deinit();
                 for (0..listeners.len()) |index| {
                     const listener = listeners.get(index);
@@ -907,7 +916,7 @@ pub const DispatchTree = struct {
                 i -= 1;
                 const id = path[i];
                 if (!self.live(id)) continue;
-                const listeners = try self.node(id).modifiers_changed_listeners.snapshot(self.allocator);
+                const listeners = self.node(id).modifiers_changed_listeners.snapshot(self.allocator);
                 defer listeners.deinit();
                 for (0..listeners.len()) |index| {
                     const listener = listeners.get(index);
@@ -1334,7 +1343,7 @@ test "dispatch listener heads, growth and snapshots survive all allocation failu
             const listener = KeyListener{ .context = &drops, .call = call, .release = release };
             try list.append(gpa, listener);
             registered += 1;
-            const first = try list.snapshot(gpa);
+            const first = list.snapshot(gpa);
             defer first.deinit();
             for (1..12) |i| {
                 list.append(gpa, listener) catch |err| {
@@ -1344,7 +1353,7 @@ test "dispatch listener heads, growth and snapshots survive all allocation failu
                 };
                 registered += 1;
             }
-            const all = try list.snapshot(gpa);
+            const all = list.snapshot(gpa);
             defer all.deinit();
             list.clear(gpa);
             try testing.expectEqual(0, drops);
@@ -1766,7 +1775,34 @@ test "key_dispatch action and raw event paths allocate only beyond 32 nodes" {
     defer tree.deinit();
     var chain: [129]DispatchNodeId = undefined;
     for (&chain) |*id| id.* = try tree.pushNode();
+    const Calls = struct {
+        actions: usize = 0,
+        keys: usize = 0,
+        changes: usize = 0,
+
+        fn action(ctx: ?*anyopaque, _: Action, _: DispatchPhase, propagation: *Propagation) void {
+            const calls: *@This() = @ptrCast(@alignCast(ctx.?));
+            calls.actions += 1;
+            propagation.propagate();
+        }
+        fn key(ctx: ?*anyopaque, _: events.KeyEvent, _: DispatchPhase, _: *Propagation) void {
+            const calls: *@This() = @ptrCast(@alignCast(ctx.?));
+            calls.keys += 1;
+        }
+        fn changed(ctx: ?*anyopaque, _: *const events.ModifiersChangedEvent, _: DispatchPhase, _: *Propagation) void {
+            const calls: *@This() = @ptrCast(@alignCast(ctx.?));
+            calls.changes += 1;
+        }
+    };
+    var calls: Calls = .{};
+    try tree.setActiveNode(chain[0]);
+    for (0..12) |_| {
+        try tree.onAction(alpha.definition, .{ .context = &calls, .call = Calls.action });
+        try tree.onKeyEvent(.{ .context = &calls, .call = Calls.key });
+        try tree.onModifiersChanged(.{ .context = &calls, .call = Calls.changed });
+    }
     for ([_]usize{ 0, 1, 16, 31, 32, 33, 129 }) |depth| {
+        calls = .{};
         const target = if (depth == 0) null else chain[depth - 1];
         var buffer: PathBuffer = .{};
         defer buffer.deinit(alloc);
@@ -1775,6 +1811,10 @@ test "key_dispatch action and raw event paths allocate only beyond 32 nodes" {
         const freed = counter.deallocations;
         try testing.expect(try tree.dispatchAction(target, alpha));
         try testing.expect(try tree.dispatchKeyEvent(target, .{ .modifiers_changed = &.{} }));
+        const registrations: usize = if (depth == 0) 0 else 12;
+        try testing.expectEqual(registrations * 2, calls.actions);
+        try testing.expectEqual(registrations * 2, calls.keys);
+        try testing.expectEqual(registrations, calls.changes);
         const expected: usize = if (depth <= 32) 0 else 2;
         try testing.expectEqual(expected, counter.allocations - before);
         try testing.expectEqual(expected, counter.deallocations - freed);
@@ -1785,4 +1825,53 @@ test "key_dispatch action and raw event paths allocate only beyond 32 nodes" {
     defer scratch.deinit(failing.allocator());
     try testing.expectError(error.OutOfMemory, scratch.build(&tree, failing.allocator(), chain[32]));
     try testing.expectEqualSlices(DispatchNodeId, chain[0..32], try scratch.build(&tree, failing.allocator(), chain[31]));
+}
+
+test "key_dispatch listener snapshots preserve distinct prefixes without allocating" {
+    const Probe = struct {
+        drops: usize = 0,
+        fn call(_: ?*anyopaque, _: events.KeyEvent, _: DispatchPhase, _: *Propagation) void {}
+        fn release(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.drops += 1;
+        }
+        fn listener(self: *@This()) KeyListener {
+            return .{ .context = self, .call = call, .release = release };
+        }
+    };
+    var counter = testing.FailingAllocator.init(alloc, .{});
+    const a = counter.allocator();
+    var probes: [67]Probe = @splat(.{});
+    var list: Listeners(KeyListener) = .{};
+    defer list.clear(a);
+    for (probes[0..3]) |*probe| try list.append(a, probe.listener());
+    const before = counter.allocations;
+    const early = list.snapshot(a);
+    {
+        defer early.deinit();
+        try testing.expectEqual(before, counter.allocations);
+        for (probes[3..65]) |*probe| try list.append(a, probe.listener());
+        const grown = counter.allocations;
+        const late = list.snapshot(a);
+        {
+            defer late.deinit();
+            try testing.expectEqual(grown, counter.allocations);
+            try list.append(a, probes[65].listener());
+            list.clear(a);
+            try testing.expectEqual(1, probes[65].drops);
+            try list.append(a, probes[66].listener());
+            try testing.expectEqual(3, early.len());
+            try testing.expectEqual(65, late.len());
+            for (probes[0..65], 0..) |*probe, i| {
+                try testing.expectEqual(0, probe.drops);
+                try testing.expect(late.get(i).context == @as(?*anyopaque, probe));
+                if (i < 3) try testing.expect(early.get(i).context == @as(?*anyopaque, probe));
+            }
+        }
+        for (probes[0..66], 0..) |probe, i| try testing.expectEqual(@as(usize, @intFromBool(i >= 3)), probe.drops);
+    }
+    try testing.expectEqual(0, probes[66].drops);
+    list.clear(a);
+    for (probes) |probe| try testing.expectEqual(1, probe.drops);
+    try testing.expectEqual(counter.allocations, counter.deallocations);
 }
