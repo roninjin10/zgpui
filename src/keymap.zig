@@ -222,7 +222,7 @@ pub const Keymap = struct {
         while (candidates.next()) |candidate| {
             if (!try resolver.reachable(self, candidate.keystrokes, stack, 0, null)) continue;
             try resolver.resolve(self, candidate.keystrokes, stack, null, false);
-            for (resolver.winners.items) |winner| {
+            for (resolver.winners.items()) |winner| {
                 if (winner.item.action.eql(action)) {
                     try result.append(allocator, candidate);
                     break;
@@ -258,7 +258,7 @@ pub const Keymap = struct {
         var resolver: Resolver = .{ .allocator = allocator };
         defer resolver.deinit();
         try resolver.resolve(self, input, stack, null, true);
-        return .{ .bindings = try collect(allocator, resolver.winners.items), .pending = resolver.pending };
+        return .{ .bindings = try collect(allocator, resolver.winners.items()), .pending = resolver.pending };
     }
 
     /// Return longer shortcuts that would dispatch if completed. Caller frees
@@ -277,7 +277,7 @@ pub const Keymap = struct {
         defer full.deinit(allocator);
         var candidates: std.ArrayList(Ranked) = .empty;
         defer candidates.deinit(allocator);
-        for (prefix.longer.items) |candidate| {
+        for (prefix.longer.items()) |candidate| {
             if (!prefix.enabledExtension(candidate, input.len)) continue;
             const suffix = candidate.item.keystrokes[input.len..];
             if (suffix.len > 1) {
@@ -285,7 +285,7 @@ pub const Keymap = struct {
                 full.clearRetainingCapacity();
                 try full.appendSlice(allocator, input);
                 for (suffix) |stroke| try full.append(allocator, stroke.inner);
-                if (!try scratch.reachable(self, full.items, stack, input.len, prefix.longer.items)) continue;
+                if (!try scratch.reachable(self, full.items, stack, input.len, prefix.longer.items())) continue;
             }
             try candidates.append(allocator, candidate);
         }
@@ -310,13 +310,49 @@ fn collect(allocator: Allocator, items: []const Ranked) ![]*const KeyBinding {
     return result;
 }
 
+/// Resolver scratch space. Once a list grows beyond the inline slots, reuse
+/// its heap storage for subsequent prefixes until the query finishes.
+fn ScratchList(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        local: [4]T = undefined,
+        used: usize = 0,
+        heap: std.ArrayList(T) = .empty,
+
+        fn items(self: *Self) []T {
+            return if (self.heap.capacity == 0) self.local[0..self.used] else self.heap.items;
+        }
+
+        fn append(self: *Self, a: Allocator, value: T) !void {
+            if (self.heap.capacity == 0) {
+                if (self.used < self.local.len) {
+                    self.local[self.used] = value;
+                    self.used += 1;
+                    return;
+                }
+                try self.heap.ensureTotalCapacity(a, self.used + 1);
+                self.heap.appendSliceAssumeCapacity(&self.local);
+            }
+            try self.heap.append(a, value);
+        }
+
+        fn truncate(self: *Self, len: usize) void {
+            if (self.heap.capacity == 0) self.used = len else self.heap.shrinkRetainingCapacity(len);
+        }
+
+        fn deinit(self: *Self, a: Allocator) void {
+            self.heap.deinit(a);
+        }
+    };
+}
+
 /// The temporary lists are reused when testing multiple completions against
 /// one stack. Filtered candidates must retain disablers and registration order.
 const Resolver = struct {
     allocator: Allocator,
-    winners: std.ArrayList(Ranked) = .empty,
-    longer: std.ArrayList(Ranked) = .empty,
-    unbound: std.ArrayList(*const KeyBinding) = .empty,
+    winners: ScratchList(Ranked) = .{},
+    longer: ScratchList(Ranked) = .{},
+    unbound: ScratchList(*const KeyBinding) = .{},
     pending: bool = false,
 
     fn deinit(self: *Resolver) void {
@@ -326,9 +362,9 @@ const Resolver = struct {
     }
 
     fn resolve(self: *Resolver, map: *const Keymap, input: anytype, stack: []const KeyContext, filtered: ?[]const Ranked, comptime check_pending: bool) !void {
-        self.winners.clearRetainingCapacity();
-        self.longer.clearRetainingCapacity();
-        self.unbound.clearRetainingCapacity();
+        self.winners.truncate(0);
+        self.longer.truncate(0);
+        self.unbound.truncate(0);
         self.pending = false;
         if (filtered) |subset| {
             for (subset) |candidate| {
@@ -343,10 +379,10 @@ const Resolver = struct {
                 try self.record(.{ .index = i, .depth = depth, .item = item }, more, check_pending);
             }
         }
-        std.mem.sortUnstable(Ranked, self.winners.items, {}, Ranked.before);
+        std.mem.sortUnstable(Ranked, self.winners.items(), {}, Ranked.before);
         var written: usize = 0;
         var threshold: ?u32 = null;
-        dispatch: for (self.winners.items) |candidate| {
+        dispatch: for (self.winners.items()) |candidate| {
             const item = candidate.item;
             const source = item.meta orelse 0;
             if (item.action.isNoAction()) {
@@ -358,13 +394,13 @@ const Resolver = struct {
                 try self.unbound.append(self.allocator, item);
                 continue;
             }
-            for (self.unbound.items) |disabler| {
+            for (self.unbound.items()) |disabler| {
                 if ((disabler.meta orelse 0) <= source and unbinds(disabler, item)) continue :dispatch;
             }
-            self.winners.items[written] = candidate;
+            self.winners.items()[written] = candidate;
             written += 1;
         }
-        self.winners.items.len = written;
+        self.winners.truncate(written);
         if (check_pending) self.pending = self.hasPending(map.precedence, input.len);
     }
 
@@ -375,9 +411,9 @@ const Resolver = struct {
     }
 
     fn hasPending(self: *Resolver, policy: KeySequencePrecedence, typed: usize) bool {
-        for (self.longer.items) |candidate| {
-            if (self.winners.items.len != 0) {
-                const first = self.winners.items[0];
+        for (self.longer.items()) |candidate| {
+            if (self.winners.items().len != 0) {
+                const first = self.winners.items()[0];
                 const wait = switch (policy) {
                     .deeper_or_later => candidate.depth > first.depth or candidate.index > first.index,
                     .deepest_then_latest => Ranked.before({}, candidate, first),
@@ -389,10 +425,10 @@ const Resolver = struct {
         return false;
     }
 
-    fn enabledExtension(self: *const Resolver, candidate: Ranked, typed: usize) bool {
+    fn enabledExtension(self: *Resolver, candidate: Ranked, typed: usize) bool {
         if (isDisabled(candidate.item)) return false;
         // Both already match the typed prefix, which can differ from the binding.
-        for (self.longer.items) |other| {
+        for (self.longer.items()) |other| {
             if (!Ranked.before({}, other, candidate)) continue;
             const mask = other.item;
             if ((mask.meta orelse 0) > (candidate.item.meta orelse 0)) continue;
@@ -819,4 +855,80 @@ test "failed mixed batches preserve partially consumed action iterators" {
         try KeyBinding.init(a, "f", no_action, null),
     };
     try testing.checkAllAllocationFailures(alloc, Check.run, .{&items});
+}
+
+test "keymap common matches allocate only the returned binding slice" {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var map = try Keymap.initWithBindings(alloc, &.{
+        try KeyBinding.init(a, "a", alpha, null),
+        try KeyBinding.init(a, "b c", alpha, null),
+        try KeyBinding.init(a, "d", alpha, null),
+        try KeyBinding.init(a, "d", beta, null),
+        try KeyBinding.init(a, "d", .unbind(alpha.name()), null),
+        try KeyBinding.init(a, "d e", gamma, null),
+        try KeyBinding.init(a, "f", alpha, null),
+        try KeyBinding.init(a, "f", no_action, null),
+    });
+    defer map.deinit();
+    var counter = testing.FailingAllocator.init(alloc, .{});
+    const gpa = counter.allocator();
+    var costs: [4]usize = undefined;
+    for ([_][]const u8{ "a", "b", "d", "f" }, 0..) |key, i| {
+        const before = counter.allocations;
+        const matches = try map.bindingsForInput(gpa, &.{.{ .key = key }}, &.{});
+        defer matches.deinit(gpa);
+        costs[i] = counter.allocations - before;
+        try testing.expectEqual(i == 1 or i == 2, matches.pending);
+        switch (i) {
+            0 => try expectActions(matches.bindings, &.{alpha}),
+            2 => try expectActions(matches.bindings, &.{beta}),
+            else => try expectActions(matches.bindings, &.{}),
+        }
+    }
+    try testing.expectEqual(counter.allocations, counter.deallocations);
+    try testing.expectEqual([4]usize{ 1, 0, 1, 0 }, costs);
+}
+
+test "keymap spilled resolver preserves winners and prefix order through reuse and allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator, map: *const Keymap) !void {
+            var resolver: Resolver = .{ .allocator = a };
+            defer resolver.deinit();
+            const first = [_]Keystroke{.{ .key = "k" }};
+            const complete = first ++ [_]Keystroke{.{ .key = "t" }};
+            for (0..2) |_| {
+                try resolver.resolve(map, &first, &.{}, null, true);
+                try testing.expect(resolver.pending);
+                try testing.expectEqual(9, resolver.winners.items().len);
+                try testing.expectEqual(9, resolver.longer.items().len);
+                try testing.expectEqual(9, resolver.unbound.items().len);
+                for (resolver.winners.items(), 0..) |winner, i| try testing.expectEqual(4 * (8 - i), winner.index);
+                for (resolver.longer.items(), 0..) |candidate, i| try testing.expectEqual(4 * i + 3, candidate.index);
+                try resolver.resolve(map, &complete, &.{}, null, true);
+                try testing.expect(!resolver.pending);
+                try testing.expectEqual(9, resolver.winners.items().len);
+                for (resolver.winners.items(), 0..) |winner, i| try testing.expectEqual(4 * (8 - i) + 3, winner.index);
+                try resolver.resolve(map, &[_]Keystroke{.{ .key = "z" }}, &.{}, null, true);
+                try testing.expect(!resolver.pending);
+                try testing.expectEqual(0, resolver.winners.items().len);
+                try testing.expectEqual(0, resolver.longer.items().len);
+                try testing.expectEqual(0, resolver.unbound.items().len);
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const batch = [_]KeyBinding{
+        try KeyBinding.init(a, "k", alpha, null),
+        try KeyBinding.init(a, "k", beta, null),
+        try KeyBinding.init(a, "k", .unbind(beta.name()), null),
+        try KeyBinding.init(a, "k t", gamma, null),
+    };
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    for (0..9) |_| try map.addBindings(&batch);
+    try testing.checkAllAllocationFailures(alloc, Check.run, .{&map});
 }
