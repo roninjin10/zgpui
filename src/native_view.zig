@@ -425,8 +425,9 @@ pub const NativeViews = struct {
         const tree = keys.tree;
         const node = tree.focusableNodeId(target) orelse tree.rootNodeId();
         const a = self.allocator;
-        const path = try tree.dispatchPath(a, node);
-        defer a.free(path);
+        var path_buffer: dispatch.PathBuffer = .{};
+        defer path_buffer.deinit(a);
+        const path = try path_buffer.build(tree, a, node);
         const continues = if (pending) |prefix| blk: {
             const strokes = try a.alloc(Keystroke, prefix.len + 1);
             defer a.free(strokes);

@@ -31,6 +31,28 @@ pub const DispatchNodeId = enum(usize) {
     }
 };
 
+/// One temporary root-to-target path per dispatch, including nested calls.
+/// Matches GPUI's SmallVec capacity. Deeper trees use one exact allocation.
+pub const PathBuffer = struct {
+    local: [32]DispatchNodeId = undefined,
+    overflow: ?[]DispatchNodeId = null,
+
+    /// The returned path borrows this buffer until deinit.
+    pub fn build(self: *PathBuffer, tree: *const DispatchTree, a: Allocator, target: ?DispatchNodeId) ![]const DispatchNodeId {
+        std.debug.assert(self.overflow == null);
+        const len = try tree.pathLength(target);
+        if (len > self.local.len) self.overflow = try a.alloc(DispatchNodeId, len);
+        const path = self.overflow orelse self.local[0..len];
+        tree.fillPath(target, path);
+        return path;
+    }
+
+    pub fn deinit(self: *PathBuffer, a: Allocator) void {
+        if (self.overflow) |path| a.free(path);
+        self.* = .{};
+    }
+};
+
 pub const DispatchPhase = enum {
     bubble,
     capture,
@@ -710,6 +732,11 @@ pub const DispatchTree = struct {
     /// Caller owns the slice, in root-to-target order.
     pub fn dispatchPath(self: *const DispatchTree, a: Allocator, target: ?DispatchNodeId) ![]DispatchNodeId {
         const path = try a.alloc(DispatchNodeId, try self.pathLength(target));
+        self.fillPath(target, path);
+        return path;
+    }
+
+    fn fillPath(self: *const DispatchTree, target: ?DispatchNodeId, path: []DispatchNodeId) void {
         var curr = target;
         var i = path.len;
         while (curr) |id| {
@@ -717,7 +744,6 @@ pub const DispatchTree = struct {
             path[i] = id;
             curr = self.node(id).parent;
         }
-        return path;
     }
 
     /// Focusable ancestors of the most recently published occurrence.
@@ -793,8 +819,9 @@ pub const DispatchTree = struct {
             for (result.items) |action| action.deinit(a);
             result.deinit(a);
         }
-        const path = try self.dispatchPath(a, target);
-        defer a.free(path);
+        var path_buffer: PathBuffer = .{};
+        defer path_buffer.deinit(a);
+        const path = try path_buffer.build(self, a, target);
         for (path) |id| {
             const actions = self.node(id).action_listeners;
             for (0..actions.len()) |index| {
@@ -817,8 +844,9 @@ pub const DispatchTree = struct {
     /// Capture proceeds from root to target. Bubble reverses the node order
     /// while preserving listener registration order within a node.
     pub fn dispatchAction(self: *const DispatchTree, target: ?DispatchNodeId, action: Action) !bool {
-        const path = try self.dispatchPath(self.allocator, target);
-        defer self.allocator.free(path);
+        var path_buffer: PathBuffer = .{};
+        defer path_buffer.deinit(self.allocator);
+        const path = try path_buffer.build(self, self.allocator, target);
         var propagation: Propagation = .{};
         if (self.global_action) |global| global.call(global.context, action, .capture, &propagation);
         if (!propagation.active) return false;
@@ -849,8 +877,9 @@ pub const DispatchTree = struct {
     /// Routes the raw event, followed by the modifier-specific listeners.
     /// Returns true if propagation is still active.
     pub fn dispatchKeyEvent(self: *const DispatchTree, target: ?DispatchNodeId, event: events.KeyEvent) !bool {
-        const path = try self.dispatchPath(self.allocator, target);
-        defer self.allocator.free(path);
+        var path_buffer: PathBuffer = .{};
+        defer path_buffer.deinit(self.allocator);
+        const path = try path_buffer.build(self, self.allocator, target);
         var propagation: Propagation = .{};
         try self.dispatchKeyEventOnPath(path, event, &propagation);
         return propagation.active;
@@ -1725,4 +1754,35 @@ fn exerciseDispatch(gpa: Allocator) !void {
 
 test "allocation failures release dispatch results and preserve published lookups" {
     try testing.checkAllAllocationFailures(alloc, exerciseDispatch, .{});
+}
+
+test "key_dispatch action and raw event paths allocate only beyond 32 nodes" {
+    var registry = try ActionRegistry.init(alloc);
+    defer registry.deinit();
+    var map = Keymap.init(alloc);
+    defer map.deinit();
+    var counter = testing.FailingAllocator.init(alloc, .{});
+    var tree = DispatchTree.init(counter.allocator(), &map, &registry);
+    defer tree.deinit();
+    var chain: [129]DispatchNodeId = undefined;
+    for (&chain) |*id| id.* = try tree.pushNode();
+    for ([_]usize{ 0, 1, 16, 31, 32, 33, 129 }) |depth| {
+        const target = if (depth == 0) null else chain[depth - 1];
+        var buffer: PathBuffer = .{};
+        defer buffer.deinit(alloc);
+        try testing.expectEqualSlices(DispatchNodeId, chain[0..depth], try buffer.build(&tree, alloc, target));
+        const before = counter.allocations;
+        const freed = counter.deallocations;
+        try testing.expect(try tree.dispatchAction(target, alpha));
+        try testing.expect(try tree.dispatchKeyEvent(target, .{ .modifiers_changed = &.{} }));
+        const expected: usize = if (depth <= 32) 0 else 2;
+        try testing.expectEqual(expected, counter.allocations - before);
+        try testing.expectEqual(expected, counter.deallocations - freed);
+    }
+
+    var failing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var scratch: PathBuffer = .{};
+    defer scratch.deinit(failing.allocator());
+    try testing.expectError(error.OutOfMemory, scratch.build(&tree, failing.allocator(), chain[32]));
+    try testing.expectEqualSlices(DispatchNodeId, chain[0..32], try scratch.build(&tree, failing.allocator(), chain[31]));
 }

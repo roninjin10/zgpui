@@ -433,8 +433,9 @@ pub const WindowKeyboard = struct {
     }
 
     fn contextFor(self: *const WindowKeyboard, a: Allocator, target: ?DispatchNodeId) ![]KeyContext {
-        const path = try self.tree.dispatchPath(a, target);
-        defer a.free(path);
+        var path_buffer: dispatch.PathBuffer = .{};
+        defer path_buffer.deinit(a);
+        const path = try path_buffer.build(self.tree, a, target);
         var list: std.ArrayList(KeyContext) = .empty;
         errdefer {
             for (list.items) |*ctx| ctx.deinit(a);
@@ -553,8 +554,9 @@ pub const WindowKeyboard = struct {
 
     fn dispatchKeyEvent(self: *WindowKeyboard, event: events.KeyEvent, tap: ?Keystroke, propagation: *Propagation) !void {
         const target = self.currentTarget();
-        const path = try self.tree.dispatchPath(self.allocator, target);
-        defer self.allocator.free(path);
+        var path_buffer: dispatch.PathBuffer = .{};
+        defer path_buffer.deinit(self.allocator);
+        const path = try path_buffer.build(self.tree, self.allocator, target);
         const stroke = if (event == .key_down) event.key_down.keystroke else tap orelse {
             try self.tree.dispatchKeyEventOnPath(path, event, propagation);
             return;
@@ -648,8 +650,9 @@ pub const WindowKeyboard = struct {
             }
             return;
         };
-        const path = try self.tree.dispatchPath(self.allocator, self.currentTarget());
-        defer self.allocator.free(path);
+        var path_buffer: dispatch.PathBuffer = .{};
+        defer path_buffer.deinit(self.allocator);
+        const path = try path_buffer.build(self.tree, self.allocator, self.currentTarget());
         var replay = try self.tree.flushDispatch(input, path);
         defer replay.deinit();
         var owned = self.takePending().?;
@@ -660,8 +663,9 @@ pub const WindowKeyboard = struct {
 
     fn replayPendingInput(self: *WindowKeyboard, replays: []const dispatch.Replay) !void {
         const target = self.currentTarget();
-        const path = try self.tree.dispatchPath(self.allocator, target);
-        defer self.allocator.free(path);
+        var path_buffer: dispatch.PathBuffer = .{};
+        defer path_buffer.deinit(self.allocator);
+        const path = try path_buffer.build(self.tree, self.allocator, target);
         replay_loop: for (replays) |replay| {
             var propagation: Propagation = .{};
             for (replay.bindings) |binding| {
